@@ -25,6 +25,8 @@ pub enum SseEvent {
         is_question: bool,
         thread_id: Option<String>,
         shared_from: Option<String>,
+        kind: Option<Box<str>>,
+        call_meta: Option<Box<crate::chamber_status::CallSummaryMeta>>,
     },
     StatusChange {
         chamber_id: String,
@@ -46,6 +48,8 @@ pub struct AppState {
     pub watchers: crate::hub::watchers::WatcherRegistry,
     /// Per-credential throttle for the two routes a guest may write through.
     pub write_limiter: crate::hub::ratelimit::RateLimiter,
+    /// Voice gateway config, provider factory, and single-use WS ticket store.
+    pub voice: Arc<crate::hub::voice::VoiceHub>,
 }
 
 fn watcher_targets(idx: &ChamberIndex) -> (BTreeSet<PathBuf>, Vec<(String, PathBuf)>) {
@@ -104,7 +108,18 @@ impl AppState {
                 crate::hub::ratelimit::WRITE_BURST,
                 crate::hub::ratelimit::WRITE_REFILL_PER_MIN,
             ),
+            voice: Arc::new(crate::hub::voice::VoiceHub::new()),
         }
+    }
+
+    /// Replace the voice gateway hub (used in integration tests with a mock provider).
+    pub fn with_voice(mut self, voice: Arc<crate::hub::voice::VoiceHub>) -> Self {
+        self.voice = voice;
+        self
+    }
+
+    pub fn voice_enabled(&self) -> bool {
+        self.voice.is_enabled()
     }
 
     /// Resolve an id to `(path, ChamberEntry)` if the id refers to a known

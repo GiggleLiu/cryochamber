@@ -56,7 +56,7 @@ function precacheManifest(): Plugin {
       const files = Object.keys(bundle)
         .filter((f) => f !== 'sw.js' && f !== 'precache.json')
         .map((f) => '/' + f)
-      for (const always of ['/index.html', '/manifest.webmanifest']) {
+      for (const always of ['/index.html', '/manifest.webmanifest', '/pcm-worklet.js']) {
         if (!files.includes(always)) files.push(always)
       }
       files.sort()
@@ -85,7 +85,7 @@ export default defineConfig({
       // A local `cryohub start` listens here. Same-origin in dev, exactly as
       // Caddy makes it in production — and no path rewrite, because the hub
       // owns /api itself.
-      '/api': { target: 'http://127.0.0.1:8765', changeOrigin: false },
+      '/api': { target: 'http://127.0.0.1:8765', changeOrigin: false, ws: true },
     },
   },
   test: {

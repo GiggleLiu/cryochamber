@@ -72,6 +72,7 @@ fn write_key_names_owner_and_invite_and_exempts_open_mode() {
     let inv = Role::Invite {
         name: "Alice".into(),
         chambers: vec![],
+        access: crate::hub::tokens::InviteAccess::Collaborator,
     };
     assert_eq!(write_key(Some(&inv)).as_deref(), Some("invite:Alice"));
     assert_eq!(write_key(None), None);

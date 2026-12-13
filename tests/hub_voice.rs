@@ -1,0 +1,1198 @@
+//! Unit and end-to-end WebSocket integration tests for Cryohub Voice Rooms:
+//! - Project context hot brief, path containment, and hard secret blocklist
+//! - `project_dirs` API + wake prompt integration
+//! - `visitor` vs `collaborator` invite link permissions
+//! - Single-use voice WebSocket tickets & live revocation
+//! - Full mock-provider voice call: binary PCM streaming, tool execution,
+//!   visual cards, barge-in, visitor delegation refusal, collaborator
+//!   delegation + live outbox callback, transcript archiving, and shared
+//!   call summary creation without spurious inbox writes.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message as WsMsg;
+use tower::ServiceExt;
+
+use cryochamber::hub::auth::AuthCtx;
+use cryochamber::hub::config::HubConfig;
+use cryochamber::hub::discovery::encode_id;
+use cryochamber::hub::state::{AppState, SseEvent};
+use cryochamber::hub::tokens::{save_tokens, InviteAccess, TokenFile};
+use cryochamber::hub::voice::config::{DoubaoVoiceConfig, VoiceConfig};
+use cryochamber::hub::voice::context::{is_secret_path, ProjectContext};
+use cryochamber::hub::voice::doubao::build_session_create;
+use cryochamber::hub::voice::provider::{
+    BoxFuture, ProviderCommand, ProviderEvent, ProviderHandle, ProviderToolCall,
+    VoiceProviderFactory, VoiceSessionParams,
+};
+use cryochamber::hub::voice::tools::parse_ddg_html;
+use cryochamber::hub::voice::VoiceHub;
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+fn make_chamber(root: &Path, name: &str, project_dirs: Vec<std::path::PathBuf>) -> String {
+    let dir = root.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("plan.md"),
+        format!("# {name}\nBuild a voice room.\n"),
+    )
+    .unwrap();
+    std::fs::write(dir.join("NOTES.md"), "Architecture note: uses Axum WS.\n").unwrap();
+    let cfg = cryochamber::config::CryoConfig {
+        project_dirs,
+        ..Default::default()
+    };
+    cryochamber::config::save_config(&dir.join("cryo.toml"), &cfg).unwrap();
+    encode_id(&dir.canonicalize().unwrap())
+}
+
+async fn http_req(
+    router: &axum::Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut b = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", "127.0.0.1")
+        .header("x-cryo-csrf", "1");
+    if let Some(t) = token {
+        b = b.header("authorization", format!("Bearer {t}"));
+    }
+    let req = match body {
+        Some(v) => b
+            .header("content-type", "application/json")
+            .body(Body::from(v.to_string()))
+            .unwrap(),
+        None => b.body(Body::empty()).unwrap(),
+    };
+    let resp = router.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let val = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+    (status, val)
+}
+
+#[derive(Default)]
+struct MockRecorded {
+    params: Mutex<Vec<VoiceSessionParams>>,
+    audio_bytes: Mutex<usize>,
+    tool_outputs: Mutex<HashMap<String, String>>,
+    injected_contexts: Mutex<Vec<String>>,
+}
+
+struct MockVoiceFactory {
+    recorded: Arc<MockRecorded>,
+    scenario: MockScenario,
+}
+
+#[derive(Clone, Copy)]
+enum MockScenario {
+    VisitorToolAndDeniedDelegate,
+    CollaboratorDelegateAndLiveUpdate,
+}
+
+impl VoiceProviderFactory for MockVoiceFactory {
+    fn name(&self) -> &'static str {
+        "mock-voice"
+    }
+
+    fn connect(&self, params: VoiceSessionParams) -> BoxFuture<'_, anyhow::Result<ProviderHandle>> {
+        let recorded = self.recorded.clone();
+        let scenario = self.scenario;
+        Box::pin(async move {
+            recorded.params.lock().unwrap().push(params);
+            let (cmd_tx, mut cmd_rx) = mpsc::channel::<ProviderCommand>(64);
+            let (event_tx, event_rx) = mpsc::channel::<ProviderEvent>(64);
+
+            tokio::spawn(async move {
+                let _ = event_tx
+                    .send(ProviderEvent::Ready {
+                        session_id: Some("mock-sess-1".into()),
+                    })
+                    .await;
+
+                match scenario {
+                    MockScenario::VisitorToolAndDeniedDelegate => {
+                        // Wait for first caller audio chunk, then fire transcript + two tool calls
+                        while let Some(cmd) = cmd_rx.recv().await {
+                            match cmd {
+                                ProviderCommand::SendAudioPcm16k(pcm) => {
+                                    *recorded.audio_bytes.lock().unwrap() += pcm.len();
+                                    let _ = event_tx
+                                        .send(ProviderEvent::UserTranscript {
+                                            text: "What version is Cargo.toml?".into(),
+                                            is_final: true,
+                                        })
+                                        .await;
+                                    // Wait for first caller audio chunk, then fire transcript + three tool calls
+                                    // (valid project read, denied delegate_to_agent, denied owner-only chamber notes)
+                                    let _ = event_tx
+                                        .send(ProviderEvent::ToolCalls(vec![
+                                            ProviderToolCall {
+                                                call_id: "c_read".into(),
+                                                name: "read_project_file".into(),
+                                                arguments: r#"{"path":"Cargo.toml"}"#.into(),
+                                            },
+                                            ProviderToolCall {
+                                                call_id: "c_deny".into(),
+                                                name: "delegate_to_agent".into(),
+                                                arguments:
+                                                    r#"{"summary":"sneaky","instruction":"rm -rf"}"#
+                                                        .into(),
+                                            },
+                                            ProviderToolCall {
+                                                call_id: "c_notes".into(),
+                                                name: "read_chamber_context".into(),
+                                                arguments: r#"{"kind":"notes"}"#.into(),
+                                            },
+                                        ]))
+                                        .await;
+                                    break;
+                                }
+                                ProviderCommand::Close => return,
+                                _ => {}
+                            }
+                        }
+
+                        // Wait for tool results, then emit audio + barge-in + final text
+                        while let Some(cmd) = cmd_rx.recv().await {
+                            match cmd {
+                                ProviderCommand::SendToolResults(results) => {
+                                    for r in results {
+                                        recorded
+                                            .tool_outputs
+                                            .lock()
+                                            .unwrap()
+                                            .insert(r.call_id, r.output);
+                                    }
+                                    let _ = event_tx.send(ProviderEvent::SpeakingStarted).await;
+                                    let _ = event_tx
+                                        .send(ProviderEvent::AudioOutPcm24k(vec![1, 2, 3, 4]))
+                                        .await;
+                                    let _ = event_tx
+                                        .send(ProviderEvent::AgentTranscript {
+                                            text: "The version in Cargo.toml is 9.9.9.".into(),
+                                            is_final: true,
+                                        })
+                                        .await;
+                                    let _ = event_tx.send(ProviderEvent::SpeakingCanceled).await;
+                                }
+                                ProviderCommand::Close => break,
+                                _ => {}
+                            }
+                        }
+                    }
+                    MockScenario::CollaboratorDelegateAndLiveUpdate => {
+                        let _ = event_tx
+                            .send(ProviderEvent::UserTranscript {
+                                text: "Please ask the agent to run cargo test.".into(),
+                                is_final: true,
+                            })
+                            .await;
+                        let _ = event_tx
+                            .send(ProviderEvent::ToolCalls(vec![ProviderToolCall {
+                                call_id: "c_del".into(),
+                                name: "delegate_to_agent".into(),
+                                arguments: r#"{"summary":"Run tests","instruction":"Run cargo test and report."}"#.into(),
+                            }]))
+                            .await;
+                        while let Some(cmd) = cmd_rx.recv().await {
+                            match cmd {
+                                ProviderCommand::SendToolResults(results) => {
+                                    for r in results {
+                                        recorded
+                                            .tool_outputs
+                                            .lock()
+                                            .unwrap()
+                                            .insert(r.call_id, r.output);
+                                    }
+                                    let _ = event_tx.send(ProviderEvent::SpeakingStarted).await;
+                                    let _ = event_tx
+                                        .send(ProviderEvent::AgentTranscript {
+                                            text: "Queued cargo test for the chamber agent.".into(),
+                                            is_final: true,
+                                        })
+                                        .await;
+                                    let _ = event_tx.send(ProviderEvent::SpeakingDone).await;
+                                }
+                                ProviderCommand::InjectContext(ctx) => {
+                                    recorded.injected_contexts.lock().unwrap().push(ctx);
+                                }
+                                ProviderCommand::Close => break,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            });
+
+            Ok(ProviderHandle { cmd_tx, event_rx })
+        })
+    }
+}
+
+// ─── Unit Tests: Context, Secrets, DDG, Doubao Payload ────────────────────────
+
+#[test]
+fn secret_filter_blocks_credentials_but_allows_source_files() {
+    assert!(is_secret_path(Path::new(".env")));
+    assert!(is_secret_path(Path::new(".env.local")));
+    assert!(is_secret_path(Path::new("cryo.toml")));
+    assert!(is_secret_path(Path::new(".cryo/zuliprc")));
+    assert!(is_secret_path(Path::new(".git/config")));
+    assert!(is_secret_path(Path::new("certs/server.pem")));
+    assert!(is_secret_path(Path::new("secrets.json")));
+    assert!(is_secret_path(Path::new("cryohub-tokens.json")));
+
+    // Legitimate code files must remain readable for technical discussions.
+    assert!(!is_secret_path(Path::new("src/hub/tokens.rs")));
+    assert!(!is_secret_path(Path::new("src/daemon.rs")));
+    assert!(!is_secret_path(Path::new("Cargo.toml")));
+    assert!(!is_secret_path(Path::new("README.md")));
+}
+
+#[test]
+fn project_context_enforces_containment_and_blocks_secrets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let chamber = tmp.path().join("chamber");
+    let repo = tmp.path().join("repo");
+    let outside = tmp.path().join("outside.txt");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::create_dir_all(repo.join("ignored_dir")).unwrap();
+    std::fs::create_dir_all(&chamber).unwrap();
+    std::fs::write(chamber.join("plan.md"), "PRIVATE OWNER PLAN\n").unwrap();
+    std::fs::write(chamber.join("NOTES.md"), "PRIVATE AGENT NOTES\n").unwrap();
+    std::fs::write(&outside, "SECRET OUTSIDE").unwrap();
+    std::fs::write(repo.join(".gitignore"), "local.json\nignored_dir/\n").unwrap();
+    std::fs::write(
+        repo.join("local.json"),
+        "{\"token\":\"gitignored-secret\"}\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("ignored_dir/dump.txt"), "gitignored-dir-secret\n").unwrap();
+    std::fs::write(repo.join("README.md"), "# Demo Repo\nGreat architecture.\n").unwrap();
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"1.2.3\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/tokens.rs"),
+        "pub fn verify() -> bool { true }\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("minified.js"), "x".repeat(20_000)).unwrap();
+    std::fs::write(repo.join(".env"), "API_KEY=super-secret\n").unwrap();
+    std::fs::write(repo.join("cryo.toml"), "agent = \"pi\"\n").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, repo.join("escape.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside, repo.join("CLAUDE.md")).unwrap();
+    }
+
+    // Relative paths loaded from cryo.toml must be ignored.
+    let ctx = ProjectContext::with_project_dirs(
+        chamber,
+        "demo".into(),
+        vec![std::path::PathBuf::from("."), repo.clone()],
+    );
+    assert_eq!(ctx.roots.len(), 1);
+
+    let owner_brief = ctx.build_hot_brief(true);
+    assert!(owner_brief.contains("Great architecture."));
+    assert!(owner_brief.contains("PRIVATE OWNER PLAN"));
+    assert!(owner_brief.contains("PRIVATE AGENT NOTES"));
+    assert!(!owner_brief.contains("super-secret"));
+    assert!(!owner_brief.contains("SECRET OUTSIDE"));
+    assert!(!owner_brief.contains(".env"));
+
+    // Guest brief omits owner-only plan.md and NOTES.md.
+    let guest_brief = ctx.build_hot_brief(false);
+    assert!(guest_brief.contains("Great architecture."));
+    assert!(!guest_brief.contains("PRIVATE OWNER PLAN"));
+    assert!(!guest_brief.contains("PRIVATE AGENT NOTES"));
+
+    // Owner vs guest chamber doc access.
+    assert!(ctx
+        .read_chamber_doc("plan", true)
+        .unwrap()
+        .contains("PRIVATE OWNER PLAN"));
+    assert!(ctx.read_chamber_doc("plan", false).is_err());
+    assert!(ctx.read_chamber_doc("notes", false).is_err());
+    assert!(ctx.read_chamber_doc("todos", false).is_err());
+    assert!(ctx.read_chamber_doc("recent_messages", false).is_ok());
+
+    // Legitimate reads work
+    let slice = ctx.read_file("src/tokens.rs", Some(1), Some(10)).unwrap();
+    assert!(slice.content.contains("pub fn verify"));
+
+    // Single-line minified file must respect MAX_READ_CHARS and report truncation.
+    let min_slice = ctx.read_file("minified.js", Some(1), Some(10)).unwrap();
+    assert!(min_slice.truncated);
+    assert!(min_slice.content.chars().count() <= 8_050);
+
+    // Secrets, gitignored files, traversal, and escaping symlinks fail closed
+    assert!(ctx.read_file(".env", None, None).is_err());
+    assert!(ctx.read_file("cryo.toml", None, None).is_err());
+    assert!(ctx.read_file("local.json", None, None).is_err());
+    assert!(ctx.read_file("ignored_dir/dump.txt", None, None).is_err());
+    assert!(ctx.read_file("../outside.txt", None, None).is_err());
+    #[cfg(unix)]
+    assert!(ctx.read_file("escape.txt", None, None).is_err());
+
+    // Search skips secret files, gitignored files, AND escaping symlinks
+    assert!(ctx.search_files("super-secret", None).unwrap().is_empty());
+    assert!(ctx
+        .search_files("gitignored-secret", None)
+        .unwrap()
+        .is_empty());
+    assert!(ctx
+        .search_files("gitignored-dir-secret", None)
+        .unwrap()
+        .is_empty());
+    #[cfg(unix)]
+    assert!(ctx.search_files("SECRET OUTSIDE", None).unwrap().is_empty());
+
+    let hits = ctx.search_files("verify", None).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].display_path, "src/tokens.rs");
+}
+
+#[test]
+fn multi_root_list_files_returns_roundtrip_readable_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let chamber = tmp.path().join("chamber");
+    let alpha = tmp.path().join("alpha");
+    let beta = tmp.path().join("beta");
+    std::fs::create_dir_all(alpha.join("src")).unwrap();
+    std::fs::create_dir_all(beta.join("src")).unwrap();
+    std::fs::create_dir_all(&chamber).unwrap();
+    std::fs::write(alpha.join("src/lib.rs"), "pub fn alpha_fn() {}\n").unwrap();
+    std::fs::write(beta.join("src/lib.rs"), "pub fn beta_fn() {}\n").unwrap();
+
+    let ctx = ProjectContext::with_project_dirs(chamber, "multi".into(), vec![alpha, beta]);
+    let listed = ctx.list_files(Some("alpha/src"), 2).unwrap();
+    assert_eq!(listed.trim(), "alpha/src/lib.rs");
+    let slice = ctx.read_file(listed.trim(), None, None).unwrap();
+    assert!(slice.content.contains("alpha_fn"));
+
+    let listed_root = ctx.list_files(Some("beta"), 2).unwrap();
+    assert!(listed_root.contains("beta/src/lib.rs"));
+}
+
+#[test]
+fn ddg_html_parser_unwraps_redirects_and_handles_multibyte_utf8() {
+    let sample = r#"
+        <div class="result">
+          <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Frust-lang.org%2F&amp;rut=1">Rust &amp; Friends</a>
+          <a class="result__snippet">A language empowering <b>everyone</b>.</a>
+        </div>
+    "#;
+    let hits = parse_ddg_html(sample);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].title, "Rust & Friends");
+    assert_eq!(hits[0].url, "https://rust-lang.org/");
+    assert_eq!(hits[0].snippet, "A language empowering everyone.");
+
+    // Multibyte Chinese content spanning both the 400-byte snippet fallback
+    // and the 2000-byte lookahead boundary must never panic on char boundaries.
+    let long_cn = "量子纠错表面码解码器架构说明".repeat(80);
+    let cn_html = format!(
+        r#"<div class="result"><a class="result__a" href="https://example.org/cn">中文文档</a><span class="result__snippet">{long_cn}"#
+    );
+    let cn_hits = parse_ddg_html(&cn_html);
+    assert_eq!(cn_hits.len(), 1);
+    assert_eq!(cn_hits[0].title, "中文文档");
+    assert!(!cn_hits[0].snippet.is_empty());
+}
+
+#[test]
+fn fallback_summary_neutralizes_local_markdown_links_but_keeps_https() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("NOTES.md"), "secret agent notes").unwrap();
+    std::fs::write(tmp.path().join("plan.md"), "secret plan").unwrap();
+
+    let rec = cryochamber::hub::voice::summary::CallRecord {
+        call_id: "call-1".into(),
+        chamber_id: "c1".into(),
+        chamber_dir: tmp.path().to_path_buf(),
+        chamber_name: "demo".into(),
+        caller: "Visitor".into(),
+        started_at: chrono::Local::now().naive_local(),
+        duration_secs: 15,
+        turns: vec![cryochamber::hub::voice::summary::TranscriptTurn {
+            speaker: "Visitor (note)".into(),
+            text: "Please check [notes](NOTES.md) and ![plan](plan.md) and [docs](https://example.com/a)".into(),
+            timestamp: chrono::Local::now().naive_local(),
+        }],
+        cited_files: vec![],
+        cited_urls: vec![("Rust".into(), "https://rust-lang.org".into())],
+        delegated_tasks: vec![],
+    };
+
+    let summary = cryochamber::hub::voice::summary::fallback_summary(&rec);
+    assert!(summary.contains("[docs](https://example.com/a)"));
+    assert!(summary.contains("[Rust](https://rust-lang.org)"));
+
+    // Feeding the rendered summary through Zulip's attachment uploader must NOT
+    // upload any local chamber file.
+    let mut uploaded = Vec::new();
+    let (_rewritten, _warnings) = cryochamber::channel::zulip::externalize_local_links(
+        &summary,
+        tmp.path(),
+        "https://zulip.example",
+        |p| {
+            uploaded.push(p.to_path_buf());
+            Ok("/user_uploads/1/2/leaked".into())
+        },
+    );
+    assert!(
+        uploaded.is_empty(),
+        "voice summary must never trigger local attachment uploads, got: {uploaded:?}"
+    );
+}
+
+#[test]
+fn doubao_session_create_omits_volc_websearch_without_fusion_key() {
+    let cfg = DoubaoVoiceConfig {
+        api_key: "test-key".into(),
+        ws_url: "wss://openspeech.bytedance.com/api/v3/seedrealtime".into(),
+        model: "1.3.0.0".into(),
+        voice: "zh_female_vv_jupiter_bigtts".into(),
+        speed: 0,
+        loudness: 0,
+        enable_websearch: true,
+        volc_websearch_type: None,
+        volc_websearch_api_key: None,
+    };
+    let params = VoiceSessionParams {
+        instructions: r"Brief with LaTeX $\Sigma_1$ and $V(R, \theta)$.".into(),
+        tools: cryochamber::hub::voice::tools::tool_definitions(false, false),
+        hotwords: vec!["Cryochamber".into()],
+        greeting: None,
+    };
+    let payload = build_session_create(&cfg, &params);
+    assert_eq!(payload["session"]["model"], "1.3.0.0");
+    assert_eq!(
+        payload["session"]["instructions"],
+        r"Brief with LaTeX $\\Sigma_1$ and $V(R, \\theta)$."
+    );
+    assert_eq!(
+        payload["extension"]["asr"]["extra"]["context"]["hotwords"][0]["word"],
+        "Cryochamber"
+    );
+    assert!(payload["extension"].get("dialog").is_none());
+    // Visitor tool list excludes delegate_to_agent
+    let names: Vec<&str> = payload["session"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"read_project_file"));
+    assert!(names.contains(&"web_search"));
+    assert!(!names.contains(&"delegate_to_agent"));
+}
+
+// ─── HTTP Permissions & Project Dirs Tests ────────────────────────────────────
+
+#[tokio::test]
+async fn visitor_and_collaborator_permissions_and_project_dirs_api() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("my-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+
+    let alpha = make_chamber(tmp.path(), "alpha", vec![]);
+    let beta = make_chamber(tmp.path(), "beta", vec![]);
+
+    let mut tf = TokenFile::default();
+    let owner = tf.ensure_owner().unwrap();
+    let visitor = tf
+        .create_invite_with_access("Friend", vec![alpha.clone()], InviteAccess::Visitor)
+        .unwrap();
+    let collab = tf
+        .create_invite_with_access("Partner", vec![alpha.clone()], InviteAccess::Collaborator)
+        .unwrap();
+    let tokens_path = tmp.path().join("tokens.json");
+    save_tokens(&tokens_path, &tf).unwrap();
+    let ctx = AuthCtx::load(&tokens_path).unwrap();
+
+    let recorded = Arc::new(MockRecorded::default());
+    let voice_hub = Arc::new(VoiceHub::with_factory(
+        Arc::new(MockVoiceFactory {
+            recorded,
+            scenario: MockScenario::VisitorToolAndDeniedDelegate,
+        }),
+        VoiceConfig::default(),
+    ));
+    let app = Arc::new(AppState::local_only(tmp.path().to_path_buf()).with_voice(voice_hub));
+    app.refresh();
+    let router = cryochamber::hub::build_router_public_with_config(app, ctx, HubConfig::default());
+
+    // whoami reports access tier & voice_enabled
+    let (st, v) = http_req(&router, "GET", "/api/whoami", Some(&visitor.token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["access"], "visitor");
+    assert_eq!(v["voice_enabled"], true);
+
+    let (st, v) = http_req(&router, "GET", "/api/whoami", Some(&collab.token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["access"], "collaborator");
+
+    // Visitor can read messages and mint a voice ticket for alpha...
+    let (st, _) = http_req(
+        &router,
+        "GET",
+        &format!("/api/chambers/{alpha}/messages"),
+        Some(&visitor.token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, ticket_v) = http_req(
+        &router,
+        "POST",
+        &format!("/api/chambers/{alpha}/voice/ticket"),
+        Some(&visitor.token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ticket_v["can_act"], false);
+    assert_eq!(ticket_v["access"], "visitor");
+
+    // ...but visitor CANNOT send inbox messages in-scope (403) or probe beta (404)
+    let (st, _) = http_req(
+        &router,
+        "POST",
+        &format!("/api/chambers/{alpha}/send"),
+        Some(&visitor.token),
+        Some(json!({"body": "wake up"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = http_req(
+        &router,
+        "POST",
+        &format!("/api/chambers/{beta}/send"),
+        Some(&visitor.token),
+        Some(json!({"body": "probe"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Collaborator CAN send inbox messages
+    let (st, _) = http_req(
+        &router,
+        "POST",
+        &format!("/api/chambers/{alpha}/send"),
+        Some(&collab.token),
+        Some(json!({"body": "please check"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Unauthenticated WS upgrade probe fails closed with 401
+    let (st, _) = http_req(
+        &router,
+        "GET",
+        &format!("/api/chambers/{alpha}/voice"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Owner configures project_dirs; relative/missing rejected; guest gets 403
+    let (st, _) = http_req(
+        &router,
+        "POST",
+        &format!("/api/chambers/{alpha}/project-dirs"),
+        Some(&collab.token),
+        Some(json!({"project_dirs": [repo.display().to_string()]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = http_req(
+        &router,
+        "POST",
+        &format!("/api/chambers/{alpha}/project-dirs"),
+        Some(&owner),
+        Some(json!({"project_dirs": ["relative/path"]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, v) = http_req(
+        &router,
+        "POST",
+        &format!("/api/chambers/{alpha}/project-dirs"),
+        Some(&owner),
+        Some(json!({"project_dirs": [repo.display().to_string()]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["project_dirs"], json!([repo.display().to_string()]));
+
+    let (st, status_v) = http_req(
+        &router,
+        "GET",
+        &format!("/api/chambers/{alpha}/status"),
+        Some(&owner),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        status_v["project_dirs"],
+        json!([repo.display().to_string()])
+    );
+}
+
+// ─── Full End-to-End WebSocket Voice Call Tests ───────────────────────────────
+
+async fn spawn_test_server(router: axum::Router) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    addr
+}
+
+#[tokio::test]
+async fn visitor_voice_call_reads_repo_refuses_delegation_and_writes_shared_summary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"9.9.9\"\n",
+    )
+    .unwrap();
+
+    let alpha = make_chamber(tmp.path(), "alpha", vec![repo]);
+    let chamber_dir = tmp.path().join("alpha");
+
+    let mut tf = TokenFile::default();
+    tf.ensure_owner().unwrap();
+    let visitor = tf
+        .create_invite_with_access("Alice", vec![alpha.clone()], InviteAccess::Visitor)
+        .unwrap();
+    let tokens_path = tmp.path().join("tokens.json");
+    save_tokens(&tokens_path, &tf).unwrap();
+    let ctx = AuthCtx::load(&tokens_path).unwrap();
+
+    let recorded = Arc::new(MockRecorded::default());
+    let voice_hub = Arc::new(VoiceHub::with_factory(
+        Arc::new(MockVoiceFactory {
+            recorded: recorded.clone(),
+            scenario: MockScenario::VisitorToolAndDeniedDelegate,
+        }),
+        VoiceConfig::default(),
+    ));
+    let app = Arc::new(AppState::local_only(tmp.path().to_path_buf()).with_voice(voice_hub));
+    app.refresh();
+    let router = cryochamber::hub::build_router_public_with_config(app, ctx, HubConfig::default());
+
+    // Mint single-use ticket via HTTP
+    let (st, ticket_json) = http_req(
+        &router,
+        "POST",
+        &format!("/api/chambers/{alpha}/voice/ticket"),
+        Some(&visitor.token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ws_path = ticket_json["ws_path"].as_str().unwrap().to_string();
+
+    let addr = spawn_test_server(router.clone()).await;
+    let ws_url = format!("ws://{addr}{ws_path}");
+    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+
+    // Ticket is single-use: a second connection with the same ticket must fail with 401
+    let second = tokio_tungstenite::connect_async(&ws_url).await;
+    assert!(second.is_err(), "reused single-use ticket must be rejected");
+
+    // Wait for ready, send audio, collect card + binary audio + barge_in
+    let mut saw_ready = false;
+    let mut saw_code_card = false;
+    let mut saw_audio_out = false;
+    let mut saw_barge_in = false;
+    let mut summary_msg_id = None;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let Some(Ok(frame)) = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .ok()
+            .flatten()
+        else {
+            break;
+        };
+        match frame {
+            WsMsg::Binary(pcm) => {
+                if pcm == vec![1, 2, 3, 4] {
+                    saw_audio_out = true;
+                }
+            }
+            WsMsg::Text(t) => {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                match v["type"].as_str().unwrap_or("") {
+                    "ready" => {
+                        saw_ready = true;
+                        assert_eq!(v["can_act"], false);
+                        ws.send(WsMsg::Binary(vec![0u8; 640].into())).await.unwrap();
+                    }
+                    "card" if v["kind"] == "code" => {
+                        saw_code_card = true;
+                        assert!(v["body"].as_str().unwrap().contains("9.9.9"));
+                    }
+                    "barge_in" => {
+                        saw_barge_in = true;
+                        ws.send(WsMsg::Text(json!({"type": "hangup"}).to_string().into()))
+                            .await
+                            .unwrap();
+                    }
+                    "summary_ready" => {
+                        summary_msg_id = v["message_id"].as_str().map(str::to_string);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            WsMsg::Close(_) => break,
+            _ => {}
+        }
+    }
+
+    assert!(saw_ready, "expected ready event");
+    assert!(saw_code_card, "expected read_project_file visual card");
+    assert!(saw_audio_out, "expected binary 24kHz PCM audio");
+    assert!(saw_barge_in, "expected barge_in flush event");
+    assert!(summary_msg_id.is_some(), "expected summary_ready on hangup");
+
+    // Verify provider saw NO delegate_to_agent tool, NO owner-only plan/notes in
+    // instructions, and server refused both delegation and owner-only notes read.
+    {
+        let params = recorded.params.lock().unwrap();
+        assert!(!params[0]
+            .tools
+            .iter()
+            .any(|t| t.name == "delegate_to_agent"));
+        assert!(!params[0].instructions.contains("Build a voice room."));
+        assert!(!params[0]
+            .instructions
+            .contains("Architecture note: uses Axum WS."));
+        let ctx_tool = params[0]
+            .tools
+            .iter()
+            .find(|t| t.name == "read_chamber_context")
+            .unwrap();
+        assert_eq!(
+            ctx_tool.parameters["properties"]["kind"]["enum"],
+            json!(["recent_messages"])
+        );
+    }
+    {
+        let outputs = recorded.tool_outputs.lock().unwrap();
+        assert!(outputs["c_read"].contains("9.9.9"));
+        assert!(outputs["c_deny"].contains("Permission denied"));
+        assert!(outputs["c_notes"].contains("permission denied"));
+    }
+
+    // Zero inbox files (no spurious daemon wake!)
+    let inbox = cryochamber::message::read_inbox(&chamber_dir).unwrap();
+    assert!(inbox.is_empty(), "visitor call must never write inbox");
+
+    // Shared outbox Call Summary exists with transcript link, readable by visitor
+    let msgs = cryochamber::chamber_status::messages(&chamber_dir);
+    let summary = msgs
+        .iter()
+        .find(|m| m.kind.as_deref() == Some("call_summary"))
+        .expect("call_summary outbox message should exist");
+    let meta = summary.call_meta.as_ref().expect("call_meta present");
+    assert_eq!(meta.caller, "Alice");
+    let transcript_rel = meta.transcript.as_deref().expect("transcript path");
+    assert!(transcript_rel.starts_with("calls/"));
+
+    let (st, transcript_body) = http_req(
+        &router,
+        "GET",
+        &format!(
+            "/api/chambers/{alpha}/file?path={}",
+            urlencoding::encode(transcript_rel)
+        ),
+        Some(&visitor.token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(transcript_body
+        .as_str()
+        .unwrap()
+        .contains("What version is Cargo.toml?"));
+}
+
+#[tokio::test]
+async fn collaborator_voice_call_delegates_to_inbox_and_receives_live_outbox_reply() {
+    let tmp = tempfile::tempdir().unwrap();
+    let alpha = make_chamber(tmp.path(), "alpha", vec![]);
+    let chamber_dir = tmp.path().join("alpha");
+
+    let mut tf = TokenFile::default();
+    tf.ensure_owner().unwrap();
+    let collab = tf
+        .create_invite_with_access("Bob", vec![alpha.clone()], InviteAccess::Collaborator)
+        .unwrap();
+    let tokens_path = tmp.path().join("tokens.json");
+    save_tokens(&tokens_path, &tf).unwrap();
+    let ctx = AuthCtx::load(&tokens_path).unwrap();
+
+    let recorded = Arc::new(MockRecorded::default());
+    let voice_hub = Arc::new(VoiceHub::with_factory(
+        Arc::new(MockVoiceFactory {
+            recorded: recorded.clone(),
+            scenario: MockScenario::CollaboratorDelegateAndLiveUpdate,
+        }),
+        VoiceConfig::default(),
+    ));
+    let app = Arc::new(AppState::local_only(tmp.path().to_path_buf()).with_voice(voice_hub));
+    app.refresh();
+    let router =
+        cryochamber::hub::build_router_public_with_config(app.clone(), ctx, HubConfig::default());
+
+    let (st, ticket_json) = http_req(
+        &router,
+        "POST",
+        &format!("/api/chambers/{alpha}/voice/ticket"),
+        Some(&collab.token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ws_path = ticket_json["ws_path"].as_str().unwrap().to_string();
+
+    let addr = spawn_test_server(router).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}{ws_path}"))
+        .await
+        .unwrap();
+
+    let mut saw_delegated_card = false;
+    let mut saw_live_update_card = false;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let Some(Ok(frame)) = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .ok()
+            .flatten()
+        else {
+            break;
+        };
+        if let WsMsg::Text(t) = frame {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v["type"] == "card" && v["kind"] == "delegated" {
+                saw_delegated_card = true;
+                // Simulate the background chamber daemon finishing and replying to outbox!
+                let _ = app.tx.send(SseEvent::NewMessage {
+                    id: "outbox/fake.md".into(),
+                    chamber_id: alpha.clone(),
+                    direction: "outbox".into(),
+                    from: "agent".into(),
+                    subject: "Test results".into(),
+                    body: "All 42 cargo tests passed!".into(),
+                    timestamp: "2026-12-13T16:00:00".into(),
+                    is_question: false,
+                    thread_id: None,
+                    shared_from: None,
+                    kind: None,
+                    call_meta: None,
+                });
+            } else if v["type"] == "card"
+                && v["kind"] == "markdown"
+                && v["body"]
+                    .as_str()
+                    .is_some_and(|b| b.contains("All 42 cargo tests passed!"))
+            {
+                saw_live_update_card = true;
+                ws.send(WsMsg::Text(json!({"type": "hangup"}).to_string().into()))
+                    .await
+                    .unwrap();
+            } else if v["type"] == "summary_ready" {
+                break;
+            }
+        }
+    }
+
+    assert!(saw_delegated_card, "expected delegated card");
+    assert!(saw_live_update_card, "expected live outbox callback card");
+
+    // Verify inbox message was written for the chamber daemon
+    let inbox = cryochamber::message::read_inbox(&chamber_dir).unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].1.from, "Bob");
+    assert_eq!(inbox[0].1.subject, "Run tests");
+    assert_eq!(
+        inbox[0].1.metadata.get("origin").map(String::as_str),
+        Some("voice_call")
+    );
+
+    // Verify the live outbox reply was also injected into the active voice provider
+    let injected = recorded.injected_contexts.lock().unwrap();
+    assert!(injected
+        .iter()
+        .any(|s| s.contains("All 42 cargo tests passed!")));
+}
+
+#[tokio::test]
+async fn voice_ticket_binds_exact_chamber_id_and_limits_concurrent_sessions() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Two distinct directories whose percent-encoded forms would collide if
+    // decoded twice: `room%41` vs `roomA`.
+    let room_pct = make_chamber(tmp.path(), "room%41", vec![]);
+    let room_a = make_chamber(tmp.path(), "roomA", vec![]);
+
+    let mut tf = TokenFile::default();
+    tf.ensure_owner().unwrap();
+    let visitor = tf
+        .create_invite_with_access("Alice", vec![room_pct.clone()], InviteAccess::Visitor)
+        .unwrap();
+    let tokens_path = tmp.path().join("tokens.json");
+    save_tokens(&tokens_path, &tf).unwrap();
+    let ctx = AuthCtx::load(&tokens_path).unwrap();
+
+    let recorded = Arc::new(MockRecorded::default());
+    let voice_hub = Arc::new(VoiceHub::with_factory(
+        Arc::new(MockVoiceFactory {
+            recorded,
+            scenario: MockScenario::VisitorToolAndDeniedDelegate,
+        }),
+        VoiceConfig::default(),
+    ));
+    let app = Arc::new(AppState::local_only(tmp.path().to_path_buf()).with_voice(voice_hub));
+    app.refresh();
+    let router = cryochamber::hub::build_router_public_with_config(app, ctx, HubConfig::default());
+
+    let encoded_pct = urlencoding::encode(&room_pct);
+    let encoded_a = urlencoding::encode(&room_a);
+
+    // Mint two tickets for room%41 before connecting.
+    let (st, t1) = http_req(
+        &router,
+        "POST",
+        &format!("/api/chambers/{encoded_pct}/voice/ticket"),
+        Some(&visitor.token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ticket1 = t1["ticket"].as_str().unwrap().to_string();
+
+    // Ticket minted for room%41 must NOT be accepted on roomA.
+    let (st, _) = http_req(
+        &router,
+        "GET",
+        &format!("/api/chambers/{encoded_a}/voice?ticket={ticket1}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Now test active session concurrency cap (invite limit = 1).
+    let (st, t2) = http_req(
+        &router,
+        "POST",
+        &format!("/api/chambers/{encoded_pct}/voice/ticket"),
+        Some(&visitor.token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ws_path_1 = t2["ws_path"].as_str().unwrap().to_string();
+
+    let (st, t3) = http_req(
+        &router,
+        "POST",
+        &format!("/api/chambers/{encoded_pct}/voice/ticket"),
+        Some(&visitor.token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ws_path_2 = t3["ws_path"].as_str().unwrap().to_string();
+
+    let addr = spawn_test_server(router.clone()).await;
+    let (mut ws1, _) = tokio_tungstenite::connect_async(format!("ws://{addr}{ws_path_1}"))
+        .await
+        .unwrap();
+
+    // Wait until session 1 is active (`ready`).
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws1.next()).await;
+
+    // While session 1 is active, minting a new ticket for the same invite gets 429.
+    let (st, _) = http_req(
+        &router,
+        "POST",
+        &format!("/api/chambers/{encoded_pct}/voice/ticket"),
+        Some(&visitor.token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+
+    // Upgrading with the already-minted second ticket also fails (429).
+    let second_ws = tokio_tungstenite::connect_async(format!("ws://{addr}{ws_path_2}")).await;
+    assert!(
+        second_ws.is_err(),
+        "concurrent second voice session for invite must be refused"
+    );
+
+    // Hang up session 1 and confirm permit is released so a new ticket succeeds.
+    let _ = ws1
+        .send(WsMsg::Text(json!({"type": "hangup"}).to_string().into()))
+        .await;
+    while let Ok(Some(Ok(_))) = tokio::time::timeout(Duration::from_millis(500), ws1.next()).await {
+    }
+
+    // Brief poll for session task teardown to drop the permit.
+    let mut recovered = false;
+    for _ in 0..20 {
+        let (st, _) = http_req(
+            &router,
+            "POST",
+            &format!("/api/chambers/{encoded_pct}/voice/ticket"),
+            Some(&visitor.token),
+            None,
+        )
+        .await;
+        if st == StatusCode::OK {
+            recovered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        recovered,
+        "session permit must be released once the active call ends"
+    );
+}
+
+#[tokio::test]
+async fn collaborator_voice_delegation_respects_shared_write_limiter() {
+    let tmp = tempfile::tempdir().unwrap();
+    let alpha = make_chamber(tmp.path(), "alpha", vec![]);
+    let chamber_dir = tmp.path().join("alpha");
+
+    let mut tf = TokenFile::default();
+    tf.ensure_owner().unwrap();
+    let collab = tf
+        .create_invite_with_access("Carol", vec![alpha.clone()], InviteAccess::Collaborator)
+        .unwrap();
+    let tokens_path = tmp.path().join("tokens.json");
+    save_tokens(&tokens_path, &tf).unwrap();
+    let ctx = AuthCtx::load(&tokens_path).unwrap();
+
+    let recorded = Arc::new(MockRecorded::default());
+    let voice_hub = Arc::new(VoiceHub::with_factory(
+        Arc::new(MockVoiceFactory {
+            recorded: recorded.clone(),
+            scenario: MockScenario::CollaboratorDelegateAndLiveUpdate,
+        }),
+        VoiceConfig::default(),
+    ));
+    let app = Arc::new(AppState::local_only(tmp.path().to_path_buf()).with_voice(voice_hub));
+    app.refresh();
+    let router = cryochamber::hub::build_router_public_with_config(app, ctx, HubConfig::default());
+
+    // Exhaust Carol's write_limiter burst via ordinary POST /send requests.
+    for i in 0..cryochamber::hub::ratelimit::WRITE_BURST {
+        let (st, _) = http_req(
+            &router,
+            "POST",
+            &format!("/api/chambers/{alpha}/send"),
+            Some(&collab.token),
+            Some(json!({"body": format!("msg {i}")})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    let (st, _) = http_req(
+        &router,
+        "POST",
+        &format!("/api/chambers/{alpha}/send"),
+        Some(&collab.token),
+        Some(json!({"body": "over limit"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+
+    let before_count = cryochamber::message::read_inbox(&chamber_dir)
+        .unwrap()
+        .len();
+
+    // Now start a voice call as Carol; the mock tries `delegate_to_agent`, which
+    // must hit the same rate limiter and refuse without adding an inbox file.
+    let (st, ticket_json) = http_req(
+        &router,
+        "POST",
+        &format!("/api/chambers/{alpha}/voice/ticket"),
+        Some(&collab.token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ws_path = ticket_json["ws_path"].as_str().unwrap().to_string();
+
+    let addr = spawn_test_server(router).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}{ws_path}"))
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if recorded.tool_outputs.lock().unwrap().contains_key("c_del") {
+            break;
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(100), ws.next()).await;
+    }
+    let _ = ws
+        .send(WsMsg::Text(json!({"type": "hangup"}).to_string().into()))
+        .await;
+
+    let outputs = recorded.tool_outputs.lock().unwrap();
+    assert!(
+        outputs
+            .get("c_del")
+            .is_some_and(|out| out.contains("Rate limit reached")),
+        "expected delegate_to_agent to be rate limited, got: {outputs:?}"
+    );
+    let after_count = cryochamber::message::read_inbox(&chamber_dir)
+        .unwrap()
+        .len();
+    assert_eq!(
+        before_count, after_count,
+        "rate-limited delegation must not write to inbox"
+    );
+}

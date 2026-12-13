@@ -4,12 +4,18 @@
 
 use std::sync::Arc;
 
-use axum::{extract::Path as AxumPath, http::StatusCode, response::Json, Extension};
+use axum::{
+    extract::{Path as AxumPath, State},
+    http::StatusCode,
+    response::Json,
+    Extension,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::hub::auth::{AuthCtx, MutateError};
-use crate::hub::tokens::Role;
+use crate::hub::state::AppState;
+use crate::hub::tokens::{InviteAccess, Role};
 
 /// Map a failed transaction onto a status code. `rejected` is the handler's own
 /// "this request was invalid" code; a persistence failure is always 500 — and,
@@ -30,19 +36,36 @@ fn mutate_status(err: MutateError, rejected: StatusCode) -> StatusCode {
 /// is the server-decided sender name, so the client can tell its own messages
 /// apart without guessing.
 pub async fn get_whoami(
+    State(app): State<Arc<AppState>>,
     role: Option<Extension<Role>>,
     owner_name: Option<Extension<crate::hub::config::OwnerName>>,
 ) -> Json<Value> {
     let version = env!("CARGO_PKG_VERSION");
+    let voice_enabled = app.voice_enabled();
     match role {
-        Some(Extension(Role::Invite { name, chambers })) => Json(json!({
-            "role": "invite", "name": name, "chambers": chambers, "hub_version": version
+        Some(Extension(Role::Invite {
+            name,
+            chambers,
+            access,
+        })) => Json(json!({
+            "role": "invite",
+            "access": access.as_str(),
+            "name": name,
+            "chambers": chambers,
+            "hub_version": version,
+            "voice_enabled": voice_enabled,
         })),
         _ => {
             let name = owner_name
                 .map(|Extension(crate::hub::config::OwnerName(n))| n)
                 .unwrap_or_else(|| "human".into());
-            Json(json!({ "role": "owner", "name": name, "hub_version": version }))
+            Json(json!({
+                "role": "owner",
+                "access": "owner",
+                "name": name,
+                "hub_version": version,
+                "voice_enabled": voice_enabled,
+            }))
         }
     }
 }
@@ -61,6 +84,7 @@ pub async fn get_tokens(ctx: Option<Extension<Arc<AuthCtx>>>) -> Result<Json<Val
                 json!({
                     "name": i.name,
                     "chambers": i.chambers,
+                    "access": i.access.as_str(),
                     "created_at": i.created_at,
                     "revoked_at": i.revoked_at,
                 })
@@ -75,6 +99,8 @@ pub struct CreateTokenRequest {
     name: String,
     #[serde(default)]
     chambers: Vec<String>,
+    #[serde(default)]
+    access: InviteAccess,
 }
 
 pub async fn post_token(
@@ -83,11 +109,12 @@ pub async fn post_token(
 ) -> Result<Json<Value>, StatusCode> {
     let ctx = ctx.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let invite = ctx
-        .mutate(|store| store.create_invite(&req.name, req.chambers))
+        .mutate(|store| store.create_invite_with_access(&req.name, req.chambers, req.access))
         .map_err(|e| mutate_status(e, StatusCode::BAD_REQUEST))?;
     Ok(Json(json!({
         "ok": true,
         "name": invite.name,
+        "access": invite.access.as_str(),
         "token": invite.token,
         "link_fragment": format!("#invite={}", invite.token),
     })))

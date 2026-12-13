@@ -503,6 +503,7 @@ async fn send_stamps_invite_name_ignoring_client_from() {
     let role = crate::hub::tokens::Role::Invite {
         name: "Alice".into(),
         chambers: vec![id.clone()],
+        access: crate::hub::tokens::InviteAccess::Collaborator,
     };
     let payload: SendRequest =
         serde_json::from_value(json!({"body": "hi", "from": "owner-imposter"})).unwrap();

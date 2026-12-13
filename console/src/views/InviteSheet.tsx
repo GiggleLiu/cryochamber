@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import QRCode from 'qrcode'
 import { HubClient, type Invite } from '../api/hubClient'
 import { HubRouter, type ConsoleClient } from '../api/hubRouter'
-import { ApiError, isUnauthorized } from '../api/types'
+import { ApiError, isUnauthorized, type InviteAccess } from '../api/types'
 import { hubIdOf, useAppStore } from '../store/appStore'
 import type { HubAccount } from '../store/hubs'
 import { splitChamberKey } from '../lib/hubKeys'
@@ -115,6 +115,7 @@ export function InviteSheet({
   const [active, setActive] = useState<Invite[] | null>(null)
   const [listError, setListError] = useState<string | null>(null)
   const [label, setLabel] = useState('')
+  const [access, setAccess] = useState<InviteAccess>('visitor')
   const [link, setLink] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
   const [copyFailed, setCopyFailed] = useState(false)
@@ -170,15 +171,41 @@ export function InviteSheet({
       .map((c) => c.name)
   }
 
+  function selectAccess(next: InviteAccess) {
+    if (busy || next === access) return
+    setAccess(next)
+    setLink(null)
+    setCopied(false)
+    setCopyFailed(false)
+    setError(null)
+  }
+
   async function copyLink() {
     if (!hub || busy || listPending) return
+    const mintedAccess = access
     setBusy(true)
     setError(null)
     setCopied(false)
     setCopyFailed(false)
     try {
       const name = label.trim() || defaultInviteLabel(active ?? [])
-      const { token } = await hub.createInvite(name, [scope.chamberId])
+      const { token, access: grantedAccess } = await hub.createInvite(
+        name,
+        [scope.chamberId],
+        mintedAccess,
+      )
+      // Older hubs ignore the `access` field and mint a writable collaborator
+      // token without returning `access`. Never present an unconfirmed token
+      // as a read-only Discuss link — revoke it best-effort and say why.
+      if (mintedAccess === 'visitor' && grantedAccess !== 'visitor') {
+        void hub.revokeInvite(name).catch(() => {})
+        setLink(null)
+        refresh()
+        setError(
+          'This hub is running an older version that does not support read-only Discuss links. Update cryohub or choose Collaborator.',
+        )
+        return
+      }
       const minted = `${inviteBase}/#invite=${token}`
       setLink(minted)
       setQrFailed(false)
@@ -256,7 +283,37 @@ export function InviteSheet({
             onChange={(e) => setLabel(e.target.value)}
           />
         </label>
+        <div className="row access-picker-row">
+          <span>Link type</span>
+          <div className="access-picker" role="radiogroup" aria-label="Link type">
+            <button
+              type="button"
+              role="radio"
+              aria-checked={access === 'visitor'}
+              disabled={busy}
+              className={`access-opt${access === 'visitor' ? ' is-selected' : ''}`}
+              onClick={() => selectAccess('visitor')}
+            >
+              Discuss
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={access === 'collaborator'}
+              disabled={busy}
+              className={`access-opt${access === 'collaborator' ? ' is-selected' : ''}`}
+              onClick={() => selectAccess('collaborator')}
+            >
+              Collaborator
+            </button>
+          </div>
+        </div>
       </div>
+      <p className="group-hint">
+        {access === 'visitor'
+          ? 'Discuss link: friend can call the voice agent to explore the project and view shared summaries (read-only).'
+          : 'Collaborator link: can also send text instructions and let the voice agent queue tasks for the chamber agent.'}
+      </p>
       <div className="sheet-action">
         <button className="btn-primary" onClick={copyLink} disabled={busy || listPending}>
           {busy ? 'Creating…' : 'Copy invite link'}
@@ -322,7 +379,12 @@ export function InviteSheet({
               <li key={invite.name}>
                 <div className="row invite-row">
                   <div className="invite-main">
-                    <span className="invite-name">{invite.name}</span>
+                    <span className="invite-name">
+                      {invite.name}
+                      <span className="invite-access-pill">
+                        {invite.access === 'visitor' ? 'Discuss' : 'Collaborator'}
+                      </span>
+                    </span>
                     <span className="invite-meta">
                       added {relativeTimeLabel(invite.created_at)}
                     </span>

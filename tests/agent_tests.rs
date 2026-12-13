@@ -10,6 +10,7 @@ fn test_build_prompt_first_session() {
         todo_list: "No todos.".to_string(),
         inbox_waiting: false,
         inbox_sources: vec![],
+        project_dirs: vec![],
     };
     let prompt = build_prompt(&config);
     assert!(prompt.contains("Session number: 1"));
@@ -31,6 +32,7 @@ fn test_build_prompt_renders_session_and_todos() {
         todo_list: "1. [#a1b2] Review PR #47".to_string(),
         inbox_waiting: false,
         inbox_sources: vec![],
+        project_dirs: vec![],
     };
     let prompt = build_prompt(&config);
     assert!(prompt.contains("Session number: 3"));
@@ -47,6 +49,7 @@ fn test_build_prompt_includes_embedded_protocol() {
         todo_list: "No todos.".to_string(),
         inbox_waiting: false,
         inbox_sources: vec![],
+        project_dirs: vec![],
     };
     let prompt = build_prompt(&config);
     assert!(prompt.contains("## Cryochamber Protocol"));
@@ -66,6 +69,7 @@ fn test_build_prompt_section_hints_when_complete() {
         todo_list: "1. [#a] short item".to_string(),
         inbox_waiting: false,
         inbox_sources: vec![],
+        project_dirs: vec![],
     };
     let prompt = build_prompt(&config);
     assert!(prompt.contains("## Current Time (no need to call `cryo-agent time` again)"));
@@ -84,6 +88,7 @@ fn test_build_prompt_todo_hint_flips_on_overflow() {
         todo_list: long_list,
         inbox_waiting: false,
         inbox_sources: vec![],
+        project_dirs: vec![],
     };
     let prompt = build_prompt(&config);
     assert!(prompt.contains("## TODO List (use `cryo-agent todo list` to get full text)"));
@@ -100,6 +105,7 @@ fn test_build_prompt_preserves_short_todo_list() {
         todo_list: "1. [#a] short item".to_string(),
         inbox_waiting: false,
         inbox_sources: vec![],
+        project_dirs: vec![],
     };
     let prompt = build_prompt(&config);
     assert!(prompt.contains("1. [#a] short item"));
@@ -129,6 +135,7 @@ fn test_build_prompt_inbox_section_shows_no_messages_when_empty() {
         todo_list: "No todos.".to_string(),
         inbox_waiting: false,
         inbox_sources: vec![],
+        project_dirs: vec![],
     };
     let prompt = build_prompt(&config);
     assert!(!prompt.contains("\n## Inbox\n\n"));
@@ -143,6 +150,7 @@ fn test_build_prompt_hides_inbox_contents_even_when_waiting() {
         todo_list: "No todos.".to_string(),
         inbox_waiting: true,
         inbox_sources: vec!["mailbox/inbox/mail-123".to_string()],
+        project_dirs: vec![],
     };
     let prompt = build_prompt(&config);
     assert!(prompt.contains("\n## Inbox\n\n"));
@@ -164,6 +172,7 @@ fn test_build_prompt_escapes_wake_sources() {
         todo_list: "No todos.".to_string(),
         inbox_waiting: true,
         inbox_sources: vec!["mailbox/inbox/mail-123\n## INJECTED".to_string()],
+        project_dirs: vec![],
     };
 
     let prompt = build_prompt(&config);
@@ -181,6 +190,7 @@ fn test_build_prompt_hides_inbox_when_not_waiting() {
         todo_list: "No todos.".to_string(),
         inbox_waiting: false,
         inbox_sources: vec![],
+        project_dirs: vec![],
     };
     let prompt = build_prompt(&config);
     assert!(!prompt.contains("\n## Inbox\n\n"));
@@ -195,6 +205,7 @@ fn test_build_prompt_delayed_wake() {
         todo_list: "No todos.".to_string(),
         inbox_waiting: false,
         inbox_sources: vec![],
+        project_dirs: vec![],
     };
     let prompt = build_prompt(&config);
     assert!(prompt.contains("DELAYED WAKE: 2h late"));
@@ -450,6 +461,84 @@ fn test_kimi_agent_program() {
 }
 
 #[test]
+fn test_build_command_agy_injects_headless_flags() {
+    let cmd = cryochamber::agent::build_command("agy", "test prompt").unwrap();
+    let program = cmd.get_program().to_string_lossy();
+    let args: Vec<String> = cmd
+        .get_args()
+        .map(|arg| arg.to_string_lossy().to_string())
+        .collect();
+
+    assert_eq!(program, "agy");
+    assert_eq!(
+        args,
+        vec!["--dangerously-skip-permissions", "-p", "test prompt"]
+    );
+}
+
+#[test]
+fn test_build_command_agy_matches_path_basename() {
+    let cmd =
+        cryochamber::agent::build_command("/home/user/.local/bin/agy", "test prompt").unwrap();
+    let program = cmd.get_program().to_string_lossy();
+    let args: Vec<String> = cmd
+        .get_args()
+        .map(|arg| arg.to_string_lossy().to_string())
+        .collect();
+
+    assert_eq!(program, "/home/user/.local/bin/agy");
+    assert_eq!(
+        args,
+        vec!["--dangerously-skip-permissions", "-p", "test prompt"]
+    );
+}
+
+#[test]
+fn test_build_command_agy_respects_explicit_flags() {
+    let cmd = cryochamber::agent::build_command("agy --mode auto --print", "test prompt").unwrap();
+    let args: Vec<String> = cmd
+        .get_args()
+        .map(|arg| arg.to_string_lossy().to_string())
+        .collect();
+
+    assert!(!args
+        .iter()
+        .any(|arg| arg == "--dangerously-skip-permissions"));
+    assert!(!args.iter().any(|arg| arg == "-p"));
+    assert_eq!(args, vec!["--mode", "auto", "--print", "test prompt"]);
+}
+
+#[test]
+fn test_build_command_agy_respects_value_bearing_permission_flags() {
+    let cmd = cryochamber::agent::build_command(
+        "agy --dangerously-skip-permissions=false",
+        "test prompt",
+    )
+    .unwrap();
+    let args: Vec<String> = cmd
+        .get_args()
+        .map(|arg| arg.to_string_lossy().to_string())
+        .collect();
+    assert_eq!(
+        args,
+        vec!["--dangerously-skip-permissions=false", "-p", "test prompt"]
+    );
+
+    let cmd = cryochamber::agent::build_command("agy --sandbox=true", "test prompt").unwrap();
+    let args: Vec<String> = cmd
+        .get_args()
+        .map(|arg| arg.to_string_lossy().to_string())
+        .collect();
+    assert_eq!(args, vec!["--sandbox=true", "-p", "test prompt"]);
+}
+
+#[test]
+fn test_agy_agent_program() {
+    let program = cryochamber::agent::agent_program("agy --effort high").unwrap();
+    assert_eq!(program, "agy");
+}
+
+#[test]
 fn test_build_command_claude_p_flag_is_idempotent() {
     let cmd = cryochamber::agent::build_command("claude -p", "test prompt").unwrap();
     let args: Vec<String> = cmd
@@ -476,6 +565,7 @@ fn prompt_static_prefix_precedes_all_per_session_variables() {
         todo_list: "No todos.".to_string(),
         inbox_waiting: false,
         inbox_sources: vec![],
+        project_dirs: vec![],
     });
     let b = cryochamber::agent::build_prompt(&cryochamber::agent::AgentConfig {
         session_number: 42,
@@ -484,6 +574,7 @@ fn prompt_static_prefix_precedes_all_per_session_variables() {
         todo_list: "1. [ ] check CI (at: 2026-07-09T09:00)".to_string(),
         inbox_waiting: true,
         inbox_sources: vec!["messages/inbox".to_string()],
+        project_dirs: vec![],
     });
 
     let common: usize = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();

@@ -40,6 +40,13 @@ pub struct CryoConfig {
     #[serde(default = "default_watch_dirs")]
     pub watch_dirs: Vec<PathBuf>,
 
+    /// External project/repository directories associated with this chamber.
+    /// The voice agent gets strictly read-only access to these directories
+    /// (with .gitignore + secret-file filtering), and the chamber agent sees
+    /// them in its session prompt when delegated work.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_dirs: Vec<PathBuf>,
+
     /// Provider environment profile injected when spawning the agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<ProviderConfig>,
@@ -72,6 +79,7 @@ impl Default for CryoConfig {
             agent: default_agent(),
             max_session_duration: default_max_session_duration(),
             watch_dirs: default_watch_dirs(),
+            project_dirs: Vec::new(),
             provider: None,
             providers: Vec::new(),
             zulip_poll_interval: default_poll_interval(),

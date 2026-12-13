@@ -8,7 +8,7 @@
  * this list is a shortcut, never a limit — `agentOptions` keeps whatever is
  * already saved alongside it.
  */
-export const AGENT_CHOICES = ['pi', 'opencode', 'claude', 'codex', 'kimi'] as const
+export const AGENT_CHOICES = ['pi', 'agy', 'opencode', 'claude', 'codex', 'kimi'] as const
 
 /**
  * The dropdown's options for a field currently holding `current`.

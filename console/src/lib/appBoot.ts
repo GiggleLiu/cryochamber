@@ -87,6 +87,8 @@ export async function bootApp(rt: AppRuntime): Promise<void> {
         if (!current || current.token !== hub.token) return
         store.setHubIdentity(hub.id, {
           role: who.role,
+          access: who.access ?? (who.role === 'owner' ? 'owner' : 'collaborator'),
+          voiceEnabled: who.voice_enabled === true,
           name: who.name,
           version: who.hub_version ?? null,
         })

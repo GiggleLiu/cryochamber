@@ -96,6 +96,53 @@ export const Plus = (p: IconProps) => (
   <Svg {...p}><path d="M12 5v14M5 12h14" /></Svg>
 )
 
+export const Phone = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.8 19.8 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z" />
+  </Svg>
+)
+
+export const PhoneOff = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92v3a2 2 0 0 1-2.18 2 19.8 19.8 0 0 1-8.63-3.07 19.4 19.4 0 0 1-3.33-2.67" />
+    <path d="M6.34 9.57A19.8 19.8 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91" />
+    <path d="M2 2l20 20" />
+  </Svg>
+)
+
+export const Mic = (p: IconProps) => (
+  <Svg {...p}>
+    <rect x="9" y="2" width="6" height="12" rx="3" />
+    <path d="M5 10a7 7 0 0 0 14 0" />
+    <path d="M12 17v4M8 21h8" />
+  </Svg>
+)
+
+export const MicOff = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M9 9v2a3 3 0 0 0 5.12 2.12" />
+    <path d="M15 9.34V5a3 3 0 0 0-5.68-1.33" />
+    <path d="M17 16.95A7 7 0 0 1 5 10" />
+    <path d="M19 10a7 7 0 0 1-.34 2.17" />
+    <path d="M12 17v4M8 21h8M2 2l20 20" />
+  </Svg>
+)
+
+export const Layers = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M12 3l9 4.5-9 4.5-9-4.5L12 3z" />
+    <path d="M3 12l9 4.5 9-4.5" />
+    <path d="M3 16.5L12 21l9-4.5" />
+  </Svg>
+)
+
+export const StopCircle = (p: IconProps) => (
+  <Svg {...p}>
+    <circle cx="12" cy="12" r="9" />
+    <rect x="9" y="9" width="6" height="6" rx="1" fill="currentColor" stroke="none" />
+  </Svg>
+)
+
 /**
  * The product mark: a chat bubble containing a shell prompt. The app is a
  * conversation you type commands into, so the glyph says exactly that — and

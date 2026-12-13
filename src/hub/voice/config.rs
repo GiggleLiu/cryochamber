@@ -1,0 +1,206 @@
+//! Host-local configuration for the Cryohub voice gateway.
+//!
+//! Stored in `~/.config/cryo/cryohub-voice.toml` (mode `0600`), separate from
+//! `cryohub.toml` so API keys stay owner-only and never appear in any HTTP
+//! payload or chamber config.
+
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_DOUBAO_WS_URL: &str = "wss://openspeech.bytedance.com/api/v3/seedrealtime";
+pub const DEFAULT_DOUBAO_MODEL: &str = "1.3.0.0";
+pub const DEFAULT_DOUBAO_VOICE: &str = "zh_female_vv_jupiter_bigtts";
+pub const DEFAULT_VISITOR_CALL_SECS: u64 = 900;
+pub const DEFAULT_COLLABORATOR_CALL_SECS: u64 = 3600;
+pub const DEFAULT_SEARCH_TIMEOUT_SECS: u64 = 8;
+pub const DEFAULT_SUMMARIZER_TIMEOUT_SECS: u64 = 15;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceConfig {
+    #[serde(default = "default_provider")]
+    pub provider: String,
+    /// Maximum call duration in seconds for `visitor` invite links (0 = no cap).
+    #[serde(default = "default_visitor_call_secs")]
+    pub max_visitor_call_secs: u64,
+    /// Maximum call duration in seconds for `collaborator` invites (0 = no cap).
+    #[serde(default = "default_collaborator_call_secs")]
+    pub max_collaborator_call_secs: u64,
+    #[serde(default)]
+    pub doubao: Option<DoubaoVoiceConfig>,
+    #[serde(default)]
+    pub search: SearchConfig,
+    #[serde(default)]
+    pub summarizer: Option<SummarizerConfig>,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            provider: default_provider(),
+            max_visitor_call_secs: default_visitor_call_secs(),
+            max_collaborator_call_secs: default_collaborator_call_secs(),
+            doubao: None,
+            search: SearchConfig::default(),
+            summarizer: None,
+        }
+    }
+}
+
+impl VoiceConfig {
+    /// True when the active voice provider has usable credentials configured.
+    pub fn is_configured(&self) -> bool {
+        match self.provider.trim().to_ascii_lowercase().as_str() {
+            "doubao" | "doubao-seed-realtime" => self
+                .doubao
+                .as_ref()
+                .is_some_and(|cfg| !cfg.api_key.trim().is_empty()),
+            _ => false,
+        }
+    }
+
+    pub fn max_call_secs_for_role(&self, role: &crate::hub::tokens::Role) -> Option<u64> {
+        let secs = match role {
+            crate::hub::tokens::Role::Owner => 0,
+            crate::hub::tokens::Role::Invite {
+                access: crate::hub::tokens::InviteAccess::Visitor,
+                ..
+            } => self.max_visitor_call_secs,
+            crate::hub::tokens::Role::Invite {
+                access: crate::hub::tokens::InviteAccess::Collaborator,
+                ..
+            } => self.max_collaborator_call_secs,
+        };
+        (secs > 0).then_some(secs)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoubaoVoiceConfig {
+    pub api_key: String,
+    #[serde(default = "default_doubao_ws_url")]
+    pub ws_url: String,
+    #[serde(default = "default_doubao_model")]
+    pub model: String,
+    #[serde(default = "default_doubao_voice")]
+    pub voice: String,
+    #[serde(default)]
+    pub speed: i32,
+    #[serde(default)]
+    pub loudness: i32,
+    /// Built-in Volcengine search. Only forwarded when `volc_websearch_api_key`
+    /// is also supplied — without a fusion search key, enabling this causes the
+    /// model to emit stale non-live answers while sounding like it searched.
+    #[serde(default)]
+    pub enable_websearch: bool,
+    #[serde(default)]
+    pub volc_websearch_type: Option<String>,
+    #[serde(default)]
+    pub volc_websearch_api_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchConfig {
+    /// `"duckduckgo"` (zero-key default), `"tavily"`, or `"brave"`.
+    #[serde(default = "default_search_provider")]
+    pub provider: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default = "default_search_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self {
+            provider: default_search_provider(),
+            api_key: None,
+            timeout_secs: default_search_timeout_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SummarizerConfig {
+    /// OpenAI-compatible base URL, e.g. `https://ark.cn-beijing.volces.com/api/v3`.
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    #[serde(default = "default_summarizer_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+fn default_provider() -> String {
+    "doubao".to_string()
+}
+
+fn default_doubao_ws_url() -> String {
+    DEFAULT_DOUBAO_WS_URL.to_string()
+}
+
+fn default_doubao_model() -> String {
+    DEFAULT_DOUBAO_MODEL.to_string()
+}
+
+fn default_doubao_voice() -> String {
+    DEFAULT_DOUBAO_VOICE.to_string()
+}
+
+fn default_visitor_call_secs() -> u64 {
+    DEFAULT_VISITOR_CALL_SECS
+}
+
+fn default_collaborator_call_secs() -> u64 {
+    DEFAULT_COLLABORATOR_CALL_SECS
+}
+
+fn default_search_provider() -> String {
+    "duckduckgo".to_string()
+}
+
+fn default_search_timeout_secs() -> u64 {
+    DEFAULT_SEARCH_TIMEOUT_SECS
+}
+
+fn default_summarizer_timeout_secs() -> u64 {
+    DEFAULT_SUMMARIZER_TIMEOUT_SECS
+}
+
+/// Load `cryohub-voice.toml` from the default host config path.
+/// Returns `Ok(None)` when the file does not exist.
+pub fn load_voice_config() -> Result<Option<VoiceConfig>> {
+    load_voice_config_at(&crate::hub::paths::hub_voice_config_path())
+}
+
+/// Load `cryohub-voice.toml` from an explicit path.
+pub fn load_voice_config_at(path: &Path) -> Result<Option<VoiceConfig>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    warn_if_world_readable(path);
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading voice config {}", path.display()))?;
+    let cfg: VoiceConfig =
+        toml::from_str(&raw).with_context(|| format!("parsing voice config {}", path.display()))?;
+    Ok(Some(cfg))
+}
+
+#[cfg(unix)]
+fn warn_if_world_readable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            eprintln!(
+                "Warning: {} has mode {:04o}; recommend `chmod 600 {}` to protect voice API keys.",
+                path.display(),
+                mode,
+                path.display()
+            );
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn warn_if_world_readable(_path: &Path) {}

@@ -3,7 +3,7 @@ import { useAppStore } from '../store/appStore'
 import { draftKey, sendViaOutbox } from '../lib/outbox'
 import { accountKey } from '../lib/account'
 import { IMAGE_EXT_RE } from '../lib/images'
-import { ArrowUp, Paperclip } from './Icon'
+import { ArrowUp, Paperclip, Phone } from './Icon'
 import { attachmentMarkdown, fileSize } from '../lib/attachments'
 
 interface StagedFile {
@@ -22,14 +22,40 @@ function hasHardwareKeyboard(): boolean {
 }
 
 /** The key remounts drafts and upload state when switching conversations. */
-export function Composer({ chamberId, threadId }: { chamberId: string; threadId?: string }) {
+export function Composer({
+  chamberId,
+  threadId,
+  onCall,
+}: {
+  chamberId: string
+  threadId?: string
+  onCall?: () => void
+}) {
   const creds = useAppStore(s => s.creds)
   const account = creds ? accountKey(creds) : 'app'
   const key = draftKey(account, threadId ? `${chamberId}.thread.${threadId}` : chamberId)
-  return <DraftComposer key={key} chamberId={chamberId} threadId={threadId} storageKey={key} />
+  return (
+    <DraftComposer
+      key={key}
+      chamberId={chamberId}
+      threadId={threadId}
+      storageKey={key}
+      onCall={onCall}
+    />
+  )
 }
 
-function DraftComposer({ chamberId, threadId, storageKey }: { chamberId: string; threadId?: string; storageKey: string }) {
+function DraftComposer({
+  chamberId,
+  threadId,
+  storageKey,
+  onCall,
+}: {
+  chamberId: string
+  threadId?: string
+  storageKey: string
+  onCall?: () => void
+}) {
   const client = useAppStore(s => s.client)
   const [text, setText] = useState(() => localStorage.getItem(storageKey) ?? '')
   const [files, setFiles] = useState<StagedFile[]>(() => {
@@ -140,6 +166,16 @@ function DraftComposer({ chamberId, threadId, storageKey }: { chamberId: string;
         onPaste={e => { const pasted = Array.from(e.clipboardData.files); if (pasted.length) { e.preventDefault(); addFiles(pasted) } }}
         onKeyDown={e => { if (!e.nativeEvent.isComposing && e.key === 'Enter' && !e.shiftKey && hasHardwareKeyboard()) { e.preventDefault(); send() } }} />
       <button type="button" className="send-btn" aria-label={threadId ? 'Send reply' : 'Send'} onClick={send} disabled={pending || (!text.trim() && !files.length)}><ArrowUp size={21} /></button>
+      {onCall && (
+        <button
+          type="button"
+          className="room-call-btn"
+          aria-label="Start voice call"
+          onClick={onCall}
+        >
+          <Phone size={19} />
+        </button>
+      )}
     </div>
   </div>
 }

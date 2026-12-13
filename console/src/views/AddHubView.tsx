@@ -171,7 +171,14 @@ export function AddHubView({
       const who = await verificationClient(account).whoami()
       await useAppStore
         .getState()
-        .addHub({ ...account, role: who.role, name: who.name ?? account.name })
+        .addHub(
+          { ...account, role: who.role, name: who.name ?? account.name },
+          {
+            access: who.access ?? (who.role === 'owner' ? 'owner' : 'collaborator'),
+            voiceEnabled: who.voice_enabled === true,
+            version: who.hub_version ?? null,
+          },
+        )
       onAdded?.()
     } catch (err) {
       setError(errorText(err))
@@ -195,7 +202,14 @@ export function AddHubView({
       const who = await verificationClient(pin.account).whoami()
       await useAppStore
         .getState()
-        .addHub({ ...pin.account, role: who.role, name: who.name ?? pin.account.name })
+        .addHub(
+          { ...pin.account, role: who.role, name: who.name ?? pin.account.name },
+          {
+            access: who.access ?? (who.role === 'owner' ? 'owner' : 'collaborator'),
+            voiceEnabled: who.voice_enabled === true,
+            version: who.hub_version ?? null,
+          },
+        )
       setPin(null)
       onAdded?.()
     } catch (err) {

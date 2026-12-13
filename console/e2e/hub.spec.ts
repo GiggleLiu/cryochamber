@@ -106,8 +106,11 @@ async function mockHub(page: Page, opts: HubOptions = {}): Promise<HubMock> {
 
   await page.route('**/api/tokens', (r) => {
     if (r.request().method() === 'POST') {
-      mock.created.push(JSON.parse(r.request().postData() ?? 'null'))
-      return r.fulfill({ json: { ok: true, token: 'ff'.repeat(16) } })
+      const payload = JSON.parse(r.request().postData() ?? 'null') as { access?: string } | null
+      mock.created.push(payload)
+      return r.fulfill({
+        json: { ok: true, token: 'ff'.repeat(16), access: payload?.access ?? 'collaborator' },
+      })
     }
     return r.fulfill({ json: { invites: opts.invites ?? [] } })
   })
@@ -279,8 +282,8 @@ test('an owner mints a chamber-scoped invite link from the conversation header',
   await expect(page.getByRole('textbox', { name: 'Invite link' })).toHaveValue(
     `${new URL(page.url()).origin}/#invite=${'ff'.repeat(16)}`,
   )
-  // Named by default and scoped to exactly this chamber — never the index.
-  expect(hub.created).toEqual([{ name: 'guest-1', chambers: ['cham-a'] }])
+  // Named by default, Discuss (visitor) tier by default, and scoped to exactly this chamber — never the index.
+  expect(hub.created).toEqual([{ name: 'guest-1', chambers: ['cham-a'], access: 'visitor' }])
   // A token is a credential: it may not appear in the address bar either.
   expect(page.url()).not.toContain('ff'.repeat(16))
 })
@@ -323,6 +326,7 @@ test('an owner sees the owner-only affordances on the projects list and in Setti
   await expect(page.getByRole('button', { name: 'New chamber' })).toBeVisible()
   await page.getByRole('button', { name: /settings/i }).click()
   await expect(page.getByRole('checkbox', { name: 'Show completed & archived' })).toBeVisible()
+  await page.getByText('Advanced').click()
   await expect(page.getByRole('button', { name: 'Refresh chambers' })).toBeVisible()
 })
 

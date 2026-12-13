@@ -56,7 +56,7 @@ pub(super) fn compute_sleep_timeout(
 ) -> Duration {
     let to_duration =
         |dt: NaiveDateTime| -> Duration { (dt - now).to_std().unwrap_or(Duration::ZERO) };
-    match wake_deadline.map(&to_duration) {
+    match wake_deadline.map(to_duration) {
         Some(wake) => wake,
         None => Duration::from_secs(3600),
     }

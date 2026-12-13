@@ -275,6 +275,8 @@ fn new_message(chamber_id: &str, body: &str) -> SseEvent {
         is_question: false,
         thread_id: None,
         shared_from: None,
+        kind: None,
+        call_meta: None,
     }
 }
 

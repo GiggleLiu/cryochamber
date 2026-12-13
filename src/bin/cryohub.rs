@@ -77,6 +77,9 @@ enum TokenAction {
         /// Comma-separated chamber ids
         #[arg(long, value_delimiter = ',')]
         chambers: Vec<String>,
+        /// Access tier: `visitor` (read-only voice Q&A) or `collaborator` (voice + agent actions)
+        #[arg(long, default_value = "collaborator")]
+        access: String,
     },
     /// List invites (never prints token strings)
     List,
@@ -318,11 +321,19 @@ fn cmd_token(action: TokenAction) -> Result<()> {
             println!("{token}");
             eprintln!("Owner token stored in {}", path.display());
         }
-        TokenAction::Create { name, chambers } => {
-            let invite = unwrap_mutation(ctx.mutate(|store| store.create_invite(&name, chambers)))?;
+        TokenAction::Create {
+            name,
+            chambers,
+            access,
+        } => {
+            let access: tokens::InviteAccess = access.parse()?;
+            let invite = unwrap_mutation(
+                ctx.mutate(|store| store.create_invite_with_access(&name, chambers, access)),
+            )?;
             // The only moment this secret is ever printed — it is not
             // recoverable from `token list` or the API afterwards.
             println!("token: {}", invite.token);
+            println!("access: {}", invite.access.as_str());
             println!("link fragment: #invite={}", invite.token);
         }
         TokenAction::List => {
@@ -331,7 +342,7 @@ fn cmd_token(action: TokenAction) -> Result<()> {
                     println!("(no invites)");
                     return;
                 }
-                println!("NAME\tSTATUS\tCHAMBERS\tCREATED\tREVOKED");
+                println!("NAME\tACCESS\tSTATUS\tCHAMBERS\tCREATED\tREVOKED");
                 for i in &store.invites {
                     let status = if i.revoked_at.is_some() {
                         "revoked"
@@ -339,8 +350,9 @@ fn cmd_token(action: TokenAction) -> Result<()> {
                         "active"
                     };
                     println!(
-                        "{}\t{}\t{}\t{}\t{}",
+                        "{}\t{}\t{}\t{}\t{}\t{}",
                         i.name,
+                        i.access.as_str(),
                         status,
                         i.chambers.join(","),
                         i.created_at,

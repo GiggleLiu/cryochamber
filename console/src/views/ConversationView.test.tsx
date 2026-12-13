@@ -872,10 +872,19 @@ describe('app mode', () => {
       const target = String(url)
       calls.push(target)
       if (target.endsWith('/api/tokens')) {
+        const body =
+          init?.method === 'POST' && init.body
+            ? (JSON.parse(String(init.body)) as { access?: string })
+            : undefined
         return new Response(
           JSON.stringify(
             init?.method === 'POST'
-              ? { ok: true, name: 'guest-1', token: INVITE_TOKEN }
+              ? {
+                  ok: true,
+                  name: 'guest-1',
+                  token: INVITE_TOKEN,
+                  access: body?.access ?? 'collaborator',
+                }
               : { invites: [] },
           ),
           { status: 200 },

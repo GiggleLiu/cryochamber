@@ -1,6 +1,13 @@
 import { ApiError, isUnauthorized, messageKey } from './types'
 import { readSse } from './sse'
-import type { Chamber, ChamberMessage, ThreadSummary } from './types'
+import type {
+  AccessLevel,
+  CallSummaryMeta,
+  Chamber,
+  ChamberMessage,
+  InviteAccess,
+  ThreadSummary,
+} from './types'
 
 /** Raw hub index row → `Chamber`. Absent liveness flags stay absent because
  * the hub has not said the chamber is stopped. A stopped chamber's schedule
@@ -22,11 +29,24 @@ export function toChamber(raw: Record<string, unknown>): Chamber {
   }
 }
 
+function parseCallMeta(raw: unknown): CallSummaryMeta | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const m = raw as Record<string, unknown>
+  if (typeof m.caller !== 'string') return undefined
+  return {
+    caller: m.caller,
+    duration_secs: typeof m.duration_secs === 'number' ? m.duration_secs : 0,
+    ...(typeof m.transcript === 'string' ? { transcript: m.transcript } : {}),
+    ...(typeof m.call_id === 'string' ? { call_id: m.call_id } : {}),
+  }
+}
+
 /** Raw mailbox message (REST or SSE payload) → `ChamberMessage`. */
 export function toChamberMessage(
   raw: Record<string, unknown>,
   chamberId: string,
 ): ChamberMessage {
+  const callMeta = parseCallMeta(raw.call_meta)
   return {
     id: String(raw.id ?? ''),
     chamberId,
@@ -39,6 +59,8 @@ export function toChamberMessage(
     isQuestion: raw.is_question === true,
     ...(typeof raw.thread_id === 'string' ? { threadId: raw.thread_id } : {}),
     ...(typeof raw.shared_from === 'string' ? { sharedFrom: raw.shared_from } : {}),
+    ...(typeof raw.kind === 'string' ? { kind: raw.kind } : {}),
+    ...(callMeta ? { callMeta } : {}),
   }
 }
 
@@ -56,8 +78,18 @@ export function sortByKey(msgs: ChamberMessage[]): ChamberMessage[] {
 export interface Invite {
   name: string
   chambers: string[]
+  access?: InviteAccess
   created_at: string
   revoked_at: string | null
+}
+
+export interface VoiceTicketResponse {
+  ticket: string
+  expires_in: number
+  ws_path: string
+  access: AccessLevel
+  can_act: boolean
+  max_secs: number | null
 }
 
 export interface DailyDigest {
@@ -125,6 +157,7 @@ export interface ChamberStatus {
   plan_content: string
   has_config: boolean
   settings_rows: SettingsRow[]
+  project_dirs?: string[]
   task: string | null
   session_summary: string | null
   completed: boolean
@@ -178,9 +211,11 @@ export interface HubClientOptions {
  * token also lists the chambers it reaches. */
 export interface WhoAmI {
   role: 'owner' | 'invite'
+  access?: AccessLevel
   name?: string
   chambers?: string[]
   hub_version?: string
+  voice_enabled?: boolean
 }
 
 /**
@@ -211,6 +246,10 @@ export class HubClient {
 
   authHeaderValue(): string {
     return `Bearer ${this.token}`
+  }
+
+  baseUrl(): string {
+    return this.base
   }
 
   /** Every hub request goes through here: bearer header always, CSRF header on
@@ -275,6 +314,34 @@ export class HubClient {
    * the chamber key adds nothing — it is the chamber id. */
   fetchBlobFor(_chamberKey: string, url: string): Promise<Blob> {
     return this.fetchBlob(url)
+  }
+
+  async fetchText(url: string): Promise<string> {
+    const blob = await this.fetchBlob(url)
+    return blob.text()
+  }
+
+  fetchTextFor(_chamberKey: string, url: string): Promise<string> {
+    return this.fetchText(url)
+  }
+
+  async setProjectDirs(chamberId: string, projectDirs: string[]): Promise<string[]> {
+    const body = await this.request<{ project_dirs?: string[] }>(
+      `/api/chambers/${encodeURIComponent(chamberId)}/project-dirs`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ project_dirs: projectDirs }),
+      },
+    )
+    return Array.isArray(body.project_dirs) ? body.project_dirs : projectDirs
+  }
+
+  async createVoiceTicket(chamberId: string): Promise<VoiceTicketResponse> {
+    return this.request<VoiceTicketResponse>(
+      `/api/chambers/${encodeURIComponent(chamberId)}/voice/ticket`,
+      { method: 'POST' },
+    )
   }
 
   /** The one `/api/events` stream. A 401 on connect takes the same hook. */
@@ -475,18 +542,22 @@ export class HubClient {
    * invites) comes back as a 400, sometimes with words of its own and sometimes
    * bare; `request` gives the caller the hub's text when there is any and
    * `HTTP 400` when there is not, so the sheet can tell the two apart. */
-  async createInvite(name: string, chambers: string[]): Promise<{ token: string }> {
-    const body = await this.request<{ token?: string }>('/api/tokens', {
+  async createInvite(
+    name: string,
+    chambers: string[],
+    access: InviteAccess = 'collaborator',
+  ): Promise<{ token: string; access?: InviteAccess }> {
+    const body = await this.request<{ token?: string; access?: InviteAccess }>('/api/tokens', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, chambers }),
+      body: JSON.stringify({ name, chambers, access }),
     })
     // A 200 without a token would become an `#invite=` link the sheet says
     // it copied and can never show again — fail loudly instead.
     if (typeof body.token !== 'string' || body.token === '') {
       throw new ApiError(200, 'The hub did not return an invite token')
     }
-    return { token: body.token }
+    return { token: body.token, access: body.access }
   }
 
   async revokeInvite(name: string): Promise<void> {

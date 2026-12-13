@@ -222,6 +222,11 @@ impl SessionLauncher for ProcessSessionLauncher {
 
         let notice = session_prompt_notice(delayed_wake, cryo_state.previous_session_crashed);
 
+        // Reload `project_dirs` from `cryo.toml` before each wake so edits made
+        // through the Hub API take effect on the next session without a daemon
+        // restart (matching how `plan.md` edits apply on the next wake).
+        let project_dirs = effective_project_dirs(&daemon.dir, &config.project_dirs);
+
         let agent_config = crate::agent::AgentConfig {
             session_number: cryo_state.session_number,
             task: task.clone(),
@@ -229,6 +234,7 @@ impl SessionLauncher for ProcessSessionLauncher {
             todo_list: todo_display,
             inbox_waiting,
             inbox_sources,
+            project_dirs,
         };
         let prompt = crate::agent::build_prompt(&agent_config);
 
@@ -355,4 +361,17 @@ fn terminate_child(child: &mut std::process::Child, pid: u32, clock: &dyn Clock)
         send_signal_group(pid, libc::SIGKILL);
     }
     let _ = child.wait();
+}
+
+/// Reload `project_dirs` from `<chamber>/cryo.toml` before launching a session,
+/// filtering to absolute paths so hand-edited relative paths cannot resolve
+/// against an unrelated working directory. Falls back to `fallback` if
+/// `cryo.toml` cannot be read.
+pub(crate) fn effective_project_dirs(chamber_dir: &Path, fallback: &[PathBuf]) -> Vec<PathBuf> {
+    let raw = crate::config::load_config(&crate::config::config_path(chamber_dir))
+        .ok()
+        .flatten()
+        .map(|fresh| fresh.project_dirs)
+        .unwrap_or_else(|| fallback.to_vec());
+    raw.into_iter().filter(|p| p.is_absolute()).collect()
 }

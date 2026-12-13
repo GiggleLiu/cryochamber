@@ -47,6 +47,7 @@ export function SettingsSheet() {
   const { app, ownedHubs, ownerHubId, ownerHub, isOwner, chooseHub } = useOwnerHub()
   const creds = useAppStore((s) => s.creds)
   const hubRole = useAppStore((s) => s.hubRole)
+  const hubAccess = useAppStore((s) => s.hubAccess)
   const hubVersion = useAppStore((s) => s.hubVersion)
   const client = useAppStore((s) => s.client)
   const hubs = useAppStore((s) => s.hubs)
@@ -201,28 +202,21 @@ export function SettingsSheet() {
     }
   }
 
+  const accessLabel =
+    hubRole === 'owner' ? 'Owner' : hubAccess === 'visitor' ? 'Discuss' : 'Guest'
+
   return (
     <Sheet title="Settings" label="Settings" onClose={() => setSettingsOpen(false)}>
       {creds && (
-        <>
-          <p className="group-label">Account</p>
-          <div className="group">
-            <div className="row">
-              Signed in as
-              <span className="row-value">{creds.name}</span>
+        <div className="group">
+          <div className="row account-row">
+            <div className="account-main">
+              <strong className="account-name">{creds.name}</strong>
+              <span className="account-sub">{hubLabel()}</span>
             </div>
-            {/* A hub has no accounts — the token is the whole identity — so the
-                honest thing to show is which kind of token this is. */}
-            <div className="row">
-              Access
-              <span className="row-value">{hubRole === 'owner' ? 'Owner' : 'Guest'}</span>
-            </div>
-            <div className="row">
-              Hub
-              <span className="row-value">{hubLabel()}</span>
-            </div>
+            <span className="account-pill">{accessLabel}</span>
           </div>
-        </>
+        </div>
       )}
 
       {/* The app's own sign-in: every hub it remembers, what that hub calls
@@ -246,8 +240,6 @@ export function SettingsSheet() {
                       {roleByHub[h.id] === 'owner' ? 'Owner' : 'Guest'}
                       {version ? ` · cryohub v${version}` : ''}
                     </span>
-                    {/* Only a hub we failed to reach is down; one we have not
-                        heard from yet is still being asked. */}
                     {connectionByHub[h.id] === 'offline' && (
                       <span className="hub-note">unreachable</span>
                     )}
@@ -302,8 +294,6 @@ export function SettingsSheet() {
         <>
           <p className="group-label">Chambers</p>
           <div className="group">
-            {/* These act on one host at a time. With a single owned hub the
-                question has one answer and asking it would be noise. */}
             {ownedHubs.length > 1 && (
               <label className="row">
                 Hub
@@ -321,10 +311,6 @@ export function SettingsSheet() {
                 </select>
               </label>
             )}
-            <button className="row" onClick={copyAdminLink}>
-              Copy admin link
-              <span className="row-value">Full access</span>
-            </button>
             <AgentSelect
               label="Default agent"
               value={defaultAgent}
@@ -340,16 +326,26 @@ export function SettingsSheet() {
                 onChange={(e) => setShowCompletedArchived(e.target.checked)}
               />
             </label>
+          </div>
+          {agentError && (
+            <p className="group-hint" role="alert">
+              {agentError}
+            </p>
+          )}
+
+          <details className="group group-spaced settings-disclosure">
+            <summary className="row">Advanced</summary>
             <button className="row" onClick={refreshChambers} disabled={refreshing}>
               Refresh chambers
-              {/* Decorative: kept out of the button's accessible name, which
-                  stays "Refresh chambers". `disabled` reports the in-flight
-                  state to assistive tech. */}
               <span className="row-value" aria-hidden="true">
-                {refreshing ? 'Refreshing…' : 'Re-scan the hub'}
+                {refreshing ? 'Refreshing…' : 'Re-scan'}
               </span>
             </button>
-          </div>
+            <button className="row" onClick={copyAdminLink}>
+              Copy admin link
+              <span className="row-value">Full access</span>
+            </button>
+          </details>
           {refreshError && (
             <p className="group-hint" role="alert">
               {refreshError}
@@ -358,16 +354,6 @@ export function SettingsSheet() {
           {copyNote && (
             <p className="group-hint" role="status">
               {copyNote}
-            </p>
-          )}
-          {agentError ? (
-            <p className="group-hint" role="alert">
-              {agentError}
-            </p>
-          ) : (
-            <p className="group-hint">
-              The default agent is the runner new chambers are created with. Chambers that already
-              exist keep the runner in their own <code>cryo.toml</code>.
             </p>
           )}
         </>

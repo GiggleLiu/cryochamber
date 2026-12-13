@@ -14,6 +14,7 @@ import { AddHubView } from './views/AddHubView'
 import { LoginView } from './views/LoginView'
 import { ProjectsView } from './views/ProjectsView'
 import { ConversationView } from './views/ConversationView'
+import { CallOverlay } from './views/CallOverlay'
 import { SettingsSheet } from './views/SettingsSheet'
 import { UpdateBar } from './components/UpdateBar'
 import { ErrorBoundary } from './components/ErrorBoundary'
@@ -50,6 +51,7 @@ export default function App() {
   const chambers = useAppStore((s) => s.chambers)
   const chambersLoaded = useAppStore((s) => s.chambersLoaded)
   const accessNotice = useAppStore((s) => s.accessNotice)
+  const activeCallChamberId = useAppStore((s) => s.activeCallChamberId)
   const [inviteToken] = useState<string | typeof MALFORMED_INVITE | null>(takeInviteToken)
   const [downloadNote, setDownloadNote] = useState<string | null>(null)
   const [openedLink, setOpenedLink] = useState<string | null>(null)
@@ -134,10 +136,15 @@ export default function App() {
       .whoami()
       .then((who) => {
         const s = useAppStore.getState()
+        const access = who.access ?? (who.role === 'owner' ? 'owner' : 'collaborator')
         s.setHubRole(who.role)
+        s.setHubAccess(access)
+        s.setVoiceEnabled(who.voice_enabled === true)
         s.setHubVersion(who.hub_version ?? null)
         if (!s.creds) return
-        if (s.creds.role === who.role && (!who.name || s.creds.name === who.name)) return
+        if (s.creds.role === who.role && (!who.name || s.creds.name === who.name)) {
+          return
+        }
         const next = { ...s.creds, role: who.role, name: who.name ?? s.creds.name }
         saveCredentials(next)
         useAppStore.setState({ creds: next, selfName: next.name })
@@ -282,6 +289,7 @@ export default function App() {
         ) : (
           <ProjectsView />
         )}
+        {activeCallChamberId && <CallOverlay chamberId={activeCallChamberId} />}
         {settingsOpen && <SettingsSheet />}
         {openedLink && (
           <Sheet title="Add chamber" label="Add chamber" onClose={() => setOpenedLink(null)}>

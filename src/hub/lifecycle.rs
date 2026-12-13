@@ -12,8 +12,8 @@ pub fn start_chamber(dir: &Path) -> Result<()> {
     if crate::registry::is_archived(dir) {
         anyhow::bail!("Unarchive the chamber before launching it");
     }
-    let exe = resolve_cryo_exe()?;
     let prepared = crate::lifecycle::prepare_start(dir, crate::lifecycle::StartOptions::default())?;
+    let exe = resolve_cryo_exe()?;
     validate_agent_command(&prepared.effective_agent)?;
 
     MessageStore::new(dir.to_path_buf()).ensure_dirs()?;
@@ -114,7 +114,12 @@ fn wait_for_live_daemon_until(dir: &Path, deadline: std::time::Instant) -> Resul
 ///   2. Fall back to `which cryo` for less standard layouts.
 fn resolve_cryo_exe() -> Result<PathBuf> {
     let me = std::env::current_exe().context("Failed to resolve current executable path")?;
-    resolve_cryo_exe_from(&me, which_cryo)
+    resolve_cryo_exe_from(&me, || {
+        std::env::var_os("CARGO_BIN_EXE_cryo")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(which_cryo)
+    })
 }
 
 fn resolve_cryo_exe_from(me: &Path, path_lookup: impl Fn() -> Option<PathBuf>) -> Result<PathBuf> {
@@ -123,11 +128,29 @@ fn resolve_cryo_exe_from(me: &Path, path_lookup: impl Fn() -> Option<PathBuf>) -
         if sibling.is_file() {
             return Ok(sibling);
         }
+        // Classic Cargo test layout: `target/<profile>/deps/<test-bin>`
         if parent.file_name().is_some_and(|name| name == "deps") {
             if let Some(debug_dir) = parent.parent() {
                 let debug_sibling = debug_dir.join("cryo");
                 if debug_sibling.is_file() {
                     return Ok(debug_sibling);
+                }
+            }
+        }
+        // Cargo build-dir test layout: `target/<profile>/build/<pkg>/<hash>/out/<test-bin>`
+        if parent.file_name().is_some_and(|name| name == "out") {
+            if let Some(build_dir) = parent
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::parent)
+            {
+                if build_dir.file_name().is_some_and(|name| name == "build") {
+                    if let Some(profile_dir) = build_dir.parent() {
+                        let profile_sibling = profile_dir.join("cryo");
+                        if profile_sibling.is_file() {
+                            return Ok(profile_sibling);
+                        }
+                    }
                 }
             }
         }

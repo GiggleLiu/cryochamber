@@ -20,6 +20,9 @@ export async function signInWithHubToken(token: string): Promise<void> {
   const probe = new HubClient({ token })
   const who = await probe.whoami()
   const store = useAppStore.getState()
-  store.setHubVersion(who.hub_version ?? null)
+  const access = who.access ?? (who.role === 'owner' ? 'owner' : 'collaborator')
   store.setCreds({ token, name: who.name ?? 'human', role: who.role })
+  store.setHubAccess(access)
+  store.setVoiceEnabled(who.voice_enabled === true)
+  store.setHubVersion(who.hub_version ?? null)
 }

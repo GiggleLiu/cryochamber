@@ -38,7 +38,16 @@ function makeHub(invites: Invite[] = [ALICE, BOTH, GONE]): HubClient {
   const fetchFn = vi.fn(async (url: string, init?: RequestInit) => {
     urls.push(String(url))
     if (String(url).endsWith('/api/tokens') && init?.method === 'POST') {
-      return new Response(JSON.stringify({ ok: true, name: 'x', token: NEW_TOKEN }), { status: 200 })
+      const payload = init.body ? (JSON.parse(String(init.body)) as { access?: string }) : {}
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          name: 'x',
+          token: NEW_TOKEN,
+          access: payload.access ?? 'collaborator',
+        }),
+        { status: 200 },
+      )
     }
     if (String(url).includes('/revoke')) {
       return new Response(JSON.stringify({ ok: true }), { status: 200 })
@@ -129,11 +138,63 @@ test('copy mints a chamber-scoped link, copies it, and never puts it in a URL', 
   const field = (await screen.findByLabelText('Invite link')) as HTMLInputElement
   expect(field).toHaveValue(link)
   expect(field.readOnly).toBe(true)
-  expect(create).toHaveBeenCalledWith('guest-1', ['cham-a'])
+  expect(create).toHaveBeenCalledWith('guest-1', ['cham-a'], 'visitor')
   expect(writeText).toHaveBeenCalledWith(link)
   expect(await screen.findByText('Copied')).toBeInTheDocument()
   // The token is a credential: it may never appear in a request line.
   expect(urls.some((u) => u.includes(NEW_TOKEN))).toBe(false)
+})
+
+test('selecting Collaborator mints a collaborator link and lists access pills', async () => {
+  const hub = makeHub([
+    { ...ALICE, access: 'visitor' },
+    { ...BOTH, access: 'collaborator' },
+  ])
+  useAppStore.setState({ client: hub })
+  const create = vi.spyOn(hub, 'createInvite')
+  renderSheet()
+  const rows = await screen.findAllByRole('listitem')
+  const aliceRow = rows.find((r) => r.textContent?.includes('Alice'))!
+  const bobRow = rows.find((r) => r.textContent?.includes('Bob'))!
+  expect(aliceRow).toHaveTextContent('Discuss')
+  expect(bobRow).toHaveTextContent('Collaborator')
+
+  await userEvent.click(screen.getByRole('radio', { name: 'Collaborator' }))
+  await userEvent.click(screen.getByRole('button', { name: 'Copy invite link' }))
+  expect(create).toHaveBeenCalledWith('guest-1', ['cham-a'], 'collaborator')
+  expect(await screen.findByLabelText('Invite link')).toBeInTheDocument()
+
+  // Switching access tier invalidates the displayed link so a writable link is
+  // never left shown under a read-only Discuss description.
+  await userEvent.click(screen.getByRole('radio', { name: 'Discuss' }))
+  expect(screen.queryByLabelText('Invite link')).toBeNull()
+})
+
+test('refuses to show a Discuss link when an older hub omits access confirmation', async () => {
+  const fetchFn = vi.fn(async (url: string, init?: RequestInit) => {
+    if (String(url).endsWith('/api/tokens') && init?.method === 'POST') {
+      // Simulate an older cryohub that ignores `access` and omits it in the reply.
+      return new Response(JSON.stringify({ ok: true, name: 'guest-1', token: NEW_TOKEN }), {
+        status: 200,
+      })
+    }
+    if (String(url).includes('/revoke')) {
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ invites: [] }), { status: 200 })
+  })
+  const hub = new HubClient({ token: creds.token, fetch: fetchFn as unknown as typeof fetch })
+  const revoke = vi.spyOn(hub, 'revokeInvite')
+  useAppStore.setState({ client: hub })
+
+  renderSheet()
+  await screen.findByText(/Nobody else has access/)
+  await userEvent.click(screen.getByRole('button', { name: 'Copy invite link' }))
+
+  expect(await screen.findByRole('alert')).toHaveTextContent(/older version.*Discuss/i)
+  expect(screen.queryByLabelText('Invite link')).toBeNull()
+  expect(writeText).not.toHaveBeenCalled()
+  await waitFor(() => expect(revoke).toHaveBeenCalledWith('guest-1'))
 })
 
 test('a typed label names the invite instead of guest-N', async () => {
@@ -143,7 +204,7 @@ test('a typed label names the invite instead of guest-N', async () => {
   await screen.findAllByRole('listitem')
   await userEvent.type(screen.getByLabelText('Who is this for?'), '  Mei  ')
   await userEvent.click(screen.getByRole('button', { name: 'Copy invite link' }))
-  expect(create).toHaveBeenCalledWith('Mei', ['cham-a'])
+  expect(create).toHaveBeenCalledWith('Mei', ['cham-a'], 'visitor')
 })
 
 test('guest-N skips names already taken in this chamber', () => {
@@ -166,7 +227,7 @@ test('guest-N counts every active invite, including ones scoped to another chamb
   expect(rows).toHaveLength(1)
   await userEvent.click(screen.getByRole('button', { name: 'Copy invite link' }))
   // ...but its name is still taken.
-  expect(create).toHaveBeenCalledWith('guest-2', ['cham-a'])
+  expect(create).toHaveBeenCalledWith('guest-2', ['cham-a'], 'visitor')
 })
 
 test('copy waits for the list rather than guessing a name that may be taken', async () => {
@@ -352,10 +413,21 @@ describe('app mode', () => {
       const target = String(url)
       calls.push(`${init?.method ?? 'GET'} ${target}`)
       if (target.endsWith('/api/tokens') && init?.method === 'POST') {
-        minted.push(JSON.parse(String(init.body)))
-        return new Response(JSON.stringify({ ok: true, name: 'x', token: NEW_TOKEN }), {
-          status: 200,
-        })
+        const body = JSON.parse(String(init.body)) as {
+          name: string
+          chambers: string[]
+          access?: string
+        }
+        minted.push(body)
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            name: 'x',
+            token: NEW_TOKEN,
+            access: body.access ?? 'collaborator',
+          }),
+          { status: 200 },
+        )
       }
       return new Response(JSON.stringify({ invites }), { status: 200 })
     }) as typeof fetch
@@ -413,7 +485,7 @@ describe('app mode', () => {
     expect(calls).toContain('POST https://a.example/api/tokens')
     expect(calls.some((c) => c.includes('b.example'))).toBe(false)
     // `{hubId}:` is the console's own bookkeeping; the hub only knows `cham-a`.
-    expect(minted[0]).toEqual({ name: 'guest-1', chambers: ['cham-a'] })
+    expect(minted[0]).toEqual({ name: 'guest-1', chambers: ['cham-a'], access: 'visitor' })
   })
 
   test('"also" names this hub\'s chambers, not another hub\'s look-alike', async () => {
@@ -488,8 +560,8 @@ describe('QR code for the invite link', () => {
     const hub = useAppStore.getState().client as HubClient
     const create = vi
       .spyOn(hub, 'createInvite')
-      .mockResolvedValueOnce({ token: 'aa' } as never)
-      .mockResolvedValueOnce({ token: 'bb' } as never)
+      .mockResolvedValueOnce({ token: 'aa', access: 'visitor' } as never)
+      .mockResolvedValueOnce({ token: 'bb', access: 'visitor' } as never)
 
     await userEvent.click(screen.getByRole('button', { name: 'Copy invite link' }))
     const first = await screen.findByRole('img', { name: 'QR code for the invite link' })

@@ -142,6 +142,7 @@ async fn chamber_list_is_filtered_for_invites() {
     let role = crate::hub::tokens::Role::Invite {
         name: "Alice".into(),
         chambers: vec![beta_id.clone()],
+        access: crate::hub::tokens::InviteAccess::Collaborator,
     };
     let Json(scoped) = get_chambers(State(app.clone()), Some(axum::Extension(role))).await;
     assert_eq!(ids_of(&scoped), vec![beta_id]);

@@ -414,7 +414,7 @@ fn cmd_clean(force: bool) -> Result<()> {
 
     // Remove runtime directories. Keep sync configuration such as
     // zulip-sync.json and .cryo/zuliprc.
-    let runtime_dirs = ["messages"];
+    let runtime_dirs = ["messages", "calls"];
     for name in &runtime_dirs {
         let path = dir.join(name);
         if path.exists() {

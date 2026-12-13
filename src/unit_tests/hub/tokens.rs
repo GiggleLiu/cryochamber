@@ -21,7 +21,8 @@ fn resolve_owner_invite_revoked_and_unknown() {
         tf.resolve(&inv.token),
         Some(Role::Invite {
             name: "Alice".into(),
-            chambers: vec!["autoresearch".into()]
+            chambers: vec!["autoresearch".into()],
+            access: InviteAccess::Collaborator,
         })
     );
     assert_eq!(tf.resolve("deadbeef"), None);

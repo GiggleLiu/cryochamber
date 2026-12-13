@@ -166,6 +166,8 @@ pub async fn get_events(
                     is_question,
                     thread_id,
                     shared_from,
+                    kind,
+                    call_meta,
                 } => Event::default()
                     .event("message")
                     .json_data(json!({
@@ -179,6 +181,8 @@ pub async fn get_events(
                         "is_question": is_question,
                         "thread_id": thread_id,
                         "shared_from": shared_from,
+                        "kind": kind,
+                        "call_meta": call_meta,
                     }))
                     .unwrap(),
                 SseEvent::StatusChange { chamber_id } => Event::default()

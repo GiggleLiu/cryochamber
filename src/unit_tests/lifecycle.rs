@@ -79,3 +79,22 @@ fn stop_chamber_leaves_locked_but_unresponsive_pid_untouched() {
         "stop_chamber should still null the stale pid"
     );
 }
+
+#[test]
+fn archive_runtime_moves_calls_directory_into_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls_dir = dir.path().join("calls");
+    std::fs::create_dir_all(&calls_dir).unwrap();
+    std::fs::write(calls_dir.join("2026-12-13_alice_abc.md"), "# Transcript\n").unwrap();
+
+    let archive = archive_runtime(dir.path()).unwrap();
+
+    assert!(
+        !calls_dir.exists(),
+        "live calls/ directory should be moved into archive on reset"
+    );
+    assert!(archive
+        .join("calls")
+        .join("2026-12-13_alice_abc.md")
+        .is_file());
+}
