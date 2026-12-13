@@ -1,6 +1,6 @@
 import { FilePreview } from './FilePreview'
 import { fileSize } from '../lib/attachments'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { sanitizeHtml } from './sanitize'
 import {
   chamberFileHref,
@@ -82,7 +82,10 @@ export function MessageBody({
   const [, setMarkdownLoaded] = useState(markdownModule !== null)
 
   useEffect(() => {
-    if (markdownModule) return
+    if (markdownModule) {
+      setMarkdownLoaded(true)
+      return
+    }
     let alive = true
     loadMarkdown()
       .then(() => {
@@ -98,16 +101,26 @@ export function MessageBody({
 
   // Messages arrive as raw markdown; render first, then sanitize — the
   // sanitizer stays the single choke point for HTML entering the DOM.
-  const rendered = markdownModule
-    ? markdownModule.renderMarkdown(source)
-    : plainTextFallback(source)
-  // A plain link to an image attachment becomes an inline thumbnail; this runs
-  // after the sanitizer so nothing it inserts can widen what the sanitizer let
-  // through. With a fetcher in hand, hub images then lose their `src` before
-  // they reach the DOM: the browser must not request them unauthenticated
-  // (a 401 and a broken-image glyph until the swap below lands).
-  const inlined = inlineImageLinks(sanitizeHtml(rendered), chamberId)
-  const sanitized = fetchBlob ? deferHubImages(inlined, chamberId) : inlined
+  // Memoized so unrelated parent re-renders (e.g. thread activity polling)
+  // neither re-run markdown/KaTeX nor hand React 19 a new `{ __html }` object
+  // (React 19 diffs `dangerouslySetInnerHTML` by reference and rewrites
+  // `innerHTML` on every fresh object literal, detaching live DOM nodes).
+  const renderer = markdownModule
+  const hasFetcher = Boolean(fetchBlob)
+  const sanitized = useMemo(() => {
+    const rendered = renderer
+      ? renderer.renderMarkdown(source)
+      : plainTextFallback(source)
+    // A plain link to an image attachment becomes an inline thumbnail; this runs
+    // after the sanitizer so nothing it inserts can widen what the sanitizer let
+    // through. With a fetcher in hand, hub images then lose their `src` before
+    // they reach the DOM: the browser must not request them unauthenticated
+    // (a 401 and a broken-image glyph until the swap below lands).
+    const inlined = inlineImageLinks(sanitizeHtml(rendered), chamberId)
+    return hasFetcher ? deferHubImages(inlined, chamberId) : inlined
+  }, [source, chamberId, hasFetcher, renderer])
+
+  const html = useMemo(() => ({ __html: sanitized }), [sanitized])
 
   // Authenticated image loading. React re-sets this div's innerHTML whenever
   // the rendered HTML changes (and dev StrictMode/remounts can do it too);
@@ -407,7 +420,7 @@ export function MessageBody({
         className="message-body"
         ref={ref}
         onClick={onClick}
-        dangerouslySetInnerHTML={{ __html: sanitized }}
+        dangerouslySetInnerHTML={html}
       />
       {filePreview && fetchBlob && <FilePreview {...filePreview} fetchBlob={fetchBlob} onClose={closeFilePreview} />}
       {notice && (
