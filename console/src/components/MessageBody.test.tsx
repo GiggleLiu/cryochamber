@@ -684,6 +684,26 @@ describe('code block copy button', () => {
   })
 })
 
+describe('DOM stability across re-renders', () => {
+  test('REGRESSION: unrelated re-renders keep live DOM nodes attached instead of rewriting innerHTML', async () => {
+    const { fetchBlob } = fetcher(okBlobResponse)
+    const source = 'Ordinary\n\n$$x^2 + y^2 = z^2$$'
+    const { container, rerender } = await renderBody(
+      { source, fetchBlob, chamberId: 'cham-a' },
+      '.katex-display',
+    )
+    const before = container.querySelector('.katex-display')
+    expect(before).not.toBeNull()
+    expect(before!.isConnected).toBe(true)
+
+    rerender(<MessageBody source={source} fetchBlob={fetchBlob} chamberId="cham-a" />)
+
+    const after = container.querySelector('.katex-display')
+    expect(after).toBe(before)
+    expect(before!.isConnected).toBe(true)
+  })
+})
+
 describe('markdown chunk loading', () => {
   test('a rejected import is retried on a later mount instead of being memoised', async () => {
     // Fresh module instance so `markdownModule`/`markdownPending` start empty.
