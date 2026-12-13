@@ -19,6 +19,8 @@ enum AgentKind {
     Pi,
     /// Kimi Code: `kimi [flags] -p <prompt>`
     Kimi,
+    /// Antigravity CLI: `agy [flags] --dangerously-skip-permissions -p <prompt>`
+    Agy,
     /// Mock agent: invokes the `cryo-mock` binary, which reads
     /// `./scenario.toml` and dispatches the declarative action list.
     Mock,
@@ -34,6 +36,7 @@ enum AgentKind {
 ///   "claude"    → "claude -p"      (needs -p flag for non-interactive mode)
 ///   "pi"        → "pi -p"          (needs -p flag for non-interactive mode)
 ///   "kimi"      → "kimi -p"        (needs -p flag for non-interactive mode)
+///   "agy"       → "agy --dangerously-skip-permissions -p" (headless auto-approve)
 ///
 /// Unknown programs are treated as custom agents (prompt passed as positional arg).
 ///
@@ -73,6 +76,7 @@ fn resolve_agent(agent_cmd: &str) -> Result<(AgentKind, String, Vec<String>)> {
         }
         "pi" => Ok((AgentKind::Pi, program.clone(), args)),
         "kimi" => Ok((AgentKind::Kimi, program.clone(), args)),
+        "agy" => Ok((AgentKind::Agy, program.clone(), args)),
         "mock" => Ok((AgentKind::Mock, "cryo-mock".to_string(), vec![])),
         _ => Ok((AgentKind::Custom, program.clone(), args)),
     }
@@ -91,6 +95,7 @@ pub struct AgentConfig {
     pub todo_list: String,
     pub inbox_waiting: bool,
     pub inbox_sources: Vec<String>,
+    pub project_dirs: Vec<std::path::PathBuf>,
 }
 
 /// A rendered prompt section plus whether the content is the complete view
@@ -171,6 +176,16 @@ pub fn build_prompt(config: &AgentConfig) -> String {
         String::new()
     };
 
+    let project_dirs_section = if config.project_dirs.is_empty() {
+        String::new()
+    } else {
+        let mut s = "\n## Project Directories\n\n".to_string();
+        for dir in &config.project_dirs {
+            s.push_str(&format!("- {}\n", dir.display()));
+        }
+        s
+    };
+
     // Static-first ordering (issue #48): the byte-stable protocol body and
     // the per-chamber task precede every per-session variable so LLM prefix
     // caches can reuse them across wakes.
@@ -187,7 +202,7 @@ the source of truth for tool usage.
 ## Task
 
 {task}
-
+{project_dirs}
 ## Session
 
 Session number: {session_number}
@@ -204,6 +219,7 @@ Session number: {session_number}
 "#,
         protocol = protocol,
         task = config.task,
+        project_dirs = project_dirs_section,
         session_number = config.session_number,
         delayed = delayed_section,
         current_time = current_time,
@@ -233,6 +249,28 @@ pub fn build_command(agent_command: &str, prompt: &str) -> Result<Command> {
         }
         AgentKind::Kimi => {
             if !args.iter().any(|arg| arg == "-p" || arg == "--prompt") {
+                cmd.arg("-p");
+            }
+        }
+        AgentKind::Agy => {
+            // Headless `agy -p` defaults to `request-review` and blocks on tool
+            // approvals; auto-approve unless the operator explicitly configured
+            // a mode, sandbox, or skip flag in `cryo.toml`.
+            let has_perm_flag = args.iter().any(|arg| {
+                arg == "--dangerously-skip-permissions"
+                    || arg.starts_with("--dangerously-skip-permissions=")
+                    || arg == "--mode"
+                    || arg.starts_with("--mode=")
+                    || arg == "--sandbox"
+                    || arg.starts_with("--sandbox=")
+            });
+            if !has_perm_flag {
+                cmd.arg("--dangerously-skip-permissions");
+            }
+            if !args
+                .iter()
+                .any(|arg| arg == "-p" || arg == "--print" || arg == "--prompt")
+            {
                 cmd.arg("-p");
             }
         }

@@ -11,7 +11,7 @@ import { PlanTab } from './controls/PlanTab'
 import { SettingsTab } from './controls/SettingsTab'
 import { LogTab } from './controls/LogTab'
 
-const SECTIONS = ['Todos', 'Plan', 'Notes', 'Settings', 'Log'] as const
+const SECTIONS = ['Settings', 'Plan', 'Notes', 'Todos', 'Log'] as const
 export type ControlsSection = (typeof SECTIONS)[number]
 
 /** What the hub said, when it said nothing: the panel's status words. */
@@ -152,14 +152,11 @@ export function ControlsSheet({
         loadError ? null : <p className="tab-empty">Loading…</p>
       ) : (
         <>
-          <p className="group-label">Status</p>
           <div className="group">
             <div className="row">
               State
               <span className={`row-value state-${pill!.toLowerCase()}`}>{pill}</span>
             </div>
-            {/* Only a started chamber has a real schedule; a stopped one reports
-                whatever was pending when it died, which reads as nonsense. */}
             {status.running && status.next_wake && (
               <div className="row">
                 Next wake
@@ -172,47 +169,68 @@ export function ControlsSheet({
                 <span className="row-value">✓ complete</span>
               </div>
             )}
-          </div>
-
-          <p className="group-label">Actions</p>
-          <div className="group">
-            {archived ? (
-              <button className="row" disabled={pending} onClick={() => act('unarchive')}>
-                Unarchive
-              </button>
-            ) : (
-              <>
-                {status.running ? (
-                  <>
-                    <button className="row" disabled={pending} onClick={() => act('stop')}>
-                      Stop
-                    </button>
-                    <button className="row" disabled={pending} onClick={() => act('restart')}>
-                      Restart
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    <button className="row" disabled={pending} onClick={() => act('start')}>
-                      Launch
-                    </button>
-                    <button className="row" disabled={pending} onClick={() => act('archive')}>
-                      Archive
-                    </button>
-                  </>
-                )}
-                {/* Destructive and irreversible, so it asks — inline, not a
-                    window.confirm, which a phone renders as a browser chrome
-                    dialog over the app. */}
+            <div className="action-strip">
+              {archived ? (
                 <button
-                  className="row row-danger"
+                  type="button"
+                  className="action-pill"
                   disabled={pending}
-                  onClick={() => setConfirmReset(true)}
+                  onClick={() => act('unarchive')}
                 >
-                  Reset…
+                  Unarchive
                 </button>
-              </>
-            )}
+              ) : (
+                <>
+                  {status.running ? (
+                    <>
+                      <button
+                        type="button"
+                        className="action-pill"
+                        disabled={pending}
+                        onClick={() => act('stop')}
+                      >
+                        Stop
+                      </button>
+                      <button
+                        type="button"
+                        className="action-pill"
+                        disabled={pending}
+                        onClick={() => act('restart')}
+                      >
+                        Restart
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="action-pill is-primary"
+                        disabled={pending}
+                        onClick={() => act('start')}
+                      >
+                        Launch
+                      </button>
+                      <button
+                        type="button"
+                        className="action-pill"
+                        disabled={pending}
+                        onClick={() => act('archive')}
+                      >
+                        Archive
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    className="action-pill is-danger"
+                    disabled={pending}
+                    onClick={() => setConfirmReset(true)}
+                  >
+                    Reset…
+                  </button>
+                </>
+              )}
+            </div>
           </div>
 
           {confirmReset && (

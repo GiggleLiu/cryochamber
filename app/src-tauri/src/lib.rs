@@ -21,9 +21,10 @@ pub fn run() {
         .plugin(credentials::init())
         .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_store::Builder::default().build())
-        // The live event streams, so a cancel from the console can find the
-        // stream it means.
+        // The live event streams and voice WebSocket sessions, so a cancel or
+        // send from the console can find the connection it means.
         .manage(pinned::SseStreams::default())
+        .manage(pinned::PinnedWsSessions::default())
         .manage(OpenedUrls::default())
         .invoke_handler(tauri::generate_handler![
             take_opened_urls,
@@ -32,7 +33,11 @@ pub fn run() {
             probe::probe_hub,
             pinned::pinned_fetch,
             pinned::pinned_sse,
-            pinned::pinned_sse_cancel
+            pinned::pinned_sse_cancel,
+            pinned::pinned_ws_connect,
+            pinned::pinned_ws_send_bin,
+            pinned::pinned_ws_send_text,
+            pinned::pinned_ws_close
         ])
         .build(tauri::generate_context!())
         .expect("error while building cryochamber app")

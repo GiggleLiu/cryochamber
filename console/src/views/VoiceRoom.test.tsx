@@ -1,0 +1,438 @@
+import { render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { vi } from 'vitest'
+import { ConversationView } from './ConversationView'
+import { ProjectsView } from './ProjectsView'
+import { SettingsTab } from './controls/SettingsTab'
+import { buildVoiceWsUrl, microphoneUnavailableReason, VoiceSession } from '../lib/voiceSession'
+import { makeHubAccount, MemoryHubsBackend } from '../store/hubs'
+import { HubClient, type ChamberStatus } from '../api/hubClient'
+import { useAppStore, resetAppStore } from '../store/appStore'
+import type { Chamber, ChamberMessage, Credentials } from '../api/types'
+
+vi.mock('qrcode', () => ({ default: { toCanvas: vi.fn(async () => {}) } }))
+
+const ownerCreds: Credentials = { token: 'k', name: 'Owner', role: 'owner' }
+const visitorCreds: Credentials = { token: 'v', name: 'Friend', role: 'invite' }
+
+function makeChamber(extra: Partial<Chamber> = {}): Chamber {
+  return {
+    id: 'cham-a',
+    name: 'alpha',
+    running: true,
+    agentRunning: false,
+    nextWakeDisplay: 'in 1 h',
+    completed: false,
+    archived: false,
+    hasOpenQuestion: false,
+    ...extra,
+  }
+}
+
+function makeCallSummary(overrides: Partial<ChamberMessage> = {}): ChamberMessage {
+  return {
+    id: 'outbox/20261213-call.md',
+    chamberId: 'cham-a',
+    direction: 'outbox',
+    sender: 'voice-call',
+    subject: 'Voice call summary — Friend (2m 15s)',
+    body: 'Discussed the gateway architecture and WebSocket audio framing.',
+    timestamp: '2026-12-13T12:00:00',
+    session: null,
+    isQuestion: false,
+    kind: 'call_summary',
+    callMeta: {
+      call_id: 'call-123',
+      caller: 'Friend',
+      duration_secs: 135,
+      transcript: 'calls/20261213_Friend_call-123.md',
+    },
+    ...overrides,
+  }
+}
+
+function fakeClient(overrides: Partial<Record<keyof HubClient, unknown>> = {}) {
+  return {
+    getMessages: vi.fn(async () => [makeCallSummary()]),
+    sendMessage: vi.fn(async () => ({ id: 'inbox/1.md' })),
+    fetchBlob: vi.fn(async () => new Blob(['x'])),
+    fetchBlobFor: vi.fn(async () => new Blob(['x'])),
+    fetchTextFor: vi.fn(async () => '# Call Transcript\n\n**Friend**: How does routing work?'),
+    setProjectDirs: vi.fn(async (_id: string, dirs: string[]) => dirs),
+    ...overrides,
+  } as unknown as HubClient
+}
+
+beforeEach(() => {
+  localStorage.clear()
+  resetAppStore()
+})
+
+describe('Voice Room access tiers', () => {
+  test('a Discuss visitor sees the hero Call button and no text composer or asleep banner', async () => {
+    useAppStore.setState({
+      creds: visitorCreds,
+      selfName: visitorCreds.name,
+      hubRole: 'invite',
+      hubAccess: 'visitor',
+      voiceEnabled: true,
+      client: fakeClient(),
+      chambers: [makeChamber()],
+    })
+    render(<ConversationView chamberId="cham-a" />)
+    await screen.findByText(/Discussed the gateway architecture/)
+
+    expect(screen.queryByRole('textbox')).toBeNull()
+    expect(screen.queryByText(/asleep/i)).toBeNull()
+
+    const hero = screen.getByRole('button', { name: 'Call alpha' })
+    await userEvent.click(hero)
+    expect(useAppStore.getState().activeCallChamberId).toBe('cham-a')
+  })
+
+  test('a Discuss visitor sees a read-only notice when voice is disabled on the hub', async () => {
+    useAppStore.setState({
+      creds: visitorCreds,
+      selfName: visitorCreds.name,
+      hubRole: 'invite',
+      hubAccess: 'visitor',
+      voiceEnabled: false,
+      client: fakeClient(),
+      chambers: [makeChamber()],
+    })
+    render(<ConversationView chamberId="cham-a" />)
+    await screen.findByText(/Discussed the gateway architecture/)
+
+    expect(screen.queryByRole('textbox')).toBeNull()
+    expect(screen.getByRole('status')).toHaveTextContent(/voice calls are not enabled/i)
+  })
+
+  test('an Owner with voice enabled sees both the composer and Start voice call actions', async () => {
+    useAppStore.setState({
+      creds: ownerCreds,
+      selfName: ownerCreds.name,
+      hubRole: 'owner',
+      hubAccess: 'owner',
+      voiceEnabled: true,
+      client: fakeClient(),
+      chambers: [makeChamber({ agentRunning: true })],
+    })
+    render(<ConversationView chamberId="cham-a" />)
+    await screen.findByText(/Discussed the gateway architecture/)
+
+    expect(screen.getByRole('textbox')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Call project agent' })).toBeInTheDocument()
+    const callBtn = screen.getByRole('button', { name: 'Start voice call' })
+    await userEvent.click(callBtn)
+    expect(useAppStore.getState().activeCallChamberId).toBe('cham-a')
+  })
+})
+
+describe('Call summary card and transcript drawer', () => {
+  test('renders call summary metadata and fetches the transcript sheet on tap', async () => {
+    const client = fakeClient()
+    useAppStore.setState({
+      creds: ownerCreds,
+      selfName: ownerCreds.name,
+      hubRole: 'owner',
+      hubAccess: 'owner',
+      voiceEnabled: true,
+      client,
+      chambers: [makeChamber({ agentRunning: true })],
+    })
+    render(<ConversationView chamberId="cham-a" />)
+
+    expect(await screen.findByText('Voice call with Friend')).toBeInTheDocument()
+    expect(screen.getByText('2m 15s')).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Transcript' }))
+    expect(await screen.findByRole('dialog', { name: 'Call transcript' })).toBeInTheDocument()
+    expect(await screen.findByText(/How does routing work/)).toBeInTheDocument()
+    expect(client.fetchTextFor).toHaveBeenCalledWith(
+      'cham-a',
+      '/api/chambers/cham-a/file?path=calls%2F20261213_Friend_call-123.md',
+    )
+  })
+
+  test('ignores a stale transcript response after the drawer is closed', async () => {
+    let resolveTranscript!: (v: string) => void
+    const pending = new Promise<string>((resolve) => {
+      resolveTranscript = resolve
+    })
+    const client = fakeClient({ fetchTextFor: vi.fn(() => pending) })
+    useAppStore.setState({
+      creds: ownerCreds,
+      selfName: ownerCreds.name,
+      hubRole: 'owner',
+      hubAccess: 'owner',
+      voiceEnabled: true,
+      client,
+      chambers: [makeChamber({ agentRunning: true })],
+    })
+    render(<ConversationView chamberId="cham-a" />)
+    await screen.findByText('Voice call with Friend')
+
+    await userEvent.click(screen.getByRole('button', { name: 'Transcript' }))
+    expect(await screen.findByRole('dialog', { name: 'Call transcript' })).toBeInTheDocument()
+
+    // Close before the network request finishes.
+    await userEvent.click(screen.getByRole('button', { name: 'Close' }))
+    expect(screen.queryByRole('dialog', { name: 'Call transcript' })).toBeNull()
+
+    // Late resolution must not reopen the closed sheet.
+    resolveTranscript('# Late transcript body')
+    await new Promise((r) => setTimeout(r, 20))
+    expect(screen.queryByRole('dialog', { name: 'Call transcript' })).toBeNull()
+  })
+
+  test('keeps thread replies out of the top-level stream without duplicating shared copies', async () => {
+    const root: ChamberMessage = {
+      id: 'root-1',
+      chamberId: 'cham-a',
+      direction: 'outbox',
+      sender: 'agent',
+      subject: '',
+      body: 'Top-level root',
+      timestamp: '2026-12-13T10:00:00',
+      session: null,
+      isQuestion: false,
+    }
+    const reply: ChamberMessage = {
+      id: 'reply-1',
+      chamberId: 'cham-a',
+      direction: 'inbox',
+      sender: 'Owner',
+      subject: '',
+      body: 'Unique threaded reply',
+      timestamp: '2026-12-13T10:05:00',
+      session: null,
+      isQuestion: false,
+      threadId: 'root-1',
+    }
+    const shared: ChamberMessage = {
+      id: 'shared-1',
+      chamberId: 'cham-a',
+      direction: 'outbox',
+      sender: 'Owner',
+      subject: '',
+      body: 'Unique threaded reply',
+      timestamp: '2026-12-13T10:06:00',
+      session: null,
+      isQuestion: false,
+      sharedFrom: 'root-1',
+    }
+    const client = fakeClient({
+      getMessages: vi.fn(async () => [root, reply, shared]),
+    })
+    useAppStore.setState({
+      creds: ownerCreds,
+      selfName: ownerCreds.name,
+      hubRole: 'owner',
+      hubAccess: 'owner',
+      voiceEnabled: true,
+      client,
+      chambers: [makeChamber({ agentRunning: true })],
+    })
+    render(<ConversationView chamberId="cham-a" />)
+    await screen.findByText('Top-level root')
+
+    // Only the shared copy should appear in the main stream, never a duplicate from `reply`.
+    expect(screen.getAllByText('Unique threaded reply')).toHaveLength(1)
+  })
+})
+
+describe('ProjectsView quick call button', () => {
+  test('shows a 1-tap Call button per room when voice is enabled', async () => {
+    useAppStore.setState({
+      creds: ownerCreds,
+      selfName: ownerCreds.name,
+      hubRole: 'owner',
+      hubAccess: 'owner',
+      voiceEnabled: true,
+      connection: 'live',
+      chambersLoaded: true,
+      chambers: [makeChamber()],
+    })
+    render(<ProjectsView />)
+    const callBtn = screen.getByRole('button', { name: 'Call alpha' })
+    await userEvent.click(callBtn)
+    expect(useAppStore.getState().activeCallChamberId).toBe('cham-a')
+  })
+})
+
+describe('SettingsTab project folders editor', () => {
+  function baseStatus(overrides: Partial<ChamberStatus> = {}): ChamberStatus {
+    return {
+      running: false,
+      agent_running: false,
+      session: 1,
+      agent: 'opencode',
+      config_agent: 'opencode',
+      log_tail: '',
+      daily_digests: [],
+      next_wake: null,
+      notes_html: '',
+      plan_html: '',
+      plan_content: '',
+      has_config: true,
+      settings_rows: [],
+      task: null,
+      session_summary: null,
+      completed: false,
+      completion_summary: null,
+      project_dirs: ['/home/user/repo-a'],
+      ...overrides,
+    }
+  }
+
+  test('saves edited project folders to the hub and triggers refresh', async () => {
+    const client = fakeClient()
+    const onAgentChanged = vi.fn()
+    useAppStore.setState({ client })
+    render(
+      <SettingsTab status={baseStatus()} chamberId="cham-a" onAgentChanged={onAgentChanged} />,
+    )
+
+    const textarea = screen.getByLabelText('Project folders')
+    expect(textarea).toHaveValue('/home/user/repo-a')
+
+    await userEvent.clear(textarea)
+    await userEvent.type(textarea, '/home/user/repo-a{enter}/home/user/repo-b')
+    await userEvent.click(screen.getByRole('button', { name: 'Save folders' }))
+
+    await waitFor(() =>
+      expect(client.setProjectDirs).toHaveBeenCalledWith('cham-a', [
+        '/home/user/repo-a',
+        '/home/user/repo-b',
+      ]),
+    )
+    await waitFor(() => expect(onAgentChanged).toHaveBeenCalled())
+    expect(await screen.findByText(/Saved\. New voice calls/i)).toBeInTheDocument()
+    // Saved folders stay visible immediately while status refresh is pending.
+    expect(textarea).toHaveValue('/home/user/repo-a\n/home/user/repo-b')
+    expect(screen.getByRole('button', { name: 'Save folders' })).toBeDisabled()
+  })
+})
+
+describe('voiceSession helpers and lifecycle', () => {
+  test('buildVoiceWsUrl maps https/http origins to wss/ws', () => {
+    expect(buildVoiceWsUrl('https://hub.example:8443/', '/api/chambers/a/voice?ticket=t')).toBe(
+      'wss://hub.example:8443/api/chambers/a/voice?ticket=t',
+    )
+    expect(buildVoiceWsUrl('http://127.0.0.1:8765', 'api/chambers/a/voice?ticket=t')).toBe(
+      'ws://127.0.0.1:8765/api/chambers/a/voice?ticket=t',
+    )
+  })
+
+  test('microphoneUnavailableReason reports unsupported mic in jsdom', () => {
+    expect(microphoneUnavailableReason()).toMatch(/microphone/i)
+  })
+
+  test('releases microphone tracks and AudioContext when startup fails after getUserMedia', async () => {
+    const stopTrack = vi.fn()
+    const closeCtx = vi.fn(async () => {})
+    const addModule = vi.fn(async () => {
+      throw new Error('worklet failed to load')
+    })
+    const origMediaDevices = navigator.mediaDevices
+    const origAudioCtx = window.AudioContext
+
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn(async () => ({
+          getTracks: () => [{ stop: stopTrack }],
+        })),
+      },
+    })
+    ;(window as unknown as { AudioContext: unknown }).AudioContext = class {
+      state = 'running'
+      audioWorklet = { addModule }
+      close = closeCtx
+    }
+
+    const resolveUrl = vi.fn(async () => 'wss://hub.example/api/chambers/a/voice?ticket=t')
+    const session = new VoiceSession({
+      onPhase: () => {},
+      onReady: () => {},
+      onCaption: () => {},
+      onCard: () => {},
+      onLevel: () => {},
+      onWarning: () => {},
+      onError: () => {},
+      onSummaryReady: () => {},
+      onClosed: () => {},
+    })
+
+    try {
+      await expect(session.start(resolveUrl)).rejects.toThrow(/worklet failed/)
+      expect(stopTrack).toHaveBeenCalledTimes(1)
+      expect(closeCtx).toHaveBeenCalledTimes(1)
+      // Ticket minting must not happen before audio worklet setup succeeds.
+      expect(resolveUrl).not.toHaveBeenCalled()
+    } finally {
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        value: origMediaDevices,
+      })
+      ;(window as unknown as { AudioContext: unknown }).AudioContext = origAudioCtx
+    }
+  })
+
+  test('hangup timeout delivers onClosed exactly once so CallOverlay cannot stall', async () => {
+    vi.useFakeTimers()
+    try {
+      const onClosed = vi.fn()
+      const session = new VoiceSession(
+        {
+          onPhase: () => {},
+          onReady: () => {},
+          onCaption: () => {},
+          onCard: () => {},
+          onLevel: () => {},
+          onWarning: () => {},
+          onError: () => {},
+          onSummaryReady: () => {},
+          onClosed,
+        },
+        50,
+      )
+      // Attach a stub transport that ignores hangup (simulating a hung summarizer).
+      ;(session as unknown as { transport: { sendBinary(): void; sendText(): void; close(): void } }).transport = {
+        sendBinary: () => {},
+        sendText: () => {},
+        close: () => {},
+      }
+      session.hangup()
+      expect(onClosed).not.toHaveBeenCalled()
+      vi.advanceTimersByTime(60)
+      expect(onClosed).toHaveBeenCalledTimes(1)
+      // Calling hangup again must not fire a duplicate terminal callback.
+      session.hangup()
+      expect(onClosed).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test('addHub initializes accessByHub and voiceEnabledByHub immediately in app mode', async () => {
+    const backend = new MemoryHubsBackend()
+    useAppStore.getState().initApp([], backend, (h) => new HubClient({ token: h.token, baseUrl: h.url }))
+    const hub = makeHubAccount({
+      url: 'https://hub.example',
+      token: 'aa'.repeat(16),
+      role: 'invite',
+      name: 'Friend',
+      trust: { kind: 'https' },
+    })
+    await useAppStore.getState().addHub(hub, {
+      access: 'visitor',
+      voiceEnabled: true,
+      version: '0.2.8',
+    })
+    const st = useAppStore.getState()
+    expect(st.accessByHub[hub.id]).toBe('visitor')
+    expect(st.voiceEnabledByHub[hub.id]).toBe(true)
+    expect(st.versionByHub[hub.id]).toBe('0.2.8')
+  })
+})

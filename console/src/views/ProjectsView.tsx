@@ -1,8 +1,14 @@
 import { useState } from 'react'
 import type { Chamber } from '../api/types'
-import { hubIdOf, isOwnerFor, unreadCount, useAppStore } from '../store/appStore'
+import {
+  hubIdOf,
+  isOwnerFor,
+  unreadCount,
+  useAppStore,
+  voiceEnabledFor,
+} from '../store/appStore'
 import { useOwnerHub } from '../hooks/useOwnerHub'
-import { Gear, Inbox, Plus } from '../components/Icon'
+import { Gear, Inbox, Phone, Plus } from '../components/Icon'
 import { initial, listTimeLabel, messageSeconds, previewText, tileColor } from '../lib/format'
 import { splitChamberKey } from '../lib/hubKeys'
 import { NewChamberSheet } from './NewChamberSheet'
@@ -77,7 +83,11 @@ export function ProjectsView() {
   // folded nothing while Settings still offered the switch.
   const hubRole = useAppStore((s) => s.hubRole)
   const roleByHub = useAppStore((s) => s.roleByHub)
+  const voiceEnabled = useAppStore((s) => s.voiceEnabled)
+  const voiceEnabledByHub = useAppStore((s) => s.voiceEnabledByHub)
+  const startCall = useAppStore((s) => s.startCall)
   const ownerFor = (c: Chamber) => isOwnerFor({ hubRole, roleByHub }, c.id)
+  const canCall = (c: Chamber) => voiceEnabledFor({ voiceEnabled, voiceEnabledByHub }, c.id)
   // Creating a chamber is a hub-level act: owning *any* hub is what puts the +
   // button there, which is also what gates the fold switch in Settings.
   const canCreate = useOwnerHub().isOwner
@@ -126,8 +136,9 @@ export function ProjectsView() {
     )
     const last = messagesByChamber[c.id]?.at(-1)
     const preview = last ? previewText(last.body) : ''
+    const showQuickCall = canCall(c) && !unreachable
     return (
-      <li key={c.id}>
+      <li key={c.id} className="stream-row">
         <button
           className="stream-card"
           onClick={() => navigate({ name: 'conversation', chamberId: c.id })}
@@ -172,6 +183,16 @@ export function ProjectsView() {
             <span className="stream-wake">next wake {c.nextWakeDisplay}</span>
           )}
         </button>
+        {showQuickCall && (
+          <button
+            type="button"
+            className="room-row-call"
+            aria-label={`Call ${c.name}`}
+            onClick={() => startCall(c.id)}
+          >
+            <Phone size={18} />
+          </button>
+        )}
       </li>
     )
   }

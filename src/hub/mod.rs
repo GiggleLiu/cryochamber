@@ -9,6 +9,7 @@ pub mod routes;
 pub mod security;
 pub mod state;
 pub mod tokens;
+pub mod voice;
 pub mod watchers;
 
 pub use state::{AppState, SseEvent};
@@ -109,6 +110,18 @@ pub fn build_router_with_config(
         .route(
             "/api/chambers/{id}/agent",
             post(crate::hub::routes::chamber::post_agent),
+        )
+        .route(
+            "/api/chambers/{id}/project-dirs",
+            post(crate::hub::routes::chamber::post_project_dirs),
+        )
+        .route(
+            "/api/chambers/{id}/voice/ticket",
+            post(crate::hub::routes::voice::post_voice_ticket),
+        )
+        .route(
+            "/api/chambers/{id}/voice",
+            get(crate::hub::routes::voice::get_voice_ws),
         )
         .route(
             "/api/chambers/{id}/start",

@@ -49,8 +49,10 @@ test('scalar rows show key and value, with a monospace value', () => {
   expect(screen.queryByText('agent')).toBeNull()
   expect(screen.queryByText('"opencode"')).toBeNull()
   // Grouped rows, the same vocabulary as every other list in the app: the
-  // dropdown plus the two surviving read-only rows.
-  expect(container.querySelectorAll('.group .row')).toHaveLength(3)
+  // dropdown plus the two surviving read-only rows (tucked inside the
+  // collapsible Config details disclosure).
+  expect(container.querySelectorAll('.group .row:not(summary)')).toHaveLength(3)
+  expect(screen.getByText('Config details').closest('details')).not.toHaveAttribute('open')
   // The value is the thing being read here, so it wraps rather than clipping.
   expect(screen.getByText('["messages/inbox"]')).toHaveClass('is-wrap')
 })
@@ -76,7 +78,7 @@ test('the dropdown offers the saved runner even when it is a hand-written comman
   expect(select).toHaveValue('pi --thinking high')
   expect(
     Array.from(select.querySelectorAll('option')).map((o) => o.value),
-  ).toEqual(['pi --thinking high', 'pi', 'opencode', 'claude', 'codex', 'kimi'])
+  ).toEqual(['pi --thinking high', 'pi', 'agy', 'opencode', 'claude', 'codex', 'kimi'])
 })
 
 test('choosing a runner writes it to this chamber and refetches the status', async () => {

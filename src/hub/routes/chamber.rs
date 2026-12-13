@@ -37,6 +37,7 @@ pub fn status_json(dir: &Path) -> Value {
         // names only) plus `has_config` carry everything the UI needs.
         "has_config": status.has_config,
         "settings_rows": status.settings_rows,
+        "project_dirs": status.project_dirs,
         "task": status.task,
         "session_summary": status.session_summary,
         "completed": status.completed,
@@ -229,6 +230,8 @@ pub async fn post_send(
                 is_question: msg.is_question,
                 thread_id: msg.metadata.get("thread_id").cloned(),
                 shared_from: msg.metadata.get("shared_from").cloned(),
+                kind: msg.metadata.get("kind").map(|s| s.as_str().into()),
+                call_meta: crate::chamber_status::call_summary_meta(&msg).map(Box::new),
             });
             (StatusCode::OK, Json(json!({"ok": true, "id": id}))).into_response()
         }
@@ -381,6 +384,78 @@ pub async fn post_agent(
     }
     app.refresh();
     (StatusCode::OK, Json(answer(&config.agent))).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct ProjectDirsRequest {
+    project_dirs: Vec<String>,
+}
+
+/// Set the external project directories attached to a chamber in `cryo.toml`.
+///
+/// Owner-only. Each path must be absolute and point to an existing directory on
+/// the hub host; paths are trimmed and deduplicated in order. Takes effect
+/// immediately for new voice calls and on the next daemon wake without needing
+/// a daemon restart.
+pub async fn post_project_dirs(
+    State(app): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<ProjectDirsRequest>,
+) -> Response {
+    let Some((path, _entry)) = app.resolve(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut dirs = Vec::new();
+    for raw in req.project_dirs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = std::path::PathBuf::from(trimmed);
+        if !p.is_absolute() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("project directory must be an absolute path: {trimmed}") })),
+            )
+                .into_response();
+        }
+        if !p.is_dir() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("project directory does not exist: {trimmed}") })),
+            )
+                .into_response();
+        }
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    let config_path = crate::config::config_path(&path);
+    let mut config = match crate::config::load_config(&config_path) {
+        Ok(config) => config.unwrap_or_default(),
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("could not read cryo.toml: {error:#}") })),
+            )
+                .into_response()
+        }
+    };
+    config.project_dirs = dirs.clone();
+    if let Err(error) = crate::config::save_config(&config_path, &config) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("could not write cryo.toml: {error:#}") })),
+        )
+            .into_response();
+    }
+    app.refresh();
+    let project_dirs: Vec<String> = dirs.iter().map(|p| p.display().to_string()).collect();
+    (
+        StatusCode::OK,
+        Json(json!({ "project_dirs": project_dirs })),
+    )
+        .into_response()
 }
 
 pub async fn post_start(

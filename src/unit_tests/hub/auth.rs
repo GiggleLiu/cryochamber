@@ -14,27 +14,42 @@ fn classification_matches_spec_matrix() {
         (
             Method::GET,
             "/api/chambers/x1/messages",
-            Chamber("x1".into()),
+            ChamberRead("x1".into()),
         ),
-        (Method::POST, "/api/chambers/x1/send", Chamber("x1".into())),
+        (
+            Method::POST,
+            "/api/chambers/x1/voice/ticket",
+            ChamberRead("x1".into()),
+        ),
+        (Method::GET, "/api/chambers/x1/voice", Public),
+        (
+            Method::POST,
+            "/api/chambers/x1/send",
+            ChamberWrite("x1".into()),
+        ),
         (
             Method::POST,
             "/api/chambers/x1/uploads",
-            Chamber("x1".into()),
+            ChamberWrite("x1".into()),
         ),
         (
             Method::GET,
             "/api/chambers/x1/files/a.pdf",
-            Chamber("x1".into()),
+            ChamberRead("x1".into()),
         ),
         // Chamber-local artifacts are guest-visible like attachments.
-        (Method::GET, "/api/chambers/x1/file", Chamber("x1".into())),
+        (
+            Method::GET,
+            "/api/chambers/x1/file",
+            ChamberRead("x1".into()),
+        ),
         // owner-only by default
         (Method::POST, "/api/chambers/refresh", OwnerOnly),
         (Method::POST, "/api/chambers/new", OwnerOnly),
         (Method::GET, "/api/config", OwnerOnly),
         (Method::POST, "/api/config", OwnerOnly),
         (Method::POST, "/api/chambers/x1/agent", OwnerOnly),
+        (Method::POST, "/api/chambers/x1/project-dirs", OwnerOnly),
         (Method::POST, "/api/chambers/x1/plan", OwnerOnly),
         (Method::POST, "/api/chambers/x1/start", OwnerOnly),
         (Method::POST, "/api/chambers/x1/stop", OwnerOnly),

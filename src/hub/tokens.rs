@@ -16,11 +16,56 @@ pub struct TokenFile {
     pub invites: Vec<Invite>,
 }
 
+/// Access tier for an invite link.
+///
+/// - `Visitor` ("discuss link"): read room messages/files and start read-only
+///   voice calls (project context + web search). Cannot write inbox messages,
+///   upload attachments, or ask the voice agent to trigger chamber actions.
+/// - `Collaborator` ("action link"): full room participation — voice calls
+///   with `delegate_to_agent`, plus text invoke and attachment uploads.
+///
+/// Defaults to `Collaborator` so invites minted before this field existed keep
+/// their previous permissions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InviteAccess {
+    Visitor,
+    #[default]
+    Collaborator,
+}
+
+impl InviteAccess {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Visitor => "visitor",
+            Self::Collaborator => "collaborator",
+        }
+    }
+
+    pub fn can_act(self) -> bool {
+        matches!(self, Self::Collaborator)
+    }
+}
+
+impl std::str::FromStr for InviteAccess {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "visitor" | "discuss" | "read_only" | "readonly" => Ok(Self::Visitor),
+            "collaborator" | "action" | "write" => Ok(Self::Collaborator),
+            other => bail!("invalid invite access '{other}': expected 'visitor' or 'collaborator'"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Invite {
     pub token: String,
     pub name: String,
     pub chambers: Vec<String>,
+    #[serde(default)]
+    pub access: InviteAccess,
     pub created_at: String,
     #[serde(default)]
     pub revoked_at: Option<String>,
@@ -29,7 +74,27 @@ pub struct Invite {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Role {
     Owner,
-    Invite { name: String, chambers: Vec<String> },
+    Invite {
+        name: String,
+        chambers: Vec<String>,
+        access: InviteAccess,
+    },
+}
+
+impl Role {
+    pub fn access_label(&self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Invite { access, .. } => access.as_str(),
+        }
+    }
+
+    pub fn can_act(&self) -> bool {
+        match self {
+            Self::Owner => true,
+            Self::Invite { access, .. } => access.can_act(),
+        }
+    }
 }
 
 /// 32 bytes from the OS CSPRNG, hex-encoded. No extra dependency: the hub
@@ -68,6 +133,7 @@ impl TokenFile {
             .map(|i| Role::Invite {
                 name: i.name.clone(),
                 chambers: i.chambers.clone(),
+                access: i.access,
             })
     }
 
@@ -82,6 +148,15 @@ impl TokenFile {
     }
 
     pub fn create_invite(&mut self, name: &str, chambers: Vec<String>) -> Result<Invite> {
+        self.create_invite_with_access(name, chambers, InviteAccess::Collaborator)
+    }
+
+    pub fn create_invite_with_access(
+        &mut self,
+        name: &str,
+        chambers: Vec<String>,
+        access: InviteAccess,
+    ) -> Result<Invite> {
         if name.trim().is_empty() {
             bail!("invite name is empty");
         }
@@ -104,6 +179,7 @@ impl TokenFile {
             token: generate_token()?,
             name: name.to_string(),
             chambers,
+            access,
             created_at: chrono::Utc::now().to_rfc3339(),
             revoked_at: None,
         };

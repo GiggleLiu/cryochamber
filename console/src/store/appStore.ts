@@ -1,7 +1,13 @@
 import { create } from 'zustand'
 import { HubClient } from '../api/hubClient'
 import { HubRouter, type ConsoleClient } from '../api/hubRouter'
-import { messageKey, type Chamber, type ChamberMessage, type Credentials } from '../api/types'
+import {
+  messageKey,
+  type AccessLevel,
+  type Chamber,
+  type ChamberMessage,
+  type Credentials,
+} from '../api/types'
 import { chamberKey, legacyHubIdFor, splitChamberKey } from '../lib/hubKeys'
 import type { HubAccount, HubsBackend } from './hubs'
 import { saveCredentials, clearCredentials } from './auth'
@@ -182,6 +188,8 @@ export interface AppState {
   /** Per hub, what `/api/whoami` said: the role, the name our token wears, and
    * the hub's version. Browser mode keeps using `hubRole`/`selfName`/`hubVersion`. */
   roleByHub: Record<string, HubRole>
+  accessByHub: Record<string, AccessLevel>
+  voiceEnabledByHub: Record<string, boolean>
   selfNameByHub: Record<string, string>
   versionByHub: Record<string, string | null>
   /** Per-hub liveness; `connection` is the aggregate the chrome shows. */
@@ -205,6 +213,10 @@ export interface AppState {
   /** The name the hub stamps on this token's messages: what makes a bubble "mine". */
   selfName: string
   hubRole: HubRole | null
+  hubAccess: AccessLevel | null
+  voiceEnabled: boolean
+  /** Chamber currently hosting an active live voice call overlay, if any. */
+  activeCallChamberId: string | null
   /** Version of the hub serving this console; null until whoami answers. */
   hubVersion: string | null
   showCompletedArchived: boolean
@@ -229,13 +241,31 @@ export interface AppState {
   /** Add an access link, or refresh the metadata for that exact URL+token.
    * Different tokens on one hub remain separate because their scopes can expose
    * different chambers. Persists the list and rebuilds the router. */
-  addHub(hub: HubAccount): Promise<void>
+  addHub(
+    hub: HubAccount,
+    identity?: {
+      access?: AccessLevel
+      voiceEnabled?: boolean
+      version?: string | null
+    },
+  ): Promise<void>
   /** Forget a hub: its chambers, conversations, watermarks, unsent messages
    * and local cache go with it. */
   removeHub(hubId: string): Promise<void>
   setChambersForHub(hubId: string, list: Chamber[]): void
   setConnectionForHub(hubId: string, c: Connection): void
-  setHubIdentity(hubId: string, who: { role: HubRole; name?: string; version?: string | null }): void
+  setHubIdentity(
+    hubId: string,
+    who: {
+      role: HubRole
+      access?: AccessLevel
+      voiceEnabled?: boolean
+      name?: string
+      version?: string | null
+    },
+  ): void
+  startCall(chamberId: string): void
+  endCall(): void
   markHubAuthFailed(hubId: string): void
   navigate(v: View, options?: { replace?: boolean }): void
   setSettingsOpen(open: boolean): void
@@ -254,6 +284,8 @@ export interface AppState {
   setShowCompletedArchived(on: boolean): void
   setConnection(c: Connection): void
   setHubRole(role: HubRole | null): void
+  setHubAccess(access: AccessLevel | null): void
+  setVoiceEnabled(enabled: boolean): void
   setHubVersion(v: string | null): void
   /** Queue a send and return its client id; the caller drives the request. */
   enqueueOutbox(chamberId: string, body: string, threadId?: string): number
@@ -273,6 +305,8 @@ const initialData = {
   hubs: [] as HubAccount[],
   hubsBackend: null as HubsBackend | null,
   roleByHub: {} as Record<string, HubRole>,
+  accessByHub: {} as Record<string, AccessLevel>,
+  voiceEnabledByHub: {} as Record<string, boolean>,
   selfNameByHub: {} as Record<string, string>,
   versionByHub: {} as Record<string, string | null>,
   connectionByHub: {} as Record<string, Connection>,
@@ -287,6 +321,9 @@ const initialData = {
   loadedChambers: [] as string[],
   selfName: '',
   hubRole: null as HubRole | null,
+  hubAccess: null as AccessLevel | null,
+  voiceEnabled: false,
+  activeCallChamberId: null as string | null,
   hubVersion: null as string | null,
   showCompletedArchived: false,
   connection: 'connecting' as Connection,
@@ -400,6 +437,7 @@ export const useAppStore = create<AppState>()((set, get) => {
         }),
         selfName: c.name,
         hubRole: c.role,
+        hubAccess: c.role === 'owner' ? 'owner' : 'collaborator',
         view: { name: 'projects' },
         chambersLoaded: false,
         loginReason: null,
@@ -474,15 +512,33 @@ export const useAppStore = create<AppState>()((set, get) => {
       })
     },
 
-    addHub: async (hub) => {
+    addHub: async (hub, identity) => {
       const state = get()
       const known = state.hubs.find((h) => h.id === hub.id)
       const hubs = known ? state.hubs.map((h) => (h.id === hub.id ? hub : h)) : [...state.hubs, hub]
+      const fallbackAccess: AccessLevel = hub.role === 'owner' ? 'owner' : 'collaborator'
+      const accessByHub =
+        identity?.access !== undefined
+          ? { ...state.accessByHub, [hub.id]: identity.access }
+          : state.accessByHub[hub.id] !== undefined
+            ? state.accessByHub
+            : { ...state.accessByHub, [hub.id]: fallbackAccess }
+      const voiceEnabledByHub =
+        identity?.voiceEnabled !== undefined
+          ? { ...state.voiceEnabledByHub, [hub.id]: identity.voiceEnabled }
+          : state.voiceEnabledByHub
+      const versionByHub =
+        identity?.version !== undefined
+          ? { ...state.versionByHub, [hub.id]: identity.version }
+          : state.versionByHub
       set({
         hubs,
         client: routerOver(hubs),
         roleByHub: { ...state.roleByHub, [hub.id]: hub.role },
+        accessByHub,
+        voiceEnabledByHub,
         selfNameByHub: { ...state.selfNameByHub, [hub.id]: hub.name },
+        versionByHub,
         connectionByHub: {
           ...state.connectionByHub,
           [hub.id]: state.connectionByHub[hub.id] ?? 'connecting',
@@ -507,15 +563,23 @@ export const useAppStore = create<AppState>()((set, get) => {
       if (!hubs.some((h) => h.token === hub.token)) clearCachedState({ token: hub.token })
       const connectionByHub = { ...state.connectionByHub }
       const roleByHub = { ...state.roleByHub }
+      const accessByHub = { ...state.accessByHub }
+      const voiceEnabledByHub = { ...state.voiceEnabledByHub }
       const selfNameByHub = { ...state.selfNameByHub }
       const versionByHub = { ...state.versionByHub }
       delete connectionByHub[hubId]
       delete roleByHub[hubId]
+      delete accessByHub[hubId]
+      delete voiceEnabledByHub[hubId]
       delete selfNameByHub[hubId]
       delete versionByHub[hubId]
       const onThisHub = (key: string) => splitChamberKey(key).hubId === hubId
       const leavingConversation =
         state.view.name === 'conversation' && onThisHub(state.view.chamberId)
+      const activeCallChamberId =
+        state.activeCallChamberId && onThisHub(state.activeCallChamberId)
+          ? null
+          : state.activeCallChamberId
       set({
         hubs,
         client: routerOver(hubs),
@@ -525,11 +589,14 @@ export const useAppStore = create<AppState>()((set, get) => {
         outboxByChamber: withoutHub(state.outboxByChamber, hubId),
         loadedChambers: state.loadedChambers.filter((id) => !onThisHub(id)),
         roleByHub,
+        accessByHub,
+        voiceEnabledByHub,
         selfNameByHub,
         versionByHub,
         connectionByHub,
         connection: aggregateConnection(connectionByHub),
         authFailedHubs: state.authFailedHubs.filter((id) => id !== hubId),
+        activeCallChamberId,
         // A conversation on a forgotten hub has nowhere left to talk to.
         view: leavingConversation ? { name: 'projects' } : state.view,
       })
@@ -543,6 +610,14 @@ export const useAppStore = create<AppState>()((set, get) => {
     setHubIdentity: (hubId, who) =>
       set((state) => ({
         roleByHub: { ...state.roleByHub, [hubId]: who.role },
+        accessByHub:
+          who.access === undefined
+            ? state.accessByHub
+            : { ...state.accessByHub, [hubId]: who.access },
+        voiceEnabledByHub:
+          who.voiceEnabled === undefined
+            ? state.voiceEnabledByHub
+            : { ...state.voiceEnabledByHub, [hubId]: who.voiceEnabled },
         selfNameByHub:
           who.name === undefined
             ? state.selfNameByHub
@@ -552,6 +627,9 @@ export const useAppStore = create<AppState>()((set, get) => {
             ? state.versionByHub
             : { ...state.versionByHub, [hubId]: who.version },
       })),
+
+    startCall: (chamberId) => set({ activeCallChamberId: chamberId }),
+    endCall: () => set({ activeCallChamberId: null }),
 
     markHubAuthFailed: (hubId) =>
       set((state) =>
@@ -726,6 +804,8 @@ export const useAppStore = create<AppState>()((set, get) => {
       }),
 
     setHubRole: (role) => set({ hubRole: role }),
+    setHubAccess: (access) => set({ hubAccess: access }),
+    setVoiceEnabled: (enabled) => set({ voiceEnabled: enabled }),
     setHubVersion: (v) => set({ hubVersion: v }),
 
     enqueueOutbox: (chamberId, body, threadId) => {
@@ -799,6 +879,32 @@ export function isOwnerFor(
 ): boolean {
   if (scope === undefined) return s.hubRole === 'owner'
   return (s.roleByHub[splitChamberKey(scope).hubId] ?? s.hubRole) === 'owner'
+}
+
+/** True unless the token for this chamber's hub is explicitly a read-only
+ * `visitor` discuss link. Older hubs omit `access`, which stays `collaborator`. */
+export function canActFor(
+  s: Pick<AppState, 'hubAccess' | 'accessByHub'>,
+  scope?: string,
+): boolean {
+  const access = scope === undefined ? s.hubAccess : (s.accessByHub[splitChamberKey(scope).hubId] ?? s.hubAccess)
+  return access !== 'visitor'
+}
+
+export function useCanAct(scope?: string): boolean {
+  return useAppStore((s) => canActFor(s, scope))
+}
+
+export function voiceEnabledFor(
+  s: Pick<AppState, 'voiceEnabled' | 'voiceEnabledByHub'>,
+  scope?: string,
+): boolean {
+  if (scope === undefined) return s.voiceEnabled
+  return s.voiceEnabledByHub[splitChamberKey(scope).hubId] ?? s.voiceEnabled
+}
+
+export function useVoiceEnabled(scope?: string): boolean {
+  return useAppStore((s) => voiceEnabledFor(s, scope))
 }
 
 export function resetAppStore(): void {

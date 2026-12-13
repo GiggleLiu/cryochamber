@@ -210,6 +210,7 @@ pub struct ChamberStatus {
     /// absent config from one that failed to parse — without shipping the text.
     pub has_config: bool,
     pub settings_rows: Vec<SettingsRow>,
+    pub project_dirs: Vec<String>,
     pub task: Option<String>,
     pub session_summary: Option<String>,
     pub completed: bool,
@@ -221,6 +222,44 @@ pub struct SettingsRow {
     pub key: String,
     pub value: String,
     pub kind: String,
+}
+
+/// Structured metadata for a `kind = "call_summary"` outbox message, so
+/// clients can render a dedicated Call Summary card and link to the saved
+/// transcript file under `calls/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CallSummaryMeta {
+    pub caller: String,
+    pub duration_secs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+}
+
+/// Extract structured call summary metadata from a mailbox message's frontmatter.
+pub fn call_summary_meta(msg: &Message) -> Option<CallSummaryMeta> {
+    if msg.metadata.get("kind").map(String::as_str) != Some("call_summary") {
+        return None;
+    }
+    let caller = msg
+        .metadata
+        .get("caller")
+        .cloned()
+        .unwrap_or_else(|| msg.from.clone());
+    let duration_secs = msg
+        .metadata
+        .get("duration_secs")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let transcript = msg.metadata.get("transcript").cloned();
+    let call_id = msg.metadata.get("call_id").cloned();
+    Some(CallSummaryMeta {
+        caller,
+        duration_secs,
+        transcript,
+        call_id,
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -235,6 +274,10 @@ pub struct ChamberMessage {
     pub is_question: bool,
     pub thread_id: Option<String>,
     pub shared_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call_meta: Option<CallSummaryMeta>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -289,6 +332,11 @@ pub fn status(dir: &Path) -> ChamberStatus {
     let config_content = std::fs::read_to_string(dir.join("cryo.toml")).unwrap_or_default();
     let has_config = !config_content.is_empty();
     let settings_rows = parse_settings_rows(&config_content);
+    let project_dirs: Vec<String> = cfg
+        .project_dirs
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
 
     ChamberStatus {
         running,
@@ -308,6 +356,7 @@ pub fn status(dir: &Path) -> ChamberStatus {
         config_content,
         has_config,
         settings_rows,
+        project_dirs,
         task: crate::log::session_task(current),
         session_summary: crate::log::session_summary(current),
         completed,
@@ -564,6 +613,8 @@ fn message_model(
         is_question: msg.is_question,
         thread_id: msg.metadata.get("thread_id").cloned(),
         shared_from: msg.metadata.get("shared_from").cloned(),
+        kind: msg.metadata.get("kind").cloned(),
+        call_meta: call_summary_meta(msg),
     }
 }
 

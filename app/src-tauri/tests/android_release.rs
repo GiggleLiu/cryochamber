@@ -1,5 +1,6 @@
 const GRADLE: &str = include_str!("../gen/android/app/build.gradle.kts");
 const MANIFEST: &str = include_str!("../gen/android/app/src/main/AndroidManifest.xml");
+const MACOS_PLIST: &str = include_str!("../Info.plist");
 const RELEASE_WORKFLOW: &str = include_str!("../../../.github/workflows/release.yml");
 const BRAND_ICON: &[u8] = include_bytes!("../icons/android/mipmap-xxxhdpi/ic_launcher.png");
 const BRAND_FOREGROUND: &[u8] =
@@ -34,4 +35,11 @@ fn android_opens_cryochamber_links_and_shared_text() {
     assert!(MANIFEST.contains("android:scheme=\"cryochamber\" android:host=\"add\""));
     assert!(MANIFEST.contains("android.intent.action.SEND"));
     assert!(MANIFEST.contains("android:mimeType=\"text/plain\""));
+}
+
+#[test]
+fn native_shell_declares_microphone_permissions_for_voice_calls() {
+    assert!(MANIFEST.contains("android.permission.RECORD_AUDIO"));
+    assert!(MANIFEST.contains("android.permission.MODIFY_AUDIO_SETTINGS"));
+    assert!(MACOS_PLIST.contains("NSMicrophoneUsageDescription"));
 }

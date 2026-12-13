@@ -103,11 +103,6 @@ Scheduled checks catch new advisories even when dependencies have not changed.
 
 The 2026-09-05 native audit identified unmaintained GTK3 bindings and Unicode
 dependencies, and `RUSTSEC-2024-0429` in the Linux-only GLib 0.18 dependency.
-macOS and Android are the supported native release targets; a Linux native
-release requires resolving that GLib finding first. Track these upstream
-dependencies rather than changing incompatible transitive major versions by hand.
-Owner: repository maintainer. Reassess by 2026-12-01, or when Tauri changes its
-Linux backend. The audit gate denies soundness and yanked-package findings. It exempts only
-RUSTSEC-2024-0429 until that date; CI fails when the exception expires. Maintenance
-warnings remain visible in audit output. The yanked chacha20 0.10.1 dependency
-was updated to 0.10.2 with unchanged dependency requirements.
+Updating `app/src-tauri/Cargo.lock` moved `glib` to 0.22 (via `gtk` 0.19 / `webkit2gtk` 3.1),
+resolving `RUSTSEC-2024-0429` so both lockfiles now pass `cargo audit --deny unsound --deny yanked`
+with no ignored advisories. Maintenance warnings remain visible in audit output.

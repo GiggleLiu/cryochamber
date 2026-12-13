@@ -1,3 +1,13 @@
+export type InviteAccess = 'visitor' | 'collaborator'
+export type AccessLevel = 'owner' | InviteAccess
+
+export interface CallSummaryMeta {
+  caller: string
+  duration_secs: number
+  transcript?: string
+  call_id?: string
+}
+
 /** The whole identity on a hub: the bearer token, the name the hub labels
  * this token's messages with (`whoami.name`), and the role behind it. Origin
  * is implicit — the console is served by the hub it talks to. */
@@ -45,6 +55,8 @@ export interface ChamberMessage {
   threadId?: string
   sharedFrom?: string
   isQuestion: boolean
+  kind?: string
+  callMeta?: CallSummaryMeta
 }
 
 /** The sort/watermark key: timestamp first, id as the tie-breaker. String

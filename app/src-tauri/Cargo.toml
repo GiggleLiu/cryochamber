@@ -4,7 +4,7 @@
 # `cargo package` never ships it.
 [package]
 name = "cryochamber-app"
-version = "0.2.8"
+version = "0.3.0"
 description = "Cryochamber Agent Console — native shell"
 edition = "2021"
 license = "MIT"
@@ -36,10 +36,15 @@ reqwest = { version = "0.12", default-features = false, features = [
 # Bodies cross the IPC bridge as base64: it speaks JSON, and a hub answers with
 # images as readily as with text.
 base64 = "0.22"
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 sha2 = "0.10"
 hex = "0.4"
+tokio = { version = "1", features = ["sync", "macros"] }
+tokio-tungstenite = { version = "0.29", features = [
+  "rustls-tls-native-roots",
+  "rustls-tls-webpki-roots",
+] }
 
 # Tests only. The http capability is written in URLPattern, and the only honest
 # way to assert what it allows is to match with the same engine the plugin

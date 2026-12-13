@@ -1,6 +1,6 @@
 # cryo.toml — Cryochamber project configuration
 
-# Agent command (e.g. "opencode", "claude", "codex", "pi", "kimi")
+# Agent command (e.g. "pi", "agy", "opencode", "claude", "codex", "kimi")
 agent = "{{agent}}"
 
 # Session timeout in seconds (0 = no timeout)

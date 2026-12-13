@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { useAppStore } from '../store/appStore'
+import { useAppStore, useCanAct } from '../store/appStore'
 import { isUnauthorized, messageKey, type ChamberMessage } from '../api/types'
 import { sortByKey } from '../api/hubClient'
 import { Composer } from './Composer'
@@ -12,6 +12,7 @@ export function ThreadReplies({ chamberId, hubChamberId, root, revision, onRead,
   chamberId: string; hubChamberId: string; root: ChamberMessage; revision: string; onRead: (latest: string) => void; onClose: () => void
 }) {
   const client = useAppStore(s => s.client)
+  const canAct = useCanAct(chamberId)
   const live = useAppStore(s => s.messagesByChamber[chamberId])
   const outbox = useAppStore(s => s.outboxByChamber[chamberId])
   const [history, setHistory] = useState<ChamberMessage[]>([])
@@ -52,7 +53,7 @@ export function ThreadReplies({ chamberId, hubChamberId, root, revision, onRead,
   }
 
   return <Sheet title="Thread" label="Thread" backLabel="Back to stream" onClose={onClose}
-    footer={<Composer chamberId={chamberId} threadId={root.id} />}>
+    footer={canAct ? <Composer chamberId={chamberId} threadId={root.id} /> : undefined}>
     <div className="thread-content">
       <article className="thread-parent" aria-label="Original message">
         <div className="reply-heading"><strong>{root.sender}</strong><time>{exactTimestamp(root)}</time></div>
@@ -65,9 +66,9 @@ export function ThreadReplies({ chamberId, hubChamberId, root, revision, onRead,
         {replies.map(m => <article className="thread-reply" key={m.id}>
           <div className="reply-heading"><strong>{m.sender}</strong><time>{exactTimestamp(m)}</time></div>
           <MessageBody source={m.body} fetchBlob={fetchBlob} chamberId={hubChamberId} />
-          <button type="button" className="message-action" disabled={sharing === m.id || shared.includes(m.id)} onClick={() => void share(m.id)}>
+          {canAct && <button type="button" className="message-action" disabled={sharing === m.id || shared.includes(m.id)} onClick={() => void share(m.id)}>
             {shared.includes(m.id) ? 'Shared to stream' : sharing === m.id ? 'Sharing…' : 'Share to stream'}
-          </button>
+          </button>}
         </article>)}
         {pending.map(o => <article key={o.clientId} className="thread-reply pending-reply">
           <MessageBody source={o.body} fetchBlob={fetchBlob} chamberId={hubChamberId} />

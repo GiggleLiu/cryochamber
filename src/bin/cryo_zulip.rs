@@ -499,23 +499,33 @@ fn push_outbox(
     sync_state: &cryochamber::zulip_sync::ZulipSyncState,
 ) -> Result<()> {
     let topic = sync_state.topic_name();
-    cryochamber::sync_common::push_outbox_messages(
+    cryochamber::sync_common::push_outbox_messages_with_meta(
         dir,
         |filename| format!("Zulip sync: posted outbox/{filename}"),
-        |body| {
-            // Upload any chamber-local files the message links to, and fix up
-            // image syntax Zulip would otherwise render as literal text.
-            let (body, warnings) = cryochamber::channel::zulip::externalize_local_links(
-                body,
-                dir,
-                &client.credentials().site,
-                |path| client.upload_file(path),
-            );
-            for warning in warnings {
-                eprintln!("Zulip sync: {warning}");
-            }
+        |msg, body| {
+            // Voice call summaries carry untrusted caller transcripts/notes
+            // (including from read-only invite links), so never interpret
+            // markdown links in them as local chamber attachment uploads.
+            let body_to_send = if msg.metadata.get("kind").map(String::as_str)
+                == Some("call_summary")
+            {
+                body.to_string()
+            } else {
+                // Upload any chamber-local files the message links to, and fix up
+                // image syntax Zulip would otherwise render as literal text.
+                let (rewritten, warnings) = cryochamber::channel::zulip::externalize_local_links(
+                    body,
+                    dir,
+                    &client.credentials().site,
+                    |path| client.upload_file(path),
+                );
+                for warning in warnings {
+                    eprintln!("Zulip sync: {warning}");
+                }
+                rewritten
+            };
             client
-                .send_message(sync_state.stream_id, topic, &body)
+                .send_message(sync_state.stream_id, topic, &body_to_send)
                 .map(|_| ())
         },
     )

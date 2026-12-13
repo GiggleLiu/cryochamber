@@ -27,13 +27,22 @@ use crate::hub::tokens::{load_tokens, save_tokens, Role, TokenFile};
 struct FileStamp {
     mtime: Option<SystemTime>,
     len: u64,
+    #[cfg(unix)]
+    ino: u64,
 }
 
 fn stamp_of(path: &Path) -> Option<FileStamp> {
     let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
     Some(FileStamp {
         mtime: meta.modified().ok(),
         len: meta.len(),
+        #[cfg(unix)]
+        ino,
     })
 }
 
@@ -147,7 +156,13 @@ impl AuthCtx {
 pub enum Access {
     Public,
     AnyToken,
-    Chamber(String),
+    /// Read-only chamber access (messages, files, voice call ticket). Both
+    /// `Visitor` and `Collaborator` invites scoped to this chamber are allowed.
+    ChamberRead(String),
+    /// Chamber action access (`POST /send`, `POST /uploads`). Requires
+    /// `Owner` or a `Collaborator` invite scoped to this chamber; a `Visitor`
+    /// invite scoped to this chamber receives `403`.
+    ChamberWrite(String),
     OwnerOnly,
 }
 
@@ -166,18 +181,28 @@ pub fn classify(method: &Method, path: &str) -> Access {
         ("GET", ["api", "chambers"]) => Access::AnyToken,
         ("GET", ["api", "events"]) => Access::AnyToken,
         ("GET", ["api", "whoami"]) => Access::AnyToken,
-        // A guest gets the conversation and its files — nothing else. `status`
-        // (log tail, plan, notes, settings, session summaries) and `todos` are
-        // the chamber's working state and stay with the owner; the console
-        // never asks for them on a guest's behalf.
+        // A guest gets the conversation, its files, and voice calls — nothing
+        // else. `status` (log tail, plan, notes, settings, session summaries)
+        // and `todos` are the chamber's working state and stay with the owner;
+        // the console never asks for them on a guest's behalf.
         ("GET", ["api", "chambers", id, "messages" | "threads"]) => {
-            Access::Chamber((*id).to_string())
+            Access::ChamberRead((*id).to_string())
         }
-        ("POST", ["api", "chambers", id, "send" | "uploads"]) => Access::Chamber((*id).to_string()),
-        ("GET", ["api", "chambers", id, "files", _name]) => Access::Chamber((*id).to_string()),
-        // Chamber-local artifacts (articles/, .knowledge/) — the same guest
-        // surface as attachments: the conversation shows links to them.
-        ("GET", ["api", "chambers", id, "file"]) => Access::Chamber((*id).to_string()),
+        ("POST", ["api", "chambers", id, "voice", "ticket"]) => {
+            Access::ChamberRead((*id).to_string())
+        }
+        // Browser WebSockets cannot send `Authorization: Bearer` headers, so
+        // the upgrade route is authenticated inside its handler using a
+        // 30-second single-use ticket minted by `POST .../voice/ticket` above.
+        // Without a valid ticket for the exact chamber, the handler returns 401.
+        ("GET", ["api", "chambers", _id, "voice"]) => Access::Public,
+        ("POST", ["api", "chambers", id, "send" | "uploads"]) => {
+            Access::ChamberWrite((*id).to_string())
+        }
+        ("GET", ["api", "chambers", id, "files", _name]) => Access::ChamberRead((*id).to_string()),
+        // Chamber-local artifacts (articles/, .knowledge/, calls/) — the same
+        // guest surface as attachments: the conversation shows links to them.
+        ("GET", ["api", "chambers", id, "file"]) => Access::ChamberRead((*id).to_string()),
         _ => Access::OwnerOnly,
     }
 }
@@ -235,12 +260,28 @@ async fn guard(ctx: &AuthCtx, mut req: Request, next: Next) -> Response {
     let allowed = match (&access, &role) {
         (_, Role::Owner) => true,
         (Access::AnyToken, _) => true,
-        (Access::Chamber(id), Role::Invite { chambers, .. }) => {
+        (Access::ChamberRead(id), Role::Invite { chambers, .. }) => {
             if scope_covers(chambers, id) {
                 true
             } else {
                 // 404, not 403: invites must not be able to probe chamber ids.
                 return StatusCode::NOT_FOUND.into_response();
+            }
+        }
+        (
+            Access::ChamberWrite(id),
+            Role::Invite {
+                chambers, access, ..
+            },
+        ) => {
+            if !scope_covers(chambers, id) {
+                // 404, not 403: invites must not be able to probe chamber ids.
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            if access.can_act() {
+                true
+            } else {
+                return StatusCode::FORBIDDEN.into_response();
             }
         }
         (Access::OwnerOnly, Role::Invite { .. }) => {

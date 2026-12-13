@@ -331,7 +331,7 @@ pub async fn get_file(
 /// `articles/`, references in `.knowledge/`) and links from messages. The
 /// mailbox, `.cryo/` credentials/state, config and notes stay off the wire
 /// even though they are chamber-contained.
-const SHAREABLE_DIRS: &[&str] = &["articles", ".knowledge"];
+const SHAREABLE_DIRS: &[&str] = &["articles", ".knowledge", "calls"];
 
 /// Validate a chamber-relative path for the share endpoint: not absolute, no
 /// backslashes, no NUL, and no `.`/`..`/empty path components. Containment is

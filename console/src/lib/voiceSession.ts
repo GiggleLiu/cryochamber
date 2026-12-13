@@ -1,0 +1,517 @@
+/**
+ * Full-duplex voice call engine bridging browser/Tauri AudioWorklet PCM
+ * streams to Cryohub's `/api/chambers/{id}/voice` WebSocket gateway.
+ */
+
+import type { HubAccount } from '../store/hubs'
+import { isTauri } from './env'
+import { tauriChannel, tauriInvoke } from './tauri'
+
+export type VoicePhase = 'connecting' | 'listening' | 'thinking' | 'speaking' | 'ending' | 'ended'
+
+export interface VoiceCaption {
+  id: string
+  speaker: 'user' | 'agent'
+  text: string
+  final: boolean
+}
+
+export interface VoiceCard {
+  id: string
+  kind: 'code' | 'markdown' | 'links' | 'delegated' | string
+  title: string
+  body: string
+  source?: string | null
+}
+
+export interface VoiceCallbacks {
+  onPhase(phase: VoicePhase, detail?: string): void
+  onReady(info: { callId: string; canAct: boolean; maxSecs: number | null; provider: string }): void
+  onCaption(speaker: 'user' | 'agent', text: string, isFinal: boolean): void
+  onCard(card: VoiceCard): void
+  onLevel(source: 'mic' | 'agent', level: number): void
+  onWarning(message: string): void
+  onError(message: string): void
+  onSummaryReady(messageId: string, reason?: string): void
+  onClosed(): void
+}
+
+interface Transport {
+  sendBinary(buffer: ArrayBuffer): void
+  sendText(text: string): void
+  close(): void
+}
+
+function toBase64(bytes: Uint8Array): string {
+  let bin = ''
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i])
+  return btoa(bin)
+}
+
+function fromBase64(b64: string): ArrayBuffer {
+  const bin = atob(b64)
+  const out = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
+  return out.buffer
+}
+
+/** Build the WebSocket URL for a hub base URL (or current browser origin) and
+ * the `ws_path` returned by `POST /api/chambers/{id}/voice/ticket`. */
+export function buildVoiceWsUrl(baseUrl: string, wsPath: string): string {
+  const origin = baseUrl ? baseUrl.replace(/\/+$/, '') : window.location.origin
+  const wsOrigin = origin.replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:')
+  return wsOrigin + (wsPath.startsWith('/') ? wsPath : '/' + wsPath)
+}
+
+interface NativeWsEvent {
+  open?: boolean
+  text?: string
+  bin_b64?: string
+  error?: string
+  closed?: boolean
+}
+
+async function openTransport(
+  wsUrl: string,
+  hub: HubAccount | undefined,
+  handlers: {
+    onOpen(): void
+    onText(text: string): void
+    onBinary(buf: ArrayBuffer): void
+    onError(msg: string): void
+    onClose(): void
+  },
+): Promise<Transport> {
+  // Inside the native Tauri shell, the WebView CSP deliberately withholds
+  // external hub origins from `connect-src`, so every voice WebSocket rides
+  // the Rust bridge (enforcing pinned fingerprints for self-signed hubs,
+  // system roots for standard HTTPS hubs, and explicit opt-in for plain HTTP).
+  if (isTauri()) {
+    const id = `ws_${crypto.randomUUID()}`
+    const sha256 = hub && hub.trust.kind === 'pinned' ? hub.trust.sha256 : null
+    const allowInsecure = hub?.trust.kind === 'plain-http'
+    const channel = tauriChannel<NativeWsEvent>((ev) => {
+      if (ev.open) handlers.onOpen()
+      else if (typeof ev.text === 'string') handlers.onText(ev.text)
+      else if (typeof ev.bin_b64 === 'string') handlers.onBinary(fromBase64(ev.bin_b64))
+      else if (typeof ev.error === 'string') handlers.onError(ev.error)
+      else if (ev.closed) handlers.onClose()
+    })
+    await tauriInvoke('pinned_ws_connect', {
+      id,
+      url: wsUrl,
+      sha256,
+      allowInsecure,
+      onEvent: channel,
+    })
+    return {
+      sendBinary(buffer: ArrayBuffer) {
+        void tauriInvoke('pinned_ws_send_bin', {
+          id,
+          dataB64: toBase64(new Uint8Array(buffer)),
+        }).catch(() => {})
+      },
+      sendText(text: string) {
+        void tauriInvoke('pinned_ws_send_text', { id, text }).catch(() => {})
+      },
+      close() {
+        void tauriInvoke('pinned_ws_close', { id }).catch(() => {})
+      },
+    }
+  }
+
+  return new Promise<Transport>((resolve, reject) => {
+    const ws = new WebSocket(wsUrl)
+    ws.binaryType = 'arraybuffer'
+    let settled = false
+
+    ws.onopen = () => {
+      if (!settled) {
+        settled = true
+        resolve({
+          sendBinary(buffer: ArrayBuffer) {
+            if (ws.readyState === WebSocket.OPEN) ws.send(buffer)
+          },
+          sendText(text: string) {
+            if (ws.readyState === WebSocket.OPEN) ws.send(text)
+          },
+          close() {
+            if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+              ws.close()
+            }
+          },
+        })
+      }
+      handlers.onOpen()
+    }
+
+    ws.onmessage = (event) => {
+      if (typeof event.data === 'string') {
+        handlers.onText(event.data)
+      } else if (event.data instanceof ArrayBuffer) {
+        handlers.onBinary(event.data)
+      } else if (event.data instanceof Blob) {
+        void event.data.arrayBuffer().then((buf) => handlers.onBinary(buf))
+      }
+    }
+
+    ws.onerror = () => {
+      const msg = 'Voice WebSocket connection failed.'
+      if (!settled) {
+        settled = true
+        reject(new Error(msg))
+      } else {
+        handlers.onError(msg)
+      }
+    }
+
+    ws.onclose = () => {
+      if (!settled) {
+        settled = true
+        reject(new Error('Voice connection closed before opening.'))
+      }
+      handlers.onClose()
+    }
+  })
+}
+
+/** Friendly microphone availability message (especially for mobile browsers on
+ * plain HTTP where `navigator.mediaDevices` is withheld by the browser). */
+export function microphoneUnavailableReason(): string | null {
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+    if (typeof window !== 'undefined' && !window.isSecureContext) {
+      return 'Microphone access requires HTTPS on mobile browsers. Open this hub over HTTPS (or use the Cryochamber app).'
+    }
+    return 'Microphone is not supported in this browser.'
+  }
+  return null
+}
+
+export class VoiceSession {
+  private transport: Transport | null = null
+  private audioCtx: AudioContext | null = null
+  private stream: MediaStream | null = null
+  private captureNode: AudioWorkletNode | null = null
+  private playbackNode: AudioWorkletNode | null = null
+  private wakeLock: { release(): Promise<void> } | null = null
+  private keepaliveTimer: ReturnType<typeof setInterval> | null = null
+  private hangupTimer: ReturnType<typeof setTimeout> | null = null
+  private disposed = false
+  private terminalDelivered = false
+  private muted = false
+
+  constructor(
+    private readonly cb: VoiceCallbacks,
+    private readonly hangupTimeoutMs = 18_000,
+  ) {}
+
+  isConnected(): boolean {
+    return this.transport !== null && !this.disposed
+  }
+
+  /** Prepare audio capture/playback first (within the user gesture and before
+   * minting a 30-second voice ticket), then resolve the WebSocket URL and
+   * connect. Every error or mid-startup cancellation releases mic & wake lock. */
+  async start(resolveWsUrl: string | (() => Promise<string>), hub?: HubAccount): Promise<void> {
+    const micErr = microphoneUnavailableReason()
+    if (micErr) throw new Error(micErr)
+
+    try {
+      // Create & resume AudioContext synchronously within the user tap gesture
+      // (critical on iOS Safari and Android Chrome).
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+      const ctx = new AudioCtx()
+      this.audioCtx = ctx
+      if (ctx.state === 'suspended') {
+        await ctx.resume()
+      }
+      if (this.disposed) {
+        this.cleanupAudio()
+        return
+      }
+
+      let stream: MediaStream
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+            channelCount: 1,
+          },
+        })
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Microphone permission denied'
+        throw new Error(`Could not access microphone: ${msg}`)
+      }
+      if (this.disposed) {
+        stream.getTracks().forEach((t) => t.stop())
+        this.cleanupAudio()
+        return
+      }
+      this.stream = stream
+
+      await ctx.audioWorklet.addModule('/pcm-worklet.js')
+      if (this.disposed) {
+        this.cleanupAudio()
+        return
+      }
+
+      const source = ctx.createMediaStreamSource(stream)
+      const captureNode = new AudioWorkletNode(ctx, 'pcm-capture-processor')
+      const playbackNode = new AudioWorkletNode(ctx, 'pcm-playback-processor')
+      this.captureNode = captureNode
+      this.playbackNode = playbackNode
+
+      // Keep the capture graph active without playing the mic back into speakers.
+      const silentGain = ctx.createGain()
+      silentGain.gain.value = 0
+      source.connect(captureNode)
+      captureNode.connect(silentGain)
+      silentGain.connect(ctx.destination)
+
+      playbackNode.connect(ctx.destination)
+
+      captureNode.port.onmessage = (event) => {
+        const msg = event.data as { type?: string; buffer?: ArrayBuffer; level?: number }
+        if (!msg || msg.type !== 'pcm' || !msg.buffer) return
+        if (typeof msg.level === 'number') this.cb.onLevel('mic', msg.level)
+        if (!this.muted) this.transport?.sendBinary(msg.buffer)
+      }
+
+      playbackNode.port.onmessage = (event) => {
+        const msg = event.data as { type?: string; level?: number }
+        if (msg?.type === 'level' && typeof msg.level === 'number') {
+          this.cb.onLevel('agent', msg.level)
+        }
+      }
+
+      // Best-effort screen wake lock so phones don't dim/suspend audio mid-call.
+      try {
+        const wl = (
+          navigator as unknown as {
+            wakeLock?: { request(t: 'screen'): Promise<{ release(): Promise<void> }> }
+          }
+        ).wakeLock
+        if (wl) {
+          const sentinel = await wl.request('screen')
+          if (this.disposed) {
+            void sentinel.release().catch(() => {})
+            this.cleanupAudio()
+            return
+          }
+          this.wakeLock = sentinel
+        }
+      } catch {
+        /* wake lock optional */
+      }
+
+      if (this.disposed) {
+        this.cleanupAudio()
+        return
+      }
+
+      this.cb.onPhase('connecting', 'Connecting to voice room…')
+      const wsUrl = typeof resolveWsUrl === 'function' ? await resolveWsUrl() : resolveWsUrl
+      if (this.disposed) {
+        this.cleanupAudio()
+        return
+      }
+
+      const transport = await openTransport(wsUrl, hub, {
+        onOpen: () => {
+          if (!this.disposed) this.cb.onPhase('connecting', 'Starting voice session…')
+        },
+        onText: (raw) => this.handleServerText(raw),
+        onBinary: (buf) => {
+          this.playbackNode?.port.postMessage({ type: 'pcm', buffer: buf }, [buf])
+        },
+        onError: (msg) => {
+          if (!this.disposed) this.cb.onError(msg)
+        },
+        onClose: () => {
+          this.clearHangupTimer()
+          if (!this.disposed) {
+            this.cleanupAudio()
+            this.deliverClosedOnce()
+          }
+        },
+      })
+
+      if (this.disposed) {
+        transport.close()
+        this.cleanupAudio()
+        return
+      }
+
+      this.transport = transport
+
+      // Periodic lightweight ping keeps reverse proxies and mobile NAT tables warm
+      // during quiet listening or muted stretches.
+      this.keepaliveTimer = setInterval(() => {
+        if (!this.disposed) {
+          this.transport?.sendText(JSON.stringify({ type: 'ping' }))
+        }
+      }, 20_000)
+    } catch (err) {
+      this.dispose()
+      throw err
+    }
+  }
+
+  private handleServerText(raw: string): void {
+    let msg: Record<string, unknown>
+    try {
+      msg = JSON.parse(raw) as Record<string, unknown>
+    } catch {
+      return
+    }
+    const type = typeof msg.type === 'string' ? msg.type : ''
+    switch (type) {
+      case 'ready':
+        this.cb.onReady({
+          callId: String(msg.call_id ?? ''),
+          canAct: msg.can_act === true,
+          maxSecs: typeof msg.max_secs === 'number' ? msg.max_secs : null,
+          provider: String(msg.provider ?? ''),
+        })
+        break
+      case 'state': {
+        const st = String(msg.state ?? 'listening') as VoicePhase
+        const detail = typeof msg.detail === 'string' ? msg.detail : undefined
+        this.cb.onPhase(st, detail)
+        break
+      }
+      case 'barge_in':
+        this.playbackNode?.port.postMessage({ type: 'clear' })
+        break
+      case 'caption': {
+        const speaker = msg.speaker === 'user' ? 'user' : 'agent'
+        const text = typeof msg.text === 'string' ? msg.text : ''
+        if (text) this.cb.onCaption(speaker, text, msg.final === true)
+        break
+      }
+      case 'card':
+        this.cb.onCard({
+          id: String(msg.id ?? crypto.randomUUID()),
+          kind: String(msg.kind ?? 'markdown'),
+          title: String(msg.title ?? 'Reference'),
+          body: String(msg.body ?? ''),
+          source: typeof msg.source === 'string' ? msg.source : null,
+        })
+        break
+      case 'warning':
+        if (typeof msg.message === 'string') this.cb.onWarning(msg.message)
+        break
+      case 'error':
+        if (typeof msg.message === 'string') this.cb.onError(msg.message)
+        break
+      case 'summary_ready':
+        if (typeof msg.message_id === 'string') {
+          this.clearHangupTimer()
+          if (!this.terminalDelivered) {
+            this.terminalDelivered = true
+            this.cb.onSummaryReady(
+              msg.message_id,
+              typeof msg.reason === 'string' ? msg.reason : undefined,
+            )
+          }
+        }
+        break
+    }
+  }
+
+  setMuted(muted: boolean): void {
+    this.muted = muted
+    this.captureNode?.port.postMessage({ type: 'mute', muted })
+    this.transport?.sendText(JSON.stringify({ type: muted ? 'mute' : 'unmute' }))
+  }
+
+  interrupt(): void {
+    this.playbackNode?.port.postMessage({ type: 'clear' })
+    this.transport?.sendText(JSON.stringify({ type: 'interrupt' }))
+  }
+
+  sendNote(text: string): void {
+    const trimmed = text.trim()
+    if (!trimmed) return
+    this.transport?.sendText(JSON.stringify({ type: 'note', text: trimmed }))
+  }
+
+  /** Clean hang-up: ask hub to finalize transcript & post shared summary, then
+   * close once `summary_ready` arrives (or deliver a single terminal `onClosed`
+   * fallback if the summarizer takes too long). */
+  hangup(): void {
+    if (this.disposed) {
+      this.deliverClosedOnce()
+      return
+    }
+    if (!this.transport) {
+      this.dispose()
+      this.deliverClosedOnce()
+      return
+    }
+    this.cb.onPhase('ending', 'Saving call summary…')
+    this.playbackNode?.port.postMessage({ type: 'clear' })
+    this.captureNode?.port.postMessage({ type: 'mute', muted: true })
+    this.transport.sendText(JSON.stringify({ type: 'hangup' }))
+    if (this.hangupTimer === null) {
+      this.hangupTimer = setTimeout(() => {
+        this.hangupTimer = null
+        this.dispose()
+        this.deliverClosedOnce()
+      }, this.hangupTimeoutMs)
+    }
+  }
+
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    this.clearHangupTimer()
+    this.transport?.close()
+    this.transport = null
+    this.cleanupAudio()
+  }
+
+  private clearHangupTimer(): void {
+    if (this.hangupTimer !== null) {
+      clearTimeout(this.hangupTimer)
+      this.hangupTimer = null
+    }
+  }
+
+  private deliverClosedOnce(): void {
+    if (this.terminalDelivered) return
+    this.terminalDelivered = true
+    this.cb.onClosed()
+  }
+
+  private cleanupAudio(): void {
+    if (this.keepaliveTimer !== null) {
+      clearInterval(this.keepaliveTimer)
+      this.keepaliveTimer = null
+    }
+    if (this.stream) {
+      this.stream.getTracks().forEach((t) => t.stop())
+      this.stream = null
+    }
+    if (this.captureNode) {
+      this.captureNode.disconnect()
+      this.captureNode = null
+    }
+    if (this.playbackNode) {
+      this.playbackNode.disconnect()
+      this.playbackNode = null
+    }
+    if (this.audioCtx) {
+      void this.audioCtx.close().catch(() => {})
+      this.audioCtx = null
+    }
+    if (this.wakeLock) {
+      void this.wakeLock.release().catch(() => {})
+      this.wakeLock = null
+    }
+  }
+}

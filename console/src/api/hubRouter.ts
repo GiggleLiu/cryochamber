@@ -2,7 +2,12 @@ import type { HubAccount } from '../store/hubs'
 import { chamberKey, splitChamberKey } from '../lib/hubKeys'
 import { HubClient } from './hubClient'
 import type {
-  ChamberStatus, ChamberAgentUpdate, TodoItem, LifecycleAction, ActionResult,
+  ChamberStatus,
+  ChamberAgentUpdate,
+  TodoItem,
+  LifecycleAction,
+  ActionResult,
+  VoiceTicketResponse,
 } from './hubClient'
 import type { Chamber, ChamberMessage, ThreadSummary } from './types'
 
@@ -17,9 +22,12 @@ export interface ConsoleClient {
   chamberStatus(chamberKey: string): Promise<ChamberStatus>
   setChamberAgent(chamberKey: string, agent: string): Promise<ChamberAgentUpdate>
   setChamberPlan(chamberKey: string, content: string): Promise<void>
+  setProjectDirs?(chamberKey: string, projectDirs: string[]): Promise<string[]>
+  createVoiceTicket?(chamberKey: string): Promise<VoiceTicketResponse>
   chamberTodos(chamberKey: string): Promise<TodoItem[]>
   lifecycle(chamberKey: string, action: LifecycleAction): Promise<ActionResult>
   fetchBlobFor(chamberKey: string, url: string): Promise<Blob>
+  fetchTextFor?(chamberKey: string, url: string): Promise<string>
 }
 
 export interface HubEntry {
@@ -126,6 +134,21 @@ export class HubRouter implements ConsoleClient {
     return client.setChamberPlan(chamberId, content)
   }
 
+  async setProjectDirs(key: string, projectDirs: string[]): Promise<string[]> {
+    const { client, chamberId } = this.resolve(key)
+    return client.setProjectDirs(chamberId, projectDirs)
+  }
+
+  async createVoiceTicket(key: string): Promise<VoiceTicketResponse> {
+    const { client, chamberId } = this.resolve(key)
+    return client.createVoiceTicket(chamberId)
+  }
+
+  hubForChamber(key: string): HubAccount | undefined {
+    const { hubId } = splitChamberKey(key)
+    return this.byId.get(hubId)?.hub
+  }
+
   async chamberTodos(key: string): Promise<TodoItem[]> {
     const { client, chamberId } = this.resolve(key)
     return client.chamberTodos(chamberId)
@@ -139,5 +162,10 @@ export class HubRouter implements ConsoleClient {
   async fetchBlobFor(key: string, url: string): Promise<Blob> {
     const { client } = this.resolve(key)
     return client.fetchBlob(url)
+  }
+
+  async fetchTextFor(key: string, url: string): Promise<string> {
+    const { client } = this.resolve(key)
+    return client.fetchText(url)
   }
 }

@@ -170,6 +170,8 @@ fn spawn_watcher(
                     // `messages/outbox`, non-recursively, so the direction
                     // is also the mailbox source the messages list uses.
                     let source = message_path.direction.as_str();
+                    let call_meta = crate::chamber_status::call_summary_meta(&msg).map(Box::new);
+                    let kind = msg.metadata.get("kind").map(|s| s.as_str().into());
                     let _ = tx_msg.send(SseEvent::NewMessage {
                         id: crate::chamber_status::message_id_for_path(source, &message_path.path),
                         chamber_id: id_for_cb.clone(),
@@ -181,6 +183,8 @@ fn spawn_watcher(
                         is_question: msg.is_question,
                         thread_id: msg.metadata.get("thread_id").cloned(),
                         shared_from: msg.metadata.get("shared_from").cloned(),
+                        kind,
+                        call_meta,
                     });
                 }
             }

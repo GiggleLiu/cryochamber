@@ -295,3 +295,21 @@ fn validate_agent_command_still_judges_the_runner_when_cryo_is_missing() {
         validate_agent_command_from("definitely-not-an-installed-cryo-agent", no_cryo).is_err()
     );
 }
+
+#[test]
+fn resolve_cryo_exe_from_build_dir_test_binary_finds_profile_cryo() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile_dir = dir.path().join("target").join("debug");
+    let test_out_dir = profile_dir
+        .join("build")
+        .join("cryochamber")
+        .join("4f95a0afd2b8ca8e")
+        .join("out");
+    std::fs::create_dir_all(&test_out_dir).unwrap();
+    let cryo_bin = profile_dir.join("cryo");
+    std::fs::write(&cryo_bin, "binary").unwrap();
+    let test_bin = test_out_dir.join("hub_multi_chamber-4f95a0afd2b8ca8e");
+
+    let resolved = resolve_cryo_exe_from(&test_bin, || None).unwrap();
+    assert_eq!(resolved, cryo_bin);
+}

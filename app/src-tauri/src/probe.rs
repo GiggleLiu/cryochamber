@@ -37,6 +37,7 @@ pub struct CapturingVerifier {
 }
 
 impl CapturingVerifier {
+    #[allow(deprecated)]
     pub fn new(require: Option<String>) -> Self {
         Self {
             seen: Arc::new(Mutex::new(None)),
@@ -120,6 +121,7 @@ pub fn client_with_verifier(verifier: Arc<CapturingVerifier>) -> Result<reqwest:
 /// for as long as the console is watching, and a fixed cap would cut every
 /// stream — and every slow upload — at the same arbitrary moment. Connecting
 /// still has a deadline, so an unreachable hub never hangs forever.
+#[allow(deprecated)]
 pub fn client_with_verifier_timeout(
     verifier: Arc<CapturingVerifier>,
     timeout: Option<Duration>,

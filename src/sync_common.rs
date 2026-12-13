@@ -268,6 +268,17 @@ pub fn push_outbox_messages(
     success_message: impl Fn(&str) -> String,
     mut post: impl FnMut(&str) -> Result<()>,
 ) -> Result<()> {
+    push_outbox_messages_with_meta(dir, success_message, |_msg, body| post(body))
+}
+
+/// Variant of [`push_outbox_messages`] that also passes the parsed [`Message`]
+/// metadata to `post` so sync backends can make policy decisions (e.g. never
+/// treating untrusted voice call summaries as local attachment upload requests).
+pub fn push_outbox_messages_with_meta(
+    dir: &Path,
+    success_message: impl Fn(&str) -> String,
+    mut post: impl FnMut(&crate::message::Message, &str) -> Result<()>,
+) -> Result<()> {
     let store = crate::channel::store::MessageStore::new(dir.to_path_buf());
     let messages = store.read_outbox_named()?;
     if messages.is_empty() {
@@ -276,7 +287,7 @@ pub fn push_outbox_messages(
 
     for (filename, msg) in messages {
         let body = format_outbox_post(&msg);
-        match post(&body) {
+        match post(&msg, &body) {
             Ok(()) => {
                 eprintln!("{}", success_message(&filename));
                 store.archive_outbox(std::slice::from_ref(&filename))?;

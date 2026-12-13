@@ -25,10 +25,7 @@ jobs:
       - name: Audit both Rust lockfiles
         run: |
           cargo audit --file Cargo.lock --deny unsound --deny yanked
-          # Tauri's GTK3 backend requires GLib 0.18. No Linux native installer
-          # ships. Owner: maintainer; expiry also enforced below. See operations.md.
-          python3 -c 'from datetime import date; assert date.today() < date(2026, 12, 1), "Reassess GLib advisory exception before releasing"'
-          cargo audit --file app/src-tauri/Cargo.lock --deny unsound --deny yanked --ignore RUSTSEC-2024-0429
+          cargo audit --file app/src-tauri/Cargo.lock --deny unsound --deny yanked
       - uses: actions/setup-node@v4
         with:
           node-version-file: console/.nvmrc

@@ -18,6 +18,8 @@ fn new_message(chamber_id: &str, body: &str) -> SseEvent {
         is_question: false,
         thread_id: None,
         shared_from: None,
+        kind: None,
+        call_meta: None,
     }
 }
 
@@ -46,6 +48,7 @@ async fn invite_stream_only_carries_scoped_chambers() {
     let role = crate::hub::tokens::Role::Invite {
         name: "Alice".into(),
         chambers: vec!["mine".into()],
+        access: crate::hub::tokens::InviteAccess::Collaborator,
     };
 
     let sse = get_events(State(app.clone()), Some(axum::Extension(role)), None, None).await;
@@ -113,6 +116,7 @@ async fn invite_stream_filters_status_and_log_events_too() {
     let role = crate::hub::tokens::Role::Invite {
         name: "Alice".into(),
         chambers: vec!["mine".into()],
+        access: crate::hub::tokens::InviteAccess::Collaborator,
     };
 
     let response = get_events(State(app.clone()), Some(axum::Extension(role)), None, None)
@@ -163,6 +167,7 @@ async fn revoking_an_invite_silences_its_live_stream() {
     let role = crate::hub::tokens::Role::Invite {
         name: "Alice".into(),
         chambers: vec!["mine".into()],
+        access: crate::hub::tokens::InviteAccess::Collaborator,
     };
     let response = get_events(
         State(app.clone()),

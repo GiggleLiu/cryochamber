@@ -229,6 +229,7 @@ pub fn archive_runtime(dir: &Path) -> Result<PathBuf> {
         "todo.json",
         "NOTES.md",
         "messages",
+        "calls",
         "timer.json",
     ] {
         move_into_archive(dir, &archive, name)?;
