@@ -76,9 +76,11 @@ async function mockHub(page: Page, opts: HubOptions = {}): Promise<HubMock> {
     opts.whoamiStatus
       ? r.fulfill({ status: opts.whoamiStatus, body: '' })
       : r.fulfill({
-          json: { role: opts.role ?? 'invite', name: 'Alice', hub_version: '0.3.0' },
+          json: { role: opts.role ?? 'invite', name: 'Alice', hub_version: '0.4.0' },
         }),
   )
+
+  await page.route('**/api/config', (r) => r.fulfill({ json: { default_agent: 'pi' } }))
 
   // Scope is the hub's answer, per token: the owner's own chamber is simply not
   // in the invite's index, so "only the scoped project shows" is not vacuous.
@@ -295,23 +297,22 @@ test('an owner launches a chamber from Controls and sees it working', async ({ p
   await page.getByRole('button', { name: 'Chamber controls' }).click()
 
   await expect(page.getByText('Stopped')).toBeVisible()
-  await page.getByRole('button', { name: 'Launch' }).click()
+  await page.getByRole('button', { name: 'Start' }).click()
 
   await expect.poll(() => hub.actions).toEqual(['cham-a/start'])
   // The pill moves because the refetched status says so, not because we clicked.
   await expect(page.getByText('Working')).toBeVisible()
 
-  // The detail sheets read the same status payload. Each opens over the
-  // controls list and is closed again, the way the stack is meant to be used.
-  await page.getByRole('button', { name: 'Plan' }).click()
-  const plan = page.locator('.sheet[role="dialog"]').last()
-  await expect(plan).toContainText('the plan')
-  await plan.getByRole('button', { name: 'Close' }).click()
+  // The unified Workspace sheet reads the same status payload across its tabs.
+  await page.getByRole('button', { name: /Workspace/ }).click()
+  const workspace = page.locator('.sheet[role="dialog"]').last()
+  await expect(workspace).toContainText('the plan')
 
-  await page.getByRole('button', { name: 'Log' }).click()
+  await workspace.getByRole('tab', { name: 'Log' }).click()
   // The session number heads the log now, above the raw tail.
   await expect(page.getByText('Session #7')).toBeVisible()
   await expect(page.getByRole('log')).toContainText('session 7 started')
+  await workspace.getByRole('button', { name: 'Close' }).click()
 })
 
 test('an owner sees the owner-only affordances on the projects list and in Settings', async ({
@@ -325,8 +326,8 @@ test('an owner sees the owner-only affordances on the projects list and in Setti
   // finds the control for an owner.
   await expect(page.getByRole('button', { name: 'New chamber' })).toBeVisible()
   await page.getByRole('button', { name: /settings/i }).click()
-  await expect(page.getByRole('checkbox', { name: 'Show completed & archived' })).toBeVisible()
   await page.getByText('Advanced').click()
+  await expect(page.getByRole('checkbox', { name: 'Show completed & archived' })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Refresh chambers' })).toBeVisible()
 })
 
