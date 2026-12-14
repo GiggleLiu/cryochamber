@@ -76,6 +76,7 @@ hub 会在创建任何目录之前检查所选智能体的可执行文件是否�
 - **未接来电条与卡片**：未接或拒接的来电会显示在首页顶部提示条和房间消息流中，支持一键 **Call back（回拨）** 或 **Dismiss（忽略）**。
 - **后台响铃**：在 **Settings → Background call ring** 开启后台响铃，即便应用最小化或锁屏也能收到来电：
   - **Android 原生 App**：通过常驻前台服务（`CallMonitorService`）维护鉴权 SSE 长连接（支持 TLS 证书钉定），触发原生来电铃声和锁屏全屏来电界面，支持直接在通知或锁屏上接听/拒接。
+  - **macOS 原生 App**：关闭窗口后常驻菜单栏，维护鉴权 SSE 长连接（支持 TLS 证书钉定），来电时弹出系统通知、播放有界系统铃声、跳动 Dock 图标并将窗口置顶。
   - **浏览器 / iOS PWA**：使用标准 Web Push 推送（在 iOS Safari 上请先*添加到主屏幕*，再从主屏幕图标打开并在 Settings 中开启 **Background call ring**）。
   - **外部 Webhook**：可在 `cryohub-voice.toml` 中配置 `[outbound_calls].webhook_url`，将每次 `call_ring` 转发到 ntfy、Bark、Pushover、飞书或自定义接口。
 

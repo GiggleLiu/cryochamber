@@ -1,5 +1,6 @@
 mod call_monitor;
 mod credentials;
+mod macos_tray;
 mod pinned;
 mod probe;
 mod shell;
@@ -19,7 +20,7 @@ fn take_opened_urls(urls: tauri::State<'_, OpenedUrls>) -> Vec<String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(credentials::init())
         .plugin(shell::init())
         .plugin(tauri_plugin_http::init())
@@ -29,7 +30,18 @@ pub fn run() {
         .manage(pinned::SseStreams::default())
         .manage(pinned::PinnedWsSessions::default())
         .manage(call_monitor::BackgroundCallMonitor::default())
-        .manage(OpenedUrls::default())
+        .manage(OpenedUrls::default());
+
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .manage(macos_tray::MacosLifecycleState::default())
+        .manage(macos_tray::MacosRingState::default())
+        .setup(|app| {
+            macos_tray::setup_tray(app.handle())?;
+            Ok(())
+        });
+
+    builder
         .invoke_handler(tauri::generate_handler![
             take_opened_urls,
             credentials::load_credentials,
@@ -57,17 +69,29 @@ pub fn run() {
         .expect("error while building cryochamber app")
         .run(|_app, _event| {
             #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
-            if let tauri::RunEvent::Opened { urls } = _event {
-                let urls = urls
-                    .into_iter()
-                    .map(|url| url.to_string())
-                    .collect::<Vec<_>>();
+            if let tauri::RunEvent::Opened { urls } = &_event {
+                let urls = urls.iter().map(|url| url.to_string()).collect::<Vec<_>>();
                 _app.state::<OpenedUrls>()
                     .0
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .extend(urls.clone());
                 let _ = _app.emit("open-urls", urls);
+                #[cfg(target_os = "macos")]
+                macos_tray::show_main_window(_app);
+            }
+
+            #[cfg(target_os = "macos")]
+            match &_event {
+                tauri::RunEvent::Reopen { .. } => {
+                    macos_tray::show_main_window(_app);
+                }
+                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
+                    _app.state::<macos_tray::MacosLifecycleState>()
+                        .mark_quitting();
+                    _app.state::<macos_tray::MacosRingState>().stop();
+                }
+                _ => {}
             }
         });
 }

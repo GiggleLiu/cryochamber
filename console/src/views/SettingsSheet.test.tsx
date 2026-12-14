@@ -470,3 +470,82 @@ describe('Send feedback link', () => {
     expect(url.searchParams.get('body')).toContain('Cryochamber app v0.3.0')
   })
 })
+
+describe('macOS native background call ringing', () => {
+  const originalUa = navigator.userAgent
+
+  afterEach(() => {
+    delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__
+    delete (window as unknown as { __TAURI__?: unknown }).__TAURI__
+    Object.defineProperty(navigator, 'userAgent', { value: originalUa, configurable: true })
+    localStorage.removeItem('agent-console.android-bg-ring')
+  })
+
+  test('enables menu bar background ring and triggers test ring on macOS Tauri', async () => {
+    ;(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {}
+    Object.defineProperty(navigator, 'userAgent', {
+      value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15',
+      configurable: true,
+    })
+    const invoke = vi.fn(async (cmd: string) => {
+      if (cmd === 'configure_background_monitor') {
+        return {
+          supported: true,
+          active: true,
+          configuredHubs: 1,
+          excludedHubs: [],
+          fgsRunning: true,
+          notificationsEnabled: true,
+          callChannelEnabled: true,
+          fullScreenAllowed: true,
+        }
+      }
+      if (cmd === 'trigger_test_ring_notification') return null
+      return null
+    })
+    ;(window as unknown as { __TAURI__?: unknown }).__TAURI__ = { core: { invoke } }
+
+    const hub = makeHubAccount({
+      url: 'https://hub.example',
+      token: 'owner-tok',
+      role: 'owner',
+      label: 'Mac Hub',
+      trust: { kind: 'https' },
+    })
+    useAppStore.getState().initApp([hub], new MemoryHubsBackend(), () => new HubClient({ token: hub.token, fetch: vi.fn() }))
+    useAppStore.setState({
+      settingsOpen: true,
+      roleByHub: { [hub.id]: 'owner' },
+    })
+
+    render(<SettingsSheet />)
+    const toggle = screen.getByRole('checkbox', { name: 'Background call ring' })
+    expect(toggle).not.toBeChecked()
+
+    await userEvent.click(toggle)
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith(
+        'configure_background_monitor',
+        expect.objectContaining({
+          enabled: true,
+          targets: [
+            expect.objectContaining({
+              hub_id: hub.id,
+              base_url: 'https://hub.example',
+              token: 'owner-tok',
+            }),
+          ],
+        }),
+      )
+    })
+    expect(
+      await screen.findByText(/Cryochamber stays in the menu bar and rings when an agent calls/),
+    ).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Open Android notification settings/i })).toBeNull()
+
+    await userEvent.click(screen.getByRole('button', { name: /Send test ring/i }))
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith('trigger_test_ring_notification', undefined)
+    })
+  })
+})

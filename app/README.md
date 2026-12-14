@@ -17,11 +17,15 @@ Console bundle (`console/dist`) and gives it capabilities a browser cannot:
   shows the SHA-256 fingerprint, and — if the user confirms it against what the
   operator read out — pins that exact certificate for that hub across HTTP, SSE,
   Voice WebSockets, and Android background call monitoring.
-- **Android native background call ringing.** `CallMonitorService` +
-  `IncomingCallActivity` paired with `src/call_monitor.rs` keep authenticated
-  SSE connections alive while Cryochamber is minimized or the screen is locked,
-  trigger native ringtones and full-screen incoming call UI on `call_ring`, and
-  handle native Decline even when the WebView is dead.
+- **Native background call ringing (Android & macOS).** On Android,
+  `CallMonitorService` + `IncomingCallActivity` paired with `src/call_monitor.rs`
+  keep authenticated SSE connections alive while minimized or locked, trigger
+  native ringtones and full-screen incoming call UI on `call_ring`, and handle
+  native Decline even when the WebView is dead. On macOS, `src/macos_tray.rs`
+  keeps Cryochamber resident in the menu bar when closed, monitors owner hubs
+  over pinned SSE, updates the tray indicator, posts Notification Center alerts,
+  plays a bounded system chime, bounces the Dock icon, and brings the window to
+  front on `call_ring`.
 
 The console itself is unaware of any of this. It reaches the shell through
 `window.__TAURI__` behind an `isTauri()` check (`app.withGlobalTauri = true`),

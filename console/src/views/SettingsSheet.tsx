@@ -10,7 +10,7 @@ import { applyTheme, readTheme, type Theme } from '../lib/theme'
 import { Sheet } from '../components/Sheet'
 import { AddHubView } from './AddHubView'
 import { appAccessLink } from '../lib/appBoot'
-import { isAndroidTauri } from '../lib/env'
+import { isAndroidTauri, isMacosTauri, supportsNativeBgRing } from '../lib/env'
 import { normalizeHubUrl } from '../lib/hubKeys'
 import {
   disableWebPush,
@@ -143,7 +143,7 @@ export function SettingsSheet() {
     }
   }, [ownerHub, isOwner, client])
 
-  const showCallsSection = !app || isAndroidTauri()
+  const showCallsSection = !app || supportsNativeBgRing()
 
   useEffect(() => {
     if (!isOwner || !showCallsSection) return
@@ -159,19 +159,23 @@ export function SettingsSheet() {
         .then((status) => {
           if (cancelled) return
           setBgRingEnabled(status.active)
-          setAndroidNeedsSettings(
-            !status.notificationsEnabled ||
-              !status.callChannelEnabled ||
-              !status.fullScreenAllowed,
-          )
-          if (!status.notificationsEnabled) {
-            setBgRingNote('Notifications are disabled for Cryochamber in Android settings.')
-          } else if (!status.callChannelEnabled) {
-            setBgRingNote('The "Incoming agent calls" channel is disabled in Android settings.')
-          } else if (!status.fullScreenAllowed) {
-            setBgRingNote(
-              'Full-screen lock-screen alerts are disabled in Android settings; calls will ring as heads-up notifications.',
+          if (isAndroidTauri()) {
+            setAndroidNeedsSettings(
+              !status.notificationsEnabled ||
+                !status.callChannelEnabled ||
+                !status.fullScreenAllowed,
             )
+            if (!status.notificationsEnabled) {
+              setBgRingNote('Notifications are disabled for Cryochamber in Android settings.')
+            } else if (!status.callChannelEnabled) {
+              setBgRingNote('The "Incoming agent calls" channel is disabled in Android settings.')
+            } else if (!status.fullScreenAllowed) {
+              setBgRingNote(
+                'Full-screen lock-screen alerts are disabled in Android settings; calls will ring as heads-up notifications.',
+              )
+            }
+          } else {
+            setAndroidNeedsSettings(false)
           }
         })
         .catch(() => {
@@ -303,8 +307,8 @@ export function SettingsSheet() {
     setBgRingNote(null)
     try {
       if (app) {
-        if (!isAndroidTauri()) {
-          setBgRingNote('Background call ringing is only supported on Android.')
+        if (!supportsNativeBgRing()) {
+          setBgRingNote('Background call ringing is only supported on Android and macOS.')
           return
         }
         const result = await syncAndroidBackgroundMonitor(next, hubs, roleByHub, {
@@ -316,7 +320,8 @@ export function SettingsSheet() {
         saveAndroidBgRingPref(active)
         setBgRingEnabled(active)
         setAndroidNeedsSettings(
-          next &&
+          isAndroidTauri() &&
+            next &&
             (!result.notificationsEnabled ||
               !result.callChannelEnabled ||
               !result.fullScreenAllowed),
@@ -326,7 +331,9 @@ export function SettingsSheet() {
         } else {
           setBgRingNote(
             active
-              ? 'Background ring active — your phone will ring while Cryochamber is minimized.'
+              ? isMacosTauri()
+                ? 'Background ring active — Cryochamber stays in the menu bar and rings when an agent calls.'
+                : 'Background ring active — your phone will ring while Cryochamber is minimized.'
               : 'Background ring disabled.',
           )
         }
@@ -550,7 +557,7 @@ export function SettingsSheet() {
                     </span>
                   </button>
                 )}
-                {app && androidNeedsSettings && (
+                {isAndroidTauri() && androidNeedsSettings && (
                   <button
                     className="row"
                     onClick={() => void openAndroidNotificationSettings().catch(() => {})}

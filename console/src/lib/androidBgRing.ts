@@ -1,4 +1,4 @@
-import { isAndroidTauri } from './env'
+import { isAndroidTauri, supportsNativeBgRing } from './env'
 import { tauriInvoke } from './tauri'
 import type { HubAccount } from '../store/hubs'
 import type { HubRole } from '../store/appStore'
@@ -74,7 +74,7 @@ export async function syncAndroidBackgroundMonitor(
     pinFailedHubs?: string[]
   },
 ): Promise<BackgroundMonitorResult> {
-  if (!isAndroidTauri()) return UNSUPPORTED_RESULT
+  if (!supportsNativeBgRing()) return UNSUPPORTED_RESULT
   const blocked = new Set([...(options?.authFailedHubs ?? []), ...(options?.pinFailedHubs ?? [])])
   const targets: MonitorHubTarget[] = enabled
     ? hubs
@@ -94,7 +94,7 @@ export async function syncAndroidBackgroundMonitor(
 }
 
 export async function getAndroidBackgroundMonitorStatus(): Promise<BackgroundMonitorResult> {
-  if (!isAndroidTauri()) return UNSUPPORTED_RESULT
+  if (!supportsNativeBgRing()) return UNSUPPORTED_RESULT
   return tauriInvoke<BackgroundMonitorResult>('get_background_monitor_status')
 }
 
@@ -104,7 +104,7 @@ export async function openAndroidNotificationSettings(): Promise<void> {
 }
 
 export function cancelAndroidCallNotification(requestId: string, hubId?: string): void {
-  if (!isAndroidTauri()) return
+  if (!supportsNativeBgRing()) return
   void tauriInvoke('cancel_call_notification', {
     hubId: hubId ?? '',
     requestId: requestId ?? '',
@@ -112,8 +112,8 @@ export function cancelAndroidCallNotification(requestId: string, hubId?: string)
 }
 
 export async function testAndroidRingNotification(): Promise<void> {
-  if (!isAndroidTauri()) {
-    throw new Error('Native background call notifications are only available on Android.')
+  if (!supportsNativeBgRing()) {
+    throw new Error('Native background call notifications are only available on Android and macOS.')
   }
   await tauriInvoke('trigger_test_ring_notification')
 }

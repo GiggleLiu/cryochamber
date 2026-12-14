@@ -7,7 +7,7 @@ import { INVALID_INVITE_REASON, MALFORMED_INVITE_REASON, signInWithHubToken } fr
 import { downloadUpload, filenameFromHref, HUB_FILES_RE } from './lib/download'
 import { isUnauthorized } from './api/types'
 import { HubClient } from './api/hubClient'
-import { isAndroidTauri, isTauri } from './lib/env'
+import { isAndroidTauri, isTauri, supportsNativeBgRing } from './lib/env'
 import { appRuntime, bootApp, parseInviteLink } from './lib/appBoot'
 import {
   ackAndroidCallAction,
@@ -320,10 +320,10 @@ export default function App() {
     return () => clearTimeout(timer)
   }, [callNotice, setCallNotice])
 
-  // Keep native Android background call monitoring in sync whenever hubs/roles
-  // or auth/pin states change, and rearm on return to foreground if opted in.
+  // Keep native Android / macOS background call monitoring in sync whenever
+  // hubs/roles or auth/pin states change, and rearm on return to foreground.
   useEffect(() => {
-    if (!isAndroidTauri() || mode !== 'app') return
+    if (!supportsNativeBgRing() || mode !== 'app') return
     if (!loadAndroidBgRingPref()) return
     const sync = () => {
       void syncAndroidBackgroundMonitor(true, hubs, roleByHub, {
@@ -463,7 +463,7 @@ export default function App() {
 
     let disposed = false
     const unlisteners: Array<() => void> = []
-    if (isAndroidTauri()) {
+    if (supportsNativeBgRing()) {
       try {
         void tauriListen<Record<string, unknown>>('cryo-bg-call-ring', (ev) => {
           const raw = ev.payload

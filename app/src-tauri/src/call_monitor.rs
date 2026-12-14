@@ -1,57 +1,57 @@
-//! Background SSE call monitor for the native Android Tauri shell.
+//! Background SSE call monitor for the native Android and macOS Tauri shells.
 //!
-//! Android freezes WebView JavaScript when the app is backgrounded or the screen
-//! is locked. Paired with `CallMonitorService` (an Android foreground service),
-//! this Rust task maintains lightweight `/api/events` SSE connections to each
-//! owner hub (honoring TLS certificate pins), reconciles active calls across
-//! reconnects and `resync` events, triggers bounded native Android ringtone
-//! notifications on `call_ring`, silences them immediately on `call_claimed`,
-//! and executes native authenticated Decline requests even when the WebView is
-//! dead.
+//! Android freezes WebView JavaScript when backgrounded or locked, and macOS
+//! hides the window to the menu bar or throttles WebViews under App Nap. This
+//! Rust task maintains lightweight `/api/events` SSE connections to each owner
+//! hub (honoring TLS certificate pins), reconciles active calls across
+//! reconnects and `resync` events, triggers bounded native ring alerts on
+//! `call_ring`, and silences them immediately on `call_claimed`.
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "macos"))]
 use std::collections::{HashMap, HashSet};
-#[cfg(target_os = "android")]
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicUsize;
+#[cfg(any(target_os = "android", target_os = "macos"))]
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "macos"))]
 use std::sync::Arc;
 use std::sync::Mutex;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "macos"))]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "macos"))]
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tauri::async_runtime::JoinHandle;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "macos"))]
 use tauri::Emitter;
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "macos"))]
 use crate::pinned::{pinned_client, require_https};
-use crate::shell::{
-    cancel_android_call_notification, show_android_call_notification, CallNotificationPayload,
-};
+use crate::shell::CallNotificationPayload;
+#[cfg(target_os = "android")]
+use crate::shell::{cancel_android_call_notification, show_android_call_notification};
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "macos"))]
 const MAX_MONITOR_TARGETS: usize = 8;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "macos"))]
 const INITIAL_BACKOFF_SECS: u64 = 2;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "macos"))]
 const MAX_BACKOFF_SECS: u64 = 30;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "macos"))]
 const HEADER_TIMEOUT: Duration = Duration::from_secs(15);
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "macos"))]
 const STREAM_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(45);
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "macos"))]
 const HEALTHY_STREAM_MIN_SECS: u64 = 10;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "macos"))]
 const RECONCILE_TIMEOUT: Duration = Duration::from_secs(10);
 #[allow(dead_code)]
 const MAX_SSE_EVENT_BYTES: usize = 64 * 1024;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "macos"))]
 const DEFAULT_CALL_TIMEOUT_MS: u64 = 90_000;
 
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "android", target_os = "macos")), allow(dead_code))]
 #[derive(Debug, Clone, Deserialize)]
 pub struct MonitorHubTarget {
     pub hub_id: String,
@@ -79,8 +79,10 @@ pub struct BackgroundMonitorResult {
 #[derive(Default)]
 pub struct BackgroundCallMonitor {
     config_lock: tokio::sync::Mutex<()>,
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "macos"))]
     revision: Arc<AtomicU64>,
+    #[cfg(target_os = "macos")]
+    active_hubs: AtomicUsize,
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -90,15 +92,51 @@ impl BackgroundCallMonitor {
         for handle in guard.drain(..) {
             handle.abort();
         }
+        #[cfg(target_os = "macos")]
+        self.active_hubs.store(0, Ordering::Release);
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "macos"))]
     fn replace(&self, next: Vec<JoinHandle<()>>) {
         let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         for handle in guard.drain(..) {
             handle.abort();
         }
         *guard = next;
+    }
+}
+
+fn notify_ring(_app: &tauri::AppHandle, _payload: &CallNotificationPayload) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        show_android_call_notification(_app, _payload)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_tray::show_macos_call_notification(_app, _payload)
+    }
+    #[cfg(not(any(target_os = "android", target_os = "macos")))]
+    {
+        Err("Native incoming-call notifications are only supported on Android and macOS.".into())
+    }
+}
+
+fn clear_ring_notification(
+    _app: &tauri::AppHandle,
+    _hub_id: &str,
+    _request_id: &str,
+) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        cancel_android_call_notification(_app, _hub_id, _request_id)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_tray::cancel_macos_call_notification(_app)
+    }
+    #[cfg(not(any(target_os = "android", target_os = "macos")))]
+    {
+        Ok(())
     }
 }
 
@@ -253,7 +291,7 @@ fn parse_bg_call_event(event: &str, data: &str) -> Option<BgCallEvent> {
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "macos"))]
 fn remaining_timeout_ms(expires_at_ms: Option<i64>) -> u64 {
     let Some(exp_ms) = expires_at_ms else {
         return DEFAULT_CALL_TIMEOUT_MS;
@@ -294,7 +332,7 @@ fn build_api_url(base_url: &str, path: &str) -> Result<String, String> {
     Ok(format!("{trimmed}{path}"))
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "macos"))]
 fn build_client(target: &MonitorHubTarget, url: &str) -> Result<reqwest::Client, String> {
     if let Some(pin) = target
         .pin_sha256
@@ -312,7 +350,7 @@ fn build_client(target: &MonitorHubTarget, url: &str) -> Result<reqwest::Client,
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "macos"))]
 fn emit_ring(
     app: &tauri::AppHandle,
     hub_id: &str,
@@ -346,7 +384,7 @@ fn emit_ring(
         urgency: urgency.clone(),
         timeout_ms,
     };
-    let _ = show_android_call_notification(app, &notif);
+    let _ = notify_ring(app, &notif);
     let _ = app.emit(
         "cryo-bg-call-ring",
         serde_json::json!({
@@ -365,7 +403,7 @@ fn emit_ring(
     );
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "macos"))]
 fn emit_claimed(
     app: &tauri::AppHandle,
     hub_id: &str,
@@ -374,13 +412,24 @@ fn emit_claimed(
     reason: &str,
     active_rings: &Arc<Mutex<HashMap<String, HashSet<String>>>>,
 ) {
-    {
+    let still_ringing = {
         let mut map = active_rings.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(set) = map.get_mut(hub_id) {
             set.remove(request_id);
         }
+        map.values().any(|s| !s.is_empty())
+    };
+    #[cfg(target_os = "android")]
+    {
+        let _ = still_ringing;
+        let _ = clear_ring_notification(app, hub_id, request_id);
     }
-    let _ = cancel_android_call_notification(app, hub_id, request_id);
+    #[cfg(target_os = "macos")]
+    {
+        if !still_ringing {
+            let _ = clear_ring_notification(app, hub_id, request_id);
+        }
+    }
     let _ = app.emit(
         "cryo-bg-call-claimed",
         serde_json::json!({
@@ -395,7 +444,7 @@ fn emit_claimed(
 /// Fetch `GET /api/calls/ringing` for a hub after reconnect or `resync`,
 /// canceling any previously ringing notifications that disappeared remotely
 /// and surfacing any active rings we missed while offline.
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "macos"))]
 async fn reconcile_ringing_calls(
     app: &tauri::AppHandle,
     client: &reqwest::Client,
@@ -459,7 +508,7 @@ async fn reconcile_ringing_calls(
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "macos"))]
 async fn run_hub_monitor(
     app: tauri::AppHandle,
     target: MonitorHubTarget,
@@ -561,7 +610,22 @@ async fn run_hub_monitor(
             Ok(Ok(resp)) if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 => {
                 // Revoked or unauthorized token: clear any stale rings for this
                 // hub and stop polling until reconfigured.
-                let _ = cancel_android_call_notification(&app, &target.hub_id, "");
+                let still_ringing = {
+                    let mut map = active_rings.lock().unwrap_or_else(|e| e.into_inner());
+                    map.remove(&target.hub_id);
+                    map.values().any(|s| !s.is_empty())
+                };
+                #[cfg(target_os = "android")]
+                {
+                    let _ = still_ringing;
+                    let _ = clear_ring_notification(&app, &target.hub_id, "");
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    if !still_ringing {
+                        let _ = clear_ring_notification(&app, &target.hub_id, "");
+                    }
+                }
                 return;
             }
             Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {}
@@ -655,7 +719,7 @@ pub async fn configure_background_monitor(
 ) -> Result<BackgroundMonitorResult, String> {
     let _serial = monitor.config_lock.lock().await;
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "macos")))]
     {
         let _ = (app, enabled, targets, request_permission);
         monitor.abort_all();
@@ -668,7 +732,80 @@ pub async fn configure_background_monitor(
             notifications_enabled: false,
             call_channel_enabled: false,
             full_screen_allowed: false,
-            warning: Some("Native background call ringing is only available on Android.".into()),
+            warning: Some(
+                "Native background call ringing is only available on Android and macOS.".into(),
+            ),
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = request_permission;
+        let revision = monitor.revision.fetch_add(1, Ordering::AcqRel) + 1;
+        monitor.abort_all();
+        let _ = clear_ring_notification(&app, "", "");
+
+        let mut valid_targets: Vec<MonitorHubTarget> = Vec::new();
+        let mut excluded_hubs: Vec<String> = Vec::new();
+        if enabled {
+            for target in targets {
+                if target.token.trim().is_empty()
+                    || build_api_url(&target.base_url, "/api/events").is_err()
+                {
+                    excluded_hubs.push(target.hub_id);
+                    continue;
+                }
+                if valid_targets.len() >= MAX_MONITOR_TARGETS {
+                    excluded_hubs.push(target.hub_id);
+                    continue;
+                }
+                valid_targets.push(target);
+            }
+        }
+
+        let active = enabled && !valid_targets.is_empty();
+        let configured_hubs = if active { valid_targets.len() } else { 0 };
+        let warning = if !excluded_hubs.is_empty() {
+            Some(format!(
+                "Monitoring up to {MAX_MONITOR_TARGETS} hubs; {} additional hub(s) excluded.",
+                excluded_hubs.len()
+            ))
+        } else {
+            None
+        };
+
+        if active {
+            let active_rings: Arc<Mutex<HashMap<String, HashSet<String>>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(valid_targets.len());
+            for target in valid_targets {
+                let app_clone = app.clone();
+                let rev_clone = Arc::clone(&monitor.revision);
+                let rings_clone = Arc::clone(&active_rings);
+                handles.push(tauri::async_runtime::spawn(run_hub_monitor(
+                    app_clone,
+                    target,
+                    revision,
+                    rev_clone,
+                    rings_clone,
+                )));
+            }
+            monitor.replace(handles);
+            monitor
+                .active_hubs
+                .store(configured_hubs, Ordering::Release);
+        }
+
+        Ok(BackgroundMonitorResult {
+            supported: true,
+            active,
+            configured_hubs,
+            excluded_hubs,
+            fgs_running: active,
+            notifications_enabled: true,
+            call_channel_enabled: true,
+            full_screen_allowed: true,
+            warning,
         })
     }
 
@@ -778,6 +915,7 @@ pub async fn configure_background_monitor(
 #[tauri::command]
 pub async fn get_background_monitor_status(
     _app: tauri::AppHandle,
+    _monitor: tauri::State<'_, BackgroundCallMonitor>,
 ) -> Result<BackgroundMonitorResult, String> {
     #[cfg(target_os = "android")]
     {
@@ -796,7 +934,23 @@ pub async fn get_background_monitor_status(
             warning: None,
         })
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "macos")]
+    {
+        let configured_hubs = _monitor.active_hubs.load(Ordering::Acquire);
+        let active = configured_hubs > 0;
+        Ok(BackgroundMonitorResult {
+            supported: true,
+            active,
+            configured_hubs,
+            excluded_hubs: Vec::new(),
+            fgs_running: active,
+            notifications_enabled: true,
+            call_channel_enabled: true,
+            full_screen_allowed: true,
+            warning: None,
+        })
+    }
+    #[cfg(not(any(target_os = "android", target_os = "macos")))]
     {
         Ok(BackgroundMonitorResult {
             supported: false,
@@ -818,11 +972,16 @@ pub async fn cancel_call_notification(
     hub_id: Option<String>,
     request_id: String,
 ) -> Result<(), String> {
-    cancel_android_call_notification(&app, hub_id.as_deref().unwrap_or(""), &request_id)
+    clear_ring_notification(&app, hub_id.as_deref().unwrap_or(""), &request_id)
 }
 
 #[tauri::command]
 pub async fn trigger_test_ring_notification(app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let timeout_ms = 8_000;
+    #[cfg(not(target_os = "macos"))]
+    let timeout_ms = 15_000;
+
     let payload = CallNotificationPayload {
         hub_id: String::new(),
         chamber_id: String::new(),
@@ -831,9 +990,9 @@ pub async fn trigger_test_ring_notification(app: tauri::AppHandle) -> Result<(),
         subject: "Test incoming call".into(),
         brief: "Background call ring is active on this device.".into(),
         urgency: "normal".into(),
-        timeout_ms: 15_000,
+        timeout_ms,
     };
-    show_android_call_notification(&app, &payload)
+    notify_ring(&app, &payload)
 }
 
 #[cfg(test)]

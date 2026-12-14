@@ -197,11 +197,11 @@ jobs:
           draft: true
           files: cryochamber-${{ github.ref_name }}-android-arm64.apk
 
-  # Build the macOS bundle from the native shell and attach it to the release.
-  # Customer macOS installers must be Developer ID signed and notarized: if no
-  # APPLE_* secrets are configured yet, skip the macOS job rather than falling
-  # back to ad-hoc signing; if only a subset is configured, fail fast so partial
-  # setups are caught.
+  # Build the Apple Silicon macOS bundle from the native shell and attach it to
+  # the release. When all 6 APPLE_* secrets are configured, sign with Developer
+  # ID and notarize; when none are configured, attach an ad-hoc signed build
+  # (users approve first launch via Privacy & Security -> Open Anyway). A
+  # partial secret set fails fast so misconfigured credentials are caught.
   build-macos:
     name: macOS app
     needs: [verify, create-release]
@@ -227,40 +227,37 @@ jobs:
             fi
           done
           if [ "$present" -eq 0 ]; then
-            echo "::notice::Apple signing secrets are not configured; skipping signed macOS app build."
-            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Apple signing secrets are not configured; building ad-hoc signed Apple Silicon macOS DMG."
+            echo "signing=adhoc" >> "$GITHUB_OUTPUT"
           elif [ "${#missing[@]}" -gt 0 ]; then
             echo "::error::Incomplete Apple signing configuration; missing: ${missing[*]}"
             exit 1
           else
-            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "signing=notarized" >> "$GITHUB_OUTPUT"
           fi
 
-      - if: steps.apple-creds.outputs.ready == 'true'
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
       - name: Install Rust stable
-        if: steps.apple-creds.outputs.ready == 'true'
         uses: dtolnay/rust-toolchain@stable
 
-      - if: steps.apple-creds.outputs.ready == 'true'
-        uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2
         with:
           workspaces: app/src-tauri
 
-      - if: steps.apple-creds.outputs.ready == 'true'
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: console/package-lock.json
 
       - name: Install tauri-cli
-        if: steps.apple-creds.outputs.ready == 'true'
-        run: cargo install tauri-cli --version 2.11.4 --locked
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli@2.11.4
 
       - name: Build signed and notarized app
-        if: steps.apple-creds.outputs.ready == 'true'
+        if: steps.apple-creds.outputs.signing == 'notarized'
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -270,7 +267,7 @@ jobs:
           APPLE_API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY_CONTENT }}
         run: |
           for value in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_CONTENT; do
-            test -n "${!value}" || { echo "::error::${value} is required for customer releases"; exit 1; }
+            test -n "${!value}" || { echo "::error::${value} is required for notarized releases"; exit 1; }
           done
           umask 077
           export APPLE_API_KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
@@ -279,14 +276,26 @@ jobs:
           cd app/src-tauri
           cargo tauri build --bundles app
 
-      - name: Verify notarization and package artifacts
-        if: steps.apple-creds.outputs.ready == 'true'
+      - name: Build ad-hoc signed app
+        if: steps.apple-creds.outputs.signing == 'adhoc'
+        run: |
+          cd app/src-tauri
+          cargo tauri build --bundles app
+
+      - name: Verify signature and package artifacts
+        env:
+          SIGNING_MODE: ${{ steps.apple-creds.outputs.signing }}
         run: |
           app="$(find app/src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app' | head -1)"
           test -n "$app" || { echo "::error::no .app produced"; exit 1; }
-          codesign --verify --deep --strict "$app"
-          xcrun stapler validate "$app"
-          spctl --assess --type execute --verbose "$app"
+          if [ "$SIGNING_MODE" = "notarized" ]; then
+            codesign --verify --deep --strict "$app"
+            xcrun stapler validate "$app"
+            spctl --assess --type execute --verbose "$app"
+          else
+            codesign --force --deep --sign - "$app"
+            codesign --verify --deep --strict "$app"
+          fi
           ditto -c -k --keepParent "$app" "cryochamber-${GITHUB_REF_NAME}-macos-arm64.app.zip"
           staging="$(mktemp -d)"
           cp -R "$app" "$staging/"
@@ -295,7 +304,6 @@ jobs:
             "cryochamber-${GITHUB_REF_NAME}-macos-arm64.dmg"
 
       - name: Attach to release
-        if: steps.apple-creds.outputs.ready == 'true'
         uses: softprops/action-gh-release@v1
         with:
           draft: true

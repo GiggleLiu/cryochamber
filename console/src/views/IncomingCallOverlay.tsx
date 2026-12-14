@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { IncomingCall } from '../api/types'
 import { registerBackHandler } from '../lib/backStack'
-import { cancelAndroidCallNotification } from '../lib/androidBgRing'
+import { cancelAndroidCallNotification, loadAndroidBgRingPref } from '../lib/androidBgRing'
+import { isMacosTauri } from '../lib/env'
 import { useAppStore } from '../store/appStore'
 import { Phone, PhoneOff } from '../components/Icon'
 
@@ -117,7 +118,10 @@ export function IncomingCallOverlay({ call }: { call: IncomingCall }) {
   }, [call.chamberId, call.expiresAt, call.expiresAtMs, call.requestId, clearIncomingCall])
 
   // Gentle periodic ringtone + Android haptic pattern while ringing.
+  // On macOS with native background ringing active, the native shell already
+  // plays a bounded system chime so we avoid overlapping dual ringtones.
   useEffect(() => {
+    if (isMacosTauri() && loadAndroidBgRingPref()) return
     const ring = () => {
       playRingPulse(audioCtxRef)
       if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
