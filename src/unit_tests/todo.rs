@@ -479,3 +479,58 @@ fn test_display_for_prompt_always_shows_claimed_and_pending_regardless_of_age() 
     assert!(!display.contains("done task 1"), "{display}");
     assert!(display.contains("done task 6"), "{display}");
 }
+
+#[test]
+fn relative_offset_and_normalize_reject_overflow_without_panicking() {
+    let now = chrono::NaiveDate::from_ymd_opt(2026, 6, 1)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+    assert!(parse_relative_offset("+99999999999999999 weeks").is_err());
+    assert!(normalize_wake_input("+999999999 days", now).is_err());
+}
+
+#[test]
+fn todo_claims_are_scoped_by_wake_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let todos = TodoFile::new(dir.path().join("todo.json"));
+    let t1 = chrono::NaiveDate::from_ymd_opt(2026, 6, 1)
+        .unwrap()
+        .and_hms_opt(10, 0, 0)
+        .unwrap();
+    let t2 = chrono::NaiveDate::from_ymd_opt(2026, 6, 1)
+        .unwrap()
+        .and_hms_opt(11, 0, 0)
+        .unwrap();
+
+    todos
+        .add("task one".into(), "2026-06-01T10:00".into())
+        .unwrap();
+    todos
+        .add("task two".into(), "2026-06-01T11:00".into())
+        .unwrap();
+
+    let claimed1 = todos.claim_due_for(&t1, "wake-1").unwrap();
+    assert_eq!(claimed1.len(), 1);
+    let claimed2 = todos.claim_due_for(&t2, "wake-2").unwrap();
+    assert_eq!(claimed2.len(), 1);
+
+    // Completing wake-2 MUST NOT touch wake-1's still-claimed task.
+    let completed = todos.complete_claimed_for("wake-2").unwrap();
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].text, "task two");
+
+    let items = todos.items().unwrap();
+    assert!(items[0].claimed && !items[0].done);
+    assert!(items[1].done && !items[1].claimed);
+
+    // Rescheduling wake-1 retries only wake-1's task.
+    let retried = todos
+        .reschedule_claimed_for_after_crash(t2, Some("wake-1"))
+        .unwrap();
+    assert_eq!(retried.len(), 1);
+    let items = todos.items().unwrap();
+    assert!(items
+        .iter()
+        .any(|i| i.text == "task one (attempt 1)" && !i.done));
+}

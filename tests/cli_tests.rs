@@ -304,6 +304,7 @@ fn test_clean_preserves_sync_configuration() {
     .unwrap();
     fs::write(dir.path().join("cryo.log"), "log").unwrap();
     fs::write(dir.path().join("cryo-agent.log"), "agent log").unwrap();
+    fs::write(dir.path().join("todo.json"), "[]").unwrap();
     fs::write(dir.path().join("cryo-zulip-sync.log"), "zulip log").unwrap();
     fs::write(dir.path().join("cryo-zulip-sync.pid"), "456").unwrap();
     fs::write(
@@ -313,6 +314,11 @@ fn test_clean_preserves_sync_configuration() {
     .unwrap();
     fs::create_dir_all(dir.path().join(".cryo")).unwrap();
     fs::write(dir.path().join(".cryo/cryo.sock"), "").unwrap();
+    fs::write(
+        dir.path().join(".cryo/reply-obligation.json"),
+        r#"{"id":"x","filenames":[]}"#,
+    )
+    .unwrap();
     fs::write(
         dir.path().join(".cryo/zuliprc"),
         "[api]\nemail=bot@example.com\nkey=secret\nsite=https://zulip.example.com\n",
@@ -328,6 +334,8 @@ fn test_clean_preserves_sync_configuration() {
     assert!(dir.path().join("zulip-sync.json").exists());
     assert!(dir.path().join(".cryo/zuliprc").exists());
     assert!(!dir.path().join(".cryo/cryo.sock").exists());
+    assert!(!dir.path().join(".cryo/reply-obligation.json").exists());
+    assert!(!dir.path().join("todo.json").exists());
     assert!(!dir.path().join("messages").exists());
     assert!(!dir.path().join("timer.json").exists());
     assert!(!dir.path().join("cryo-zulip-sync.pid").exists());

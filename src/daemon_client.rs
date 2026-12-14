@@ -49,7 +49,18 @@ fn ensure_protocol_compatible(dir: &Path, instance_id: Option<&str>) -> Result<(
 }
 
 pub fn daemon_responding(dir: &Path) -> bool {
-    matches!(send_request(dir, &Request::Ping), Ok(resp) if resp.ok)
+    let instance_id = current_instance_id(dir);
+    let timeout = Some(crate::socket::PROBE_CLIENT_IO_TIMEOUT);
+    matches!(
+        crate::socket::send_request_with_timeouts(
+            dir,
+            &Request::Ping,
+            instance_id.as_deref(),
+            timeout,
+            timeout,
+        ),
+        Ok(resp) if resp.ok
+    )
 }
 
 #[cfg(test)]

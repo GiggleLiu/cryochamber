@@ -163,12 +163,16 @@ fn main() -> Result<()> {
 }
 
 fn resolve_send_text(text: Option<String>, stdin: bool) -> Result<String> {
-    match (text, stdin) {
-        (Some(text), false) => Ok(text),
-        (None, true) => read_send_text_from_stdin(),
+    let resolved = match (text, stdin) {
+        (Some(text), false) => text,
+        (None, true) => read_send_text_from_stdin()?,
         (Some(_), true) => anyhow::bail!("provide either message text or --stdin, not both"),
         (None, false) => anyhow::bail!("missing message text; use --stdin to read from stdin"),
+    };
+    if resolved.trim().is_empty() {
+        anyhow::bail!("message text cannot be empty");
     }
+    Ok(resolved)
 }
 
 fn read_send_text_from_stdin() -> Result<String> {

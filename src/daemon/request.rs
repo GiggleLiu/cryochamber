@@ -490,6 +490,20 @@ pub(super) fn handle_dialog_request(
 ) -> DialogRequestOutcome {
     use crate::daemon::dialog::{render_dialog, DialogInputs};
 
+    // Validate the requested filter BEFORE claiming or archiving any inbox
+    // messages so a malformed `--since` timestamp never consumes unread mail.
+    let validated_filter = match resolve_dialog_filter(filter) {
+        Ok(resolved) => resolved,
+        Err(message) => {
+            return DialogRequestOutcome {
+                ok: false,
+                message,
+                log_event: None,
+                claimed_filenames: Vec::new(),
+            };
+        }
+    };
+
     let claimed = match effects.claim_inbox_batch() {
         Ok(claimed) => claimed,
         Err(error) => {
@@ -542,24 +556,13 @@ pub(super) fn handle_dialog_request(
     };
 
     // A newly claimed follow-up needs its parent even when --last would omit it.
-    let filter = if claimed
+    let resolved_filter = if claimed
         .iter()
         .any(|(_, msg)| msg.metadata.contains_key("thread_id"))
     {
-        crate::socket::DialogFilter::All
+        crate::daemon::dialog::DialogFilterResolved::All
     } else {
-        filter
-    };
-    let resolved_filter = match resolve_dialog_filter(filter) {
-        Ok(filter) => filter,
-        Err(message) => {
-            return DialogRequestOutcome {
-                ok: false,
-                message,
-                log_event: None,
-                claimed_filenames,
-            };
-        }
+        validated_filter
     };
 
     let mut new_filenames = claimed_filenames.clone();

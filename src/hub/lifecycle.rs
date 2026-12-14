@@ -9,6 +9,7 @@ use crate::channel::store::MessageStore;
 
 /// Start a daemon for the chamber at `dir`. Mirrors `cmd_start` in the CLI.
 pub fn start_chamber(dir: &Path) -> Result<()> {
+    let _lifecycle_lock = crate::lifecycle::acquire_lifecycle_lock(dir)?;
     if crate::registry::is_archived(dir) {
         anyhow::bail!("Unarchive the chamber before launching it");
     }
@@ -80,7 +81,8 @@ pub fn archive_runtime(dir: &Path) -> Result<PathBuf> {
 /// stopped first — archived chambers cannot run until unarchived. Reversible
 /// via `unarchive_chamber`; no files are moved. Only touches the registry flag.
 pub fn archive_chamber(dir: &Path) -> Result<()> {
-    if crate::chamber_status::overview(dir).running {
+    let _lifecycle_lock = crate::lifecycle::acquire_lifecycle_lock(dir)?;
+    if crate::chamber_status::overview(dir).running || crate::lifecycle::is_daemon_lock_held(dir)? {
         anyhow::bail!("Stop the chamber before archiving it");
     }
     crate::registry::set_archived(dir, true)

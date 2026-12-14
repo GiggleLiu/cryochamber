@@ -4,10 +4,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::config::CryoConfig;
-use crate::process::send_signal_group;
+use crate::process::{is_process_group_alive, send_signal_group};
 use crate::state::CryoState;
 
 use super::effects::FsSessionEffects;
+use super::inbox::SessionInboxState;
 use super::{session_prompt_notice, ActiveSessionContext, Clock, Daemon, SessionLoopOutcome};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,16 +38,126 @@ pub(super) trait SessionRuntime {
 
 struct ProcessSessionRuntime<'a> {
     server: &'a crate::socket::SocketServer,
-    child: &'a mut std::process::Child,
+    child: &'a mut SupervisedChild,
     clock: Arc<dyn Clock>,
     pending_responder: Option<crate::socket::Responder>,
     parked_responder: Option<crate::socket::Responder>,
 }
 
+/// RAII wrapper around a spawned agent child process and its process group.
+/// Installed immediately after `spawn()` so any early error return (such as a
+/// post-spawn `logger.log_event` failure) still terminates and reaps the child
+/// and any surviving grandchildren in its process group.
+struct SupervisedChild {
+    child: std::process::Child,
+    pgid: u32,
+    clock: Arc<dyn Clock>,
+    /// True once the direct child has been reaped AND the process group has
+    /// been confirmed empty (or explicitly torn down), preventing signals to
+    /// a later-recycled PGID.
+    group_cleaned: bool,
+    child_reaped: bool,
+}
+
+impl SupervisedChild {
+    fn new(child: std::process::Child, clock: Arc<dyn Clock>) -> Self {
+        let pgid = child.id();
+        Self {
+            child,
+            pgid,
+            clock,
+            group_cleaned: false,
+            child_reaped: false,
+        }
+    }
+
+    fn pid(&self) -> u32 {
+        self.pgid
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<ChildExitStatus>> {
+        if self.child_reaped {
+            return Ok(None);
+        }
+        match self.child.try_wait()? {
+            Some(status) => {
+                self.child_reaped = true;
+                // Clean up any surviving grandchildren in the agent's process
+                // group right after the leader exits (while the group is still
+                // active and therefore cannot have been recycled).
+                if is_process_group_alive(self.pgid) {
+                    self.terminate_group_members();
+                }
+                self.group_cleaned = true;
+                Ok(Some(ChildExitStatus {
+                    code: status.code(),
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn terminate(&mut self) {
+        if self.group_cleaned {
+            return;
+        }
+        if !self.child_reaped && matches!(self.child.try_wait(), Ok(Some(_))) {
+            self.child_reaped = true;
+        }
+        // If the leader is still alive OR any grandchild still lives in the
+        // process group, signal the group with SIGTERM, wait up to 2s, and
+        // escalate to SIGKILL if any member survives.
+        if !self.child_reaped || is_process_group_alive(self.pgid) {
+            self.terminate_group_members();
+        }
+        if !self.child_reaped {
+            let _ = self.child.wait();
+            self.child_reaped = true;
+        }
+        self.group_cleaned = true;
+    }
+
+    fn terminate_group_members(&mut self) {
+        send_signal_group(self.pgid, libc::SIGTERM);
+        // Poll in small increments up to 2s so fast-exiting agents finish
+        // immediately while still giving stubborn processes the full 2s grace.
+        let mut waited = Duration::ZERO;
+        let grace = Duration::from_secs(2);
+        let step = Duration::from_millis(100);
+        while waited < grace {
+            if !self.child_reaped && matches!(self.child.try_wait(), Ok(Some(_))) {
+                self.child_reaped = true;
+            }
+            if self.child_reaped && !is_process_group_alive(self.pgid) {
+                return;
+            }
+            let sleep_for = step.min(grace.saturating_sub(waited));
+            self.clock.sleep(sleep_for);
+            waited += sleep_for;
+        }
+        if !self.child_reaped && matches!(self.child.try_wait(), Ok(Some(_))) {
+            self.child_reaped = true;
+        }
+        if !self.child_reaped || is_process_group_alive(self.pgid) {
+            send_signal_group(self.pgid, libc::SIGKILL);
+        }
+        if !self.child_reaped {
+            let _ = self.child.wait();
+            self.child_reaped = true;
+        }
+    }
+}
+
+impl Drop for SupervisedChild {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
 impl<'a> ProcessSessionRuntime<'a> {
     fn new(
         server: &'a crate::socket::SocketServer,
-        child: &'a mut std::process::Child,
+        child: &'a mut SupervisedChild,
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
@@ -124,16 +235,12 @@ impl SessionRuntime for ProcessSessionRuntime<'_> {
     }
 
     fn try_wait(&mut self) -> std::io::Result<Option<ChildExitStatus>> {
-        self.child.try_wait().map(|status| {
-            status.map(|status| ChildExitStatus {
-                code: status.code(),
-            })
-        })
+        self.child.try_wait()
     }
 
     fn terminate(&mut self) {
-        let pid = self.child.id();
-        terminate_child(self.child, pid, self.clock.as_ref());
+        let _ = &self.clock;
+        self.child.terminate();
     }
 }
 
@@ -253,27 +360,54 @@ impl SessionLauncher for ProcessSessionLauncher {
             logger.log_event("previous session crashed — agent advised to check inbox archive")?;
         }
 
-        let agent_log_file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(crate::log::agent_log_path(&daemon.dir))?;
-
-        let mut child = crate::agent::spawn_agent_in_dir(
-            &agent_cmd,
-            &prompt,
-            Some(agent_log_file),
-            provider_env,
-            &daemon.dir,
-        )?;
-        let child_pid = child.id();
-        let spawn_time = daemon.clock.monotonic_now();
-        logger.log_event(&format!("agent started (pid {child_pid})"))?;
-        if let Some(name) = provider_name {
-            logger.log_event(&format!("provider: {name}"))?;
-        }
-
-        let mut runtime = ProcessSessionRuntime::new(server, &mut child, Arc::clone(&daemon.clock));
         let mut effects = FsSessionEffects::new(&daemon.dir);
+        let mut launch_and_prepare = || -> Result<(SupervisedChild, std::time::Instant)> {
+            let agent_log_file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(crate::log::agent_log_path(&daemon.dir))?;
+
+            let child = crate::agent::spawn_agent_in_dir(
+                &agent_cmd,
+                &prompt,
+                Some(agent_log_file),
+                provider_env,
+                &daemon.dir,
+            )?;
+            // Install RAII supervision immediately after spawn so any subsequent
+            // logging error cannot leak an orphaned agent process group.
+            let supervised = SupervisedChild::new(child, Arc::clone(&daemon.clock));
+            let child_pid = supervised.pid();
+            let spawn_time = daemon.clock.monotonic_now();
+            logger.log_event(&format!("agent started (pid {child_pid})"))?;
+            if let Some(name) = provider_name {
+                logger.log_event(&format!("provider: {name}"))?;
+            }
+            Ok((supervised, spawn_time))
+        };
+
+        let (mut supervised, spawn_time) = match launch_and_prepare() {
+            Ok(pair) => pair,
+            Err(err) => {
+                // Centralize wake finalization for pre-driver failures too:
+                // emit a human-visible fallback notice and close the session
+                // log cleanly instead of leaving a silent wake.
+                let mut inbox_state = SessionInboxState::new();
+                daemon.finalize_human_replies(
+                    &mut effects,
+                    &mut logger,
+                    &mut inbox_state,
+                    cryo_state.session_number,
+                    false,
+                    false,
+                );
+                let _ = logger.finish(&format!("agent launch failed: {err:#}"));
+                return Err(err);
+            }
+        };
+
+        let mut runtime =
+            ProcessSessionRuntime::new(server, &mut supervised, Arc::clone(&daemon.clock));
         let context = ActiveSessionContext {
             cryo_state,
             timeout_secs,
@@ -282,18 +416,12 @@ impl SessionLauncher for ProcessSessionLauncher {
         };
         let outcome = daemon.drive_active_session(&mut runtime, &mut effects, context, logger);
 
-        // `runtime` borrows `&mut child`; release the borrow before touching
-        // `child` again.
+        // `runtime` borrows `&mut supervised`; drop it first, then ensure the
+        // child process group is torn down on any error path (and Drop also
+        // enforces this unconditionally).
         drop(runtime);
-
-        // On the error path (e.g. an IPC respond EPIPE or a disk-full
-        // `log_event`), `drive_active_session` returns `Err` without having
-        // terminated the agent. Kill and reap the whole process group here so
-        // the daemon never spawns a retry session alongside a still-running
-        // agent. The success and shutdown/timeout paths already reaped the
-        // child, so `terminate_child` short-circuits on those.
         if outcome.is_err() {
-            terminate_child(&mut child, child_pid, daemon.clock.as_ref());
+            supervised.terminate();
         }
         outcome
     }
@@ -342,25 +470,6 @@ fn display_source_path(chamber_dir: &Path, source: &Path) -> String {
         .unwrap_or(&path)
         .display()
         .to_string()
-}
-
-/// Gracefully terminate a child's process group: SIGTERM, wait 2s, SIGKILL if
-/// needed, then reap. The agent is spawned as its own group leader (see
-/// `spawn_agent`), so `pid == pgid` and signaling the group reaches the whole
-/// agent subprocess tree, not just the direct child.
-fn terminate_child(child: &mut std::process::Child, pid: u32, clock: &dyn Clock) {
-    // Already exited (e.g. reaped by an earlier terminate on the
-    // shutdown/timeout path, or a normal self-exit): reap and return without
-    // signaling — the pid could otherwise have been recycled.
-    if matches!(child.try_wait(), Ok(Some(_))) {
-        return;
-    }
-    send_signal_group(pid, libc::SIGTERM);
-    clock.sleep(Duration::from_secs(2));
-    if child.try_wait().ok().flatten().is_none() {
-        send_signal_group(pid, libc::SIGKILL);
-    }
-    let _ = child.wait();
 }
 
 /// Reload `project_dirs` from `<chamber>/cryo.toml` before launching a session,

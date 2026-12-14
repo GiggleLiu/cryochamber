@@ -46,11 +46,111 @@ pub fn require_live_daemon(dir: &Path) -> Result<CryoState> {
     Ok(cryo_state)
 }
 
+/// Path to the exclusive advisory lock held by a live daemon for its entire
+/// lifetime. Probing this lock distinguishes a truly live Cryochamber daemon
+/// from a recycled/stale PID recorded in `timer.json`.
+pub fn daemon_lock_path(dir: &Path) -> PathBuf {
+    dir.join(".cryo").join(".daemon.lock")
+}
+
+/// Path to the advisory lock serializing chamber lifecycle mutations
+/// (`start`, `stop`, `restart`, `cancel`, `clean`, `reset`).
+pub fn lifecycle_lock_path(dir: &Path) -> PathBuf {
+    dir.join(".cryo").join(".lifecycle.lock")
+}
+
+/// Acquire the per-chamber lifecycle serialization lock.
+pub fn acquire_lifecycle_lock(dir: &Path) -> Result<crate::persistence::FileLock> {
+    crate::persistence::FileLock::lock_exclusive(&lifecycle_lock_path(dir))
+        .context("failed to acquire chamber lifecycle lock")
+}
+
+/// Returns `Ok(true)` iff another process currently holds `.cryo/.daemon.lock`.
+/// Never creates a permanent lock — any probe handle is dropped immediately.
+pub fn is_daemon_lock_held(dir: &Path) -> Result<bool> {
+    let lock_path = daemon_lock_path(dir);
+    if !lock_path.exists() {
+        return Ok(false);
+    }
+    Ok(crate::persistence::FileLock::try_lock_exclusive(&lock_path)?.is_none())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopOutcome {
+    /// A verified live daemon was signaled and confirmed stopped.
+    ConfirmedStopped,
+    /// No live daemon held the chamber lock or responded on IPC; PID was stale.
+    ConfirmedStale,
+}
+
+/// Stop the chamber daemon when reachable and verify ownership before allowing
+/// callers to clear or delete runtime state.
+///
+/// Distinguishes three cases:
+/// 1. Confirmed live & responding on IPC: send SIGTERM/SIGKILL to the recorded
+///    PID and verify `.cryo/.daemon.lock` is released.
+/// 2. Confirmed stale (`.cryo/.daemon.lock` NOT held and IPC unresponsive):
+///    do NOT signal the PID (it may have been recycled to an unrelated process)
+///    and allow cleanup to proceed.
+/// 3. Uncertain liveness (`.cryo/.daemon.lock` IS held by a live daemon, yet
+///    IPC is unreachable or the lock remains held after termination): return an
+///    error so callers refuse destructive cleanup.
+pub fn stop_daemon_checked(dir: &Path, cryo_state: &CryoState) -> Result<StopOutcome> {
+    let lock_held = is_daemon_lock_held(dir)?;
+    let state_locked = state::is_locked(cryo_state);
+    let responding = (state_locked || lock_held) && daemon_responding(dir);
+
+    if responding {
+        if let Some(pid) = cryo_state.pid {
+            crate::process::terminate_pid(pid)?;
+        }
+        if lock_held {
+            wait_for_daemon_lock_release(dir, std::time::Duration::from_secs(3))?;
+        }
+        return Ok(StopOutcome::ConfirmedStopped);
+    }
+
+    if lock_held {
+        anyhow::bail!(
+            "Refusing to discard chamber state: a live daemon (recorded PID {:?}) still holds {} \
+             but is not responding on IPC. Inspect or terminate that process before retrying.",
+            cryo_state.pid,
+            daemon_lock_path(dir).display()
+        );
+    }
+
+    Ok(StopOutcome::ConfirmedStale)
+}
+
+fn wait_for_daemon_lock_release(dir: &Path, timeout: std::time::Duration) -> Result<()> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if !is_daemon_lock_held(dir)? {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            anyhow::bail!(
+                "Daemon process still holds {} after termination attempt; refusing to clear state.",
+                daemon_lock_path(dir).display()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 pub fn prepare_start(dir: &Path, options: StartOptions) -> Result<PreparedStart> {
     require_valid_project(dir)?;
 
     if !dir.join("plan.md").exists() {
         anyhow::bail!("No plan.md found in the working directory. Create one or run `cryo init`.");
+    }
+
+    if is_daemon_lock_held(dir)? {
+        let recorded_pid = state::load_state(&state::state_path(dir))?.and_then(|s| s.pid);
+        anyhow::bail!(
+            "A cryochamber daemon is already running (PID: {:?}). Use `cryo cancel` to stop it first.",
+            recorded_pid
+        );
     }
 
     if let Some(existing) = state::load_state(&state::state_path(dir))? {
@@ -120,17 +220,17 @@ pub fn launch_daemon(dir: &Path, exe: &Path) -> Result<DaemonLaunchMode> {
 /// overrides and session metadata preserved. This is intentionally different
 /// from `cryo cancel`, which removes timer.json.
 pub fn stop_chamber(dir: &Path) -> Result<()> {
+    let _lifecycle_lock = acquire_lifecycle_lock(dir)?;
+    stop_chamber_locked(dir)
+}
+
+fn stop_chamber_locked(dir: &Path) -> Result<()> {
     let _ = crate::service::uninstall("daemon", dir);
     if let Some(st) = state::load_state(&state::state_path(dir))? {
-        // Only terminate a daemon that is both locked AND answering on its
-        // socket (mirrors `cmd_cancel`). A stale PID (reboot / PID reuse) that
-        // no longer responds must never be signalled — that PID may now belong
-        // to an unrelated process.
-        if state::is_locked(&st) && daemon_responding(dir) {
-            if let Some(pid) = st.pid {
-                crate::process::terminate_pid(pid)?;
-            }
-        }
+        // Distinguish confirmed termination, confirmed stale ownership, and
+        // uncertain liveness. Refuses to clear timer.json if a live daemon
+        // still owns `.cryo/.daemon.lock` while unreachable on IPC.
+        let _ = stop_daemon_checked(dir, &st)?;
         // Re-load AFTER termination: a live daemon writes its own final state
         // (pid = None, session_active = false) during shutdown. Null only `pid`
         // from that fresh snapshot instead of clobbering it with the stale
@@ -142,6 +242,11 @@ pub fn stop_chamber(dir: &Path) -> Result<()> {
             ..latest
         };
         state::save_state(&state::state_path(dir), &updated)?;
+    } else if is_daemon_lock_held(dir)? {
+        anyhow::bail!(
+            "Refusing to stop: a live daemon still holds {} with no timer.json.",
+            daemon_lock_path(dir).display()
+        );
     }
     Ok(())
 }
@@ -150,6 +255,7 @@ pub fn stop_chamber(dir: &Path) -> Result<()> {
 /// session number and CLI overrides by clearing only the PID lock before
 /// relaunching.
 pub fn restart_chamber(dir: &Path, exe: &Path) -> Result<DaemonLaunchMode> {
+    let _lifecycle_lock = acquire_lifecycle_lock(dir)?;
     if std::env::var("CRYO_NO_SERVICE").is_err() {
         let before = state::load_state(&state::state_path(dir))?;
         if crate::service::restart("daemon", dir)? {
@@ -158,7 +264,7 @@ pub fn restart_chamber(dir: &Path, exe: &Path) -> Result<DaemonLaunchMode> {
         }
     }
 
-    stop_chamber(dir)?;
+    stop_chamber_locked(dir)?;
     let launch_mode = launch_daemon(dir, exe)?;
     wait_for_live_daemon(dir)?;
     Ok(launch_mode)
@@ -272,7 +378,8 @@ pub fn archive_runtime(dir: &Path) -> Result<PathBuf> {
 /// recreate the message directories so any external sync daemon can keep
 /// delivering into the live chamber directory.
 pub fn reset_chamber(dir: &Path) -> Result<PathBuf> {
-    stop_chamber(dir)?;
+    let _lifecycle_lock = acquire_lifecycle_lock(dir)?;
+    stop_chamber_locked(dir)?;
     let archive = archive_runtime(dir)?;
     MessageStore::new(dir.to_path_buf()).ensure_dirs()?;
     Ok(archive)

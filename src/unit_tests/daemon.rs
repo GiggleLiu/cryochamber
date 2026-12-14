@@ -362,6 +362,7 @@ impl FakeSessionEffects {
             text: "test setup pending todo".to_string(),
             done: false,
             claimed: false,
+            claim_owner: None,
             at: "2099-12-31T23:59".to_string(),
             created: "unknown".to_string(),
         });
@@ -379,6 +380,7 @@ impl FakeSessionEffects {
             text: "test setup pending todo".to_string(),
             done: false,
             claimed: false,
+            claim_owner: None,
             at: "2099-12-31T23:59".to_string(),
             created: "unknown".to_string(),
         });
@@ -449,6 +451,7 @@ impl SessionEffects for FakeSessionEffects {
             text: text.to_string(),
             done: false,
             claimed: false,
+            claim_owner: None,
             at: at.to_string(),
             created: "unknown".to_string(),
         });
@@ -1827,9 +1830,9 @@ fn test_linger_release_with_dead_client_keeps_hibernate_standing() {
 }
 
 #[test]
-fn test_second_hibernate_refusal_propagates_respond_failure() {
-    // If the refusal itself cannot be delivered, the error propagates and the
-    // parked call is released by the error path.
+fn test_second_hibernate_refusal_isolates_respond_failure() {
+    // A disconnected IPC client on a refused second hibernate must NOT kill
+    // the active agent session or disturb the existing parked hibernate.
     let dir = tempfile::tempdir().unwrap();
     let now = chrono::NaiveDate::from_ymd_opt(2026, 3, 1)
         .unwrap()
@@ -1853,7 +1856,11 @@ fn test_second_hibernate_refusal_propagates_respond_failure() {
             linger: Some(60),
         })),
     ];
-    let waits: Vec<std::io::Result<Option<ChildExitStatus>>> = vec![Ok(None), Ok(None)];
+    let waits: Vec<std::io::Result<Option<ChildExitStatus>>> = vec![
+        Ok(None),
+        Ok(None),
+        Ok(Some(ChildExitStatus { code: Some(0) })),
+    ];
 
     let mut runtime = FakeSessionRuntime::with_respond_results(
         requests,
@@ -1862,18 +1869,20 @@ fn test_second_hibernate_refusal_propagates_respond_failure() {
     );
     let mut effects = FakeSessionEffects::new_with_pending_todo();
 
-    let err = daemon
+    let outcome = daemon
         .drive_active_session(
             &mut runtime,
             &mut effects,
             test_session_context(&cryo_state, 600, clock.monotonic_now()),
             begin_test_logger(dir.path()),
         )
-        .expect_err("a failed refusal response must propagate");
+        .expect("a peer disconnect writing refusal must stay request-local");
 
+    assert_eq!(outcome, SessionLoopOutcome::Hibernate);
+    let log = std::fs::read_to_string(dir.path().join("cryo.log")).unwrap();
     assert!(
-        err.to_string().contains("refusal delivery failed"),
-        "{err:#}"
+        log.contains("hibernate refused: another hibernate is parked"),
+        "{log}"
     );
 }
 
@@ -1917,6 +1926,7 @@ fn test_linger_todo_due_release_respond_failure_is_logged() {
         text: "due now".to_string(),
         done: false,
         claimed: false,
+        claim_owner: None,
         at: "2020-01-01T00:00".to_string(),
         created: "unknown".to_string(),
     });
@@ -2016,6 +2026,7 @@ fn test_linger_release_log_failed_finalizes_and_propagates() {
         &mut effects,
         logger,
         &mut inbox_state,
+        1,
         true,
         anyhow::anyhow!("disk full"),
     );
@@ -2207,6 +2218,7 @@ fn test_hibernate_linger_releases_on_due_todo() {
         text: "due right now".to_string(),
         done: false,
         claimed: false,
+        claim_owner: None,
         at: "2026-03-01T12:00".to_string(),
         created: "unknown".to_string(),
     });
@@ -2740,6 +2752,7 @@ fn test_drive_active_session_complete_refused_while_todo_is_due() {
         text: "overdue work".to_string(),
         done: false,
         claimed: false,
+        claim_owner: None,
         at: "2020-01-01T00:00".to_string(),
         created: "unknown".to_string(),
     });
@@ -2947,21 +2960,28 @@ fn test_drive_active_session_receive_archives_inbox_even_when_response_delivery_
     let mut effects = FakeSessionEffects::new();
     effects.push_inbox_message("msg-1.md", "Archive me on receive");
 
-    let err = daemon
+    // Client disconnect during Receive response must stay request-local:
+    // the claimed batch stays archived & tracked so daemon fallback covers it
+    // when the agent exits without replying.
+    let outcome = daemon
         .drive_active_session(
             &mut runtime,
             &mut effects,
             test_session_context(&cryo_state, 60, clock.monotonic_now()),
             begin_test_logger(dir.path()),
         )
-        .unwrap_err()
-        .to_string();
+        .unwrap();
 
-    assert!(
-        err.contains("injected response delivery failure"),
-        "unexpected error: {err}"
-    );
+    assert!(matches!(
+        outcome,
+        SessionLoopOutcome::ValidationFailed { .. }
+    ));
     assert!(effects.inbox_messages.is_empty());
+    assert!(effects
+        .replies
+        .iter()
+        .any(|(author, text, _, _)| *author == ReplyAuthor::Daemon
+            && text.contains("agent crashed before replying")));
 }
 
 #[test]
@@ -3372,7 +3392,7 @@ fn test_drive_active_session_dialog_request_returns_transcript_and_preserves_fal
 }
 
 #[test]
-fn test_drive_active_session_dialog_failure_after_claim_still_triggers_fallback() {
+fn test_drive_active_session_invalid_dialog_since_preserves_unread_inbox() {
     let dir = tempfile::tempdir().unwrap();
     crate::message::ensure_dirs(dir.path()).unwrap();
     let now = chrono::NaiveDate::from_ymd_opt(2026, 3, 1)
@@ -3404,7 +3424,7 @@ fn test_drive_active_session_dialog_failure_after_claim_still_triggers_fallback(
         ],
     );
     let mut effects = FakeSessionEffects::new_with_pending_todo();
-    effects.push_inbox_message("msg-1.md", "Archive me");
+    effects.push_inbox_message("msg-1.md", "Keep me unread");
 
     let outcome = daemon
         .drive_active_session(
@@ -3415,23 +3435,20 @@ fn test_drive_active_session_dialog_failure_after_claim_still_triggers_fallback(
         )
         .unwrap();
 
-    assert_eq!(outcome, SessionLoopOutcome::Hibernate);
+    // Invalid `--since` must fail validation BEFORE claiming/archiving inbox!
     assert_eq!(runtime.responses().len(), 2);
     assert!(!runtime.responses()[0].0);
     assert!(runtime.responses()[0]
         .1
         .contains("not a recognized timestamp"));
-    assert_eq!(runtime.responses()[1], (true, "Hibernating.".into()));
-    assert!(effects.inbox_messages.is_empty());
-    assert_eq!(effects.replies.len(), 1);
-    assert_eq!(effects.replies[0].0, ReplyAuthor::Daemon);
-    assert!(
-        effects.replies[0]
-            .1
-            .contains("daemon: agent hibernated without replying"),
-        "a failed dialog after claim must still preserve fallback reply behavior: {:?}",
-        effects.replies
-    );
+    assert_eq!(effects.inbox_messages.len(), 1);
+    // Because msg-1.md is still unread, the subsequent hibernate is refused.
+    assert!(!runtime.responses()[1].0);
+    assert!(runtime.responses()[1].1.contains("unread message"));
+    assert!(matches!(
+        outcome,
+        SessionLoopOutcome::ValidationFailed { .. }
+    ));
 }
 
 #[test]
@@ -5382,69 +5399,18 @@ fn test_send_log_line_trims_trailing_newline_from_stdin_body() {
 }
 
 #[test]
-fn test_strip_ansi_removes_escape_sequences_and_control_chars() {
-    assert_eq!(
-        strip_ansi("\u{1b}[91m\u{1b}[1mError: \u{1b}[0mboom"),
-        "Error: boom"
-    );
-    assert_eq!(strip_ansi("\u{1b}]0;title\u{7}text"), "text");
-    assert_eq!(strip_ansi("a\tb\u{8}c"), "a bc");
-    assert_eq!(strip_ansi("plain"), "plain");
+fn test_crash_diagnostic_reference_names_session_without_raw_log_contents() {
+    assert!(crash_diagnostic_reference(7).contains("session #7"));
+    assert!(crash_diagnostic_reference(7).contains("cryo-agent.log"));
+    assert!(crash_diagnostic_reference(0).contains("cryo-agent.log"));
 }
 
 #[test]
-fn test_agent_log_tail_keeps_last_ten_nonempty_lines_capped() {
-    let mut content = String::new();
-    for i in 1..=15 {
-        content.push_str(&format!("line {i}\n\n"));
-    }
-    content.push_str(&"x".repeat(300));
-    content.push('\n');
-
-    let tail = agent_log_tail(&content);
-    assert_eq!(tail.len(), AGENT_LOG_TAIL_LINES);
-    // Order preserved: oldest of the kept lines first, giant line last.
-    assert_eq!(tail[0], "line 7");
-    assert_eq!(tail[8], "line 15");
-    let last = &tail[9];
-    assert_eq!(last.chars().count(), AGENT_LOG_TAIL_LINE_CHARS + 1);
-    assert!(last.ends_with('…'));
-}
-
-#[test]
-fn test_crash_debug_suffix_empty_when_log_missing_or_blank() {
-    let dir = tempfile::tempdir().unwrap();
-    assert_eq!(crash_debug_suffix(&dir.path().join("cryo-agent.log")), "");
-
-    let blank = dir.path().join("blank.log");
-    std::fs::write(&blank, "\n\n\u{1b}[0m\n").unwrap();
-    assert_eq!(crash_debug_suffix(&blank), "");
-}
-
-#[test]
-fn test_crash_debug_suffix_fences_sanitized_tail() {
-    let dir = tempfile::tempdir().unwrap();
-    let log = dir.path().join("cryo-agent.log");
-    std::fs::write(
-        &log,
-        "\u{1b}[91mError:\u{1b}[0m permission rejected\ncode ``` fence\n",
-    )
-    .unwrap();
-
-    let suffix = crash_debug_suffix(&log);
-    assert!(suffix.starts_with("\n\nLast agent log output (`cryo-agent.log`):\n````\n"));
-    assert!(suffix.contains("Error: permission rejected"));
-    assert!(suffix.contains("code ``` fence"));
-    assert!(suffix.ends_with("\n````"));
-    assert!(!suffix.contains('\u{1b}'));
-}
-
-#[test]
-fn test_crash_fallback_reply_includes_agent_log_tail() {
+fn test_crash_fallback_reply_omits_raw_agent_log_output() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("cryo-agent.log"),
-        "starting up\n\u{1b}[93m! \u{1b}[0mpermission requested: external_directory (/tmp/*); auto-rejecting\n",
+        "starting up\nAPI_KEY=sk-secret-do-not-leak\npermission requested: external_directory\n",
     )
     .unwrap();
     let now = chrono::NaiveDate::from_ymd_opt(2026, 3, 1)
@@ -5455,7 +5421,7 @@ fn test_crash_fallback_reply_includes_agent_log_tail() {
     let daemon = Daemon::new_with_clock(dir.path().to_path_buf(), clock.clone());
     let cryo_state = test_cryo_state();
     // Agent claims the batch, then exits without send/hibernate → crash
-    // fallback must carry the log tail so the operator sees why.
+    // fallback must reference the owner log WITHOUT pasting raw agent stdout/stderr.
     let mut runtime = FakeSessionRuntime::new(
         vec![Ok(Some(crate::socket::Request::Receive))],
         vec![Ok(None), Ok(Some(ChildExitStatus { code: Some(0) }))],
@@ -5488,11 +5454,14 @@ fn test_crash_fallback_reply_includes_agent_log_tail() {
         .expect("daemon fallback reply must be written");
     assert_eq!(*author, ReplyAuthor::Daemon);
     assert!(text.contains("daemon: agent crashed before replying"));
-    assert!(text.contains("Last agent log output"));
-    assert!(text.contains("permission requested: external_directory (/tmp/*); auto-rejecting"));
+    assert!(text.contains("cryo-agent.log"));
     assert!(
-        !text.contains('\u{1b}'),
-        "ANSI codes must be stripped: {text:?}"
+        !text.contains("sk-secret-do-not-leak"),
+        "raw agent log output must never leak into shared conversations: {text:?}"
+    );
+    assert!(
+        !text.contains("permission requested"),
+        "raw agent log output must never leak into shared conversations: {text:?}"
     );
 }
 
@@ -5835,4 +5804,257 @@ fn inbox_watcher_fires_on_atomic_tmp_rename() {
             }
         }
     }
+}
+
+#[test]
+fn test_empty_send_is_refused_without_clearing_reply_obligation() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = chrono::NaiveDate::from_ymd_opt(2026, 3, 1)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+    let clock = Arc::new(TestClock::new(now));
+    let daemon = Daemon::new_with_clock(dir.path().to_path_buf(), clock.clone());
+    let cryo_state = test_cryo_state();
+
+    let mut runtime = FakeSessionRuntime::new(
+        vec![
+            Ok(Some(crate::socket::Request::Receive)),
+            Ok(Some(crate::socket::Request::Send {
+                text: "   \n\t ".into(),
+                question: false,
+            })),
+            Ok(Some(crate::socket::Request::Hibernate {
+                complete: false,
+                exit_code: 0,
+                summary: Some("empty".into()),
+                linger: Some(0),
+            })),
+        ],
+        vec![
+            Ok(None),
+            Ok(None),
+            Ok(None),
+            Ok(Some(ChildExitStatus { code: Some(0) })),
+        ],
+    );
+    let mut effects = FakeSessionEffects::new_with_pending_todo();
+    effects.push_inbox_message("msg-1.md", "please answer");
+
+    let outcome = daemon
+        .drive_active_session(
+            &mut runtime,
+            &mut effects,
+            test_session_context(&cryo_state, 60, clock.monotonic_now()),
+            begin_test_logger(dir.path()),
+        )
+        .unwrap();
+
+    assert_eq!(outcome, SessionLoopOutcome::Hibernate);
+    assert!(!runtime.responses()[1].0);
+    assert!(runtime.responses()[1].1.contains("cannot be empty"));
+    // No agent reply was written; daemon fallback covered the unanswered claim.
+    assert_eq!(effects.replies.len(), 1);
+    assert_eq!(effects.replies[0].0, ReplyAuthor::Daemon);
+    assert!(effects.replies[0].1.contains("hibernated without replying"));
+}
+
+#[test]
+fn test_drive_active_session_handles_u64_max_timeout_without_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = chrono::NaiveDate::from_ymd_opt(2026, 3, 1)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+    let clock = Arc::new(TestClock::new(now));
+    let daemon = Daemon::new_with_clock(dir.path().to_path_buf(), clock.clone());
+    let cryo_state = test_cryo_state();
+
+    let mut runtime = FakeSessionRuntime::new(
+        vec![Ok(Some(crate::socket::Request::Hibernate {
+            complete: true,
+            exit_code: 0,
+            summary: Some("ok".into()),
+            linger: None,
+        }))],
+        vec![Ok(None), Ok(Some(ChildExitStatus { code: Some(0) }))],
+    );
+    let mut effects = FakeSessionEffects::new();
+
+    let outcome = daemon
+        .drive_active_session(
+            &mut runtime,
+            &mut effects,
+            test_session_context(&cryo_state, u64::MAX, clock.monotonic_now()),
+            begin_test_logger(dir.path()),
+        )
+        .unwrap();
+    assert_eq!(outcome, SessionLoopOutcome::PlanComplete);
+}
+
+#[test]
+fn test_malformed_inbox_file_is_quarantined_and_does_not_block_hibernate() {
+    let dir = tempfile::tempdir().unwrap();
+    let inbox = dir.path().join("messages/inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    std::fs::write(inbox.join("broken.md"), "no frontmatter here").unwrap();
+
+    let effects = effects::FsSessionEffects::new(dir.path());
+    assert!(
+        !effects.has_unread_inbox(),
+        "malformed inbox file must not wedge hibernate quietness gate"
+    );
+    // Reading the inbox quarantines the malformed file out of inbox/.
+    let read = crate::message::read_inbox(dir.path()).unwrap();
+    assert!(read.is_empty());
+    assert!(!inbox.join("broken.md").exists());
+    assert!(inbox.join("malformed/broken.md").is_file());
+}
+
+#[test]
+fn test_idle_todo_add_refreshes_next_wake_and_fires_promptly() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".cryo")).unwrap();
+    let now = chrono::NaiveDate::from_ymd_opt(2026, 3, 1)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+    let clock = Arc::new(TestClock::new(now));
+    let launcher = Arc::new(ScriptedSessionLauncher::new(vec![
+        SessionLoopOutcome::PlanComplete,
+    ]));
+    let daemon = Daemon::new_with_clock_and_launcher(
+        dir.path().to_path_buf(),
+        clock.clone(),
+        launcher.clone(),
+    );
+
+    let sock_path = crate::socket::socket_path(dir.path());
+    let server = crate::socket::SocketServer::bind(&sock_path).unwrap();
+    server.set_nonblocking(true).unwrap();
+
+    let mut cryo_state = test_cryo_state();
+    cryo_state.session_number = 1;
+    cryo_state.pid = Some(std::process::id());
+    cryo_state.instance_id = Some("idle-todo".into());
+
+    // Start completely idle (next_wake = None, run_now = false).
+    let bootstrap = DaemonBootstrapState {
+        next_wake: None,
+        run_now: false,
+        watch_dirs: Vec::new(),
+    };
+    let (_tx, rx) = mpsc::channel();
+
+    // Send an idle TodoAdd due immediately from a background thread while
+    // run_event_loop is idling. Without refreshing `next_wake`, the loop would
+    // never wake.
+    let client_dir = dir.path().to_path_buf();
+    let client_thread = std::thread::spawn(move || {
+        let resp = crate::socket::send_request_with_instance_id(
+            &client_dir,
+            &crate::socket::Request::TodoAdd {
+                text: "urgent wake".into(),
+                at: "2026-03-01T12:00".into(),
+            },
+            Some("idle-todo"),
+        )
+        .unwrap();
+        assert!(resp.ok, "{resp:?}");
+    });
+
+    daemon
+        .run_event_loop(
+            &CryoConfig::default(),
+            &mut cryo_state,
+            bootstrap,
+            &server,
+            &rx,
+        )
+        .unwrap();
+    client_thread.join().unwrap();
+
+    assert_eq!(launcher.session_numbers().len(), 1);
+}
+
+#[test]
+fn test_failed_session_with_unread_inbox_schedules_bounded_retry_wake() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::channel::store::MessageStore::new(dir.path().to_path_buf());
+    store
+        .send_in(&crate::message::Message {
+            from: "human".into(),
+            subject: "Urgent".into(),
+            body: "Please handle".into(),
+            timestamp: chrono::NaiveDate::from_ymd_opt(2026, 3, 1)
+                .unwrap()
+                .and_hms_opt(12, 0, 0)
+                .unwrap(),
+            metadata: Default::default(),
+            is_question: false,
+        })
+        .unwrap();
+
+    let now = chrono::NaiveDate::from_ymd_opt(2026, 3, 1)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+    let clock = Arc::new(TestClock::new(now));
+    let launcher = Arc::new(ScriptedSessionLauncher::new(vec![
+        // First session fails without claiming the inbox message.
+        SessionLoopOutcome::ValidationFailed {
+            quick_exit: false,
+            retryable: false,
+        },
+        // Second session (triggered by the bounded inbox retry wake) succeeds.
+        SessionLoopOutcome::PlanComplete,
+    ]));
+    let daemon = Daemon::new_with_clock_and_launcher(
+        dir.path().to_path_buf(),
+        clock.clone(),
+        launcher.clone(),
+    );
+
+    let sock_path = dir.path().join("test.sock");
+    let server = crate::socket::SocketServer::bind(&sock_path).unwrap();
+    server.set_nonblocking(true).unwrap();
+
+    let mut cryo_state = test_cryo_state();
+    cryo_state.session_number = 1;
+    cryo_state.pid = Some(std::process::id());
+    let bootstrap = DaemonBootstrapState {
+        next_wake: None,
+        run_now: false,
+        watch_dirs: Vec::new(),
+    };
+    let (_tx, rx) = mpsc::channel();
+
+    // Advance the simulated clock once the first failed session finishes so
+    // the 1-minute inbox retry wake fires cleanly.
+    let clock_advancer = clock.clone();
+    let launcher_probe = launcher.clone();
+    let advancer = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while launcher_probe.session_numbers().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        clock_advancer.sleep(std::time::Duration::from_secs(120));
+    });
+
+    daemon
+        .run_event_loop(
+            &CryoConfig::default(),
+            &mut cryo_state,
+            bootstrap,
+            &server,
+            &rx,
+        )
+        .unwrap();
+    advancer.join().unwrap();
+
+    assert_eq!(
+        launcher.session_numbers().len(),
+        2,
+        "unread inbox after failed session must schedule a bounded retry wake"
+    );
 }

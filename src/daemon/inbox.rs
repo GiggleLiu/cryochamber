@@ -58,10 +58,19 @@ use std::path::{Path, PathBuf};
 
 const RECEIPT: &str = "reply_obligation";
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Obligation {
     id: String,
     filenames: Vec<String>,
+    /// True once all filenames in this obligation have been archived and
+    /// formatted for delivery to the agent. Prevents an ordinary `send` from
+    /// consuming an unresolved partial claim whose delivery failed.
+    #[serde(default = "default_delivered")]
+    delivered: bool,
+}
+
+fn default_delivered() -> bool {
+    true
 }
 
 fn journal_path(dir: &Path) -> PathBuf {
@@ -124,47 +133,85 @@ pub(super) fn claim(dir: &Path) -> Result<Vec<(String, crate::message::Message)>
     std::fs::create_dir_all(dir.join(".cryo"))?;
     std::fs::File::open(dir)?.sync_all()?;
     let filenames: Vec<String> = messages.iter().map(|(name, _)| name.clone()).collect();
+    let previous = existing.clone();
     let mut obligation = existing.unwrap_or_else(|| Obligation {
         id: crate::state::new_instance_id(),
         filenames: Vec::new(),
+        delivered: false,
     });
     for filename in &filenames {
         if !obligation.filenames.contains(filename) {
             obligation.filenames.push(filename.clone());
         }
     }
+    obligation.delivered = false;
     crate::persistence::write_durable(&journal_path(dir), serde_json::to_vec(&obligation)?)?;
-    store.archive_inbox(&filenames)?;
-    for (_, msg) in &mut messages {
-        msg.body = store.agent_body(&msg.body);
+
+    let finish_claim = || -> Result<Vec<(String, crate::message::Message)>> {
+        store.archive_inbox(&filenames)?;
+        for (_, msg) in &mut messages {
+            msg.body = store.agent_body(&msg.body);
+        }
+        if let Some(root) = thread {
+            // Context is returned to the agent only; stored message bodies stay unchanged.
+            let context = store.thread_context(&root, &filenames)?;
+            messages[0].1.body = format!(
+                "{context}\nNew follow-up (reply stays in this thread):\n{}",
+                messages[0].1.body
+            );
+        }
+        obligation.delivered = true;
+        crate::persistence::write_durable(&journal_path(dir), serde_json::to_vec(&obligation)?)?;
+        Ok(messages)
+    };
+
+    match finish_claim() {
+        Ok(delivered) => Ok(delivered),
+        Err(err) => {
+            // Reconcile partial claim immediately: finish archiving any
+            // remaining files from this batch if some were already moved, or
+            // restore the prior obligation when nothing was archived yet so
+            // undelivered messages are never silently swallowed by a later send.
+            let inbox_dir = dir.join("messages").join("inbox");
+            let archive_dir = inbox_dir.join("archive");
+            let any_archived = filenames.iter().any(|f| archive_dir.join(f).exists());
+            if any_archived {
+                // Keep the undelivered obligation on disk (delivered = false)
+                // and complete archiving so no duplicate stays in inbox/.
+                let _ = store.archive_inbox(&filenames);
+            } else {
+                match previous {
+                    Some(prev) => {
+                        let _ = crate::persistence::write_durable(
+                            &journal_path(dir),
+                            serde_json::to_vec(&prev).unwrap_or_default(),
+                        );
+                    }
+                    None => {
+                        let _ = clear(dir);
+                    }
+                }
+            }
+            Err(err)
+        }
     }
-    if let Some(root) = thread {
-        // Context is returned to the agent only; stored message bodies stay unchanged.
-        let context = store.thread_context(&root, &filenames)?;
-        messages[0].1.body = format!(
-            "{context}\nNew follow-up (reply stays in this thread):\n{}",
-            messages[0].1.body
-        );
-    }
-    Ok(messages)
 }
 
 pub(super) fn send(dir: &Path, mut message: crate::message::Message) -> Result<()> {
     let obligation = load(dir)?;
-    if let Some(ref pending) = obligation {
+    let active_delivered = obligation.as_ref().filter(|pending| pending.delivered);
+    if let Some(pending) = active_delivered {
         message.metadata.insert(RECEIPT.into(), pending.id.clone());
         if let Some(filename) = pending.filenames.first() {
-            if let Some(thread) = MessageStore::new(dir.into())
-                .get(&format!("inbox/{filename}"))?
-                .metadata
-                .get("thread_id")
-            {
-                message.metadata.insert("thread_id".into(), thread.clone());
+            if let Ok(orig) = MessageStore::new(dir.into()).get(&format!("inbox/{filename}")) {
+                if let Some(thread) = orig.metadata.get("thread_id") {
+                    message.metadata.insert("thread_id".into(), thread.clone());
+                }
             }
         }
     }
     MessageStore::new(dir.to_path_buf()).send_out(&message)?;
-    if obligation.is_some() {
+    if active_delivered.is_some() {
         clear(dir)?;
     }
     Ok(())
@@ -205,12 +252,10 @@ pub(super) fn recover(dir: &Path) -> Result<()> {
             is_question: false,
         };
         if let Some(filename) = pending.filenames.first() {
-            if let Some(thread) = store
-                .get(&format!("inbox/{filename}"))?
-                .metadata
-                .get("thread_id")
-            {
-                message.metadata.insert("thread_id".into(), thread.clone());
+            if let Ok(orig) = store.get(&format!("inbox/{filename}")) {
+                if let Some(thread) = orig.metadata.get("thread_id") {
+                    message.metadata.insert("thread_id".into(), thread.clone());
+                }
             }
         }
         store.send_out(&message)?;
@@ -390,6 +435,7 @@ mod recovery_tests {
         let pending = Obligation {
             id: "test".into(),
             filenames: vec!["one.md".into()],
+            delivered: false,
         };
         std::fs::write(dir.path().join("messages/inbox/one.md"), "---\nfrom: human\nsubject: Work\ntimestamp: 2026-09-05T12:00:00\n---\n\nunfinished work").unwrap();
         crate::persistence::write_durable(
@@ -618,5 +664,31 @@ mod recovery_tests {
             Some(root.as_str())
         );
         assert!(notices[0].1.body.contains("resend"));
+    }
+
+    #[test]
+    fn ordinary_send_does_not_clear_undelivered_partial_claim_obligation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MessageStore::new(dir.path().into());
+        store.ensure_dirs().unwrap();
+        std::fs::create_dir_all(dir.path().join(".cryo")).unwrap();
+        let pending = Obligation {
+            id: "partial-1".into(),
+            filenames: vec!["one.md".into()],
+            delivered: false,
+        };
+        crate::persistence::write_durable(
+            &journal_path(dir.path()),
+            serde_json::to_vec(&pending).unwrap(),
+        )
+        .unwrap();
+
+        send(dir.path(), threaded_message("status update", None)).unwrap();
+
+        // The undelivered obligation MUST stay intact for recovery instead of
+        // being consumed by an unrelated send.
+        let remaining = load(dir.path()).unwrap().expect("obligation kept");
+        assert_eq!(remaining.id, "partial-1");
+        assert!(!remaining.delivered);
     }
 }

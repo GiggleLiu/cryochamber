@@ -86,9 +86,67 @@ fn unique_suffix() -> String {
 }
 
 /// Read all unread messages from inbox/, sorted by filename (timestamp order).
+/// Malformed `.md` files are quarantined into `messages/inbox/malformed/` with
+/// an operator-visible diagnostic so they cannot accumulate or wedge recovery.
+/// Brand-new empty files (< 2s old) are skipped rather than quarantined so a
+/// concurrent non-atomic writer cannot have its file moved mid-write.
 /// Returns (filename, Message) pairs.
 pub fn read_inbox(dir: &Path) -> Result<Vec<(String, Message)>> {
-    read_message_dir(&message_box_dir(dir, "inbox"), "message")
+    let inbox_dir = message_box_dir(dir, "inbox");
+    let mut messages = Vec::new();
+    let mut malformed = Vec::new();
+    for file in list_message_files(&inbox_dir)? {
+        match parse_message_file(&file.path) {
+            Ok(message) => messages.push((file.filename, message)),
+            Err(e) => {
+                if is_fresh_empty_file(&file.path) {
+                    continue;
+                }
+                eprintln!(
+                    "Warning: quarantining malformed inbox message {}: {e}",
+                    file.path.display()
+                );
+                malformed.push(file.filename);
+            }
+        }
+    }
+    if !malformed.is_empty() {
+        let _ = move_messages(
+            &inbox_dir,
+            &inbox_dir.join("malformed"),
+            &malformed,
+            "quarantine malformed",
+        );
+    }
+    Ok(messages)
+}
+
+fn is_fresh_empty_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() > 0 {
+        return false;
+    }
+    meta.modified()
+        .ok()
+        .and_then(|m| m.elapsed().ok())
+        .is_some_and(|age| age < std::time::Duration::from_secs(2))
+}
+
+/// Read-only list of valid (parseable) inbox filenames. Never moves files on
+/// disk, so polling loops (e.g. the 100ms linger tick) cannot race with a
+/// concurrent non-atomic writer, while still sharing `read_inbox`'s exact
+/// validity rule so malformed files never wedge `cryo-agent hibernate`.
+pub fn list_valid_inbox(dir: &Path) -> Result<Vec<String>> {
+    let inbox_dir = message_box_dir(dir, "inbox");
+    let mut valid = Vec::new();
+    for file in list_message_files(&inbox_dir)? {
+        if parse_message_file(&file.path).is_ok() {
+            valid.push(file.filename);
+        }
+    }
+    Ok(valid)
 }
 
 /// List inbox filenames without parsing message bodies.
