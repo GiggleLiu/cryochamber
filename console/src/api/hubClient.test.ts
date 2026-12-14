@@ -15,12 +15,44 @@ beforeEach(() => localStorage.clear())
 test('listChambers maps the hub index; absent flags stay unknown; stopped chambers show no wake', async () => {
   const fetchFn = mockFetch(() => [
     { id: 'cham-b', name: 'beta', running: false, next_wake_display: 'in 2 h' },
-    { id: 'cham-a', name: 'alpha', running: true, agent_running: true, next_wake_display: 'in 1 h', completed: true, archived: false, has_open_question: true, has_missed_call: true },
+    {
+      id: 'cham-a',
+      name: 'alpha',
+      running: true,
+      agent_running: true,
+      next_wake_display: 'in 1 h',
+      completed: true,
+      archived: false,
+      has_open_question: true,
+      has_missed_call: true,
+      latest_missed_call: {
+        request_id: 'req-1',
+        subject: 'Check rollout',
+        urgency: 'urgent',
+        created_at: '2026-06-01T10:00:00',
+      },
+    },
   ])
   const list = await new HubClient({ ...OPTS, fetch: fetchFn }).listChambers()
   expect(list).toEqual([
-    { id: 'cham-b', name: 'beta', running: false, agentRunning: undefined, nextWakeDisplay: null, completed: false, archived: false, hasOpenQuestion: false, hasMissedCall: false },
-    { id: 'cham-a', name: 'alpha', running: true, agentRunning: true, nextWakeDisplay: 'in 1 h', completed: true, archived: false, hasOpenQuestion: true, hasMissedCall: true },
+    { id: 'cham-b', name: 'beta', running: false, agentRunning: undefined, nextWakeDisplay: null, completed: false, archived: false, hasOpenQuestion: false, hasMissedCall: false, latestMissedCall: null },
+    {
+      id: 'cham-a',
+      name: 'alpha',
+      running: true,
+      agentRunning: true,
+      nextWakeDisplay: 'in 1 h',
+      completed: true,
+      archived: false,
+      hasOpenQuestion: true,
+      hasMissedCall: true,
+      latestMissedCall: {
+        requestId: 'req-1',
+        subject: 'Check rollout',
+        urgency: 'urgent',
+        createdAt: '2026-06-01T10:00:00',
+      },
+    },
   ])
   expect(vi.mocked(fetchFn).mock.calls[0][1]?.headers).toMatchObject({ Authorization: 'Bearer tok123' })
 })

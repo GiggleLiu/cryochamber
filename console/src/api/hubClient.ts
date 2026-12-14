@@ -8,7 +8,20 @@ import type {
   ChamberMessage,
   IncomingCall,
   InviteAccess,
+  MissedCallSummary,
 } from './types'
+
+function parseMissedCallSummary(raw: unknown): MissedCallSummary | null {
+  if (!raw || typeof raw !== 'object') return null
+  const m = raw as Record<string, unknown>
+  if (typeof m.request_id !== 'string' || !m.request_id) return null
+  return {
+    requestId: m.request_id,
+    subject: typeof m.subject === 'string' ? m.subject : '',
+    urgency: m.urgency === 'urgent' ? 'urgent' : 'normal',
+    createdAt: typeof m.created_at === 'string' ? m.created_at : '',
+  }
+}
 
 /** Raw hub index row → `Chamber`. Absent liveness flags stay absent because
  * the hub has not said the chamber is stopped. A stopped chamber's schedule
@@ -28,6 +41,7 @@ export function toChamber(raw: Record<string, unknown>): Chamber {
     archived: raw.archived === true,
     hasOpenQuestion: raw.has_open_question === true,
     hasMissedCall: raw.has_missed_call === true,
+    latestMissedCall: parseMissedCallSummary(raw.latest_missed_call),
   }
 }
 

@@ -69,6 +69,9 @@ export default function App() {
   const accessNotice = useAppStore((s) => s.accessNotice)
   const activeCallChamberId = useAppStore((s) => s.activeCallChamberId)
   const activeCallSessionId = useAppStore((s) => s.activeCallSessionId)
+  const callMinimized = useAppStore((s) => s.callMinimized)
+  const callNotice = useAppStore((s) => s.callNotice)
+  const setCallNotice = useAppStore((s) => s.setCallNotice)
   const incomingCall = useAppStore((s) => s.incomingCall)
   const [inviteToken] = useState<string | typeof MALFORMED_INVITE | null>(takeInviteToken)
   const [downloadNote, setDownloadNote] = useState<string | null>(null)
@@ -305,12 +308,17 @@ export default function App() {
     return () => document.removeEventListener('click', onExternalClick)
   }, [])
 
-  // Auto-dismiss transient download / link notices so they never stick forever.
+  // Auto-dismiss transient download / link / call policy notices so they never stick forever.
   useEffect(() => {
     if (!downloadNote) return
     const timer = setTimeout(() => setDownloadNote(null), 6000)
     return () => clearTimeout(timer)
   }, [downloadNote])
+  useEffect(() => {
+    if (!callNotice) return
+    const timer = setTimeout(() => setCallNotice(null), 5000)
+    return () => clearTimeout(timer)
+  }, [callNotice, setCallNotice])
 
   // Keep native Android background call monitoring in sync whenever hubs/roles
   // or auth/pin states change, and rearm on return to foreground if opted in.
@@ -378,17 +386,15 @@ export default function App() {
         return true
       }
       if (payload.action === 'answer' && scopedChamberId) {
-        // Never silently hijack an active call (which would drop the ongoing
-        // session and reset microphone mute state).
-        if (store.activeCallChamberId) {
-          setDownloadNote('End your current voice call before answering another.')
-          return true
-        }
-        store.navigate({ name: 'conversation', chamberId: scopedChamberId })
-        store.startCall(
+        // Central single-active-call policy in `startCall` refuses hijacking
+        // an ongoing call and publishes `callNotice`.
+        const started = store.startCall(
           scopedChamberId,
           requestId ? { callRequestId: requestId, callback: false } : undefined,
         )
+        if (started) {
+          store.navigate({ name: 'conversation', chamberId: scopedChamberId })
+        }
         return true
       }
       if (scopedChamberId) {
@@ -544,7 +550,7 @@ export default function App() {
     connection === 'offline' || (connection === 'connecting' && chambersLoaded)
 
   return (
-    <div className="app">
+    <div className={`app${activeCallChamberId && callMinimized ? ' has-mini-call' : ''}`}>
       <div className="banner-stack">
         {showReconnecting && (
           <div className="banner" role="status">Reconnecting</div>
@@ -563,6 +569,19 @@ export default function App() {
             </button>
           </div>
         )}
+        {callNotice && (
+          <div className="banner banner-info" role="status">
+            <span>{callNotice}</span>
+            <button
+              type="button"
+              className="banner-dismiss"
+              aria-label="Dismiss call notice"
+              onClick={() => setCallNotice(null)}
+            >
+              ×
+            </button>
+          </div>
+        )}
         {/* A chamber pruned from under the user leaves them on the list with no
             explanation otherwise; cleared by the next navigation. */}
         {accessNotice && (
@@ -570,13 +589,13 @@ export default function App() {
         )}
       </div>
       <ErrorBoundary>
+        {activeCallChamberId && (
+          <CallOverlay key={activeCallSessionId} chamberId={activeCallChamberId} />
+        )}
         {view.name === 'conversation' ? (
           <ConversationView key={view.chamberId} chamberId={view.chamberId} />
         ) : (
           <ProjectsView />
-        )}
-        {activeCallChamberId && (
-          <CallOverlay key={activeCallSessionId} chamberId={activeCallChamberId} />
         )}
         {!activeCallChamberId && incomingCall && (
           <IncomingCallOverlay key={`${incomingCall.chamberId}::${incomingCall.requestId}`} call={incomingCall} />

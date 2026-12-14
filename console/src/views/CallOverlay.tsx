@@ -2,8 +2,10 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { HubClient } from '../api/hubClient'
 import { HubRouter } from '../api/hubRouter'
 import { isUnauthorized } from '../api/types'
-import { registerBackHandler } from '../lib/backStack'
+import { isTopBackHandler, registerBackHandler } from '../lib/backStack'
+import { registerActiveCallBarControls } from '../lib/activeCallBar'
 import { splitChamberKey } from '../lib/hubKeys'
+import { MiniCallBar } from '../components/MiniCallBar'
 import {
   AudioActivationRequiredError,
   buildVoiceWsUrl,
@@ -17,6 +19,7 @@ import { useAppStore, useIsOwner } from '../store/appStore'
 import { MessageBody } from '../components/MessageBody'
 import {
   AlertCircle,
+  ChevronDown,
   Close,
   Layers,
   Message,
@@ -60,7 +63,11 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   const chamber = useAppStore((s) => s.chambers.find((c) => c.id === chamberId))
   const client = useAppStore((s) => s.client)
   const mode = useAppStore((s) => s.mode)
+  const hubs = useAppStore((s) => s.hubs)
   const endCall = useAppStore((s) => s.endCall)
+  const minimized = useAppStore((s) => s.callMinimized)
+  const setMinimized = useAppStore((s) => s.setCallMinimized)
+  const setActiveCallBarState = useAppStore((s) => s.setActiveCallBarState)
   const callRequestId = useAppStore((s) => s.activeCallRequestId)
   const callCallback = useAppStore((s) => s.activeCallCallback)
   const isOwner = useIsOwner(chamberId)
@@ -82,6 +89,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   const [warning, setWarning] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [handoffNote, setHandoffNote] = useState<string | null>(null)
   const [needsAudioActivation, setNeedsAudioActivation] = useState(false)
   const [confirmEnd, setConfirmEnd] = useState(false)
   const clientRef = useRef(client)
@@ -104,6 +112,11 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
     () => (mode === 'app' ? splitChamberKey(chamberId).chamberId : chamberId),
     [mode, chamberId],
   )
+  const hubLabel = useMemo(() => {
+    if (mode !== 'app' || hubs.length <= 1) return undefined
+    const hid = splitChamberKey(chamberId).hubId
+    return hubs.find((h) => h.id === hid)?.label || undefined
+  }, [mode, hubs, chamberId])
   const fetchBlob = useMemo(
     () => (client ? (url: string) => client.fetchBlobFor(chamberId, url) : undefined),
     [client, chamberId],
@@ -135,18 +148,44 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   }, [endCall])
 
   useLayoutEffect(() => {
-    const restoreTo = document.activeElement
     const dialog = dialogRef.current
+    if (minimized) {
+      if (dialog?.open && typeof dialog.close === 'function') dialog.close()
+      return
+    }
+    const restoreTo = document.activeElement
     if (dialog && typeof dialog.showModal === 'function' && !dialog.open) {
       dialog.showModal()
     }
     const unregister = registerBackHandler(handleBackAction)
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return
+      if (!isTopBackHandler(handleBackAction)) return
+      e.preventDefault()
+      handleBackAction()
+    }
+    document.addEventListener('keydown', onKey)
     return () => {
       unregister()
+      document.removeEventListener('keydown', onKey)
       if (dialog?.open && typeof dialog.close === 'function') dialog.close()
       if (restoreTo instanceof HTMLElement && document.contains(restoreTo)) restoreTo.focus()
     }
-  }, [handleBackAction])
+  }, [minimized, handleBackAction])
+
+  // Auto-expand if the call needs attention (autoplay activation, error, or time limit).
+  useEffect(() => {
+    if (minimized && (needsAudioActivation || error || notice)) {
+      setMinimized(false)
+    }
+  }, [minimized, needsAudioActivation, error, notice, setMinimized])
+
+  // Auto-clear transient delegation handoff chip.
+  useEffect(() => {
+    if (!handoffNote) return
+    const t = setTimeout(() => setHandoffNote(null), 6000)
+    return () => clearTimeout(t)
+  }, [handoffNote])
 
   useEffect(() => {
     const activeClient = clientRef.current
@@ -208,6 +247,9 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
         if (cancelled) return
         setCards((prev) => [card, ...prev])
         if (!cardsOpenRef.current) setUnreadCards((n) => n + 1)
+        if (card.kind === 'delegated' || card.kind === 'delegation') {
+          setHandoffNote(card.title || 'Handed off to chamber agent')
+        }
       },
       // Animate audio-reactive orb scales directly on the DOM refs instead of
       // calling React setState at ~80 Hz.
@@ -287,6 +329,9 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
               ? { callRequestId, callback: callCallback || attempt > 0 }
               : undefined,
           )
+          if (callRequestId) {
+            useAppStore.getState().confirmCallRequestClaimed(chamberId, callRequestId)
+          }
           return buildVoiceWsUrl(baseUrl, ticket.ws_path)
         }, hub)
       } catch (err) {
@@ -388,40 +433,93 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
 
   const latestCard = cards[0] ?? null
   const roleBadge = isOwner ? 'Owner' : canAct ? 'Collaborator' : 'Discuss'
+  const statusText = muted && phase === 'listening' ? 'Muted' : phaseLabel(phase, detail)
+  const canMinimize = !needsAudioActivation && !error && !notice && phase !== 'ended'
+
+  const barActionsRef = useRef({ toggleMute, handleHangup })
+  barActionsRef.current = { toggleMute, handleHangup }
+
+  useEffect(() => {
+    return registerActiveCallBarControls({
+      toggleMute: () => barActionsRef.current.toggleMute(),
+      hangup: () => barActionsRef.current.handleHangup(),
+    })
+  }, [])
+
+  useEffect(() => {
+    setActiveCallBarState({
+      chamberId,
+      chamberName: chamber?.name ?? 'Project call',
+      hubLabel,
+      phase,
+      statusText,
+      elapsed,
+      muted,
+      warning,
+      handoffNote,
+    })
+  }, [
+    chamberId,
+    chamber?.name,
+    hubLabel,
+    phase,
+    statusText,
+    elapsed,
+    muted,
+    warning,
+    handoffNote,
+    setActiveCallBarState,
+  ])
+
+  useEffect(() => {
+    return () => setActiveCallBarState(null)
+  }, [setActiveCallBarState])
 
   return (
-    <dialog
-      ref={dialogRef}
-      className="call-overlay"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Voice call"
-      onCancel={(e) => {
-        e.preventDefault()
-        e.stopPropagation()
-        handleBackAction()
-      }}
-    >
-      <header className="call-header">
-        <div className="call-title-block">
-          <strong className="call-room-name">{chamber?.name ?? 'Project call'}</strong>
-          <div className="call-meta">
-            <span className="call-timer">{formatTimer(elapsed)}</span>
-            {maxSecs !== null && (
-              <span className="call-cap"> / {formatTimer(maxSecs)}</span>
-            )}
-            <span className="call-badge">{roleBadge}</span>
+    <>
+      {minimized && <MiniCallBar />}
+      <dialog
+        ref={dialogRef}
+        hidden={minimized}
+        className="call-overlay"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Voice call"
+        onCancel={(e) => {
+          e.preventDefault()
+          e.stopPropagation()
+          handleBackAction()
+        }}
+      >
+        <header className="call-header">
+          <button
+            type="button"
+            className="call-header-icon-btn"
+            aria-label="Minimize call"
+            onClick={() => setMinimized(true)}
+            disabled={!canMinimize}
+          >
+            <ChevronDown size={22} />
+          </button>
+          <div className="call-title-block">
+            <strong className="call-room-name">{chamber?.name ?? 'Project call'}</strong>
+            <div className="call-meta">
+              <span className="call-timer">{formatTimer(elapsed)}</span>
+              {maxSecs !== null && (
+                <span className="call-cap"> / {formatTimer(maxSecs)}</span>
+              )}
+              <span className="call-badge">{roleBadge}</span>
+            </div>
           </div>
-        </div>
-        <button
-          type="button"
-          className={`call-chip-btn${showCaptions ? ' is-on' : ''}`}
-          aria-pressed={showCaptions}
-          onClick={() => setShowCaptions((v) => !v)}
-        >
-          CC
-        </button>
-      </header>
+          <button
+            type="button"
+            className={`call-chip-btn${showCaptions ? ' is-on' : ''}`}
+            aria-pressed={showCaptions}
+            onClick={() => setShowCaptions((v) => !v)}
+          >
+            CC
+          </button>
+        </header>
 
       {confirmEnd && phase !== 'ended' && !error && !notice && (
         <div className="call-banner call-banner-info" role="status">
@@ -493,8 +591,15 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
         </div>
 
         <p className="call-status" role="status">
-          {muted && phase === 'listening' ? 'Muted' : phaseLabel(phase, detail)}
+          {statusText}
         </p>
+
+        {handoffNote && (
+          <div className="call-handoff-chip" role="status">
+            <span className="voice-live-dot" aria-hidden="true" />
+            <span>Handed off to chamber agent · {handoffNote}</span>
+          </div>
+        )}
 
         {showCaptions && captions.length > 0 && (
           <div
@@ -648,5 +753,6 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
         </button>
       </footer>
     </dialog>
+    </>
   )
 }

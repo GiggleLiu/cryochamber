@@ -97,6 +97,7 @@ pub async fn get_chambers(
                             // Missed-call status is owner-only (guests cannot
                             // receive or answer agent-initiated calls).
                             obj.insert("has_missed_call".into(), Value::Bool(false));
+                            obj.remove("latest_missed_call");
                         }
                         c
                     })

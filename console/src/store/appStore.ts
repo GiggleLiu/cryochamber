@@ -8,6 +8,7 @@ import {
   type ChamberMessage,
   type Credentials,
   type IncomingCall,
+  type MissedCallSummary,
 } from '../api/types'
 import { chamberKey, legacyHubIdFor, splitChamberKey } from '../lib/hubKeys'
 import type { HubAccount, HubsBackend } from './hubs'
@@ -103,6 +104,42 @@ function patchCallRequestStatus(
   return updated ?? messagesByChamber
 }
 
+function sameMissedCall(
+  a: MissedCallSummary | null | undefined,
+  b: MissedCallSummary | null | undefined,
+): boolean {
+  if (!a && !b) return true
+  if (!a || !b) return false
+  return (
+    a.requestId === b.requestId &&
+    a.subject === b.subject &&
+    a.urgency === b.urgency &&
+    a.createdAt === b.createdAt
+  )
+}
+
+function reconcileCallRequestStatuses(
+  chamberId: string,
+  list: ChamberMessage[],
+  known: Record<string, 'claimed' | 'completed' | 'declined' | 'missed'>,
+): ChamberMessage[] {
+  const hubId = splitChamberKey(chamberId).hubId
+  let changed = false
+  const next = list.map((m) => {
+    const cr = m.callRequest
+    if (!cr?.request_id) return m
+    const override = known[scopedCallKey(hubId, cr.request_id)]
+    if (!override) return m
+    // Never let a stale history fetch revert a terminal status back to ringing/claimed.
+    if (cr.status === 'ringing' || (cr.status === 'claimed' && override !== 'claimed')) {
+      changed = true
+      return { ...m, callRequest: { ...cr, status: override } }
+    }
+    return m
+  })
+  return changed ? next : list
+}
+
 /** Per account: whether the projects list shows the completed and archived
  * folds. A name is reusable and a token is not, so the preference is keyed on
  * the token like every other per-account store. */
@@ -119,7 +156,20 @@ const LIVENESS_FIELDS = [
   'archived',
   'hasOpenQuestion',
   'hasMissedCall',
+  'latestMissedCall',
 ] as const satisfies ReadonlyArray<keyof Chamber>
+
+export interface ActiveCallBarSnapshot {
+  chamberId: string
+  chamberName: string
+  hubLabel?: string
+  phase: string
+  statusText: string
+  elapsed: number
+  muted: boolean
+  warning: string | null
+  handoffNote: string | null
+}
 
 export const AUTH_LOGOUT_REASON = 'Your session is no longer valid — please sign in again.'
 export const ACCESS_REVOKED_NOTICE = 'You no longer have access to this chamber.'
@@ -307,12 +357,24 @@ export interface AppState {
   /** Monotonic per-call session identity so CallOverlay always mounts fresh
    * (zero stale mute/captions/cards across call switches). */
   activeCallSessionId: number
+  /** True when the active CallOverlay is collapsed into the floating live bar
+   * so the user can browse rooms, transcripts, or plan.md while talking. */
+  callMinimized: boolean
+  /** Reactive snapshot rendered by `<MiniCallBar />` in both the app shell and
+   * any open modal `<Sheet>` while a live call is minimized. */
+  activeCallBarState: ActiveCallBarSnapshot | null
+  /** Transient banner notice for call policy refusals (e.g. attempting to
+   * start a second call while one is already active). */
+  callNotice: string | null
   /** Currently ringing agent-initiated incoming call, if any (head of queue). */
   incomingCall: IncomingCall | null
   incomingCalls: IncomingCall[]
   /** Terminal request keys remembered for 15m so delayed SSE/bg events cannot
    * resurrect an already answered, declined, or expired call. */
   resolvedCallIds: Record<string, number>
+  /** Monotonic per-request status memory so delayed history fetches never
+   * revert terminal SSE transitions back to `ringing`. */
+  callRequestStatusById: Record<string, 'claimed' | 'completed' | 'declined' | 'missed'>
   /** Version of the hub serving this console; null until whoami answers. */
   hubVersion: string | null
   showCompletedArchived: boolean
@@ -361,8 +423,13 @@ export interface AppState {
       version?: string | null
     },
   ): void
-  startCall(chamberId: string, opts?: { callRequestId?: string; callback?: boolean }): void
+  /** Returns `false` when refused because another call is already active. */
+  startCall(chamberId: string, opts?: { callRequestId?: string; callback?: boolean }): boolean
+  confirmCallRequestClaimed(chamberId: string, requestId: string): void
   endCall(): void
+  setCallMinimized(minimized: boolean): void
+  setActiveCallBarState(snapshot: ActiveCallBarSnapshot | null): void
+  setCallNotice(notice: string | null): void
   setIncomingCall(call: IncomingCall | null): void
   clearIncomingCall(requestId?: string, opts?: { hubId?: string; chamberId?: string; reason?: string }): void
   reconcileHubCalls(hubId: string, liveCalls: IncomingCall[]): void
@@ -431,9 +498,13 @@ const initialData = {
   activeCallRequestId: null as string | null,
   activeCallCallback: false,
   activeCallSessionId: 0,
+  callMinimized: false,
+  activeCallBarState: null as ActiveCallBarSnapshot | null,
+  callNotice: null as string | null,
   incomingCall: null as IncomingCall | null,
   incomingCalls: [] as IncomingCall[],
   resolvedCallIds: {} as Record<string, number>,
+  callRequestStatusById: {} as Record<string, 'claimed' | 'completed' | 'declined' | 'missed'>,
   hubVersion: null as string | null,
   showCompletedArchived: false,
   connection: 'connecting' as Connection,
@@ -555,9 +626,13 @@ export const useAppStore = create<AppState>()((set, get) => {
         activeCallChamberId: null,
         activeCallRequestId: null,
         activeCallCallback: false,
+        callMinimized: false,
+        activeCallBarState: null,
+        callNotice: null,
         incomingCall: null,
         incomingCalls: [],
         resolvedCallIds: {},
+        callRequestStatusById: {},
         showCompletedArchived: loadShowCompleted(c),
         ...(cached
           ? {
@@ -729,6 +804,8 @@ export const useAppStore = create<AppState>()((set, get) => {
         pinFailedHubs: state.pinFailedHubs.filter((id) => id !== hubId),
         activeCallChamberId,
         activeCallRequestId,
+        callMinimized: activeCallChamberId === null ? false : state.callMinimized,
+        activeCallBarState: activeCallChamberId === null ? null : state.activeCallBarState,
         incomingCalls: survivingIncoming,
         incomingCall: survivingIncoming[0] ?? null,
         // A conversation on a forgotten hub has nowhere left to talk to.
@@ -763,38 +840,72 @@ export const useAppStore = create<AppState>()((set, get) => {
       })),
 
     startCall: (chamberId, opts) => {
+      const current = get()
+      // Enforce the single-active-call policy centrally so tapping Talk on
+      // another chamber or an unrelated callback card never silently drops the
+      // ongoing call or resets microphone mute state.
+      if (current.activeCallChamberId) {
+        const sameTarget =
+          current.activeCallChamberId === chamberId &&
+          (!opts?.callRequestId || opts.callRequestId === current.activeCallRequestId)
+        if (sameTarget) {
+          if (current.callMinimized) set({ callMinimized: false })
+          return true
+        }
+        set({ callNotice: 'End your current voice call before starting another.' })
+        return false
+      }
       // Unlock AudioContext synchronously while still inside the tap gesture
       // (required on iOS Safari before React mounts CallOverlay).
       prewarmVoiceAudio()
       set((state) => {
         const reqId = opts?.callRequestId ?? null
         const hubId = splitChamberKey(chamberId).hubId
-        const nextIncoming = reqId
-          ? state.incomingCalls.filter(
-              (c) => !(c.requestId === reqId && callHubId(c) === hubId),
-            )
-          : state.incomingCalls
-        const resolved = reqId
-          ? {
-              ...pruneResolvedCallIds(state.resolvedCallIds),
-              [scopedCallKey(hubId, reqId)]: Date.now(),
-            }
-          : state.resolvedCallIds
-        if (reqId) {
-          cancelAndroidCallNotification(reqId, hubId)
-          closeSwCallNotifications(reqId)
-        }
+        // Dismiss an active incoming ring overlay on Answer; do NOT mark the
+        // request claimed/resolved until `createVoiceTicket` succeeds so a
+        // failed mic check never corrupts subsequent callback selection.
+        const nextIncoming =
+          reqId && opts?.callback !== true
+            ? state.incomingCalls.filter(
+                (c) => !(c.requestId === reqId && callHubId(c) === hubId),
+              )
+            : state.incomingCalls
         return {
           activeCallChamberId: chamberId,
           activeCallRequestId: reqId,
           activeCallCallback: opts?.callback === true,
           activeCallSessionId: state.activeCallSessionId + 1,
+          callMinimized: false,
+          callNotice: null,
           incomingCalls: nextIncoming,
           incomingCall: nextIncoming[0] ?? null,
+        }
+      })
+      return true
+    },
+    confirmCallRequestClaimed: (chamberId, requestId) => {
+      if (!requestId) return
+      const hubId = splitChamberKey(chamberId).hubId
+      cancelAndroidCallNotification(requestId, hubId)
+      closeSwCallNotifications(requestId)
+      set((state) => {
+        const key = scopedCallKey(hubId, requestId)
+        const resolved = {
+          ...pruneResolvedCallIds(state.resolvedCallIds),
+          [key]: Date.now(),
+        }
+        return {
           resolvedCallIds: resolved,
-          messagesByChamber: reqId
-            ? patchCallRequestStatus(state.messagesByChamber, reqId, 'claimed', chamberId)
-            : state.messagesByChamber,
+          callRequestStatusById: {
+            ...state.callRequestStatusById,
+            [key]: 'claimed',
+          },
+          messagesByChamber: patchCallRequestStatus(
+            state.messagesByChamber,
+            requestId,
+            'claimed',
+            chamberId,
+          ),
         }
       })
     },
@@ -804,8 +915,16 @@ export const useAppStore = create<AppState>()((set, get) => {
         activeCallChamberId: null,
         activeCallRequestId: null,
         activeCallCallback: false,
+        callMinimized: false,
+        activeCallBarState: null,
       })
     },
+    setCallMinimized: (minimized) =>
+      set((state) =>
+        state.activeCallChamberId ? { callMinimized: minimized } : { callMinimized: false },
+      ),
+    setActiveCallBarState: (snapshot) => set({ activeCallBarState: snapshot }),
+    setCallNotice: (notice) => set({ callNotice: notice }),
     setIncomingCall: (call) =>
       set((state) => {
         if (!call) return { incomingCall: null, incomingCalls: [] }
@@ -877,6 +996,17 @@ export const useAppStore = create<AppState>()((set, get) => {
         }
         closeSwCallNotifications(requestId)
         const nextStatus = statusFromClaimReason(opts?.reason)
+        const nextStatusMap = nextStatus ? { ...state.callRequestStatusById } : state.callRequestStatusById
+        if (nextStatus) {
+          if (targetHub !== undefined) {
+            nextStatusMap[scopedCallKey(targetHub, requestId)] = nextStatus
+          } else {
+            for (const m of matching) {
+              nextStatusMap[scopedCallKey(callHubId(m), m.requestId)] = nextStatus
+            }
+            nextStatusMap[scopedCallKey('', requestId)] = nextStatus
+          }
+        }
         const messagesByChamber = nextStatus
           ? patchCallRequestStatus(state.messagesByChamber, requestId, nextStatus, opts?.chamberId)
           : state.messagesByChamber
@@ -884,6 +1014,7 @@ export const useAppStore = create<AppState>()((set, get) => {
           incomingCalls: remaining,
           incomingCall: remaining[0] ?? null,
           resolvedCallIds: resolved,
+          callRequestStatusById: nextStatusMap,
           messagesByChamber,
         }
       }),
@@ -969,7 +1100,12 @@ export const useAppStore = create<AppState>()((set, get) => {
           let changed = false
           for (const k of LIVENESS_FIELDS) {
             const v = fresh[k]
-            if (v === undefined || Object.is(v, c[k])) continue
+            if (v === undefined) continue
+            if (k === 'latestMissedCall') {
+              if (sameMissedCall(v as MissedCallSummary | null, c.latestMissedCall)) continue
+            } else if (Object.is(v, c[k])) {
+              continue
+            }
             Object.assign(patch, { [k]: v })
             changed = true
           }
@@ -1012,7 +1148,11 @@ export const useAppStore = create<AppState>()((set, get) => {
         return {
           messagesByChamber: {
             ...state.messagesByChamber,
-            [chamberId]: mergeMessages(older, msgs, raced),
+            [chamberId]: reconcileCallRequestStatuses(
+              chamberId,
+              mergeMessages(older, msgs, raced),
+              state.callRequestStatusById,
+            ),
           },
           loadedChambers: state.loadedChambers.includes(chamberId)
             ? state.loadedChambers
@@ -1214,6 +1354,34 @@ export function voiceEnabledFor(
 
 export function useVoiceEnabled(scope?: string): boolean {
   return useAppStore((s) => voiceEnabledFor(s, scope))
+}
+
+/** True when a new voice call can actually be initiated for `chamberId`:
+ * voice must be enabled on its hub AND that hub must be reachable/authenticated. */
+export function isVoiceCallable(
+  s: Pick<
+    AppState,
+    | 'mode'
+    | 'connection'
+    | 'connectionByHub'
+    | 'authFailedHubs'
+    | 'pinFailedHubs'
+    | 'voiceEnabled'
+    | 'voiceEnabledByHub'
+  >,
+  chamberId: string,
+): boolean {
+  if (!voiceEnabledFor(s, chamberId)) return false
+  if (s.mode === 'app') {
+    const hubId = splitChamberKey(chamberId).hubId
+    if (s.pinFailedHubs.includes(hubId) || s.authFailedHubs.includes(hubId)) return false
+    return s.connectionByHub[hubId] !== 'offline'
+  }
+  return s.connection !== 'offline'
+}
+
+export function useVoiceCallable(chamberId: string): boolean {
+  return useAppStore((s) => isVoiceCallable(s, chamberId))
 }
 
 export function resetAppStore(): void {

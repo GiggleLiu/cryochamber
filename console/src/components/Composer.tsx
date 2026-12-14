@@ -3,8 +3,24 @@ import { useAppStore } from '../store/appStore'
 import { draftKey, sendViaOutbox } from '../lib/outbox'
 import { accountKey } from '../lib/account'
 import { IMAGE_EXT_RE } from '../lib/images'
-import { ArrowUp, Paperclip, Phone } from './Icon'
+import { ArrowUp, ChevronDown, Paperclip, Phone } from './Icon'
 import { attachmentMarkdown, fileSize } from '../lib/attachments'
+import type { Credentials } from '../api/types'
+
+/** True when this room already holds an unsent text draft or staged files so
+ * the voice-first room dock can keep the text composer open without hiding it. */
+export function hasSavedDraft(creds: Credentials | null, chamberId: string): boolean {
+  try {
+    const key = draftKey(creds ? accountKey(creds) : 'app', chamberId)
+    if ((localStorage.getItem(key) ?? '').trim().length > 0) return true
+    const rawFiles = localStorage.getItem(`${key}.files`)
+    if (!rawFiles) return false
+    const parsed: unknown = JSON.parse(rawFiles)
+    return Array.isArray(parsed) && parsed.length > 0
+  } catch {
+    return false
+  }
+}
 
 interface StagedFile {
   id: string
@@ -25,9 +41,19 @@ function hasHardwareKeyboard(): boolean {
 export function Composer({
   chamberId,
   onCall,
+  onCollapse,
+  autoFocus = false,
+  visible = true,
+  onUserActivity,
+  onPendingUploadsChange,
 }: {
   chamberId: string
   onCall?: () => void
+  onCollapse?: () => void
+  autoFocus?: boolean
+  visible?: boolean
+  onUserActivity?: () => void
+  onPendingUploadsChange?: (hasPending: boolean) => void
 }) {
   const creds = useAppStore(s => s.creds)
   const account = creds ? accountKey(creds) : 'app'
@@ -38,6 +64,11 @@ export function Composer({
       chamberId={chamberId}
       storageKey={key}
       onCall={onCall}
+      onCollapse={onCollapse}
+      autoFocus={autoFocus}
+      visible={visible}
+      onUserActivity={onUserActivity}
+      onPendingUploadsChange={onPendingUploadsChange}
     />
   )
 }
@@ -46,10 +77,20 @@ function DraftComposer({
   chamberId,
   storageKey,
   onCall,
+  onCollapse,
+  autoFocus,
+  visible,
+  onUserActivity,
+  onPendingUploadsChange,
 }: {
   chamberId: string
   storageKey: string
   onCall?: () => void
+  onCollapse?: () => void
+  autoFocus: boolean
+  visible: boolean
+  onUserActivity?: () => void
+  onPendingUploadsChange?: (hasPending: boolean) => void
 }) {
   const client = useAppStore(s => s.client)
   const [text, setText] = useState(() => localStorage.getItem(storageKey) ?? '')
@@ -75,6 +116,12 @@ function DraftComposer({
     const urls = previews.current
     return () => { alive.current = false; urls.forEach(url => URL.revokeObjectURL(url)) }
   }, [])
+  useEffect(() => {
+    if (visible && autoFocus) ta.current?.focus()
+  }, [visible, autoFocus])
+  useEffect(() => {
+    onPendingUploadsChange?.(files.some(f => f.state !== 'ready'))
+  }, [files, onPendingUploadsChange])
   useEffect(() => {
     if (text) localStorage.setItem(storageKey, text)
     else localStorage.removeItem(storageKey)
@@ -109,6 +156,7 @@ function DraftComposer({
   }, [files, client, chamberId])
 
   function addFiles(incoming: File[]) {
+    onUserActivity?.()
     setNotice('')
     const added: StagedFile[] = []
     for (const file of incoming) {
@@ -154,11 +202,22 @@ function DraftComposer({
       </li>)}
     </ul>}
     <div className="composer">
+      {onCollapse && (
+        <button
+          type="button"
+          className="icon-btn composer-collapse-btn"
+          aria-label="Hide keyboard"
+          onClick={onCollapse}
+        >
+          <ChevronDown size={20} />
+        </button>
+      )}
       <button type="button" className="icon-btn" aria-label="Attach file" onClick={() => input.current?.click()}><Paperclip size={21} /></button>
       <input ref={input} type="file" aria-label="Attach file" hidden multiple onChange={e => { addFiles(Array.from(e.target.files ?? [])); e.target.value = '' }} />
       <textarea ref={ta} rows={1} value={text} aria-label="Message" placeholder="Message the agent…"
-        onChange={e => setText(e.target.value)}
-        onPaste={e => { const pasted = Array.from(e.clipboardData.files); if (pasted.length) { e.preventDefault(); addFiles(pasted) } }}
+        onFocus={() => onUserActivity?.()}
+        onChange={e => { onUserActivity?.(); setText(e.target.value) }}
+        onPaste={e => { onUserActivity?.(); const pasted = Array.from(e.clipboardData.files); if (pasted.length) { e.preventDefault(); addFiles(pasted) } }}
         onKeyDown={e => { if (!e.nativeEvent.isComposing && e.key === 'Enter' && !e.shiftKey && hasHardwareKeyboard()) { e.preventDefault(); send() } }} />
       <button type="button" className="send-btn" aria-label="Send" onClick={send} disabled={pending || (!text.trim() && !files.length)}><ArrowUp size={21} /></button>
       {onCall && (

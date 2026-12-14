@@ -29,6 +29,17 @@ export const ChevronLeft = (p: IconProps) => (
   <Svg {...p}><path d="M15 5l-7 7 7 7" /></Svg>
 )
 
+export const ChevronDown = (p: IconProps) => (
+  <Svg {...p}><path d="M5 9l7 7 7-7" /></Svg>
+)
+
+export const Keyboard = (p: IconProps) => (
+  <Svg {...p}>
+    <rect x="2.5" y="5.5" width="19" height="13" rx="2.5" />
+    <path d="M6.5 9.5h.01M10 9.5h.01M13.5 9.5h.01M17 9.5h.01M6.5 13h.01M10 13h.01M13.5 13h.01M17 13h.01M8 16h8" />
+  </Svg>
+)
+
 export const ArrowDown = (p: IconProps) => (
   <Svg {...p}><path d="M12 5v14M6 13l6 6 6-6" /></Svg>
 )
