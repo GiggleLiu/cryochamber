@@ -50,6 +50,16 @@ pub(crate) fn is_pid_alive(pid: u32) -> bool {
     pid_probe_indicates_alive(ret, errno)
 }
 
+/// Returns true when at least one process in process group `pgid` still exists.
+pub(crate) fn is_process_group_alive(pgid: u32) -> bool {
+    if pgid <= 1 || pgid > i32::MAX as u32 {
+        return false;
+    }
+    let ret = unsafe { libc::kill(-(pgid as i32), 0) };
+    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    pid_probe_indicates_alive(ret, errno)
+}
+
 /// Send SIGTERM to a process, wait for it to exit, escalate to SIGKILL if needed.
 pub fn terminate_pid(pid: u32) -> Result<()> {
     anyhow::ensure!(

@@ -100,3 +100,36 @@ fn archive_runtime_moves_calls_directory_into_history() {
         .join("2026-12-13_alice_abc.md")
         .is_file());
 }
+
+#[test]
+fn prepare_start_refuses_when_daemon_lock_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("cryo.toml"), "agent = \"claude\"\n").unwrap();
+    std::fs::write(dir.path().join("plan.md"), "# Plan\n").unwrap();
+    let _held =
+        crate::persistence::FileLock::lock_exclusive(&daemon_lock_path(dir.path())).unwrap();
+
+    let err = prepare_start(dir.path(), StartOptions::default()).unwrap_err();
+    assert!(err.to_string().contains("already running"), "{err}");
+}
+
+#[test]
+fn stop_chamber_refuses_to_clear_pid_when_daemon_lock_is_held_and_ipc_unreachable() {
+    let dir = tempfile::tempdir().unwrap();
+    let _held =
+        crate::persistence::FileLock::lock_exclusive(&daemon_lock_path(dir.path())).unwrap();
+    let st = state(Some(std::process::id()), Some("live-daemon"));
+    state::save_state(&state::state_path(dir.path()), &st).unwrap();
+
+    let err = stop_chamber(dir.path()).unwrap_err();
+    assert!(err.to_string().contains(".daemon.lock"), "{err}");
+
+    let after = state::load_state(&state::state_path(dir.path()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after.pid,
+        Some(std::process::id()),
+        "timer.json PID must remain untouched when daemon liveness is uncertain"
+    );
+}

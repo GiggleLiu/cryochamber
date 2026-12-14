@@ -12,6 +12,16 @@ pub const IPC_PROTOCOL_VERSION: u32 = 10;
 /// single-threaded daemon never wedges on one connection.
 const ACCEPT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Default IPC client read/write timeout for ordinary commands (`send`,
+/// `receive`, `dialog`, `todo`, `hello`, `ping`). Prevents callers from hanging
+/// indefinitely if the daemon is stalled.
+pub const DEFAULT_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Tighter IPC client timeout for liveness probes (`daemon_responding`), so
+/// lifecycle commands (`stop`, `restart`, `wait_for_live_daemon`) always honor
+/// their outer deadlines.
+pub const PROBE_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Upper bound on the bytes read for one request line. A client that streams
 /// without ever sending a newline cannot grow daemon memory without bound;
 /// once the cap is hit the connection is dropped if the bytes don't parse.
@@ -93,15 +103,43 @@ pub fn send_request(dir: &Path, request: &Request) -> anyhow::Result<Response> {
 }
 
 /// Send a request to the daemon with an explicit daemon instance ID.
+///
+/// Ordinary requests use [`DEFAULT_CLIENT_IO_TIMEOUT`] for both write and read.
+/// `Request::Hibernate` uses a bounded write timeout but an unbounded read
+/// timeout because the daemon intentionally parks the connection during the
+/// post-hibernate linger window.
 pub fn send_request_with_instance_id(
     dir: &Path,
     request: &Request,
     instance_id: Option<&str>,
 ) -> anyhow::Result<Response> {
+    let read_timeout = match request {
+        Request::Hibernate { .. } => None,
+        _ => Some(DEFAULT_CLIENT_IO_TIMEOUT),
+    };
+    send_request_with_timeouts(
+        dir,
+        request,
+        instance_id,
+        Some(DEFAULT_CLIENT_IO_TIMEOUT),
+        read_timeout,
+    )
+}
+
+/// Send a request to the daemon with explicit client write/read timeouts.
+pub fn send_request_with_timeouts(
+    dir: &Path,
+    request: &Request,
+    instance_id: Option<&str>,
+    write_timeout: Option<Duration>,
+    read_timeout: Option<Duration>,
+) -> anyhow::Result<Response> {
     let path = socket_path(dir);
     let mut stream = UnixStream::connect(&path).map_err(|e| {
         anyhow::anyhow!("Cannot connect to daemon socket at {}: {e}", path.display())
     })?;
+    let _ = stream.set_write_timeout(write_timeout);
+    let _ = stream.set_read_timeout(read_timeout);
 
     let envelope = SocketEnvelope {
         instance_id: instance_id.map(str::to_string),

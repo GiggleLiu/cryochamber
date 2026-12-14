@@ -35,6 +35,11 @@ pub struct TodoItem {
     pub done: bool,
     #[serde(default)]
     pub claimed: bool,
+    /// Wake/session identifier owning this in-flight claim. Scopes completion
+    /// and crash-rescheduling so a later unrelated session can never silently
+    /// complete an earlier failed wake's claimed work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_owner: Option<String>,
     #[serde(default)]
     pub at: String,
     #[serde(default = "default_created")]
@@ -87,7 +92,10 @@ pub fn normalize_wake_input(input: &str, now: NaiveDateTime) -> anyhow::Result<S
         return parse_iso_timestamp(s);
     }
     let offset = parse_relative_offset(s)?;
-    Ok((now + offset).format(WAKE_TIME_FMT).to_string())
+    let target = now
+        .checked_add_signed(offset)
+        .ok_or_else(|| anyhow::anyhow!("wake time {input:?} overflows representable date range"))?;
+    Ok(target.format(WAKE_TIME_FMT).to_string())
 }
 
 /// Heuristic: input starts with `YYYY-MM-DD` → try ISO8601.
@@ -137,13 +145,14 @@ pub fn parse_relative_offset(s: &str) -> anyhow::Result<chrono::Duration> {
         anyhow::bail!("{}", wake_input_usage_error(s));
     }
     let unit = parts[1].trim_end_matches('s');
-    match unit {
-        "minute" | "min" => Ok(chrono::Duration::minutes(n)),
-        "hour" | "hr" => Ok(chrono::Duration::hours(n)),
-        "day" => Ok(chrono::Duration::days(n)),
-        "week" => Ok(chrono::Duration::weeks(n)),
+    let delta = match unit {
+        "minute" | "min" => chrono::TimeDelta::try_minutes(n),
+        "hour" | "hr" => chrono::TimeDelta::try_hours(n),
+        "day" => chrono::TimeDelta::try_days(n),
+        "week" => chrono::TimeDelta::try_weeks(n),
         _ => anyhow::bail!("{}", wake_input_usage_error(s)),
-    }
+    };
+    delta.ok_or_else(|| anyhow::anyhow!("relative offset {s:?} overflows representable duration"))
 }
 
 impl TodoFile {
@@ -243,6 +252,7 @@ impl TodoFile {
                 text,
                 done: false,
                 claimed: false,
+                claim_owner: None,
                 at,
                 created,
             });
@@ -258,6 +268,7 @@ impl TodoFile {
                 .with_context(|| format!("Todo item {id} not found"))?;
             item.done = true;
             item.claimed = false;
+            item.claim_owner = None;
             Ok(())
         })
     }
@@ -274,6 +285,14 @@ impl TodoFile {
     }
 
     pub fn claim_due(&self, now: &NaiveDateTime) -> Result<Vec<TodoItem>> {
+        self.claim_due_inner(now, None)
+    }
+
+    pub fn claim_due_for(&self, now: &NaiveDateTime, owner: &str) -> Result<Vec<TodoItem>> {
+        self.claim_due_inner(now, Some(owner))
+    }
+
+    fn claim_due_inner(&self, now: &NaiveDateTime, owner: Option<&str>) -> Result<Vec<TodoItem>> {
         let mut items = load_items(&self.path)?;
         let mut claimed = Vec::new();
         for item in &mut items {
@@ -283,6 +302,7 @@ impl TodoFile {
             if let Ok(at) = parse_wake_time(&item.at) {
                 if at <= *now {
                     item.claimed = true;
+                    item.claim_owner = owner.map(str::to_string);
                     claimed.push(item.clone());
                 }
             }
@@ -294,14 +314,30 @@ impl TodoFile {
     }
 
     pub fn complete_claimed(&self) -> Result<Vec<TodoItem>> {
+        self.complete_claimed_inner(None)
+    }
+
+    /// Complete only claimed TODOs belonging to `owner` so a later session
+    /// cannot accidentally complete an earlier failed wake's still-claimed work.
+    pub fn complete_claimed_for(&self, owner: &str) -> Result<Vec<TodoItem>> {
+        self.complete_claimed_inner(Some(owner))
+    }
+
+    fn complete_claimed_inner(&self, owner: Option<&str>) -> Result<Vec<TodoItem>> {
         self.update(|items| {
             let mut completed = Vec::new();
             for item in items.iter_mut() {
                 if item.done || !item.claimed {
                     continue;
                 }
+                if let Some(expected) = owner {
+                    if item.claim_owner.as_deref() != Some(expected) {
+                        continue;
+                    }
+                }
                 item.done = true;
                 item.claimed = false;
+                item.claim_owner = None;
                 completed.push(item.clone());
             }
             Ok(completed)
@@ -309,22 +345,41 @@ impl TodoFile {
     }
 
     pub fn reschedule_claimed_after_crash(&self, now: NaiveDateTime) -> Result<Vec<u32>> {
+        self.reschedule_claimed_for_after_crash(now, None)
+    }
+
+    /// Reschedule claimed TODOs after a crash. When `owner` is `Some(id)`,
+    /// reschedules only claims owned by that wake; when `None` (daemon startup
+    /// crash recovery), reschedules all orphaned claims.
+    pub fn reschedule_claimed_for_after_crash(
+        &self,
+        now: NaiveDateTime,
+        owner: Option<&str>,
+    ) -> Result<Vec<u32>> {
         self.update(|items| {
             let mut consumed = Vec::new();
             for item in items.iter_mut() {
                 if item.done || !item.claimed {
                     continue;
                 }
+                if let Some(expected) = owner {
+                    if item.claim_owner.as_deref() != Some(expected) {
+                        continue;
+                    }
+                }
                 consumed.push((item.text.clone(), item.at.clone()));
                 item.done = true;
                 item.claimed = false;
+                item.claim_owner = None;
             }
 
             let mut ids = Vec::with_capacity(consumed.len());
             for (text, _) in consumed {
                 let (new_text, attempt) = bump_attempt(&text);
                 let delay_min = retry_delay_minutes(attempt);
-                let at = now + chrono::Duration::minutes(delay_min);
+                let at = now
+                    .checked_add_signed(chrono::TimeDelta::minutes(delay_min))
+                    .unwrap_or(now);
                 let at_str = at.format(WAKE_TIME_FMT).to_string();
 
                 if let Some(existing) = items
@@ -345,6 +400,7 @@ impl TodoFile {
                     text: new_text,
                     done: false,
                     claimed: false,
+                    claim_owner: None,
                     at: at_str,
                     created,
                 });

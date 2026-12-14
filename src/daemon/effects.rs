@@ -153,8 +153,9 @@ impl SessionEffects for FsSessionEffects<'_> {
     }
 
     fn has_unread_inbox(&self) -> bool {
-        self.message_store()
-            .list_inbox_filenames()
+        // Use the same parsing/quarantine eligibility rule as `read_inbox` so a
+        // malformed file cannot permanently wedge `cryo-agent hibernate`.
+        crate::message::list_valid_inbox(self.dir)
             .map(|files| !files.is_empty())
             .unwrap_or(false)
     }

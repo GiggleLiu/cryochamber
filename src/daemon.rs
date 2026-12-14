@@ -370,113 +370,28 @@ struct EventLoopMutations<'a> {
 /// failing write hot.
 const TODO_CLAIM_RETRY_DELAY: Duration = Duration::from_secs(60);
 
-/// Number of trailing agent-log lines included in crash fallback messages.
-const AGENT_LOG_TAIL_LINES: usize = 10;
-/// Cap per included line so one giant line can't bloat the message.
-const AGENT_LOG_TAIL_LINE_CHARS: usize = 200;
-/// Read at most this many bytes from the end of cryo-agent.log.
-const AGENT_LOG_TAIL_READ_BYTES: u64 = 16 * 1024;
+/// Backoff cap (minutes) when unread inbox messages remain after repeated
+/// unsuccessful sessions, so stranded mail always retries without busy-looping.
+const INBOX_RETRY_CAP_MINUTES: i64 = 60;
 
-/// Strip ANSI escape sequences (CSI/OSC) and control characters from one raw
-/// agent-log line so it renders cleanly in an operator-facing message.
-fn strip_ansi(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            match chars.peek() {
-                Some('[') => {
-                    chars.next();
-                    // CSI sequence: parameters end at a final byte in @..~.
-                    for c2 in chars.by_ref() {
-                        if ('\u{40}'..='\u{7e}').contains(&c2) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    // OSC sequence: runs to BEL or ESC \.
-                    while let Some(c2) = chars.next() {
-                        if c2 == '\u{7}' {
-                            break;
-                        }
-                        if c2 == '\u{1b}' {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                _ => {
-                    chars.next();
-                }
-            }
-        } else if c == '\t' {
-            out.push(' ');
-        } else if !c.is_control() {
-            out.push(c);
-        }
-    }
-    out
+/// Compute bounded exponential retry delay for unread inbox messages left
+/// behind after a failed session: 1m, 2m, 4m, 8m, 16m, 32m, capped at 60m.
+fn inbox_retry_delay_minutes(consecutive_failures: u32) -> i64 {
+    let shift = consecutive_failures.saturating_sub(1).min(6);
+    (1_i64 << shift).min(INBOX_RETRY_CAP_MINUTES)
 }
 
-/// Extract the last `AGENT_LOG_TAIL_LINES` non-empty, sanitized lines from raw
-/// agent-log content.
-fn agent_log_tail(content: &str) -> Vec<String> {
-    let cleaned: Vec<String> = content
-        .lines()
-        .map(strip_ansi)
-        .map(|l| l.trim_end().to_string())
-        .filter(|l| !l.is_empty())
-        .collect();
-    cleaned
-        .into_iter()
-        .rev()
-        .take(AGENT_LOG_TAIL_LINES)
-        .map(|l| {
-            if l.chars().count() > AGENT_LOG_TAIL_LINE_CHARS {
-                let mut cut: String = l.chars().take(AGENT_LOG_TAIL_LINE_CHARS).collect();
-                cut.push('…');
-                cut
-            } else {
-                l
-            }
-        })
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect()
-}
-
-/// Debugging suffix appended to crash fallback messages: the tail of
-/// cryo-agent.log in a code fence (a 4-backtick fence survives ``` inside the
-/// log). Empty when the log is missing, unreadable, or has no usable lines —
-/// the fallback must never get worse because diagnostics are unavailable.
-fn crash_debug_suffix(agent_log_path: &Path) -> String {
-    let Some(content) = read_file_tail(agent_log_path, AGENT_LOG_TAIL_READ_BYTES) else {
-        return String::new();
-    };
-    let lines = agent_log_tail(&content);
-    if lines.is_empty() {
-        return String::new();
+/// Non-disclosing pointer appended to crash fallback messages. Raw agent
+/// stdout/stderr stays in the owner-only `cryo-agent.log` so invite holders
+/// and external sync bridges never receive unsanitized diagnostics or secrets.
+fn crash_diagnostic_reference(session_number: u32) -> String {
+    if session_number > 0 {
+        format!(
+            "\n\nDiagnostics for session #{session_number} are in the owner log (`cryo-agent.log`)."
+        )
+    } else {
+        "\n\nDiagnostics are in the owner log (`cryo-agent.log`).".to_string()
     }
-    format!(
-        "\n\nLast agent log output (`cryo-agent.log`):\n````\n{}\n````",
-        lines.join("\n")
-    )
-}
-
-/// Read up to `max_bytes` from the end of a file, lossily decoded.
-fn read_file_tail(path: &Path, max_bytes: u64) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    if len > max_bytes {
-        file.seek(SeekFrom::End(-(max_bytes as i64))).ok()?;
-    }
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf).ok()?;
-    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn daemon_unanswered_reply_text(clean_hibernate: bool) -> &'static str {
@@ -884,27 +799,34 @@ impl Daemon {
         })
     }
 
+    /// Handle one idle socket request. Returns `Ok(true)` if a TODO mutation
+    /// succeeded and the event loop should recompute its cached `next_wake`.
     fn handle_idle_request(
         &self,
         request: crate::socket::Request,
         responder: crate::socket::Responder,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         match DaemonRequest::from(request) {
             DaemonRequest::Ping => {
                 let _ = responder.respond(&crate::socket::Response {
                     ok: true,
                     message: "pong".into(),
                 });
+                Ok(false)
             }
             DaemonRequest::Hello { protocol_version } => {
                 let _ = responder.respond(&ipc_protocol_response(protocol_version));
+                Ok(false)
             }
             DaemonRequest::Todo(todo_request) => {
+                let is_mutation = !matches!(todo_request, request::TodoRequest::List);
                 let mut effects = FileTodoEffects::new(&self.dir);
                 let response =
                     handle_todo_request(todo_request, &mut effects, self.clock.local_now())
                         .into_response();
+                let mutated = is_mutation && response.ok;
                 let _ = responder.respond(&response);
+                Ok(mutated)
             }
             // Reading the inbox is only valid inside an active session, which
             // owns a `SessionInboxState` and therefore a reply obligation (the
@@ -919,6 +841,7 @@ impl Daemon {
                         "No active session. Inbox can only be read while the agent is running."
                             .into(),
                 });
+                Ok(false)
             }
             DaemonRequest::Send { .. } | DaemonRequest::Hibernate { .. } => {
                 let _ = responder.respond(&crate::socket::Response {
@@ -927,21 +850,25 @@ impl Daemon {
                         "No active session. This command is only valid while the agent is running."
                             .into(),
                 });
+                Ok(false)
             }
         }
-        Ok(())
     }
 
+    /// Service all queued idle socket requests. Returns `true` if any TODO
+    /// mutation succeeded so the event loop refreshes `next_wake`.
     fn service_idle_socket_requests(
         &self,
         server: &crate::socket::SocketServer,
         expected_instance_id: Option<&str>,
-    ) {
+    ) -> bool {
+        let mut any_todo_mutated = false;
         loop {
             match server.accept_one(expected_instance_id) {
                 Ok(Some((request, responder))) => {
-                    if let Err(e) = self.handle_idle_request(request, responder) {
-                        eprintln!("Daemon: idle socket request failed: {e}");
+                    match self.handle_idle_request(request, responder) {
+                        Ok(mutated) => any_todo_mutated |= mutated,
+                        Err(e) => eprintln!("Daemon: idle socket request failed: {e}"),
                     }
                 }
                 Ok(None) => break,
@@ -956,6 +883,7 @@ impl Daemon {
                 }
             }
         }
+        any_todo_mutated
     }
 
     fn apply_next_step(
@@ -982,11 +910,19 @@ impl Daemon {
         }
     }
 
-    fn sleep_agent_retry_backoff(&self, duration: Duration) -> bool {
+    fn sleep_agent_retry_backoff(
+        &self,
+        duration: Duration,
+        server: Option<&crate::socket::SocketServer>,
+        expected_instance_id: Option<&str>,
+    ) -> bool {
         let mut remaining = duration;
         while remaining > Duration::ZERO {
             if self.shutdown.load(Ordering::Relaxed) {
                 return false;
+            }
+            if let Some(srv) = server {
+                let _ = self.service_idle_socket_requests(srv, expected_instance_id);
             }
             let step = remaining.min(Duration::from_millis(250));
             self.clock.sleep(step);
@@ -997,15 +933,24 @@ impl Daemon {
 
     /// Run the daemon event loop. Blocks until SIGTERM or plan completion.
     pub fn run(&self) -> Result<()> {
+        // Acquire exclusive OS ownership lock for the entire daemon lifetime
+        // BEFORE loading/mutating timer.json, recovering inbox obligations, or
+        // binding the IPC socket, preventing concurrent starts from racing.
+        let _daemon_lock = match crate::persistence::FileLock::try_lock_exclusive(
+            &crate::lifecycle::daemon_lock_path(&self.dir),
+        )? {
+            Some(lock) => lock,
+            None => anyhow::bail!(
+                "Another daemon is already running for this chamber. Use `cryo cancel` first."
+            ),
+        };
+
         let mut cryo_state =
             state::load_state(&self.state_path)?.context("No cryochamber state found")?;
 
-        // Guard: refuse to start only if another daemon is both locked AND
-        // actually answering on its socket. A stale PID (reboot / PID reuse)
-        // that no longer responds is treated as dead so this daemon can take
-        // over — the code below mints a fresh pid + instance_id. Bailing on
-        // `is_locked` alone could block startup forever behind a PID that now
-        // belongs to some unrelated process.
+        // Secondary guard: refuse to start if another daemon is both locked AND
+        // answering on its socket (covers mixed-version upgrades before
+        // `.daemon.lock` existed).
         if state::is_locked(&cryo_state) && crate::daemon_client::daemon_responding(&self.dir) {
             anyhow::bail!(
                 "Another daemon is already running (PID: {:?}). Use `cryo cancel` first.",
@@ -1020,7 +965,7 @@ impl Daemon {
             crate::config::load_config(&crate::config::config_path(&self.dir))?.unwrap_or_default();
         config.apply_overrides(&cryo_state);
         let stale_session_active = cryo_state.session_active;
-        let recovered_claimed_todos = self.reschedule_claimed_after_crash();
+        let recovered_claimed_todos = self.reschedule_claimed_after_crash(None).unwrap_or(false);
         if stale_session_active || recovered_claimed_todos {
             cryo_state.previous_session_crashed = true;
         }
@@ -1120,6 +1065,9 @@ impl Daemon {
         let mut inbox_wake = false;
         let mut inbox_wake_sources = Vec::new();
         let mut scheduled_wake = false;
+        let mut pending_todo_finalizations: Vec<(String, bool)> = Vec::new();
+        let mut consecutive_inbox_failures: u32 = 0;
+        let mut inbox_retry_wake: Option<NaiveDateTime> = None;
 
         // Inbox messages delivered while the daemon was down (after `cryo
         // restart`, a service auto-restart, or a crash-restart) were never seen
@@ -1144,6 +1092,31 @@ impl Daemon {
                 break;
             }
 
+            // Retry any previously failed TODO claim finalizations before
+            // starting new work so failed claims are never lost or completed
+            // by an unrelated later session.
+            if !pending_todo_finalizations.is_empty() {
+                let mut still_pending = Vec::new();
+                let mut progressed = false;
+                for (owner, is_crash) in pending_todo_finalizations.drain(..) {
+                    let res = if is_crash {
+                        self.reschedule_claimed_after_crash(Some(&owner))
+                            .map(|_| ())
+                    } else {
+                        self.complete_claimed_todos(&owner)
+                    };
+                    if res.is_err() {
+                        still_pending.push((owner, is_crash));
+                    } else {
+                        progressed = true;
+                    }
+                }
+                pending_todo_finalizations = still_pending;
+                if progressed {
+                    next_wake = next_wake_from_todos(&self.dir);
+                }
+            }
+
             if run_now {
                 run_now = false;
                 let is_inbox_wake = inbox_wake;
@@ -1165,10 +1138,10 @@ impl Daemon {
                     active_provider.map(|p| p.env.clone()).unwrap_or_default();
                 let provider_name = active_provider.map(|p| p.name.as_str());
 
-                // Claim the wake's due TODOs once for the whole retry
-                // campaign. TODOs that become due during retry backoff belong
-                // to the next wake, not this failed attempt sequence.
-                let claimed_due = match self.claim_past_due_todos() {
+                // Claim the wake's due TODOs once under a unique wake ID so
+                // completion/rescheduling only ever finalizes THIS wake's work.
+                let wake_id = state::new_instance_id();
+                let claimed_due = match self.claim_past_due_todos(&wake_id) {
                     Ok(count) => count,
                     Err(e) if is_scheduled_wake => {
                         // todo.json unreadable/unwritable at wake time. Keep
@@ -1180,7 +1153,11 @@ impl Daemon {
                             "Daemon: failed to claim due TODOs ({e:#}); retrying in {}s",
                             TODO_CLAIM_RETRY_DELAY.as_secs()
                         );
-                        self.sleep_agent_retry_backoff(TODO_CLAIM_RETRY_DELAY);
+                        self.sleep_agent_retry_backoff(
+                            TODO_CLAIM_RETRY_DELAY,
+                            Some(server),
+                            cryo_state.instance_id.as_deref(),
+                        );
                         continue;
                     }
                     Err(e) => {
@@ -1202,7 +1179,7 @@ impl Daemon {
                 if is_scheduled_wake && claimed_due == 0 {
                     // Fail open on a listing error: skipping is only safe
                     // when the inbox is *known* empty (invariant 2).
-                    let inbox_has_files = crate::message::list_inbox(&self.dir)
+                    let inbox_has_files = crate::message::list_valid_inbox(&self.dir)
                         .map(|files| !files.is_empty())
                         .unwrap_or(true);
                     if !inbox_has_files {
@@ -1251,14 +1228,23 @@ impl Daemon {
                                 retries_used,
                                 MAX_AGENT_RETRIES
                             );
-                            if !self.sleep_agent_retry_backoff(delay) {
+                            if !self.sleep_agent_retry_backoff(
+                                delay,
+                                Some(server),
+                                cryo_state.instance_id.as_deref(),
+                            ) {
                                 eprintln!("Daemon: received shutdown signal");
-                                self.write_deferred_retry_failure_reply();
+                                self.write_deferred_retry_failure_reply(cryo_state.session_number);
                                 cryo_state.previous_session_crashed = outcome.is_crash();
-                                if outcome.is_crash() {
-                                    self.reschedule_claimed_after_crash();
+                                let finalize_res = if outcome.is_crash() {
+                                    self.reschedule_claimed_after_crash(Some(&wake_id))
+                                        .map(|_| ())
                                 } else {
-                                    self.complete_claimed_todos();
+                                    self.complete_claimed_todos(&wake_id)
+                                };
+                                if finalize_res.is_err() {
+                                    pending_todo_finalizations
+                                        .push((wake_id.clone(), outcome.is_crash()));
                                 }
                                 self.save_state_or_log(
                                     cryo_state,
@@ -1271,10 +1257,15 @@ impl Daemon {
                             // Single source of truth: outcome decides crash-status.
                             cryo_state.previous_session_crashed = outcome.is_crash();
                             cryo_state.session_active = false;
-                            if outcome.is_crash() {
-                                self.reschedule_claimed_after_crash();
+                            let finalize_res = if outcome.is_crash() {
+                                self.reschedule_claimed_after_crash(Some(&wake_id))
+                                    .map(|_| ())
                             } else {
-                                self.complete_claimed_todos();
+                                self.complete_claimed_todos(&wake_id)
+                            };
+                            if finalize_res.is_err() {
+                                pending_todo_finalizations
+                                    .push((wake_id.clone(), outcome.is_crash()));
                             }
                             // Persist session number only after successful completion
                             self.save_state_or_log(cryo_state, "persist completed session state");
@@ -1284,7 +1275,9 @@ impl Daemon {
                             cryo_state.session_number -= 1;
                             cryo_state.session_active = false;
                             cryo_state.previous_session_crashed = true;
-                            self.reschedule_claimed_after_crash();
+                            if self.reschedule_claimed_after_crash(Some(&wake_id)).is_err() {
+                                pending_todo_finalizations.push((wake_id.clone(), true));
+                            }
                             self.save_state_or_log(cryo_state, "persist failed session state");
                             eprintln!("Daemon: session failed: {e}");
                             break Err(());
@@ -1292,10 +1285,42 @@ impl Daemon {
                     }
                 };
 
-                let refreshed_next_wake = match session_result.as_ref() {
+                let session_unsuccessful = matches!(
+                    session_result,
+                    Ok(SessionLoopOutcome::ValidationFailed { .. }) | Err(())
+                );
+                let mut refreshed_next_wake = match session_result.as_ref() {
                     Ok(SessionLoopOutcome::PlanComplete) => next_wake,
                     _ => next_wake_from_todos(&self.dir),
                 };
+
+                // If an unsuccessful session left unread messages in the inbox,
+                // schedule a bounded exponential-backoff wake so unread mail
+                // cannot sit stranded when no TODO or future fs event exists.
+                let unread_inbox_remaining = crate::message::list_valid_inbox(&self.dir)
+                    .map(|files| !files.is_empty())
+                    .unwrap_or(false);
+                if session_unsuccessful && unread_inbox_remaining {
+                    consecutive_inbox_failures = consecutive_inbox_failures.saturating_add(1);
+                    let delay_min = inbox_retry_delay_minutes(consecutive_inbox_failures);
+                    let now = self.clock.local_now();
+                    inbox_retry_wake =
+                        now.checked_add_signed(chrono::TimeDelta::minutes(delay_min));
+                    if let Some(retry_at) = inbox_retry_wake {
+                        eprintln!(
+                            "Daemon: unread inbox message(s) remain after failed session; \
+                             scheduling retry wake in {delay_min}m"
+                        );
+                        refreshed_next_wake = match refreshed_next_wake {
+                            Some(existing) => Some(existing.min(retry_at)),
+                            None => Some(retry_at),
+                        };
+                    }
+                } else {
+                    consecutive_inbox_failures = 0;
+                    inbox_retry_wake = None;
+                }
+
                 let session_result_ref = match &session_result {
                     Ok(outcome) => SessionRunResult::Outcome(outcome),
                     Err(()) => SessionRunResult::Error,
@@ -1313,7 +1338,14 @@ impl Daemon {
             }
 
             let expected_instance_id = cryo_state.instance_id.as_deref();
-            self.service_idle_socket_requests(server, expected_instance_id);
+            if self.service_idle_socket_requests(server, expected_instance_id) {
+                let todo_wake = next_wake_from_todos(&self.dir);
+                next_wake = match (todo_wake, inbox_retry_wake) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                };
+            }
 
             // Wait for next event
             let timeout = compute_sleep_timeout(next_wake, self.clock.local_now())
@@ -1388,6 +1420,14 @@ impl Daemon {
         )
     }
 
+    /// Deliver an IPC response to a client without aborting the active agent
+    /// session if the peer disconnected (e.g. EPIPE / connection reset).
+    fn respond_best_effort(runtime: &mut impl SessionRuntime, ok: bool, message: String) {
+        if let Err(e) = runtime.respond(ok, message) {
+            eprintln!("Daemon: IPC client disconnected while writing response: {e}");
+        }
+    }
+
     fn handle_active_request(
         &self,
         request: crate::socket::Request,
@@ -1397,13 +1437,21 @@ impl Daemon {
     ) -> Result<()> {
         match DaemonRequest::from(request) {
             DaemonRequest::Ping => {
-                runtime.respond(true, "pong".into())?;
+                Self::respond_best_effort(runtime, true, "pong".into());
             }
             DaemonRequest::Hello { protocol_version } => {
                 let response = ipc_protocol_response(protocol_version);
-                runtime.respond(response.ok, response.message)?;
+                Self::respond_best_effort(runtime, response.ok, response.message);
             }
             DaemonRequest::Send { text, question } => {
+                if text.trim().is_empty() {
+                    Self::respond_best_effort(
+                        runtime,
+                        false,
+                        "send refused: message text cannot be empty.".into(),
+                    );
+                    return Ok(());
+                }
                 let has_claimed_batch = state.inbox_state.has_claimed_batch();
                 match effects.write_reply(
                     ReplyAuthor::Agent,
@@ -1423,11 +1471,15 @@ impl Daemon {
                         state
                             .logger
                             .log_event(&format!("send: \"{}\"", text.trim_end()))?;
-                        runtime.respond(true, "Message sent".into())?;
+                        Self::respond_best_effort(runtime, true, "Message sent".into());
                     }
                     Err(e) => {
                         state.logger.log_event(&format!("send failed: {e}"))?;
-                        runtime.respond(false, format!("Failed to write message: {e}"))?;
+                        Self::respond_best_effort(
+                            runtime,
+                            false,
+                            format!("Failed to write message: {e}"),
+                        );
                     }
                 }
             }
@@ -1448,12 +1500,13 @@ impl Daemon {
                     state
                         .logger
                         .log_event("hibernate refused: another hibernate is parked")?;
-                    runtime.respond(
+                    Self::respond_best_effort(
+                        runtime,
                         false,
                         "hibernate refused: another hibernate is already parked for this session; \
                          if your earlier call was killed, retry in a moment."
                             .into(),
-                    )?;
+                    );
                     return Ok(());
                 }
                 if exit_code != 0 && state.wait.parked_deadline.is_some() {
@@ -1487,7 +1540,9 @@ impl Daemon {
                     *state.hibernate_outcome = decision.outcome;
                     runtime.park()?;
                     let now_mono = self.clock.monotonic_now();
-                    state.wait.parked_deadline = Some(now_mono + Duration::from_secs(linger_secs));
+                    state.wait.parked_deadline = now_mono
+                        .checked_add(Duration::from_secs(linger_secs))
+                        .or(Some(now_mono));
                     state.wait.parked_since = Some(now_mono);
                     state.wait.last_todo_check = None;
                     state
@@ -1497,16 +1552,21 @@ impl Daemon {
                     if let Some(outcome) = decision.outcome {
                         *state.hibernate_outcome = Some(outcome);
                     }
-                    runtime.respond(decision.response_ok, decision.response_message.into())?;
+                    Self::respond_best_effort(
+                        runtime,
+                        decision.response_ok,
+                        decision.response_message.into(),
+                    );
                 }
             }
             DaemonRequest::Receive => {
                 if state.inbox_state.has_claimed_batch() {
-                    runtime.respond(
+                    Self::respond_best_effort(
+                        runtime,
                         false,
                         "receive refused: send a message for the current inbox batch before receiving again."
                             .into(),
-                    )?;
+                    );
                     return Ok(());
                 }
 
@@ -1516,16 +1576,10 @@ impl Daemon {
                     log_event,
                     claimed_filenames,
                 } = handle_receive_request(effects);
-                let response = runtime.respond(ok, message);
                 if ok {
-                    if let Err(e) = response {
-                        state.inbox_state.record_claimed_batch(&claimed_filenames);
-                        return Err(e);
-                    }
                     state.inbox_state.record_claimed_batch(&claimed_filenames);
-                } else {
-                    response?;
                 }
+                Self::respond_best_effort(runtime, ok, message);
                 if let Some(event) = log_event {
                     state.logger.log_event(&event)?;
                 }
@@ -1533,13 +1587,12 @@ impl Daemon {
             DaemonRequest::Dialog { filter } => {
                 let outcome =
                     handle_dialog_request(filter, state.inbox_state.claimed_filenames(), effects);
-                let response = runtime.respond(outcome.ok, outcome.message.clone());
                 if !outcome.claimed_filenames.is_empty() {
                     state
                         .inbox_state
                         .record_claimed_batch(&outcome.claimed_filenames);
                 }
-                response?;
+                Self::respond_best_effort(runtime, outcome.ok, outcome.message);
                 if let Some(event) = outcome.log_event {
                     state.logger.log_event(&event)?;
                 }
@@ -1553,7 +1606,7 @@ impl Daemon {
                 if let Some(event) = log_event {
                     state.logger.log_event(&event)?;
                 }
-                runtime.respond(ok, message)?;
+                Self::respond_best_effort(runtime, ok, message);
             }
         }
         Ok(())
@@ -1564,16 +1617,16 @@ impl Daemon {
         effects: &mut impl SessionEffects,
         logger: &mut crate::log::EventLogger,
         inbox_state: &mut SessionInboxState,
+        session_number: u32,
         clean_hibernate: bool,
         suppress_missing_outbound: bool,
     ) {
-        // On a crash, attach the agent-log tail so the operator sees *why*
-        // without shelling into the chamber. A clean hibernate that merely
-        // forgot to reply gets no log dump — nothing crashed.
+        // Keep raw agent stdout/stderr in the owner-only `cryo-agent.log`;
+        // shared conversations receive only a generic session reference.
         let debug_suffix = if clean_hibernate {
             String::new()
         } else {
-            crash_debug_suffix(&crate::log::agent_log_path(&self.dir))
+            crash_diagnostic_reference(session_number)
         };
         let mut daemon_wrote_reply = false;
         let message_count = inbox_state.claimed_message_count();
@@ -1641,11 +1694,11 @@ impl Daemon {
         }
     }
 
-    fn write_deferred_retry_failure_reply(&self) {
+    fn write_deferred_retry_failure_reply(&self, session_number: u32) {
         let text = format!(
             "{}{}",
             daemon_missing_outbound_text(false),
-            crash_debug_suffix(&crate::log::agent_log_path(&self.dir))
+            crash_diagnostic_reference(session_number)
         );
         let mut effects = effects::FsSessionEffects::new(&self.dir);
         if let Err(e) =
@@ -1677,10 +1730,18 @@ impl Daemon {
         effects: &mut impl SessionEffects,
         mut logger: crate::log::EventLogger,
         inbox_state: &mut SessionInboxState,
+        session_number: u32,
         clean_hibernate: bool,
         error: anyhow::Error,
     ) -> anyhow::Error {
-        self.finalize_human_replies(effects, &mut logger, inbox_state, clean_hibernate, false);
+        self.finalize_human_replies(
+            effects,
+            &mut logger,
+            inbox_state,
+            session_number,
+            clean_hibernate,
+            false,
+        );
         let _ = logger.finish(&format!("error logging linger release: {error}"));
         error
     }
@@ -1693,7 +1754,9 @@ impl Daemon {
         mut logger: crate::log::EventLogger,
     ) -> Result<SessionLoopOutcome> {
         let mut deadline = if context.timeout_secs > 0 {
-            Some(context.spawn_time + Duration::from_secs(context.timeout_secs))
+            context
+                .spawn_time
+                .checked_add(Duration::from_secs(context.timeout_secs))
         } else {
             None
         };
@@ -1706,6 +1769,7 @@ impl Daemon {
 
         let mut hibernate_outcome: Option<SessionLoopOutcome> = None;
         let mut inbox_state = SessionInboxState::new();
+        let session_number = context.cryo_state.session_number;
 
         // Linger-release log failure: finalize claimed batches and propagate.
         // A macro because each arm moves `logger` while `effects` and
@@ -1716,6 +1780,7 @@ impl Daemon {
                     effects,
                     logger,
                     &mut inbox_state,
+                    session_number,
                     $clean,
                     $e,
                 ))
@@ -1736,6 +1801,7 @@ impl Daemon {
                     effects,
                     &mut logger,
                     &mut inbox_state,
+                    session_number,
                     clean_hibernate,
                     false,
                 );
@@ -1760,6 +1826,7 @@ impl Daemon {
                             effects,
                             &mut logger,
                             &mut inbox_state,
+                            session_number,
                             clean_hibernate,
                             false,
                         );
@@ -1788,6 +1855,7 @@ impl Daemon {
                             effects,
                             &mut logger,
                             &mut inbox_state,
+                            session_number,
                             clean_hibernate,
                             false,
                         );
@@ -1850,6 +1918,7 @@ impl Daemon {
                         effects,
                         &mut logger,
                         &mut inbox_state,
+                        session_number,
                         clean_hibernate,
                         suppress_missing_outbound,
                     );
@@ -1864,6 +1933,7 @@ impl Daemon {
                         effects,
                         &mut logger,
                         &mut inbox_state,
+                        session_number,
                         clean_hibernate,
                         false,
                     );
@@ -1876,9 +1946,9 @@ impl Daemon {
                 // Reply-window linger. Notice-only: never claims a batch, so a
                 // dead client here loses nothing.
                 let now_mono = self.clock.monotonic_now();
-                let todo_check_due = wait_state
-                    .last_todo_check
-                    .is_none_or(|t| now_mono >= t + Duration::from_secs(1));
+                let todo_check_due = wait_state.last_todo_check.is_none_or(|t| {
+                    now_mono.saturating_duration_since(t) >= Duration::from_secs(1)
+                });
                 if todo_check_due {
                     wait_state.last_todo_check = Some(now_mono);
                 }
@@ -1888,8 +1958,9 @@ impl Daemon {
                     // the agent exits now the session ends cleanly, and a
                     // repeatedly-killed client cannot mint fresh session budgets.
                     if let (Some(d), Some(since)) = (deadline, wait_state.parked_since.take()) {
-                        deadline =
-                            Some(d + self.clock.monotonic_now().saturating_duration_since(since));
+                        deadline = d.checked_add(
+                            self.clock.monotonic_now().saturating_duration_since(since),
+                        );
                     }
                     if let Err(e) =
                         logger.log_event("linger: client disconnected — hibernate stands")
@@ -1922,8 +1993,8 @@ impl Daemon {
                         // Same bookkeeping as the disconnect-reclaim arm.
                         wait_state.parked_deadline = None;
                         if let (Some(d), Some(since)) = (deadline, wait_state.parked_since.take()) {
-                            deadline = Some(
-                                d + self.clock.monotonic_now().saturating_duration_since(since),
+                            deadline = d.checked_add(
+                                self.clock.monotonic_now().saturating_duration_since(since),
                             );
                         }
                         if let Err(e) = logger.log_event(
@@ -1971,7 +2042,9 @@ impl Daemon {
             if wait_state.reset_session_deadline {
                 wait_state.reset_session_deadline = false;
                 deadline = if context.timeout_secs > 0 {
-                    Some(self.clock.monotonic_now() + Duration::from_secs(context.timeout_secs))
+                    self.clock
+                        .monotonic_now()
+                        .checked_add(Duration::from_secs(context.timeout_secs))
                 } else {
                     None
                 };
@@ -1987,59 +2060,60 @@ impl Daemon {
             .flatten()
     }
 
-    /// Claim past-due pending TODOs so the prompt can show them as in-flight
-    /// while the scheduler ignores them. Load/save failures are swallowed and
-    /// reported to stderr — TODO bookkeeping must never abort the session loop.
-    /// Claim all past-due TODOs for the upcoming session and return how many
-    /// were claimed. Errors propagate: the caller must distinguish "nothing
-    /// due" (a valid skip for a scheduled wake) from "cannot read/write
-    /// todo.json" (must not silently drop the wake).
-    fn claim_past_due_todos(&self) -> Result<usize> {
+    /// Claim all past-due TODOs for the upcoming wake under `wake_id` and
+    /// return how many were claimed. Errors propagate: the caller must
+    /// distinguish "nothing due" from "cannot read/write todo.json".
+    fn claim_past_due_todos(&self, wake_id: &str) -> Result<usize> {
         let now = self.clock.local_now();
-        let items = crate::todo::TodoFile::new(self.dir.join("todo.json")).claim_due(&now)?;
+        let items =
+            crate::todo::TodoFile::new(self.dir.join("todo.json")).claim_due_for(&now, wake_id)?;
         if !items.is_empty() {
             eprintln!("Daemon: claimed {} due TODO(s)", items.len());
         }
         Ok(items.len())
     }
 
-    /// Mark all claimed TODOs as done after a successful session. The claim is
-    /// the session's in-flight marker; success makes it terminal.
-    fn complete_claimed_todos(&self) {
-        match crate::todo::TodoFile::new(self.dir.join("todo.json")).complete_claimed() {
-            Ok(items) if !items.is_empty() => {
-                eprintln!("Daemon: completed {} claimed TODO(s)", items.len());
+    /// Mark claimed TODOs belonging to `wake_id` as done after a successful
+    /// session. Returns `Err` when persistence fails so the event loop can
+    /// retry finalization before starting subsequent work.
+    fn complete_claimed_todos(&self, wake_id: &str) -> Result<()> {
+        match crate::todo::TodoFile::new(self.dir.join("todo.json")).complete_claimed_for(wake_id) {
+            Ok(items) => {
+                if !items.is_empty() {
+                    eprintln!("Daemon: completed {} claimed TODO(s)", items.len());
+                }
+                Ok(())
             }
-            Ok(_) => {}
             Err(e) => {
                 eprintln!("Daemon: failed to complete claimed TODOs: {e}");
+                Err(e)
             }
         }
     }
 
-    /// Re-inject claimed TODOs after a crashed session. Each item's text gains
-    /// a ` (attempt k)` suffix (or its existing suffix is bumped) and its `at`
-    /// becomes `now + 2^k` minutes, capped at 1 day.
-    fn reschedule_claimed_after_crash(&self) -> bool {
+    /// Re-inject claimed TODOs after a crashed session. When `owner` is
+    /// `Some(wake_id)`, reschedules only that wake's claims; when `None`
+    /// (startup crash recovery), reschedules all orphaned claims.
+    fn reschedule_claimed_after_crash(&self, owner: Option<&str>) -> Result<bool> {
         let now = self.clock.local_now();
         let ids = match crate::todo::TodoFile::new(self.dir.join("todo.json"))
-            .reschedule_claimed_after_crash(now)
+            .reschedule_claimed_for_after_crash(now, owner)
         {
             Ok(ids) => ids,
             Err(e) => {
                 eprintln!("Daemon: failed to reschedule TODO list: {e}");
-                return false;
+                return Err(e);
             }
         };
         if ids.is_empty() {
-            return false;
+            return Ok(false);
         }
         eprintln!(
             "Daemon: rescheduled {} claimed TODO(s) after crash (new ids: {:?})",
             ids.len(),
             ids,
         );
-        true
+        Ok(true)
     }
 }
 
