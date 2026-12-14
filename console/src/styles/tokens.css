@@ -1,0 +1,234 @@
+/* ==========================================================================
+   Agent Console — design tokens
+
+   Palette is the WeChat family (the conversation is the product, so the
+   message canvas and the self-bubble green are fixed points) narrowed to an
+   "agent console" register: green is reserved for actions and the user's own
+   voice, everything else is neutral so agent output reads as the content.
+
+   Type pairs the platform UI face with a monospace utility face. The mono is
+   not decoration: it marks everything the machine produced or measured —
+   timestamps, counts, code, the version string — which is exactly the
+   distinction this product is about.
+   ========================================================================== */
+:root {
+  color-scheme: light;
+
+  /* Color ---------------------------------------------------------------- */
+  --brand: #07c160;          /* WeChat action green */
+  --brand-press: #06a552;
+  --brand-btn: #04823f;      /* WCAG AA (>=4.9:1) white-ink primary button green */
+  --brand-btn-press: #036c34;
+  --brand-tint: #e7f8ee;
+  --bubble-self: #95ec69;
+  --bubble-self-press: #86dc5c;
+  --bubble-self-ink: #16171a;  /* own-message text; the green is too light for --ink in dark */
+  --bubble-self-link: #0b3d20; /* >=9:1 link contrast inside green self bubbles */
+  --bubble-self-code-bg: rgba(0, 0, 0, 0.09);
+
+  --canvas: #ededed;         /* conversation ground */
+  --surface: #ffffff;
+  --surface-2: #f5f5f6;      /* app ground behind grouped lists */
+  --surface-press: #ebebec;
+  --code-bg: #f4f5f6;
+  --skeleton-a: #e8e9ea;     /* placeholder shimmer, on white surfaces */
+  --skeleton-b: #f1f2f3;
+  --skeleton-canvas-a: #e0e1e2;
+  --skeleton-canvas-b: #e9eaeb;
+
+  --ink: #16171a;            /* 15.9:1 on white */
+  --ink-2: #43474d;          /* 8.9:1 on white */
+  --ink-3: #5f646a;          /* 4.8:1 on white, 4.7:1 on canvas */
+  --on-brand: #ffffff;
+  --on-brand-btn: #ffffff;
+
+  --line: #e3e4e6;
+  --line-strong: #d2d4d7;
+
+  --link: #576b95;           /* WeChat link blue */
+  --danger: #d92d20;
+  --danger-tint: #fdecea;
+  --warn: #9a5b00;
+  --warn-tint: #fdf3e3;
+  --info-tint: #eef1f7;
+  --bar-bg: rgba(245, 245, 246, 0.86);  /* translucent top bar over --surface-2 */
+
+  /* Type ----------------------------------------------------------------- */
+  --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+    "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
+    "Liberation Mono", monospace;
+
+  --fs-2xs: 0.6875rem;  /* 11 — badges, meta, separators */
+  --fs-xs: 0.75rem;     /* 12 — sender labels, captions */
+  --fs-sm: 0.8125rem;   /* 13 — secondary rows, code */
+  --fs-md: 0.9375rem;   /* 15 — list titles, controls */
+  --fs-base: 1.0625rem; /* 17 — message text */
+  --fs-lg: 1.0625rem;   /* 17 — bar titles */
+  --fs-xl: 1.75rem;     /* 28 — wordmark */
+
+  --lh-tight: 1.25;
+  --lh: 1.45;
+  --lh-loose: 1.55;
+
+  /* Space — 4px rhythm --------------------------------------------------- */
+  --sp-1: 0.25rem;
+  --sp-2: 0.5rem;
+  --sp-3: 0.75rem;
+  --sp-4: 1rem;
+  --sp-5: 1.25rem;
+  --sp-6: 1.5rem;
+  --sp-8: 2rem;
+  --sp-10: 2.5rem;
+
+  /* Radius --------------------------------------------------------------- */
+  --r-xs: 4px;
+  --r-sm: 8px;
+  --r-md: 12px;
+  --r-lg: 16px;
+  --r-xl: 22px;
+  --r-full: 999px;
+
+  /* Elevation ------------------------------------------------------------ */
+  --shadow-1: 0 1px 2px rgba(16, 24, 40, 0.06);
+  --shadow-2: 0 6px 20px rgba(16, 24, 40, 0.10), 0 1px 3px rgba(16, 24, 40, 0.06);
+  --shadow-3: 0 -4px 28px rgba(16, 24, 40, 0.14);
+
+  /* Motion --------------------------------------------------------------- */
+  --dur-1: 120ms;
+  --dur-2: 200ms;
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+
+  /* Ergonomics ----------------------------------------------------------- */
+  --tap: 44px;
+  --focus-ring: 0 0 0 3px rgba(7, 193, 96, 0.38);
+  --press-veil: rgba(0, 0, 0, 0.06);   /* :active wash over any surface */
+  --bar-h: 3rem;
+
+  /* Measure — the widest a column of content ever gets. On a phone every
+     surface is narrower than this and the clamps below collapse to their
+     phone padding, so there is no breakpoint and no second layout: a window
+     wider than the column simply grows gutters. Chrome (bars, the composer
+     dock, scrollers) stays full-bleed; only what you read is clamped. */
+  --col-max: 800px;
+  --col-max-form: 25rem;   /* a form is not a reading column — login, sign-in */
+
+  /* The gutter a full-bleed container grows to centre `--col-max` inside
+     itself. `100%` resolves against the containing block, so the same
+     expression works on a scroller, a bar, or the composer dock; `max()` with
+     the surface's own padding is what makes it a no-op on a phone. */
+  --gutter: calc((100% - var(--col-max)) / 2);
+}
+
+
+/* ==========================================================================
+   Dark mode
+
+   The same custom properties, re-assigned — no structural rule changes. Two
+   entry points, because the default ("System") stamps no attribute at all: the
+   media query covers that case, and the explicit [data-theme] selector has to
+   win in both directions once the user has chosen.
+
+   Pygments' default palette is built for paper (navy, maroon, dark green), so
+   it is re-cast onto six dark-surface hues rather than re-tinted class by class.
+   ========================================================================== */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+  color-scheme: dark;
+
+  --brand: #08cf66;
+  --brand-press: #06b358;
+  --brand-btn: #1ed170;
+  --brand-btn-press: #15b85f;
+  --brand-tint: #10301f;
+  --bubble-self: #3eb575;       /* WeChat green, darkened for a dark canvas */
+  --bubble-self-press: #369c66;
+  --bubble-self-ink: #0b1f14;   /* the green stays light, so its text goes dark */
+  --bubble-self-link: #052312;  /* >=7.5:1 link contrast on --bubble-self */
+  --bubble-self-code-bg: rgba(0, 0, 0, 0.16);
+
+  --canvas: #0f0f10;
+  --surface: #1b1b1d;
+  --surface-2: #151517;
+  --surface-press: #26262a;
+  --code-bg: #232327;
+  --skeleton-a: #232327;
+  --skeleton-b: #2c2c31;
+  --skeleton-canvas-a: #1e1e22;
+  --skeleton-canvas-b: #28282e;
+
+  --ink: #f0f1f3;               /* 15.6:1 on --surface */
+  --ink-2: #c2c5ca;             /* 9.6:1 on --surface */
+  --ink-3: #8f949c;             /* 4.9:1 on --surface, 5.9:1 on --canvas */
+  --on-brand: #ffffff;
+  --on-brand-btn: #061c10;
+
+  --line: #2c2c30;
+  --line-strong: #3a3a40;
+
+  --link: #7f9ee0;
+  --danger: #ff6b60;
+  --danger-tint: #3a1c1a;
+  --warn: #e0a34a;
+  --warn-tint: #322512;
+  --info-tint: #172231;
+  --bar-bg: rgba(21, 21, 23, 0.86);
+
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.45);
+  --shadow-2: 0 6px 20px rgba(0, 0, 0, 0.55), 0 1px 3px rgba(0, 0, 0, 0.45);
+  --shadow-3: 0 -4px 28px rgba(0, 0, 0, 0.6);
+
+  --focus-ring: 0 0 0 3px rgba(8, 207, 102, 0.45);
+  --press-veil: rgba(255, 255, 255, 0.08);
+  }
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --brand: #08cf66;
+  --brand-press: #06b358;
+  --brand-btn: #1ed170;
+  --brand-btn-press: #15b85f;
+  --brand-tint: #10301f;
+  --bubble-self: #3eb575;       /* WeChat green, darkened for a dark canvas */
+  --bubble-self-press: #369c66;
+  --bubble-self-ink: #0b1f14;   /* the green stays light, so its text goes dark */
+  --bubble-self-link: #052312;  /* >=7.5:1 link contrast on --bubble-self */
+  --bubble-self-code-bg: rgba(0, 0, 0, 0.16);
+
+  --canvas: #0f0f10;
+  --surface: #1b1b1d;
+  --surface-2: #151517;
+  --surface-press: #26262a;
+  --code-bg: #232327;
+  --skeleton-a: #232327;
+  --skeleton-b: #2c2c31;
+  --skeleton-canvas-a: #1e1e22;
+  --skeleton-canvas-b: #28282e;
+
+  --ink: #f0f1f3;               /* 15.6:1 on --surface */
+  --ink-2: #c2c5ca;             /* 9.6:1 on --surface */
+  --ink-3: #8f949c;             /* 4.9:1 on --surface, 5.9:1 on --canvas */
+  --on-brand: #ffffff;
+  --on-brand-btn: #061c10;
+
+  --line: #2c2c30;
+  --line-strong: #3a3a40;
+
+  --link: #7f9ee0;
+  --danger: #ff6b60;
+  --danger-tint: #3a1c1a;
+  --warn: #e0a34a;
+  --warn-tint: #322512;
+  --info-tint: #172231;
+  --bar-bg: rgba(21, 21, 23, 0.86);
+
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.45);
+  --shadow-2: 0 6px 20px rgba(0, 0, 0, 0.55), 0 1px 3px rgba(0, 0, 0, 0.45);
+  --shadow-3: 0 -4px 28px rgba(0, 0, 0, 0.6);
+
+  --focus-ring: 0 0 0 3px rgba(8, 207, 102, 0.45);
+  --press-veil: rgba(255, 255, 255, 0.08);
+}
+

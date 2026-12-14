@@ -36,13 +36,13 @@ pub fn run() {
             shell::save_or_share_file,
             shell::minimize_app,
             probe::probe_hub,
-            pinned::pinned_fetch,
-            pinned::pinned_sse,
-            pinned::pinned_sse_cancel,
-            pinned::pinned_ws_connect,
-            pinned::pinned_ws_send_bin,
-            pinned::pinned_ws_send_text,
-            pinned::pinned_ws_close
+            pinned::http::pinned_fetch,
+            pinned::sse::pinned_sse,
+            pinned::sse::pinned_sse_cancel,
+            pinned::ws::pinned_ws_connect,
+            pinned::ws::pinned_ws_send_bin,
+            pinned::ws::pinned_ws_send_text,
+            pinned::ws::pinned_ws_close
         ])
         .build(tauri::generate_context!())
         .expect("error while building cryochamber app")

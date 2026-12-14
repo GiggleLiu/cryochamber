@@ -8,23 +8,23 @@
 //!   delegation + live outbox callback, transcript archiving, and shared
 //!   call summary creation without spurious inbox writes.
 
+mod common;
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::StatusCode;
+use common::{http_json_req as http_req, make_test_chamber as make_chamber};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
-use tower::ServiceExt;
 
 use cryochamber::hub::auth::AuthCtx;
 use cryochamber::hub::config::HubConfig;
-use cryochamber::hub::discovery::encode_id;
 use cryochamber::hub::state::{AppState, SseEvent};
 use cryochamber::hub::tokens::{save_tokens, InviteAccess, TokenFile};
 use cryochamber::hub::voice::config::{DoubaoVoiceConfig, VoiceConfig};
@@ -38,55 +38,6 @@ use cryochamber::hub::voice::tools::parse_ddg_html;
 use cryochamber::hub::voice::VoiceHub;
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
-
-fn make_chamber(root: &Path, name: &str, project_dirs: Vec<std::path::PathBuf>) -> String {
-    let dir = root.join(name);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("plan.md"),
-        format!("# {name}\nBuild a voice room.\n"),
-    )
-    .unwrap();
-    std::fs::write(dir.join("NOTES.md"), "Architecture note: uses Axum WS.\n").unwrap();
-    let cfg = cryochamber::config::CryoConfig {
-        project_dirs,
-        ..Default::default()
-    };
-    cryochamber::config::save_config(&dir.join("cryo.toml"), &cfg).unwrap();
-    encode_id(&dir.canonicalize().unwrap())
-}
-
-async fn http_req(
-    router: &axum::Router,
-    method: &str,
-    uri: &str,
-    token: Option<&str>,
-    body: Option<Value>,
-) -> (StatusCode, Value) {
-    let mut b = Request::builder()
-        .method(method)
-        .uri(uri)
-        .header("host", "127.0.0.1")
-        .header("x-cryo-csrf", "1");
-    if let Some(t) = token {
-        b = b.header("authorization", format!("Bearer {t}"));
-    }
-    let req = match body {
-        Some(v) => b
-            .header("content-type", "application/json")
-            .body(Body::from(v.to_string()))
-            .unwrap(),
-        None => b.body(Body::empty()).unwrap(),
-    };
-    let resp = router.clone().oneshot(req).await.unwrap();
-    let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let val = serde_json::from_slice(&bytes)
-        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
-    (status, val)
-}
 
 #[derive(Default)]
 struct MockRecorded {

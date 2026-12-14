@@ -1,0 +1,591 @@
+/* ==========================================================================
+   Settings sheet — grouped rows on a sunken ground (the platform idiom for
+   "a list of settings", which is exactly what this is).
+   ========================================================================== */
+.sheet {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  color: inherit;
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface-2);
+  animation: sheet-in var(--dur-2) var(--ease);
+}
+.sheet:not([open]) { display: none; }
+.sheet-scroll {
+  flex: 1;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: var(--sp-5) 0 calc(var(--sp-8) + env(safe-area-inset-bottom));
+  /* The sheet still owns the screen; its groups read as one column. */
+  padding-inline: max(0px, var(--gutter), env(safe-area-inset-left))
+    max(0px, var(--gutter), env(safe-area-inset-right));
+}
+
+.group-label {
+  padding: 0 var(--sp-4) var(--sp-2);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  color: var(--ink-3);
+  text-transform: uppercase;
+}
+.group {
+  background: var(--surface);
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+.group + .group-label { padding-top: var(--sp-6); }
+.group li + li .row, .group .row + .row { border-top: 1px solid var(--line); }
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  width: 100%;
+  min-height: 50px;
+  padding: var(--sp-2) var(--sp-4);
+  font-size: var(--fs-md);
+  text-align: left;
+}
+.row-value {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  color: var(--ink-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.row-muted { color: var(--ink-3); font-size: var(--fs-sm); }
+.row-link { color: inherit; text-decoration: none; }
+.row-link:active { background: var(--surface-press); }
+.row-danger { color: var(--danger); font-weight: 500; }
+.row-danger:active { background: var(--surface-press); }
+
+.group-spaced { margin-top: var(--sp-6); }
+.group-hint {
+  padding: var(--sp-2) var(--sp-4) 0;
+  font-size: var(--fs-xs);
+  line-height: var(--lh);
+  color: var(--ink-3);
+}
+
+/* Native checkbox restyled as a track-and-knob switch — no extra markup, so
+   it stays a real checkbox for assistive tech. */
+.switch {
+  flex: none;
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  width: 46px;
+  height: 28px;
+  margin: 0 0 0 auto;
+  background: var(--line-strong);
+  border-radius: var(--r-full);
+  cursor: pointer;
+  transition: background-color var(--dur-2) var(--ease);
+}
+.switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 24px;
+  height: 24px;
+  background: var(--surface);
+  border-radius: var(--r-full);
+  box-shadow: var(--shadow-1);
+  transition: transform var(--dur-2) var(--ease);
+}
+.switch:checked { background: var(--brand); }
+.switch:checked::after { transform: translateX(18px); }
+
+/* Three-way segmented control (System / Light / Dark). Real radios underneath,
+   so it stays a radiogroup for assistive tech and keyboards. */
+.segmented {
+  display: flex;
+  flex: none;
+  margin-left: auto;
+  padding: 2px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+}
+.segment {
+  padding: var(--sp-1) var(--sp-3);
+  font-size: var(--fs-sm);
+  color: var(--ink-3);
+  border-radius: calc(var(--r-sm) - 3px);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.segment input { position: absolute; opacity: 0; pointer-events: none; }
+.segment.is-on {
+  color: var(--ink);
+  background: var(--surface);
+  box-shadow: var(--shadow-1);
+}
+.segment:has(input:focus-visible) { box-shadow: var(--focus-ring); }
+
+/* Share sheet — invite rows and the one-shot link field. Reuses the settings
+   sheet's grouped-row chrome; only what a row cannot already express is new. */
+.row-input {
+  flex: 1;
+  min-width: 0;
+  margin-left: auto;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  text-align: right;
+  background: none;
+  border: none;
+  outline: none;
+}
+/* The plan editor: a source textarea sized like the document it replaces, so
+   opening the editor does not resize the sheet under the reader. */
+.tab-editor {
+  display: block;
+  width: 100%;
+  min-height: 50vh;
+  padding: var(--sp-3);
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  line-height: var(--lh);
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  resize: vertical;
+}
+.tab-editor:focus {
+  outline: none;
+  border-color: var(--brand);
+  box-shadow: var(--focus-ring);
+}
+.tab-editor:disabled { opacity: 0.6; }
+
+/* A `<select>` in a row: the native control paints its own arrow, so the value
+   is right-aligned with `text-align-last` (plain `text-align` moves the option
+   list, not the closed control). */
+.row-input.is-select {
+  text-align-last: right;
+  cursor: pointer;
+}
+.row-input.is-select:disabled { cursor: default; opacity: 0.55; }
+
+.link-field {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  color: var(--ink-2);
+  background: none;
+  border: none;
+  outline: none;
+}
+.row-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-height: var(--tap);
+  margin-left: auto;
+  padding: var(--sp-1) var(--sp-3);
+  font-size: var(--fs-md);
+  font-weight: 500;
+  color: var(--brand-press);
+  border-radius: var(--r-sm);
+}
+.row-action:active { background: var(--surface-press); }
+.row-action-danger { color: var(--danger); }
+
+.invite-row { gap: var(--sp-2); }
+.invite-main {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+.invite-name {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  font-size: var(--fs-md);
+}
+.invite-meta {
+  font-size: var(--fs-xs);
+  color: var(--ink-3);
+}
+
+/* One remembered hub in Settings: its name over its address, its access and
+   its version, with anything wrong with it underneath. */
+.hub-row { gap: var(--sp-2); }
+.hub-main {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+.hub-name { font-size: var(--fs-md); }
+.hub-meta {
+  font-size: var(--fs-xs);
+  color: var(--ink-3);
+  overflow-wrap: anywhere;
+}
+.hub-note {
+  font-size: var(--fs-xs);
+  color: var(--warn);
+}
+.hub-note-danger {
+  color: var(--danger);
+}
+.hub-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--sp-1);
+  margin-left: auto;
+}
+.hub-actions .row-action {
+  margin-left: 0;
+}
+
+.invite-copy { margin-bottom: var(--sp-4); }
+
+/* The QR code under a freshly minted invite link: centred, framed in the
+   surface colour so it reads as one tappable unit on a phone camera. */
+.invite-qr {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-2);
+  margin: var(--sp-3) 0 0;
+  padding: var(--sp-3);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+}
+.invite-qr canvas {
+  display: block;
+  width: 176px;
+  height: 176px;
+  border-radius: var(--r-sm);
+}
+.invite-qr figcaption { text-align: center; }
+.invite-scope {
+  font-size: var(--fs-xs);
+  color: var(--ink-3);
+}
+.confirm-row {
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  background: var(--danger-tint);
+}
+.confirm-question {
+  flex: 1 1 100%;
+  font-size: var(--fs-sm);
+  color: var(--ink-2);
+}
+.sheet-action { padding: var(--sp-4); }
+.sheet-action .btn-primary { width: 100%; }
+
+/* A bar carrying an action cluster gives up its fixed side tracks: two 44px
+   buttons do not fit a 44px column, and the fixed track let them paint over
+   the centred title. Both outer tracks become 1fr — equal, so the title stays
+   centred — and neither can be squeezed below the buttons it holds, because
+   the title's `min-width: 0` lets it ellipsize instead. */
+.topbar:has(.topbar-actions) { grid-template-columns: 1fr auto 1fr; }
+
+/* Two or three header buttons where the grid expects one. */
+.topbar-actions {
+  grid-column: 3;
+  justify-self: end;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+}
+
+/* A sheet's own status line: what the hub said about the action just taken.
+   Inside the sheet, never a modal — an action's answer belongs next to the
+   button that caused it. */
+.sheet-toast {
+  margin: 0 var(--sp-4) var(--sp-3);
+  padding: var(--sp-2) var(--sp-3);
+  font-size: var(--fs-sm);
+  color: var(--ink-2);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+}
+
+.tab-empty {
+  padding: var(--sp-4);
+  font-size: var(--fs-sm);
+  color: var(--ink-3);
+}
+
+.app-version {
+  margin-top: var(--sp-6);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--ink-3);
+  text-align: center;
+}
+
+
+/* The state's own word, coloured in place: it is a row value like any other,
+   so it takes the value column's type and only the colour carries the state. */
+.state-working { color: var(--brand); }
+.state-asleep { color: var(--warn); }
+.state-stopped { color: var(--ink-3); }
+.state-archived { color: var(--ink-3); }
+
+.group .row:disabled { opacity: 0.5; cursor: default; }
+
+/* A row that opens a sheet of its own. The chevron is the promise that there
+   is somewhere to go; it is decorative, and the row's own text is its name. */
+.row-nav { justify-content: space-between; }
+.row-chevron { flex: none; color: var(--ink-3); font-size: var(--fs-lg); line-height: 1; }
+
+/* A row whose value is the thing being read, not a summary of it: it wraps
+   instead of clipping, and keeps the key from being squeezed out. */
+.row-key { flex: none; color: var(--ink-3); }
+.row-value.is-wrap {
+  margin-left: auto;
+  white-space: normal;
+  overflow: visible;
+  overflow-wrap: anywhere;
+}
+.row-value.is-mono { font-family: var(--font-mono); font-size: var(--fs-xs); }
+
+/* The session's number and the agent's own words, as prose at the head of the
+   Log sheet. Full width and wrapping: as a `.row-value` it was one clipped
+   monospace line that also squeezed its label onto two. Clamped to six lines,
+   opened by the button the component only renders when the clamp actually bit. */
+.last-session {
+  padding: var(--sp-3) var(--sp-4) var(--sp-4);
+  background: var(--surface);
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+.last-session-caption {
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+.last-session-body {
+  margin-top: var(--sp-1);
+  font-size: var(--fs-sm);
+  line-height: var(--lh);
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 6;
+  line-clamp: 6;
+  overflow: hidden;
+}
+.last-session-body.is-expanded {
+  display: block;
+  overflow: visible;
+  -webkit-line-clamp: none;
+  line-clamp: none;
+}
+.last-session-more {
+  margin-top: var(--sp-2);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  color: var(--link);
+  cursor: pointer;
+}
+.last-session + .group-label { padding-top: var(--sp-6); }
+
+/* Recent days: three columns to scan down, the day left and its counts right,
+   tabular so the digits line up. */
+.digest-table {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--surface);
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+.digest-table th,
+.digest-table td {
+  padding: var(--sp-2) var(--sp-4);
+  font-size: var(--fs-sm);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.digest-table th:first-child,
+.digest-table td:first-child { text-align: left; }
+.digest-table th {
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+.digest-table tbody td { border-top: 1px solid var(--line); }
+/* Same breathing room a `.group` leaves before the next label — the table
+   must not sit flush against the label that follows it. */
+.digest-table + .group-label { padding-top: var(--sp-6); }
+.digest-day { color: var(--ink-2); }
+.digest-failed { color: var(--warn); font-weight: 600; }
+
+.todo-list { padding: 0 var(--sp-4); }
+.todo-row {
+  display: flex;
+  gap: var(--sp-3);
+  align-items: baseline;
+  padding: var(--sp-2) 0;
+  font-size: var(--fs-sm);
+  border-bottom: 1px solid var(--line);
+}
+.todo-row.is-done { color: var(--ink-3); text-decoration: line-through; }
+.todo-text { flex: 1 1 auto; min-width: 0; }
+.todo-when {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--ink-3);
+}
+.todo-claimed {
+  flex: none;
+  padding: var(--sp-1) var(--sp-2);
+  font-size: var(--fs-2xs);
+  letter-spacing: 0.03em;
+  line-height: var(--lh-tight);
+  color: var(--brand-press);
+  text-transform: uppercase;
+  background: var(--brand-tint);
+  border-radius: var(--r-full);
+}
+.todo-history { padding: var(--sp-3) var(--sp-4); }
+.todo-history summary {
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--ink-3);
+  cursor: pointer;
+}
+.todo-history .todo-list { padding: 0; }
+
+.tab-html {
+  padding: 0 var(--sp-4) var(--sp-4);
+  font-size: var(--fs-sm);
+  line-height: var(--lh);
+  overflow-wrap: anywhere;
+}
+.tab-html pre, .tab-html table { overflow-x: auto; }
+.tab-html h1, .tab-html h2, .tab-html h3 {
+  margin: var(--sp-4) 0 var(--sp-2);
+  font-size: var(--fs-md);
+  font-weight: 600;
+}
+.tab-html ul, .tab-html ol { padding-left: var(--sp-5); list-style: revert; }
+.tab-html p, .tab-html li { margin: var(--sp-2) 0; }
+
+.log-pre {
+  max-height: 55vh;
+  margin: 0 var(--sp-4) var(--sp-4);
+  padding: var(--sp-3);
+  overflow: auto;
+  -webkit-overflow-scrolling: touch;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--code-bg);
+  border-radius: var(--r-md);
+}
+
+/* A <details> used as a settings group: the summary is a row, and the marker
+   sits where the row's chevron would. */
+.group > summary.row { cursor: pointer; font-weight: 500; }
+.group > summary.row::marker { color: var(--ink-3); }
+
+
+/* Streamlined Settings & Chamber Controls */
+.account-row {
+  justify-content: space-between;
+  gap: var(--sp-3);
+}
+.account-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+.account-name {
+  font-size: var(--fs-md);
+  font-weight: 600;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.account-sub {
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--ink-3);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.account-pill {
+  flex: none;
+  padding: 2px 10px;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--brand-press);
+  background: var(--brand-tint);
+  border-radius: var(--r-full);
+}
+.action-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  padding: var(--sp-3) var(--sp-4);
+  border-top: 1px solid var(--line);
+}
+.action-pill {
+  flex: 1 1 auto;
+  min-height: var(--tap);
+  padding: 0 var(--sp-3);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--ink);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  transition: background-color var(--dur-1) var(--ease);
+}
+.action-pill:active:not(:disabled) { background: var(--surface-press); }
+.action-pill:disabled { opacity: 0.45; cursor: default; }
+.action-pill.is-primary {
+  color: var(--on-brand-btn);
+  background: var(--brand-btn);
+  border-color: transparent;
+}
+.action-pill.is-primary:active:not(:disabled) { background: var(--brand-btn-press); }
+.action-pill.is-danger {
+  color: var(--danger);
+  background: var(--danger-tint);
+  border-color: transparent;
+}
+.settings-disclosure > .row { border-top: 1px solid var(--line); }
+.settings-disclosure > summary.row { border-top: none; }
+.disclosure-list { list-style: none; margin: 0; padding: 0; }
+.disclosure-list li .row { border-top: 1px solid var(--line); }

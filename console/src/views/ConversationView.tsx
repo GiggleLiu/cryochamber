@@ -19,8 +19,9 @@ import { sortByKey } from '../api/hubClient'
 import { ApiError, isUnauthorized } from '../api/types'
 import { splitChamberKey } from '../lib/hubKeys'
 import { MessageBody } from '../components/MessageBody'
+import { CallSummaryCard } from '../components/CallSummaryCard'
 import { Composer } from '../components/Composer'
-import { Sheet } from '../components/Sheet'
+import { TranscriptSheet, type TranscriptState } from '../components/TranscriptSheet'
 import {
   AlertCircle,
   ArrowDown,
@@ -47,14 +48,6 @@ function hasFinePointer(): boolean {
     typeof window.matchMedia === 'function' &&
     window.matchMedia('(hover: hover) and (pointer: fine)').matches
   )
-}
-
-function formatCallDuration(secs: number): string {
-  const m = Math.floor(secs / 60)
-  const s = secs % 60
-  if (m === 0) return `${s}s`
-  if (s === 0) return `${m}m`
-  return `${m}m ${s}s`
 }
 
 /** True when the message carries genuinely wide block content (code, tables,
@@ -105,11 +98,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
   const canAct = useCanAct(chamberId)
   const voiceEnabled = useVoiceEnabled(chamberId)
   const [sheet, setSheet] = useState<'invite' | 'controls' | null>(null)
-  const [transcriptSheet, setTranscriptSheet] = useState<{
-    title: string
-    body: string | null
-    error: string | null
-  } | null>(null)
+  const [transcriptSheet, setTranscriptSheet] = useState<TranscriptState | null>(null)
 
   const fetchBlob = useMemo(
     () => (client ? (url: string) => client.fetchBlobFor(chamberId, url) : undefined),
@@ -474,40 +463,12 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
                   </div>
                 )}
                 {isCallSummary ? (
-                  <article className="call-summary-card" title={exactTimestamp(m)}>
-                    <header className="call-summary-head">
-                      <span className="call-summary-icon">
-                        <Phone size={15} />
-                      </span>
-                      <div className="call-summary-meta">
-                        <strong>
-                          Voice call with {m.callMeta?.caller ?? m.sender}
-                        </strong>
-                        {m.callMeta && (
-                          <span className="call-summary-duration">
-                            {formatCallDuration(m.callMeta.duration_secs)}
-                          </span>
-                        )}
-                      </div>
-                      {m.callMeta?.transcript && (
-                        <button
-                          type="button"
-                          className="call-summary-transcript-btn"
-                          onClick={() =>
-                            void openTranscript(
-                              `Call with ${m.callMeta!.caller}`,
-                              m.callMeta!.transcript!,
-                            )
-                          }
-                        >
-                          Transcript
-                        </button>
-                      )}
-                    </header>
-                    <div className="call-summary-body">
-                      <MessageBody source={m.body} fetchBlob={fetchBlob} chamberId={hubChamberId} />
-                    </div>
-                  </article>
+                  <CallSummaryCard
+                    message={m}
+                    fetchBlob={fetchBlob}
+                    hubChamberId={hubChamberId}
+                    onOpenTranscript={(title, relPath) => void openTranscript(title, relPath)}
+                  />
                 ) : (
                   <div
                     id={`thread-${m.id}`}
@@ -617,28 +578,12 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
       )}
 
       {transcriptSheet && (
-        <Sheet
-          title={transcriptSheet.title}
-          label="Call transcript"
+        <TranscriptSheet
+          transcript={transcriptSheet}
+          fetchBlob={fetchBlob}
+          hubChamberId={hubChamberId}
           onClose={closeTranscript}
-        >
-          {transcriptSheet.error ? (
-            <p className="alert" role="alert">
-              <AlertCircle size={18} />
-              <span className="alert-body">{transcriptSheet.error}</span>
-            </p>
-          ) : transcriptSheet.body === null ? (
-            <p className="tab-empty">Loading transcript…</p>
-          ) : (
-            <div className="transcript-sheet-body">
-              <MessageBody
-                source={transcriptSheet.body}
-                fetchBlob={fetchBlob}
-                chamberId={hubChamberId}
-              />
-            </div>
-          )}
-        </Sheet>
+        />
       )}
 
       {sheet === 'invite' && (
