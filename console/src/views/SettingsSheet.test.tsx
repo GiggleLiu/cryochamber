@@ -32,7 +32,7 @@ test('names the token, what it can do, and which hub it opens', () => {
   useAppStore.setState({ hubRole: 'invite' })
   render(<SettingsSheet />)
   expect(screen.getByText(/me@b\.c/)).toBeInTheDocument()
-  expect(screen.getByText('Guest')).toBeInTheDocument()
+  expect(screen.getByText('Collaborator')).toBeInTheDocument()
   // The console is served by the hub it talks to, so the origin is the only
   // honest answer to "where am I signed in".
   expect(screen.getByText(window.location.origin)).toBeInTheDocument()
@@ -88,9 +88,15 @@ test('close button dismisses the sheet', async () => {
   expect(useAppStore.getState().settingsOpen).toBe(false)
 })
 
-test('log out clears credentials', async () => {
+test('log out asks for confirmation before clearing credentials', async () => {
   render(<SettingsSheet />)
-  await userEvent.click(screen.getByRole('button', { name: /log out/i }))
+  await userEvent.click(screen.getByRole('button', { name: /^log out$/i }))
+  expect(useAppStore.getState().creds).not.toBeNull()
+  await userEvent.click(screen.getByRole('button', { name: /cancel/i }))
+  expect(useAppStore.getState().creds).not.toBeNull()
+
+  await userEvent.click(screen.getByRole('button', { name: /^log out$/i }))
+  await userEvent.click(screen.getByRole('button', { name: /confirm log out/i }))
   expect(useAppStore.getState().creds).toBeNull()
 })
 
@@ -320,6 +326,18 @@ describe('app mode', () => {
     render(<SettingsSheet />)
     expect(screen.getByText('unreachable')).toBeInTheDocument()
     expect(screen.getByText(/token revoked/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Update token for Alpha hub' })).toBeInTheDocument()
+  })
+
+  test('a hub whose pinned certificate changed says so and offers in-place Re-pin', () => {
+    enterAppMode([alpha, beta], {
+      connectionByHub: { [alpha.id]: 'offline', [beta.id]: 'live' },
+    })
+    useAppStore.setState({ pinFailedHubs: [alpha.id] })
+    render(<SettingsSheet />)
+    expect(hubRow('Alpha hub')).toHaveTextContent(/certificate changed/i)
+    expect(hubRow('Alpha hub')).not.toHaveTextContent('unreachable')
+    expect(screen.getByRole('button', { name: 'Re-pin Alpha hub' })).toBeInTheDocument()
   })
 
   test('a hub we have not heard from yet says connecting, not unreachable', () => {

@@ -71,15 +71,31 @@ export function listTimeLabel(timestamp: number, now: Date = new Date()): string
 }
 
 /**
- * Plain-text one-liner for a project row, from a message body. Parsed as HTML,
- * never executed: `text/html` parsing runs no scripts and loads no resources,
- * and only `textContent` is read back out.
+ * Plain-text one-liner for a project row, from a message body (HTML or raw
+ * Markdown). Parsed as HTML first (never executed: `text/html` parsing runs no
+ * scripts and loads no resources), then common Markdown formatting tokens are
+ * stripped so list previews read as clean prose.
  */
-export function previewText(html: string): string {
-  const doc = new DOMParser().parseFromString(html, 'text/html')
+export function previewText(source: string): string {
+  const doc = new DOMParser().parseFromString(source, 'text/html')
   // Script and style bodies are text nodes too; they are code, not a preview.
   for (const el of Array.from(doc.querySelectorAll('script, style'))) el.remove()
-  return (doc.body.textContent ?? '').replace(/\s+/g, ' ').trim()
+  let text = doc.body.textContent ?? ''
+  // Strip Markdown syntax that appears when messages are raw Markdown.
+  text = text
+    .replace(/```[\s\S]*?```/g, (block) =>
+      block.replace(/^```[^\n]*\n?/, '').replace(/```$/, ' '),
+    )
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, (_m, alt: string) => (alt.trim() ? `[${alt.trim()}]` : '[image]'))
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
+    .replace(/^\s{0,3}>\s?/gm, '')
+    .replace(/^\s{0,3}[-*+]\s+/gm, '')
+    .replace(/(\*\*|__)(.*?)\1/g, '$2')
+    .replace(/(^|[\s(])(\*|_)(?=\S)(.*?)(?<=\S)\2(?=$|[\s).,!?:;])/g, '$1$3')
+    .replace(/~~(.*?)~~/g, '$1')
+  return text.replace(/\s+/g, ' ').trim()
 }
 
 /** Deterministic tile/avatar colour, keyed on an identity string. */

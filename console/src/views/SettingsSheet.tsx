@@ -69,9 +69,11 @@ export function SettingsSheet() {
   const client = useAppStore((s) => s.client)
   const hubs = useAppStore((s) => s.hubs)
   const roleByHub = useAppStore((s) => s.roleByHub)
+  const accessByHub = useAppStore((s) => s.accessByHub)
   const versionByHub = useAppStore((s) => s.versionByHub)
   const connectionByHub = useAppStore((s) => s.connectionByHub)
   const authFailedHubs = useAppStore((s) => s.authFailedHubs)
+  const pinFailedHubs = useAppStore((s) => s.pinFailedHubs)
   const removeHub = useAppStore((s) => s.removeHub)
   const showCompletedArchived = useAppStore((s) => s.showCompletedArchived)
   const setShowCompletedArchived = useAppStore((s) => s.setShowCompletedArchived)
@@ -85,6 +87,11 @@ export function SettingsSheet() {
   const [agentError, setAgentError] = useState<string | null>(null)
   const [copyNote, setCopyNote] = useState<string | null>(null)
   const [addingHub, setAddingHub] = useState(false)
+  const [repairHub, setRepairHub] = useState<{
+    mode: 'repin' | 'token'
+    hub: HubAccount
+  } | null>(null)
+  const [confirmLogout, setConfirmLogout] = useState(false)
 
   // Which hub the owner rows point at *now*, for a request that resolves after
   // the operator has already switched to another one.
@@ -104,7 +111,7 @@ export function SettingsSheet() {
     void ownerHub.hostConfig().then(
       (config) => {
         if (cancelled || useAppStore.getState().client !== client) return
-        setDefaultAgent(config.default_agent)
+        setDefaultAgent(typeof config.default_agent === 'string' ? config.default_agent : '')
       },
       (error) => {
         if (cancelled || useAppStore.getState().client !== client || isUnauthorized(error)) return
@@ -220,7 +227,7 @@ export function SettingsSheet() {
   }
 
   const accessLabel =
-    hubRole === 'owner' ? 'Owner' : hubAccess === 'visitor' ? 'Discuss' : 'Guest'
+    hubRole === 'owner' ? 'Owner' : hubAccess === 'visitor' ? 'Discuss' : 'Collaborator'
 
   return (
     <Sheet title="Settings" label="Settings" onClose={() => setSettingsOpen(false)}>
@@ -244,6 +251,14 @@ export function SettingsSheet() {
           <div className="group">
             {hubs.map((h) => {
               const version = versionByHub[h.id]
+              const pinFailed = pinFailedHubs.includes(h.id)
+              const authFailed = authFailedHubs.includes(h.id)
+              const hubRoleLabel =
+                roleByHub[h.id] === 'owner'
+                  ? 'Owner'
+                  : accessByHub[h.id] === 'visitor'
+                    ? 'Discuss'
+                    : 'Collaborator'
               const older =
                 !!version &&
                 CONSOLE_VERSION !== '' &&
@@ -254,29 +269,56 @@ export function SettingsSheet() {
                     <span className="hub-name">{h.label}</span>
                     <span className="hub-meta">{h.url}</span>
                     <span className="hub-meta">
-                      {roleByHub[h.id] === 'owner' ? 'Owner' : 'Guest'}
+                      {hubRoleLabel}
                       {version ? ` · cryohub v${version}` : ''}
                     </span>
-                    {connectionByHub[h.id] === 'offline' && (
+                    {pinFailed && (
+                      <span className="hub-note hub-note-danger">
+                        certificate changed — re-pin required
+                      </span>
+                    )}
+                    {!pinFailed && !authFailed && connectionByHub[h.id] === 'offline' && (
                       <span className="hub-note">unreachable</span>
                     )}
-                    {connectionByHub[h.id] === 'connecting' && (
+                    {!pinFailed && connectionByHub[h.id] === 'connecting' && (
                       <span className="hub-note">connecting…</span>
                     )}
-                    {authFailedHubs.includes(h.id) && (
-                      <span className="hub-note">sign-in failed — token revoked?</span>
+                    {authFailed && (
+                      <span className="hub-note hub-note-danger">
+                        sign-in failed — token revoked?
+                      </span>
                     )}
                     {older && (
                       <span className="hub-note">hub is older — some features may be missing</span>
                     )}
                   </span>
-                  <button
-                    className="row-action row-action-danger"
-                    aria-label={`Remove ${h.label}`}
-                    onClick={() => forgetHub(h)}
-                  >
-                    Remove
-                  </button>
+                  <span className="hub-actions">
+                    {pinFailed && (
+                      <button
+                        className="row-action"
+                        aria-label={`Re-pin ${h.label}`}
+                        onClick={() => setRepairHub({ mode: 'repin', hub: h })}
+                      >
+                        Re-pin
+                      </button>
+                    )}
+                    {authFailed && (
+                      <button
+                        className="row-action"
+                        aria-label={`Update token for ${h.label}`}
+                        onClick={() => setRepairHub({ mode: 'token', hub: h })}
+                      >
+                        Update token
+                      </button>
+                    )}
+                    <button
+                      className="row-action row-action-danger"
+                      aria-label={`Remove ${h.label}`}
+                      onClick={() => forgetHub(h)}
+                    >
+                      Remove
+                    </button>
+                  </span>
                 </div>
               )
             })}
@@ -392,9 +434,23 @@ export function SettingsSheet() {
 
       {creds && (
         <div className="group group-spaced">
-          <button className="row row-danger" onClick={() => logout()}>
-            Log out
-          </button>
+          {confirmLogout ? (
+            <div className="row confirm-row">
+              <span className="confirm-question">
+                Log out of this hub? You will need your access token or invite link to sign back in.
+              </span>
+              <button className="row-action" onClick={() => setConfirmLogout(false)}>
+                Cancel
+              </button>
+              <button className="row-action row-action-danger" onClick={() => logout()}>
+                Confirm log out
+              </button>
+            </div>
+          ) : (
+            <button className="row row-danger" onClick={() => setConfirmLogout(true)}>
+              Log out
+            </button>
+          )}
         </div>
       )}
 
@@ -414,7 +470,35 @@ export function SettingsSheet() {
 
       {addingHub && (
         <Sheet title="Add chamber" label="Add chamber" onClose={() => setAddingHub(false)}>
-          <AddHubView onAdded={() => setAddingHub(false)} />
+          <AddHubView compact onAdded={() => setAddingHub(false)} />
+        </Sheet>
+      )}
+
+      {repairHub && (
+        <Sheet
+          title={repairHub.mode === 'repin' ? `Re-pin ${repairHub.hub.label}` : `Update token for ${repairHub.hub.label}`}
+          label={repairHub.mode === 'repin' ? 'Re-pin hub certificate' : 'Update hub token'}
+          onClose={() => setRepairHub(null)}
+        >
+          <AddHubView
+            key={`${repairHub.mode}:${repairHub.hub.id}`}
+            compact
+            initialUrl={repairHub.hub.url}
+            initialToken={repairHub.mode === 'repin' ? repairHub.hub.token : ''}
+            initialLabel={repairHub.hub.label}
+            onAdded={() => {
+              const previous = repairHub.hub
+              setRepairHub(null)
+              // When rotating to a new token on the same hub, remove the stale
+              // revoked account entry once the replacement succeeded.
+              if (
+                repairHub.mode === 'token' &&
+                useAppStore.getState().hubs.some((h) => h.url === previous.url && h.id !== previous.id)
+              ) {
+                void removeHub(previous.id)
+              }
+            }}
+          />
         </Sheet>
       )}
     </Sheet>

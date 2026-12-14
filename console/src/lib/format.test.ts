@@ -76,6 +76,12 @@ describe('previewText', () => {
   test('empty content yields an empty string', () => {
     expect(previewText('')).toBe('')
   })
+
+  test('strips raw Markdown syntax cleanly for project list previews', () => {
+    expect(
+      previewText('### Summary\n**Done** with `src/main.rs` and [docs](https://example.com) ![plot](a.png)'),
+    ).toBe('Summary Done with src/main.rs and docs [plot]')
+  })
 })
 
 describe('tileColor', () => {

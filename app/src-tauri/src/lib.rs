@@ -1,6 +1,7 @@
 mod credentials;
 mod pinned;
 mod probe;
+mod shell;
 
 use std::sync::Mutex;
 
@@ -19,6 +20,7 @@ fn take_opened_urls(urls: tauri::State<'_, OpenedUrls>) -> Vec<String> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(credentials::init())
+        .plugin(shell::init())
         .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_store::Builder::default().build())
         // The live event streams and voice WebSocket sessions, so a cancel or
@@ -30,6 +32,9 @@ pub fn run() {
             take_opened_urls,
             credentials::load_credentials,
             credentials::save_credentials,
+            shell::open_external_url,
+            shell::save_or_share_file,
+            shell::minimize_app,
             probe::probe_hub,
             pinned::pinned_fetch,
             pinned::pinned_sse,

@@ -230,9 +230,9 @@ test('an unreachable hub shows what went wrong and adds nothing', async () => {
   expect(useAppStore.getState().hubs).toEqual([])
 })
 
-test('a boot that could not read the saved hubs says so before anything is typed', async () => {
+test('a boot that could not read the saved hubs offers Retry and blocks accidental overwrite', async () => {
   const backend = new MemoryHubsBackend()
-  vi.spyOn(backend, 'load').mockRejectedValue(new Error('store unavailable'))
+  const loadSpy = vi.spyOn(backend, 'load').mockRejectedValueOnce(new Error('store unavailable'))
   const rt: AppRuntime = { backend, transportFor: () => whoamiMock({ role: 'owner' }) }
   setAppRuntime(rt)
   await bootApp(rt)
@@ -240,6 +240,18 @@ test('a boot that could not read the saved hubs says so before anything is typed
   // Otherwise the screen is indistinguishable from a first run, and adding a
   // hub here would overwrite a list that is still on disk.
   expect(screen.getByRole('alert')).toHaveTextContent(HUB_LOAD_ERROR)
+  expect(screen.getByRole('button', { name: /retry unlocking saved hubs/i })).toBeInTheDocument()
+
+  await userEvent.type(screen.getByLabelText(/hub address/i), 'https://hub.example')
+  await userEvent.type(screen.getByLabelText(/access token/i), TOKEN)
+  // Submit stays disabled until the user explicitly confirms replacing saved hubs.
+  expect(screen.getByRole('button', { name: /add chamber/i })).toBeDisabled()
+
+  // Clicking Retry calls backend.load() again and clears the error on recovery.
+  loadSpy.mockResolvedValueOnce([])
+  await userEvent.click(screen.getByRole('button', { name: /retry unlocking saved hubs/i }))
+  await waitFor(() => expect(useAppStore.getState().hubLoadFailed).toBe(false))
+  expect(screen.getByRole('button', { name: /add chamber/i })).toBeEnabled()
 })
 
 test('a pasted invite link fills in the address and the token', async () => {

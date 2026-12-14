@@ -15,6 +15,14 @@
 import type { HubTrust } from '../store/hubs'
 import { tauriChannel, tauriInvoke } from './tauri'
 
+/** True when `err` came from a TLS certificate fingerprint mismatch against a
+ * user-pinned hub (the hub rotated its self-signed cert or an intermediary is
+ * answering). Surfaces distinctly from generic offline/unreachable errors. */
+export function isCertPinMismatch(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : typeof err === 'string' ? err : ''
+  return /different certificate|pinned fingerprint mismatch/i.test(msg)
+}
+
 /** What `pinned_fetch` answers with. Bodies cross the IPC boundary as base64
  * because the bridge speaks JSON and a response can be an image. */
 interface PinnedResponse {

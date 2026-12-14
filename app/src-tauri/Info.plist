@@ -4,5 +4,18 @@
 <dict>
   <key>NSMicrophoneUsageDescription</key>
   <string>Cryochamber uses the microphone for real-time voice calls with your project agent.</string>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>CFBundleURLName</key>
+      <string>com.cryochamber.console</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>cryochamber</string>
+      </array>
+    </dict>
+  </array>
 </dict>
 </plist>

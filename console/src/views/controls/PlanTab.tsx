@@ -29,13 +29,17 @@ export function PlanTab({
 }) {
   const client = useAppStore((s) => s.client)
   const [draft, setDraft] = useState<string | null>(null)
+  const [confirmDiscard, setConfirmDiscard] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+
+  const dirty = draft !== null && draft !== status.plan_content
 
   async function save() {
     if (!client || busy || draft === null) return
     setBusy(true)
     setError(null)
+    setConfirmDiscard(false)
     const stale = () => useAppStore.getState().client !== client
     try {
       await client.setChamberPlan(chamberId, draft)
@@ -51,12 +55,26 @@ export function PlanTab({
     }
   }
 
+  function handleCancel() {
+    if (dirty) {
+      setConfirmDiscard(true)
+      return
+    }
+    setDraft(null)
+  }
+
   if (draft === null) {
     return (
       <>
         {client && (
           <div className="group">
-            <button className="row" onClick={() => setDraft(status.plan_content)}>
+            <button
+              className="row"
+              onClick={() => {
+                setConfirmDiscard(false)
+                setDraft(status.plan_content)
+              }}
+            >
               Edit plan
               <span className="row-value" aria-hidden="true">
                 markdown
@@ -77,7 +95,10 @@ export function PlanTab({
         value={draft}
         disabled={busy}
         spellCheck={false}
-        onChange={(e) => setDraft(e.target.value)}
+        onChange={(e) => {
+          setConfirmDiscard(false)
+          setDraft(e.target.value)
+        }}
       />
       <div className="group">
         <button className="row" onClick={save} disabled={busy}>
@@ -86,9 +107,27 @@ export function PlanTab({
             {busy ? 'Saving…' : 'Applies on the next wake'}
           </span>
         </button>
-        <button className="row" onClick={() => setDraft(null)} disabled={busy}>
-          Cancel
-        </button>
+        {confirmDiscard ? (
+          <div className="row confirm-row">
+            <span className="confirm-question">Discard unsaved changes to plan.md?</span>
+            <button className="row-action" onClick={() => setConfirmDiscard(false)}>
+              Keep editing
+            </button>
+            <button
+              className="row-action row-action-danger"
+              onClick={() => {
+                setConfirmDiscard(false)
+                setDraft(null)
+              }}
+            >
+              Discard
+            </button>
+          </div>
+        ) : (
+          <button className="row" onClick={handleCancel} disabled={busy}>
+            Cancel
+          </button>
+        )}
       </div>
       {error && (
         <p className="group-hint" role="alert">

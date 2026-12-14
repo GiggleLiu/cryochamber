@@ -2,9 +2,16 @@ import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { vi } from 'vitest'
 import { ConversationView } from './ConversationView'
+import { CallOverlay } from './CallOverlay'
 import { ProjectsView } from './ProjectsView'
 import { SettingsTab } from './controls/SettingsTab'
-import { buildVoiceWsUrl, microphoneUnavailableReason, VoiceSession } from '../lib/voiceSession'
+import {
+  buildVoiceWsUrl,
+  discardPrewarmedVoiceAudio,
+  microphoneUnavailableReason,
+  prewarmVoiceAudio,
+  VoiceSession,
+} from '../lib/voiceSession'
 import { makeHubAccount, MemoryHubsBackend } from '../store/hubs'
 import { HubClient, type ChamberStatus } from '../api/hubClient'
 import { useAppStore, resetAppStore } from '../store/appStore'
@@ -379,5 +386,81 @@ describe('voiceSession helpers and lifecycle', () => {
     expect(st.accessByHub[hub.id]).toBe('visitor')
     expect(st.voiceEnabledByHub[hub.id]).toBe(true)
     expect(st.versionByHub[hub.id]).toBe('0.2.8')
+  })
+
+  test('prewarmVoiceAudio unlocks AudioContext synchronously and VoiceSession reuses it', async () => {
+    const resume = vi.fn(async () => {})
+    const close = vi.fn(async () => {})
+    const instances: unknown[] = []
+    const origAudioCtx = window.AudioContext
+    const origMediaDevices = navigator.mediaDevices
+    ;(window as unknown as { AudioContext: unknown }).AudioContext = class {
+      state = 'suspended'
+      resume = resume
+      close = close
+      audioWorklet = {
+        addModule: vi.fn(async () => {
+          throw new Error('stop after reuse check')
+        }),
+      }
+      constructor() {
+        instances.push(this)
+      }
+    }
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn(async () => ({ getTracks: () => [{ stop: vi.fn() }] })),
+      },
+    })
+    try {
+      const ctx = prewarmVoiceAudio()
+      expect(ctx).not.toBeNull()
+      expect(instances).toHaveLength(1)
+      expect(resume).toHaveBeenCalledTimes(1)
+
+      const session = new VoiceSession({
+        onPhase: () => {},
+        onReady: () => {},
+        onCaption: () => {},
+        onCard: () => {},
+        onLevel: () => {},
+        onWarning: () => {},
+        onError: () => {},
+        onSummaryReady: () => {},
+        onClosed: () => {},
+      })
+      await expect(session.start('wss://hub.example/voice')).rejects.toThrow(/reuse check/)
+      // Reused the prewarmed context rather than constructing a second one.
+      expect(instances).toHaveLength(1)
+      expect(close).toHaveBeenCalledTimes(1)
+    } finally {
+      discardPrewarmedVoiceAudio()
+      ;(window as unknown as { AudioContext: unknown }).AudioContext = origAudioCtx
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        value: origMediaDevices,
+      })
+    }
+  })
+
+  test('CallOverlay displays Owner badge and offers Try again on mic startup failure', async () => {
+    const client = fakeClient({
+      createVoiceTicket: vi.fn(async () => ({ ws_path: '/api/chambers/cham-a/voice?ticket=t' })),
+    })
+    useAppStore.setState({
+      creds: ownerCreds,
+      selfName: ownerCreds.name,
+      hubRole: 'owner',
+      hubAccess: 'owner',
+      voiceEnabled: true,
+      client,
+      chambers: [makeChamber()],
+    })
+    render(<CallOverlay chamberId="cham-a" />)
+    expect(screen.getByText('Owner')).toBeInTheDocument()
+    // jsdom has no navigator.mediaDevices, so CallOverlay shows the error banner with Try again.
+    expect(await screen.findByRole('alert')).toHaveTextContent(/microphone/i)
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument()
   })
 })

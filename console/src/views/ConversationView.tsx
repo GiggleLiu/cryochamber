@@ -141,13 +141,18 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
   const prependHeightRef = useRef<number | null>(null)
   const transcriptReqRef = useRef(0)
   const pinnedRef = useRef(true)
+  const loadedOlderRef = useRef(false)
+  const newestIdRef = useRef<string | null>(null)
+  const prevOutboxCountRef = useRef(0)
   const loaded = messages !== undefined
   const historyLoaded = loadedChambers.includes(chamberId)
   const messageCount = messages?.length ?? 0
+  const outboxCount = outbox?.length ?? 0
 
   // Flat room stream: sort messages chronologically; legacy thread replies (if
   // any exist in older mailboxes) still appear inline in time order.
   const streamMessages = useMemo(() => sortByKey([...(messages ?? [])]), [messages])
+  const newestMessageId = streamMessages.at(-1)?.id ?? null
   const firstVisible = Math.max(0, streamMessages.length - visibleCount)
   const visibleMessages = streamMessages.slice(firstVisible)
 
@@ -190,6 +195,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
       pinnedRef.current = false
       if (el) prependHeightRef.current = el.scrollHeight
       const current = useAppStore.getState().messagesByChamber[chamberId] ?? []
+      loadedOlderRef.current = true
       useAppStore.getState().setMessages(chamberId, sortByKey([...page.messages, ...current]))
       setVisibleCount((count) => count + page.messages.length)
       setNextPage(page.next)
@@ -242,6 +248,9 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
 
   useEffect(() => {
     prependHeightRef.current = null
+    loadedOlderRef.current = false
+    newestIdRef.current = null
+    prevOutboxCountRef.current = 0
     setVisibleCount(PAGE)
     setNextPage(null)
     pageLoaded.current = null
@@ -277,13 +286,26 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
   }, [chamberId, scrollToLatest])
 
   useEffect(() => {
-    if (messageCount === 0) return
+    if (messageCount === 0 || !newestMessageId) return
+    const prevNewest = newestIdRef.current
+    newestIdRef.current = newestMessageId
+    // Only an append at the bottom (new latest message) should scroll or raise
+    // the "New messages" pill — loading older pages at the top leaves it alone.
+    if (prevNewest === newestMessageId) return
     if (pinnedRef.current) {
       scrollToLatest('auto')
-    } else {
+    } else if (prevNewest !== null) {
       setHasNew(true)
     }
-  }, [messageCount, scrollToLatest])
+  }, [messageCount, newestMessageId, scrollToLatest])
+
+  // Sending a new outbox message pins the user to the bottom so they see their
+  // pending bubble immediately even if scrolled slightly up.
+  useEffect(() => {
+    const prev = prevOutboxCountRef.current
+    prevOutboxCountRef.current = outboxCount
+    if (outboxCount > prev) scrollToLatest('auto')
+  }, [outboxCount, scrollToLatest])
 
   useEffect(() => {
     const el = scrollRef.current
@@ -308,8 +330,9 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
       .then((page) => {
         if (cancelled) return
         pageLoaded.current = chamberId
-        useAppStore.getState().setMessages(chamberId, page.messages)
-        setNextPage(page.next)
+        const preserveOlder = loadedOlderRef.current
+        useAppStore.getState().setMessages(chamberId, page.messages, { preserveOlder })
+        if (!preserveOlder) setNextPage(page.next)
       })
       .catch((e) => {
         if (cancelled) return

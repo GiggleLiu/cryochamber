@@ -62,7 +62,7 @@ test('Edit opens the source — not the rendered HTML — and Save posts it', as
   expect(screen.queryByRole('textbox', { name: 'Plan markdown' })).not.toBeInTheDocument()
 })
 
-test('Cancel throws the draft away and writes nothing', async () => {
+test('Cancel asks before discarding dirty edits and writes nothing', async () => {
   const client = ownerHub()
   renderTab()
 
@@ -70,10 +70,21 @@ test('Cancel throws the draft away and writes nothing', async () => {
   await userEvent.type(screen.getByRole('textbox', { name: 'Plan markdown' }), ' extra')
   await userEvent.click(screen.getByRole('button', { name: 'Cancel' }))
 
+  expect(screen.getByText(/discard unsaved changes/i)).toBeInTheDocument()
+  await userEvent.click(screen.getByRole('button', { name: 'Keep editing' }))
+  expect(screen.getByRole('textbox', { name: 'Plan markdown' })).toHaveValue('# Brief\n extra')
+
+  await userEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+  await userEvent.click(screen.getByRole('button', { name: 'Discard' }))
+
   expect(client.setChamberPlan).not.toHaveBeenCalled()
   // Re-opening starts from the file again, not from the abandoned draft.
   await userEvent.click(screen.getByRole('button', { name: 'Edit plan' }))
   expect(screen.getByRole('textbox', { name: 'Plan markdown' })).toHaveValue('# Brief\n')
+
+  // Unmodified cancel exits immediately without asking.
+  await userEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+  expect(screen.queryByRole('textbox', { name: 'Plan markdown' })).not.toBeInTheDocument()
 })
 
 test('a rejected save keeps the editor open with the draft intact', async () => {

@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from 'react'
+import { isUnauthorized } from '../api/types'
 import { signInWithHubToken } from '../lib/hubSignIn'
 import { useAppStore } from '../store/appStore'
 import { AlertCircle, Logo } from '../components/Icon'
@@ -18,10 +19,12 @@ export function LoginView() {
       // The hub has no accounts: one token is the whole identity, and whoami
       // resolves the display name and the role behind it.
       await signInWithHubToken(hubToken.trim())
-    } catch {
-      // Failures here are always "the hub said no" (HTTP 401/403); the raw
-      // status is noise next to the one thing the user can act on.
-      setError('That access token was not accepted. Check it and try again.')
+    } catch (err) {
+      if (isUnauthorized(err)) {
+        setError('That access token was not accepted. Check it and try again.')
+      } else {
+        setError('Could not reach the hub. Check your connection and try again.')
+      }
     } finally {
       setBusy(false)
     }

@@ -14,6 +14,20 @@ import { flushCachedState } from './store/cache'
 // Before the first paint: a dark-mode user must never see a white flash.
 applyStoredTheme()
 
+// Track the visual viewport height so mobile virtual keyboards (especially on
+// iOS Safari, where `100vh`/`100dvh` may not shrink while typing) keep the
+// composer pinned right above the keyboard without pushing the topbar off.
+function syncVisualViewport() {
+  const vv = window.visualViewport
+  const height = vv ? Math.round(vv.height) : window.innerHeight
+  if (height > 0) {
+    document.documentElement.style.setProperty('--vvh', `${height}px`)
+  }
+}
+syncVisualViewport()
+window.visualViewport?.addEventListener('resize', syncVisualViewport)
+window.addEventListener('resize', syncVisualViewport)
+
 // Inside the shell, app mode gets the store-backed hub list and the plugin
 // transport. In a browser this is skipped entirely and nothing changes.
 if (isTauri()) setAppRuntime(makeTauriRuntime())

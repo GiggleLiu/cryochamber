@@ -66,7 +66,7 @@ export function ControlsSheet({
   const [loadError, setLoadError] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [pending, setPending] = useState(false)
-  const [confirmReset, setConfirmReset] = useState(false)
+  const [confirmAction, setConfirmAction] = useState<'reset' | 'stop' | null>(null)
   // The detail sheet on top of this one, if any. Its content mounts only while
   // it is open, so each section still fetches when first opened rather than on
   // every sheet open. `null` — where this starts — is the controls list
@@ -105,7 +105,7 @@ export function ControlsSheet({
     setPending(true)
     setNotice(null)
     setActionError(null)
-    setConfirmReset(false)
+    setConfirmAction(null)
     try {
       const result = await client.lifecycle(chamberId, action)
       // The refetch comes first and the verdict after it: no optimistic UI, so
@@ -187,7 +187,9 @@ export function ControlsSheet({
                         type="button"
                         className="action-pill"
                         disabled={pending}
-                        onClick={() => act('stop')}
+                        onClick={() =>
+                          status.agent_running ? setConfirmAction('stop') : void act('stop')
+                        }
                       >
                         Stop
                       </button>
@@ -224,7 +226,7 @@ export function ControlsSheet({
                     type="button"
                     className="action-pill is-danger"
                     disabled={pending}
-                    onClick={() => setConfirmReset(true)}
+                    onClick={() => setConfirmAction('reset')}
                   >
                     Reset…
                   </button>
@@ -233,14 +235,34 @@ export function ControlsSheet({
             </div>
           </div>
 
-          {confirmReset && (
+          {confirmAction === 'stop' && (
+            <div className="group">
+              <div className="row confirm-row">
+                <span className="confirm-question">
+                  Stop {chamberName} while the agent is working? The active session will be interrupted.
+                </span>
+                <button className="row-action" onClick={() => setConfirmAction(null)}>
+                  Cancel
+                </button>
+                <button
+                  className="row-action row-action-danger"
+                  disabled={pending}
+                  onClick={() => act('stop')}
+                >
+                  Stop {chamberName}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {confirmAction === 'reset' && (
             <div className="group">
               <div className="row confirm-row">
                 <span className="confirm-question">
                   Reset {chamberName}? The session state and log are archived and the chamber
                   starts fresh.
                 </span>
-                <button className="row-action" onClick={() => setConfirmReset(false)}>
+                <button className="row-action" onClick={() => setConfirmAction(null)}>
                   Cancel
                 </button>
                 <button

@@ -216,6 +216,26 @@ describe('lifecycle row', () => {
     expect(hub.lifecycle).toHaveBeenCalledWith('cham-a', 'reset')
   })
 
+  test('Stop asks first when the agent is actively working, but stops immediately when asleep', async () => {
+    const workingHub = makeHub(status({ running: true, agent_running: true }))
+    useAppStore.setState({ client: workingHub })
+    const { unmount } = renderSheet()
+    await screen.findByText('Working')
+    await userEvent.click(screen.getByRole('button', { name: 'Stop' }))
+    expect(workingHub.lifecycle).not.toHaveBeenCalled()
+    expect(screen.getByText(/while the agent is working/i)).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Stop alpha' }))
+    expect(workingHub.lifecycle).toHaveBeenCalledWith('cham-a', 'stop')
+    unmount()
+
+    const asleepHub = makeHub(status({ running: true, agent_running: false }))
+    useAppStore.setState({ client: asleepHub })
+    renderSheet()
+    await screen.findByText('Asleep')
+    await userEvent.click(screen.getByRole('button', { name: 'Stop' }))
+    expect(asleepHub.lifecycle).toHaveBeenCalledWith('cham-a', 'stop')
+  })
+
   test('cancelling the reset confirm posts nothing', async () => {
     const hub = useAppStore.getState().client as HubClient
     renderSheet()

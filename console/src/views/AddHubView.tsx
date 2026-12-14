@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react'
 import { HubClient } from '../api/hubClient'
-import { appRuntime, parseInviteLink } from '../lib/appBoot'
+import { appRuntime, bootApp, parseInviteLink } from '../lib/appBoot'
 import { makeHubAccount, type HubAccount, type HubTrust } from '../store/hubs'
 import { normalizeHubUrl } from '../lib/hubKeys'
 import { probeHub } from '../lib/tauriRuntime'
@@ -67,17 +67,27 @@ function verificationClient(account: HubAccount): HubClient {
 export function AddHubView({
   onAdded,
   initialLink = '',
+  initialUrl = '',
+  initialToken = '',
+  initialLabel = '',
+  compact = false,
 }: {
   onAdded?: () => void
   initialLink?: string
+  initialUrl?: string
+  initialToken?: string
+  initialLabel?: string
+  compact?: boolean
 }) {
   const initial = parseInviteLink(initialLink)
   const [link, setLink] = useState('')
-  const [url, setUrl] = useState(initial?.url ?? '')
-  const [token, setToken] = useState(initial?.token ?? '')
-  const [label, setLabel] = useState('')
+  const [url, setUrl] = useState(initial?.url ?? initialUrl)
+  const [token, setToken] = useState(initial?.token ?? initialToken)
+  const [label, setLabel] = useState(initialLabel)
   const [showToken, setShowToken] = useState(false)
   const [acknowledged, setAcknowledged] = useState(false)
+  const [confirmOverwrite, setConfirmOverwrite] = useState(false)
+  const [retryingBoot, setRetryingBoot] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   // The hub the probe found an untrusted certificate on, built from the same
@@ -88,6 +98,7 @@ export function AddHubView({
   // boot could not read. What the form itself says wins — that is about the
   // address in front of the user, not about the boot.
   const bootError = useAppStore((s) => s.loginReason)
+  const hubLoadFailed = useAppStore((s) => s.hubLoadFailed)
 
   const address = parseAddress(url)
   // The parsed answer whenever there is one. The raw scheme test is only the
@@ -99,7 +110,22 @@ export function AddHubView({
       : /^http:\/\//i.test(url.trim())
   // A refused address still submits: a button that quietly will not press says
   // less than the sentence explaining what is wrong with what was typed.
-  const ready = address !== null && token.trim() !== '' && (!plainHttp || acknowledged)
+  const ready =
+    address !== null &&
+    token.trim() !== '' &&
+    (!plainHttp || acknowledged) &&
+    (!hubLoadFailed || confirmOverwrite)
+
+  async function retryLoadHubs() {
+    if (retryingBoot) return
+    setRetryingBoot(true)
+    setError(null)
+    try {
+      await bootApp(appRuntime())
+    } finally {
+      setRetryingBoot(false)
+    }
+  }
 
   /** The acknowledgement is about one address, so a changed address asks
    * again — otherwise a box ticked for one host silently covers the next. */
@@ -223,18 +249,40 @@ export function AddHubView({
   }
 
   return (
-    <div className="login-screen">
+    <div className={`login-screen${compact ? ' is-compact' : ''}`}>
       <div className="login-head">
-        <Logo className="login-mark" />
+        {!compact && <Logo className="login-mark" />}
         <h1>Add a chamber</h1>
         <p className="login-tagline">Paste an admin or invite link to add the chambers it can access.</p>
       </div>
 
       {(error ?? bootError) && (
-        <p className="alert login-notice" role="alert">
+        <div className="alert login-notice" role="alert">
           <AlertCircle size={18} />
-          <span className="alert-body">{error ?? bootError}</span>
-        </p>
+          <div className="alert-body">
+            <p>{error ?? bootError}</p>
+            {hubLoadFailed && !error && (
+              <>
+                <button
+                  type="button"
+                  className="alert-action"
+                  disabled={retryingBoot}
+                  onClick={() => void retryLoadHubs()}
+                >
+                  {retryingBoot ? 'Retrying…' : 'Retry unlocking saved hubs'}
+                </button>
+                <label className="check-field">
+                  <input
+                    type="checkbox"
+                    checked={confirmOverwrite}
+                    onChange={(e) => setConfirmOverwrite(e.target.checked)}
+                  />
+                  Replace unreadable saved hubs when adding below
+                </label>
+              </>
+            )}
+          </div>
+        </div>
       )}
 
       <form className="login" onSubmit={submit}>

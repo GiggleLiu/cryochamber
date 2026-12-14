@@ -14,6 +14,7 @@ export interface VoiceCaption {
   speaker: 'user' | 'agent'
   text: string
   final: boolean
+  interrupted?: boolean
 }
 
 export interface VoiceCard {
@@ -28,12 +29,68 @@ export interface VoiceCallbacks {
   onPhase(phase: VoicePhase, detail?: string): void
   onReady(info: { callId: string; canAct: boolean; maxSecs: number | null; provider: string }): void
   onCaption(speaker: 'user' | 'agent', text: string, isFinal: boolean): void
+  onBargeIn?(): void
   onCard(card: VoiceCard): void
   onLevel(source: 'mic' | 'agent', level: number): void
   onWarning(message: string): void
   onError(message: string): void
   onSummaryReady(messageId: string, reason?: string): void
   onClosed(): void
+}
+
+/** Pre-warmed AudioContext created synchronously inside the user's Call tap
+ * gesture so iOS Safari allows audio capture and playback once CallOverlay mounts. */
+let prewarmedAudioCtx: AudioContext | null = null
+
+export function prewarmVoiceAudio(): AudioContext | null {
+  if (typeof window === 'undefined') return null
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+  if (!AudioCtx) return null
+  if (prewarmedAudioCtx && prewarmedAudioCtx.state !== 'closed') {
+    if (prewarmedAudioCtx.state === 'suspended') {
+      void prewarmedAudioCtx.resume().catch(() => {})
+    }
+    return prewarmedAudioCtx
+  }
+  try {
+    const ctx = new AudioCtx()
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {})
+    }
+    prewarmedAudioCtx = ctx
+    return ctx
+  } catch {
+    return null
+  }
+}
+
+export function consumePrewarmedVoiceAudio(): AudioContext | null {
+  const ctx = prewarmedAudioCtx
+  prewarmedAudioCtx = null
+  if (!ctx || ctx.state === 'closed') return null
+  return ctx
+}
+
+export function discardPrewarmedVoiceAudio(): void {
+  const ctx = prewarmedAudioCtx
+  prewarmedAudioCtx = null
+  if (ctx && ctx.state !== 'closed') {
+    void ctx.close().catch(() => {})
+  }
+}
+
+/** Platform-aware recovery hint when microphone access is denied. */
+export function microphoneDeniedGuidance(): string {
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : ''
+  if (isTauri() && /Android/i.test(ua)) {
+    return 'Microphone permission was denied. Enable Microphone for Cryochamber in Android Settings → Apps → Cryochamber → Permissions, then try again.'
+  }
+  if (/iPhone|iPad|iPod/i.test(ua)) {
+    return 'Microphone permission was denied. Tap the address bar settings icon (aA) → Website Settings → Microphone → Allow, then try again.'
+  }
+  return 'Microphone permission was denied. Allow microphone access for this site in your browser settings, then try again.'
 }
 
 interface Transport {
@@ -217,12 +274,12 @@ export class VoiceSession {
     if (micErr) throw new Error(micErr)
 
     try {
-      // Create & resume AudioContext synchronously within the user tap gesture
-      // (critical on iOS Safari and Android Chrome).
+      // Reuse the AudioContext unlocked synchronously in the user's tap gesture
+      // (critical on iOS Safari), falling back to a fresh one if needed.
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
-      const ctx = new AudioCtx()
+      const ctx = consumePrewarmedVoiceAudio() ?? new AudioCtx()
       this.audioCtx = ctx
       if (ctx.state === 'suspended') {
         await ctx.resume()
@@ -243,7 +300,15 @@ export class VoiceSession {
           },
         })
       } catch (err) {
+        const name = err instanceof DOMException || err instanceof Error ? err.name : ''
         const msg = err instanceof Error ? err.message : 'Microphone permission denied'
+        if (
+          name === 'NotAllowedError' ||
+          name === 'PermissionDeniedError' ||
+          /denied|permission/i.test(msg)
+        ) {
+          throw new Error(microphoneDeniedGuidance())
+        }
         throw new Error(`Could not access microphone: ${msg}`)
       }
       if (this.disposed) {
@@ -386,6 +451,7 @@ export class VoiceSession {
       }
       case 'barge_in':
         this.playbackNode?.port.postMessage({ type: 'clear' })
+        this.cb.onBargeIn?.()
         break
       case 'caption': {
         const speaker = msg.speaker === 'user' ? 'user' : 'agent'

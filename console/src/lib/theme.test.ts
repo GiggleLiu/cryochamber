@@ -38,3 +38,24 @@ test('a corrupt stored value is ignored rather than stamped on the root', () => 
   applyStoredTheme()
   expect(document.documentElement.dataset.theme).toBeUndefined()
 })
+
+test('applyTheme updates meta theme-color for explicit and system themes', () => {
+  applyTheme('dark')
+  let metas = Array.from(document.head.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]'))
+  expect(metas).toHaveLength(1)
+  expect(metas[0].content).toBe('#0f0f10')
+  expect(metas[0].hasAttribute('media')).toBe(false)
+
+  applyTheme('light')
+  metas = Array.from(document.head.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]'))
+  expect(metas).toHaveLength(1)
+  expect(metas[0].content).toBe('#f5f5f6')
+
+  applyTheme('')
+  metas = Array.from(document.head.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]'))
+  expect(metas).toHaveLength(2)
+  expect(metas.map((m) => m.media)).toEqual([
+    '(prefers-color-scheme: light)',
+    '(prefers-color-scheme: dark)',
+  ])
+})

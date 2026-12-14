@@ -17,10 +17,14 @@
   /* Color ---------------------------------------------------------------- */
   --brand: #07c160;          /* WeChat action green */
   --brand-press: #06a552;
+  --brand-btn: #04823f;      /* WCAG AA (>=4.9:1) white-ink primary button green */
+  --brand-btn-press: #036c34;
   --brand-tint: #e7f8ee;
   --bubble-self: #95ec69;
   --bubble-self-press: #86dc5c;
   --bubble-self-ink: #16171a;  /* own-message text; the green is too light for --ink in dark */
+  --bubble-self-link: #0b3d20; /* >=9:1 link contrast inside green self bubbles */
+  --bubble-self-code-bg: rgba(0, 0, 0, 0.09);
 
   --canvas: #ededed;         /* conversation ground */
   --surface: #ffffff;
@@ -29,11 +33,14 @@
   --code-bg: #f4f5f6;
   --skeleton-a: #e8e9ea;     /* placeholder shimmer, on white surfaces */
   --skeleton-b: #f1f2f3;
+  --skeleton-canvas-a: #e0e1e2;
+  --skeleton-canvas-b: #e9eaeb;
 
   --ink: #16171a;            /* 15.9:1 on white */
   --ink-2: #43474d;          /* 8.9:1 on white */
   --ink-3: #5f646a;          /* 4.8:1 on white, 4.7:1 on canvas */
   --on-brand: #ffffff;
+  --on-brand-btn: #ffffff;
 
   --line: #e3e4e6;
   --line-strong: #d2d4d7;
@@ -158,8 +165,23 @@ input, select, textarea { font: inherit; color: inherit; }
   position: relative;
   display: flex;
   flex-direction: column;
-  height: 100%;
+  height: var(--vvh, 100%);
   background: var(--surface-2);
+}
+
+.boot-screen {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-3);
+  height: var(--vvh, 100%);
+  padding: var(--sp-6);
+  background: var(--surface);
+}
+.boot-label {
+  font-size: var(--fs-sm);
+  color: var(--ink-3);
 }
 
 /* A square, centred, ≥44px icon button — every bar action uses it. */
@@ -188,7 +210,7 @@ input, select, textarea { font: inherit; color: inherit; }
   grid-template-columns: var(--tap) 1fr var(--tap);
   align-items: center;
   min-height: var(--bar-h);
-  padding-top: env(safe-area-inset-top);
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
   background: var(--bar-bg);
   backdrop-filter: saturate(180%) blur(20px);
   -webkit-backdrop-filter: saturate(180%) blur(20px);
@@ -269,7 +291,9 @@ input, select, textarea { font: inherit; color: inherit; }
   -webkit-overflow-scrolling: touch;
   /* Edge-to-edge on a phone; a centred rail once the window outgrows the
      column, so a project row is never a name at one end of a 1400px line. */
-  padding-inline: max(0px, var(--gutter));
+  padding-inline: max(0px, var(--gutter), env(safe-area-inset-left))
+    max(0px, var(--gutter), env(safe-area-inset-right));
+  padding-bottom: env(safe-area-inset-bottom);
 }
 
 .stream-list { flex: none; background: var(--surface); }
@@ -375,13 +399,6 @@ input, select, textarea { font: inherit; color: inherit; }
   justify-self: end;
   min-width: 20px;
   margin-top: 4px;
-  /* With no timestamp above it the badge has the whole right column, so centre
-     it on the row rather than leaving it hanging at the description's baseline. */
-}
-.stream-card:not(:has(.stream-meta)) .unread-badge {
-  grid-row: 1 / 4;
-  align-self: center;
-  margin-top: 0;
   padding: 0 6px;
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
@@ -391,6 +408,13 @@ input, select, textarea { font: inherit; color: inherit; }
   color: var(--on-brand);
   background: var(--danger);
   border-radius: var(--r-full);
+}
+.stream-card:not(:has(.stream-meta)) .unread-badge {
+  /* With no timestamp above it the badge has the whole right column, so centre
+     it on the row rather than leaving it hanging at the description's baseline. */
+  grid-row: 1 / 4;
+  align-self: center;
+  margin-top: 0;
 }
 
 /* ==========================================================================
@@ -416,7 +440,8 @@ input, select, textarea { font: inherit; color: inherit; }
   padding: var(--sp-2) var(--sp-3) var(--sp-4);
   /* The scroller keeps the window's full width — its bar belongs at the edge —
      and the messages inside it become a centred column on a wide screen. */
-  padding-inline: max(var(--sp-3), var(--gutter));
+  padding-inline: max(var(--sp-3), var(--gutter), env(safe-area-inset-left))
+    max(var(--sp-3), var(--gutter), env(safe-area-inset-right));
   background: var(--canvas);
 }
 
@@ -573,6 +598,7 @@ input, select, textarea { font: inherit; color: inherit; }
 .message-body > *:last-child { margin-bottom: 0; }
 .message-body p { margin: 0.4em 0; }
 .message-body a { color: var(--link); text-decoration: underline; text-underline-offset: 2px; }
+.msg-self .message-body a { color: var(--bubble-self-link); }
 
 .message-body h1, .message-body h2, .message-body h3,
 .message-body h4, .message-body h5, .message-body h6 {
@@ -640,6 +666,17 @@ input, select, textarea { font: inherit; color: inherit; }
   padding: 0.12em 0.32em;
   background: var(--code-bg);
   border-radius: var(--r-xs);
+}
+.msg-self .message-body code {
+  color: var(--bubble-self-ink);
+  background: var(--bubble-self-code-bg);
+}
+.msg-self .message-body pre,
+.msg-self .message-body pre code {
+  color: var(--ink);
+}
+.msg-self .message-body pre code {
+  background: none;
 }
 .message-body pre {
   --scroll-bg: var(--code-bg);
@@ -760,7 +797,7 @@ input, select, textarea { font: inherit; color: inherit; }
   flex: none;
   background: var(--surface);
   border-top: 1px solid var(--line);
-  padding-bottom: env(safe-area-inset-bottom);
+  padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
 }
 
 /* The dock spans the window — its border is the edge between thread and
@@ -806,12 +843,12 @@ input, select, textarea { font: inherit; color: inherit; }
   flex: none;
   width: var(--tap);
   height: var(--tap);
-  color: var(--on-brand);
-  background: var(--brand);
+  color: var(--on-brand-btn);
+  background: var(--brand-btn);
   border-radius: var(--r-full);
   transition: background-color var(--dur-1) var(--ease), transform var(--dur-1) var(--ease);
 }
-.send-btn:active:not(:disabled) { background: var(--brand-press); transform: scale(0.94); }
+.send-btn:active:not(:disabled) { background: var(--brand-btn-press); transform: scale(0.94); }
 .send-btn:disabled {
   color: var(--ink-3);
   background: var(--surface-2);
@@ -869,6 +906,13 @@ input, select, textarea { font: inherit; color: inherit; }
   padding-inline: max(var(--sp-6), calc((100% - var(--col-max-form)) / 2));
   background: var(--surface);
 }
+.login-screen.is-compact {
+  justify-content: flex-start;
+  min-height: auto;
+  padding-top: var(--sp-4);
+  background: transparent;
+}
+.login-screen.is-compact .login-head { margin-bottom: var(--sp-5); }
 .login-head { margin-bottom: var(--sp-8); }
 /* The mark carries its own palette; nothing here may tint it. */
 .login-mark { display: block; margin-bottom: var(--sp-4); }
@@ -948,12 +992,12 @@ input, select, textarea { font: inherit; color: inherit; }
   padding: 0 var(--sp-4);
   font-size: var(--fs-md);
   font-weight: 600;
-  color: var(--on-brand);
-  background: var(--brand);
+  color: var(--on-brand-btn);
+  background: var(--brand-btn);
   border-radius: var(--r-md);
   transition: background-color var(--dur-1) var(--ease);
 }
-.btn-primary:active:not(:disabled) { background: var(--brand-press); }
+.btn-primary:active:not(:disabled) { background: var(--brand-btn-press); }
 .btn-primary:disabled { opacity: 0.55; cursor: default; }
 
 /* ==========================================================================
@@ -984,7 +1028,8 @@ input, select, textarea { font: inherit; color: inherit; }
   -webkit-overflow-scrolling: touch;
   padding: var(--sp-5) 0 calc(var(--sp-8) + env(safe-area-inset-bottom));
   /* The sheet still owns the screen; its groups read as one column. */
-  padding-inline: max(0px, var(--gutter));
+  padding-inline: max(0px, var(--gutter), env(safe-area-inset-left))
+    max(0px, var(--gutter), env(safe-area-inset-right));
 }
 
 .group-label {
@@ -1151,9 +1196,13 @@ input, select, textarea { font: inherit; color: inherit; }
   outline: none;
 }
 .row-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex: none;
+  min-height: var(--tap);
   margin-left: auto;
-  padding: var(--sp-1) var(--sp-2);
+  padding: var(--sp-1) var(--sp-3);
   font-size: var(--fs-md);
   font-weight: 500;
   color: var(--brand-press);
@@ -1198,6 +1247,20 @@ input, select, textarea { font: inherit; color: inherit; }
 .hub-note {
   font-size: var(--fs-xs);
   color: var(--warn);
+}
+.hub-note-danger {
+  color: var(--danger);
+}
+.hub-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--sp-1);
+  margin-left: auto;
+}
+.hub-actions .row-action {
+  margin-left: 0;
 }
 
 .invite-copy { margin-bottom: var(--sp-4); }
@@ -1326,7 +1389,9 @@ input, select, textarea { font: inherit; color: inherit; }
 .login-screen .alert { margin: 0 0 var(--sp-5); }
 .alert-detail { margin-top: 2px; color: var(--ink-3); }
 .alert-action {
-  min-height: 32px;
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--tap);
   margin-top: var(--sp-1);
   font-size: var(--fs-sm);
   font-weight: 600;
@@ -1403,10 +1468,9 @@ input, select, textarea { font: inherit; color: inherit; }
   flex-direction: column;
   gap: var(--sp-3);
   padding: var(--sp-4) 0;
-  /* The thread sits on the darker canvas, so the placeholders need their own
-     contrast range or they vanish into it. */
-  --skeleton-a: #e0e1e2;
-  --skeleton-b: #e9eaeb;
+  /* The thread sits on the canvas ground, so use theme-aware canvas tokens. */
+  --skeleton-a: var(--skeleton-canvas-a);
+  --skeleton-b: var(--skeleton-canvas-b);
 }
 .skeleton-msg { display: flex; align-items: flex-start; gap: var(--sp-2); }
 .skeleton-msg-self { justify-content: flex-end; }
@@ -1451,23 +1515,45 @@ input, select, textarea { font: inherit; color: inherit; }
   }
 }
 
-/* Fullscreen image lightbox (tap any message image to zoom, tap/Esc to close) */
+/* Fullscreen image lightbox (native <dialog> so it stacks above open Sheets) */
 .lightbox {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
   position: fixed;
   inset: 0;
-  z-index: 40;
+  z-index: 95;
   display: flex;
   align-items: center;
   justify-content: center;
   background: rgba(0, 0, 0, 0.88);
   cursor: zoom-out;
 }
+.lightbox:not([open]) { display: none; }
+.lightbox::backdrop { background: rgba(0, 0, 0, 0.88); }
 .lightbox img {
   max-width: 94vw;
   max-height: 94vh;
   object-fit: contain;
   border-radius: 4px;
 }
+
+.banner-dismiss {
+  display: inline-grid;
+  place-items: center;
+  min-width: 24px;
+  min-height: 24px;
+  margin-left: var(--sp-1);
+  font-size: var(--fs-md);
+  line-height: 1;
+  color: inherit;
+  border-radius: var(--r-full);
+}
+.banner-dismiss:active { background: var(--press-veil); }
 
 .body-alert {
   margin: 0.25em 0 0;
@@ -1518,10 +1604,14 @@ input, select, textarea { font: inherit; color: inherit; }
 
   --brand: #08cf66;
   --brand-press: #06b358;
+  --brand-btn: #1ed170;
+  --brand-btn-press: #15b85f;
   --brand-tint: #10301f;
   --bubble-self: #3eb575;       /* WeChat green, darkened for a dark canvas */
   --bubble-self-press: #369c66;
   --bubble-self-ink: #0b1f14;   /* the green stays light, so its text goes dark */
+  --bubble-self-link: #052312;  /* >=7.5:1 link contrast on --bubble-self */
+  --bubble-self-code-bg: rgba(0, 0, 0, 0.16);
 
   --canvas: #0f0f10;
   --surface: #1b1b1d;
@@ -1530,11 +1620,14 @@ input, select, textarea { font: inherit; color: inherit; }
   --code-bg: #232327;
   --skeleton-a: #232327;
   --skeleton-b: #2c2c31;
+  --skeleton-canvas-a: #1e1e22;
+  --skeleton-canvas-b: #28282e;
 
   --ink: #f0f1f3;               /* 15.6:1 on --surface */
   --ink-2: #c2c5ca;             /* 9.6:1 on --surface */
   --ink-3: #8f949c;             /* 4.9:1 on --surface, 5.9:1 on --canvas */
   --on-brand: #ffffff;
+  --on-brand-btn: #061c10;
 
   --line: #2c2c30;
   --line-strong: #3a3a40;
@@ -1561,10 +1654,14 @@ input, select, textarea { font: inherit; color: inherit; }
 
   --brand: #08cf66;
   --brand-press: #06b358;
+  --brand-btn: #1ed170;
+  --brand-btn-press: #15b85f;
   --brand-tint: #10301f;
   --bubble-self: #3eb575;       /* WeChat green, darkened for a dark canvas */
   --bubble-self-press: #369c66;
   --bubble-self-ink: #0b1f14;   /* the green stays light, so its text goes dark */
+  --bubble-self-link: #052312;  /* >=7.5:1 link contrast on --bubble-self */
+  --bubble-self-code-bg: rgba(0, 0, 0, 0.16);
 
   --canvas: #0f0f10;
   --surface: #1b1b1d;
@@ -1573,11 +1670,14 @@ input, select, textarea { font: inherit; color: inherit; }
   --code-bg: #232327;
   --skeleton-a: #232327;
   --skeleton-b: #2c2c31;
+  --skeleton-canvas-a: #1e1e22;
+  --skeleton-canvas-b: #28282e;
 
   --ink: #f0f1f3;               /* 15.6:1 on --surface */
   --ink-2: #c2c5ca;             /* 9.6:1 on --surface */
   --ink-3: #8f949c;             /* 4.9:1 on --surface, 5.9:1 on --canvas */
   --on-brand: #ffffff;
+  --on-brand-btn: #061c10;
 
   --line: #2c2c30;
   --line-strong: #3a3a40;
@@ -1931,15 +2031,15 @@ input, select, textarea { font: inherit; color: inherit; }
   display: grid;
   place-items: center;
   flex: none;
-  width: 40px;
-  height: 40px;
+  width: var(--tap);
+  height: var(--tap);
   margin-right: var(--sp-3);
   color: var(--brand);
   background: var(--brand-tint);
   border-radius: var(--r-full);
   transition: background-color var(--dur-1) var(--ease), transform var(--dur-1) var(--ease);
 }
-.room-row-call:active { background: var(--brand); color: var(--on-brand); transform: scale(0.94); }
+.room-row-call:active { background: var(--brand-btn); color: var(--on-brand-btn); transform: scale(0.94); }
 
 /* Topbar & Composer call triggers */
 .topbar-call-btn { color: var(--brand); }
@@ -1961,7 +2061,9 @@ input, select, textarea { font: inherit; color: inherit; }
   flex: none;
   background: var(--surface);
   border-top: 1px solid var(--line);
-  padding: var(--sp-3) max(var(--sp-4), var(--gutter)) calc(var(--sp-3) + env(safe-area-inset-bottom));
+  padding: var(--sp-3) max(var(--sp-4), var(--gutter), env(safe-area-inset-right))
+    calc(var(--sp-3) + env(safe-area-inset-bottom))
+    max(var(--sp-4), var(--gutter), env(safe-area-inset-left));
 }
 .visitor-call-hero {
   display: flex;
@@ -1973,13 +2075,13 @@ input, select, textarea { font: inherit; color: inherit; }
   padding: var(--sp-3) var(--sp-5);
   font-size: var(--fs-md);
   font-weight: 600;
-  color: var(--on-brand);
-  background: var(--brand);
+  color: var(--on-brand-btn);
+  background: var(--brand-btn);
   border-radius: var(--r-full);
   box-shadow: var(--shadow-1);
   transition: background-color var(--dur-1) var(--ease), transform var(--dur-1) var(--ease);
 }
-.visitor-call-hero:active { background: var(--brand-press); transform: scale(0.985); }
+.visitor-call-hero:active { background: var(--brand-btn-press); transform: scale(0.985); }
 .visitor-readonly-note {
   margin: 0;
   padding: var(--sp-2) var(--sp-3);
@@ -2075,8 +2177,8 @@ input, select, textarea { font: inherit; color: inherit; }
   transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
 }
 .access-opt.is-selected {
-  color: var(--on-brand);
-  background: var(--brand);
+  color: var(--on-brand-btn);
+  background: var(--brand-btn);
   font-weight: 600;
 }
 .invite-access-pill {
@@ -2128,8 +2230,14 @@ input, select, textarea { font: inherit; color: inherit; }
   font-size: var(--fs-sm);
 }
 
-/* Full-screen CallOverlay (mobile-first live phone call surface) */
+/* Full-screen CallOverlay (mobile-first live phone call surface on native <dialog>) */
 .call-overlay {
+  margin: 0;
+  border: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
   position: fixed;
   inset: 0;
   z-index: 90;
@@ -2137,10 +2245,12 @@ input, select, textarea { font: inherit; color: inherit; }
   flex-direction: column;
   color: #f3f5f7;
   background: radial-gradient(circle at 50% 32%, #132c24 0%, #0d1317 55%, #080a0c 100%);
-  padding-top: env(safe-area-inset-top);
-  padding-bottom: env(safe-area-inset-bottom);
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
+    env(safe-area-inset-left);
   overflow: hidden;
 }
+.call-overlay:not([open]) { display: none; }
+.call-overlay::backdrop { background: #080a0c; }
 .call-header {
   display: flex;
   align-items: center;
@@ -2182,23 +2292,30 @@ input, select, textarea { font: inherit; color: inherit; }
   border-radius: var(--r-full);
 }
 .call-chip-btn {
-  min-height: 34px;
+  min-height: 36px;
   padding: 0 var(--sp-3);
   font-size: var(--fs-xs);
   font-weight: 600;
-  color: rgba(243, 245, 247, 0.85);
-  background: rgba(255, 255, 255, 0.1);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: rgba(243, 245, 247, 0.88);
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   border-radius: var(--r-full);
+  white-space: nowrap;
 }
 .call-chip-btn.is-on {
   color: #071910;
   background: #3be389;
   border-color: transparent;
 }
+.call-chip-btn.is-danger {
+  color: #ffffff;
+  background: #d92d20;
+  border-color: transparent;
+}
 
 .call-banner {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--sp-2);
@@ -2208,6 +2325,21 @@ input, select, textarea { font: inherit; color: inherit; }
   padding: var(--sp-2) var(--sp-3);
   font-size: var(--fs-xs);
   border-radius: var(--r-md);
+}
+.call-banner-text {
+  flex: 1 1 12rem;
+  min-width: 0;
+}
+.call-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-left: auto;
+}
+.call-banner-info {
+  color: #d8f5e5;
+  background: rgba(22, 110, 68, 0.35);
+  border: 1px solid rgba(59, 227, 137, 0.35);
 }
 .call-banner-warn {
   color: #ffe3b0;
@@ -2305,6 +2437,11 @@ input, select, textarea { font: inherit; color: inherit; }
 }
 .call-caption.is-user { color: #b7f5d2; }
 .call-caption-who { font-weight: 600; }
+.call-caption-cut {
+  font-size: var(--fs-2xs);
+  color: rgba(243, 245, 247, 0.58);
+  font-style: italic;
+}
 
 .call-card-peek {
   display: flex;
@@ -2334,7 +2471,7 @@ input, select, textarea { font: inherit; color: inherit; }
 .call-drawer {
   position: absolute;
   inset: auto 0 0 0;
-  max-height: 70%;
+  max-height: 85%;
   display: flex;
   flex-direction: column;
   color: var(--ink);
@@ -2421,11 +2558,11 @@ input, select, textarea { font: inherit; color: inherit; }
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: var(--sp-4);
+  gap: clamp(6px, 2.5vw, 16px);
   width: 100%;
   max-width: var(--col-max);
   margin-inline: auto;
-  padding: var(--sp-3) var(--sp-4) var(--sp-5);
+  padding: var(--sp-3) var(--sp-3) var(--sp-4);
 }
 .call-ctrl-btn,
 .call-hangup-btn {
@@ -2433,9 +2570,10 @@ input, select, textarea { font: inherit; color: inherit; }
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  width: 60px;
-  height: 60px;
+  flex: none;
+  gap: 3px;
+  width: clamp(50px, 13.5vw, 60px);
+  height: clamp(50px, 13.5vw, 60px);
   font-size: var(--fs-2xs);
   font-weight: 500;
   border-radius: var(--r-full);
@@ -2453,8 +2591,8 @@ input, select, textarea { font: inherit; color: inherit; }
 .call-ctrl-btn:active:not(:disabled),
 .call-hangup-btn:active:not(:disabled) { transform: scale(0.93); }
 .call-hangup-btn {
-  width: 66px;
-  height: 66px;
+  width: clamp(56px, 15vw, 66px);
+  height: clamp(56px, 15vw, 66px);
   color: #ffffff;
   background: #e53935;
   box-shadow: 0 4px 18px rgba(229, 57, 53, 0.45);
@@ -2505,7 +2643,7 @@ input, select, textarea { font: inherit; color: inherit; }
 }
 .action-pill {
   flex: 1 1 auto;
-  min-height: 40px;
+  min-height: var(--tap);
   padding: 0 var(--sp-3);
   font-size: var(--fs-sm);
   font-weight: 600;
@@ -2518,10 +2656,11 @@ input, select, textarea { font: inherit; color: inherit; }
 .action-pill:active:not(:disabled) { background: var(--surface-press); }
 .action-pill:disabled { opacity: 0.45; cursor: default; }
 .action-pill.is-primary {
-  color: var(--on-brand);
-  background: var(--brand);
+  color: var(--on-brand-btn);
+  background: var(--brand-btn);
   border-color: transparent;
 }
+.action-pill.is-primary:active:not(:disabled) { background: var(--brand-btn-press); }
 .action-pill.is-danger {
   color: var(--danger);
   background: var(--danger-tint);

@@ -9,6 +9,7 @@ import { isUnauthorized } from './api/types'
 import { HubClient } from './api/hubClient'
 import { isTauri } from './lib/env'
 import { appRuntime, bootApp, parseInviteLink } from './lib/appBoot'
+import { dispatchBack } from './lib/backStack'
 import { tauriInvoke, tauriListen } from './lib/tauri'
 import { AddHubView } from './views/AddHubView'
 import { LoginView } from './views/LoginView'
@@ -19,6 +20,7 @@ import { SettingsSheet } from './views/SettingsSheet'
 import { UpdateBar } from './components/UpdateBar'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { Sheet } from './components/Sheet'
+import { Logo } from './components/Icon'
 import { hashForView, viewFromHash } from './lib/hashRoute'
 
 /** Returned by takeInviteToken for a `#invite=` fragment whose value is not a
@@ -245,6 +247,55 @@ export default function App() {
     return () => document.removeEventListener('click', onClick)
   }, [creds, client, mode, view])
 
+  // Android hardware / edge-swipe Back navigation: unwind overlays in LIFO
+  // order (Lightbox -> CallOverlay -> Sheet -> Conversation -> Projects) and
+  // only minimize the app when already on the root screen.
+  useEffect(() => {
+    if (!isTauri()) return
+    const onAndroidBack = () => {
+      if (dispatchBack()) return
+      const store = useAppStore.getState()
+      if (store.view.name === 'conversation') {
+        store.navigate({ name: 'projects' })
+        return
+      }
+      void tauriInvoke('minimize_app').catch(() => {})
+    }
+    window.addEventListener('cryo:android-back', onAndroidBack)
+    return () => window.removeEventListener('cryo:android-back', onAndroidBack)
+  }, [])
+
+  // In the native Tauri shell, external http(s) links (Send feedback, message
+  // URLs, voice citation cards) must open in the OS browser instead of either
+  // being silently ignored (macOS target="_blank") or hijacking the WebView
+  // and killing live SSE/voice calls (Android).
+  useEffect(() => {
+    if (!isTauri()) return
+    const origin = window.location.origin
+    const onExternalClick = (e: MouseEvent) => {
+      if (e.defaultPrevented) return
+      const anchor = (e.target as Element | null)?.closest?.('a')
+      if (!anchor) return
+      const raw = anchor.getAttribute('href') ?? ''
+      if (!/^https?:\/\//i.test(raw)) return
+      const rel = raw.startsWith(origin + '/') ? raw.slice(origin.length) : raw
+      if (HUB_FILES_RE.test(rel)) return
+      e.preventDefault()
+      void tauriInvoke('open_external_url', { url: anchor.href }).catch(() => {
+        setDownloadNote('Could not open that link in your browser.')
+      })
+    }
+    document.addEventListener('click', onExternalClick)
+    return () => document.removeEventListener('click', onExternalClick)
+  }, [])
+
+  // Auto-dismiss transient download / link notices so they never stick forever.
+  useEffect(() => {
+    if (!downloadNote) return
+    const timer = setTimeout(() => setDownloadNote(null), 6000)
+    return () => clearTimeout(timer)
+  }, [downloadNote])
+
   useEventLoop()
 
   // What "signed out" means differs: browser mode has no token yet, the app
@@ -253,7 +304,14 @@ export default function App() {
   // initial value, and Add Hub over it flashes onboarding at someone who has
   // hubs, for the frame it takes the boot to resolve.
   if (isTauri()) {
-    if (mode !== 'app') return null
+    if (mode !== 'app') {
+      return (
+        <div className="boot-screen" role="status" aria-label="Loading Cryochamber">
+          <Logo className="login-mark" />
+          <p className="boot-label">Opening Cryochamber…</p>
+        </div>
+      )
+    }
     if (hubs.length === 0) {
       return (
         <AddHubView
@@ -267,15 +325,30 @@ export default function App() {
     return <LoginView />
   }
 
+  // Suppress a false "Reconnecting" flash during the very first cold-start
+  // fetch before `/api/chambers` has answered once.
+  const showReconnecting =
+    connection === 'offline' || (connection === 'connecting' && chambersLoaded)
+
   return (
     <div className="app">
       <div className="banner-stack">
-        {connection !== 'live' && (
+        {showReconnecting && (
           <div className="banner" role="status">Reconnecting</div>
         )}
         <UpdateBar />
         {downloadNote && (
-          <div className="banner banner-info" role="status">{downloadNote}</div>
+          <div className="banner banner-info" role="status">
+            <span>{downloadNote}</span>
+            <button
+              type="button"
+              className="banner-dismiss"
+              aria-label="Dismiss notice"
+              onClick={() => setDownloadNote(null)}
+            >
+              ×
+            </button>
+          </div>
         )}
         {/* A chamber pruned from under the user leaves them on the list with no
             explanation otherwise; cleared by the next navigation. */}
@@ -292,10 +365,11 @@ export default function App() {
         {activeCallChamberId && <CallOverlay chamberId={activeCallChamberId} />}
         {settingsOpen && <SettingsSheet />}
         {openedLink && (
-          <Sheet title="Add chamber" label="Add chamber" onClose={() => setOpenedLink(null)}>
+          <Sheet title="Add hub" label="Add hub" onClose={() => setOpenedLink(null)}>
             <AddHubView
               key={openedLink}
               initialLink={openedLink}
+              compact
               onAdded={() => setOpenedLink(null)}
             />
           </Sheet>
