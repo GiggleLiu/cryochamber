@@ -89,6 +89,8 @@ pub fn run() {
                 tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
                     _app.state::<macos_tray::MacosLifecycleState>()
                         .mark_quitting();
+                    _app.state::<call_monitor::BackgroundCallMonitor>()
+                        .shutdown();
                     _app.state::<macos_tray::MacosRingState>().stop();
                 }
                 _ => {}

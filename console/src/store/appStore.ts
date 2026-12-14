@@ -27,7 +27,11 @@ import { resetChamberEvents } from './chamberEvents'
 import { writeViewHash } from '../lib/hashRoute'
 import { discardPrewarmedVoiceAudio, prewarmVoiceAudio } from '../lib/voiceSession'
 import { cleanupWebPushOnLogout, closeSwCallNotifications } from '../lib/webPush'
-import { cancelAndroidCallNotification } from '../lib/androidBgRing'
+import {
+  cancelAndroidCallNotification,
+  loadAndroidBgRingPref,
+  saveAndroidBgRingPref,
+} from '../lib/androidBgRing'
 
 const RESOLVED_CALL_TTL_MS = 15 * 60 * 1000
 
@@ -370,8 +374,16 @@ export interface AppState {
   incomingCall: IncomingCall | null
   incomingCalls: IncomingCall[]
   /** Terminal request keys remembered for 15m so delayed SSE/bg events cannot
-   * resurrect an already answered, declined, or expired call. */
+   * resurrect an already declined, missed, completed, or expired call. */
   resolvedCallIds: Record<string, number>
+  /** Provisional ticket-reservation keys (`reason === 'answered'`). Cleared
+   * if the hub restores the ring after a failed WebSocket upgrade. */
+  provisionalCallIds: Record<string, number>
+  /** Scoped call keys with confirmed active native macOS audio playback so
+   * IncomingCallOverlay suppresses Web Audio only when native sound is live. */
+  nativeRingingCallKeys: Record<string, true>
+  /** Reactive native background-call-ring preference (Android & macOS). */
+  bgRingPref: boolean
   /** Monotonic per-request status memory so delayed history fetches never
    * revert terminal SSE transitions back to `ringing`. */
   callRequestStatusById: Record<string, 'claimed' | 'completed' | 'declined' | 'missed'>
@@ -430,7 +442,9 @@ export interface AppState {
   setCallMinimized(minimized: boolean): void
   setActiveCallBarState(snapshot: ActiveCallBarSnapshot | null): void
   setCallNotice(notice: string | null): void
-  setIncomingCall(call: IncomingCall | null): void
+  setIncomingCall(call: IncomingCall | null, opts?: { live?: boolean }): void
+  setNativeRingPlaying(requestId: string, playing: boolean, hubId?: string): void
+  setBgRingPref(enabled: boolean): void
   clearIncomingCall(requestId?: string, opts?: { hubId?: string; chamberId?: string; reason?: string }): void
   reconcileHubCalls(hubId: string, liveCalls: IncomingCall[]): void
   markHubAuthFailed(hubId: string): void
@@ -504,6 +518,9 @@ const initialData = {
   incomingCall: null as IncomingCall | null,
   incomingCalls: [] as IncomingCall[],
   resolvedCallIds: {} as Record<string, number>,
+  provisionalCallIds: {} as Record<string, number>,
+  nativeRingingCallKeys: {} as Record<string, true>,
+  bgRingPref: false,
   callRequestStatusById: {} as Record<string, 'claimed' | 'completed' | 'declined' | 'missed'>,
   hubVersion: null as string | null,
   showCompletedArchived: false,
@@ -707,6 +724,7 @@ export const useAppStore = create<AppState>()((set, get) => {
         ...(loadFailed ? {} : { loginReason: null }),
         view: { name: 'projects' },
         showCompletedArchived: loadAppShowCompleted(),
+        bgRingPref: loadAndroidBgRingPref(),
       })
     },
 
@@ -784,6 +802,11 @@ export const useAppStore = create<AppState>()((set, get) => {
       const activeCallRequestId =
         activeCallChamberId === null ? null : state.activeCallRequestId
       const survivingIncoming = state.incomingCalls.filter((c) => !onThisHub(c.chamberId))
+      const nativeRingingCallKeys = Object.fromEntries(
+        Object.entries(state.nativeRingingCallKeys).filter(
+          ([key]) => !key.startsWith(`${hubId}::`),
+        ),
+      ) as Record<string, true>
       cancelAndroidCallNotification('', hubId)
       set({
         hubs,
@@ -808,6 +831,7 @@ export const useAppStore = create<AppState>()((set, get) => {
         activeCallBarState: activeCallChamberId === null ? null : state.activeCallBarState,
         incomingCalls: survivingIncoming,
         incomingCall: survivingIncoming[0] ?? null,
+        nativeRingingCallKeys,
         // A conversation on a forgotten hub has nowhere left to talk to.
         view: leavingConversation ? { name: 'projects' } : state.view,
       })
@@ -925,14 +949,22 @@ export const useAppStore = create<AppState>()((set, get) => {
       ),
     setActiveCallBarState: (snapshot) => set({ activeCallBarState: snapshot }),
     setCallNotice: (notice) => set({ callNotice: notice }),
-    setIncomingCall: (call) =>
+    setIncomingCall: (call, opts) =>
       set((state) => {
-        if (!call) return { incomingCall: null, incomingCalls: [] }
+        if (!call) return { incomingCall: null, incomingCalls: [], nativeRingingCallKeys: {} }
         const hubId = callHubId(call)
         const key = scopedCallKey(hubId, call.requestId)
         const resolved = pruneResolvedCallIds(state.resolvedCallIds)
-        // Never resurrect a call that was already answered, declined, or expired.
+        const provisional = pruneResolvedCallIds(state.provisionalCallIds)
+        // Never resurrect a call that reached a terminal resolution.
         if (resolved[key]) return state
+        // Provisional ticket reservations block stale non-live replays, but an
+        // authoritative live `call_ring` (e.g. restored after a failed WS
+        // upgrade) clears the reservation and surfaces the ring again.
+        if (provisional[key]) {
+          if (!opts?.live) return state
+          delete provisional[key]
+        }
         if (
           state.activeCallRequestId === call.requestId &&
           state.activeCallChamberId &&
@@ -952,17 +984,40 @@ export const useAppStore = create<AppState>()((set, get) => {
           incomingCalls: nextCalls,
           incomingCall: nextCalls[0] ?? null,
           resolvedCallIds: resolved,
+          provisionalCallIds: provisional,
         }
       }),
+    setNativeRingPlaying: (requestId, playing, hubId) =>
+      set((state) => {
+        if (!requestId) return playing ? state : { nativeRingingCallKeys: {} }
+        const next = { ...state.nativeRingingCallKeys }
+        if (playing) {
+          next[scopedCallKey(hubId ?? '', requestId)] = true
+        } else if (hubId !== undefined) {
+          delete next[scopedCallKey(hubId, requestId)]
+        } else {
+          for (const key of Object.keys(next)) {
+            if (key.endsWith(`::${requestId}`)) delete next[key]
+          }
+        }
+        return { nativeRingingCallKeys: next }
+      }),
+    setBgRingPref: (enabled) => {
+      saveAndroidBgRingPref(enabled)
+      set({ bgRingPref: enabled })
+    },
     clearIncomingCall: (requestId, opts) =>
       set((state) => {
         const now = Date.now()
         const resolved = pruneResolvedCallIds(state.resolvedCallIds, now)
+        const provisional = pruneResolvedCallIds(state.provisionalCallIds, now)
         if (!requestId) {
           return {
             incomingCalls: [],
             incomingCall: null,
             resolvedCallIds: resolved,
+            provisionalCallIds: provisional,
+            nativeRingingCallKeys: {},
           }
         }
         const targetHub =
@@ -983,16 +1038,30 @@ export const useAppStore = create<AppState>()((set, get) => {
               (targetHub === undefined || callHubId(c) === targetHub)
             ),
         )
+        const isProvisional = opts?.reason === 'answered'
+        const targetMap = isProvisional ? provisional : resolved
+        const nativeRingingCallKeys = { ...state.nativeRingingCallKeys }
         if (targetHub !== undefined) {
-          resolved[scopedCallKey(targetHub, requestId)] = now
+          const key = scopedCallKey(targetHub, requestId)
+          targetMap[key] = now
+          if (!isProvisional) delete provisional[key]
+          delete nativeRingingCallKeys[key]
           cancelAndroidCallNotification(requestId, targetHub)
         } else {
           for (const m of matching) {
-            resolved[scopedCallKey(callHubId(m), m.requestId)] = now
+            const key = scopedCallKey(callHubId(m), m.requestId)
+            targetMap[key] = now
+            if (!isProvisional) delete provisional[key]
+            delete nativeRingingCallKeys[key]
             cancelAndroidCallNotification(m.requestId, callHubId(m))
           }
-          resolved[scopedCallKey('', requestId)] = now
-          cancelAndroidCallNotification(requestId)
+          const fallbackKey = scopedCallKey('', requestId)
+          targetMap[fallbackKey] = now
+          if (!isProvisional) delete provisional[fallbackKey]
+          delete nativeRingingCallKeys[fallbackKey]
+          if (matching.length === 0) {
+            cancelAndroidCallNotification(requestId)
+          }
         }
         closeSwCallNotifications(requestId)
         const nextStatus = statusFromClaimReason(opts?.reason)
@@ -1014,6 +1083,8 @@ export const useAppStore = create<AppState>()((set, get) => {
           incomingCalls: remaining,
           incomingCall: remaining[0] ?? null,
           resolvedCallIds: resolved,
+          provisionalCallIds: provisional,
+          nativeRingingCallKeys,
           callRequestStatusById: nextStatusMap,
           messagesByChamber,
         }
@@ -1022,6 +1093,8 @@ export const useAppStore = create<AppState>()((set, get) => {
       set((state) => {
         const now = Date.now()
         const resolved = pruneResolvedCallIds(state.resolvedCallIds, now)
+        const provisional = pruneResolvedCallIds(state.provisionalCallIds, now)
+        const nativeRingingCallKeys = { ...state.nativeRingingCallKeys }
         const liveKeys = new Set(liveCalls.map((c) => scopedCallKey(callHubId(c), c.requestId)))
         const keptOtherHubs = state.incomingCalls.filter((c) => callHubId(c) !== hubId)
         for (const existing of state.incomingCalls) {
@@ -1029,6 +1102,8 @@ export const useAppStore = create<AppState>()((set, get) => {
           const k = scopedCallKey(hubId, existing.requestId)
           if (!liveKeys.has(k)) {
             resolved[k] = now
+            delete provisional[k]
+            delete nativeRingingCallKeys[k]
             cancelAndroidCallNotification(existing.requestId, hubId)
             closeSwCallNotifications(existing.requestId)
           }
@@ -1036,6 +1111,8 @@ export const useAppStore = create<AppState>()((set, get) => {
         const liveValid = liveCalls.filter((c) => {
           const k = scopedCallKey(callHubId(c), c.requestId)
           if (resolved[k]) return false
+          // Authoritative `/api/calls/ringing` clears provisional reservations.
+          if (provisional[k]) delete provisional[k]
           if (typeof c.expiresAtMs === 'number' && c.expiresAtMs <= now) return false
           return true
         })
@@ -1044,6 +1121,8 @@ export const useAppStore = create<AppState>()((set, get) => {
           incomingCalls: nextCalls,
           incomingCall: nextCalls[0] ?? null,
           resolvedCallIds: resolved,
+          provisionalCallIds: provisional,
+          nativeRingingCallKeys,
         }
       }),
 
@@ -1382,6 +1461,13 @@ export function isVoiceCallable(
 
 export function useVoiceCallable(chamberId: string): boolean {
   return useAppStore((s) => isVoiceCallable(s, chamberId))
+}
+
+export function isNativeRingPlayingFor(
+  s: Pick<AppState, 'nativeRingingCallKeys'>,
+  call: Pick<IncomingCall, 'chamberId' | 'requestId'>,
+): boolean {
+  return Boolean(s.nativeRingingCallKeys[scopedCallKey(callHubId(call), call.requestId)])
 }
 
 export function resetAppStore(): void {

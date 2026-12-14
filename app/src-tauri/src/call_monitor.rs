@@ -3,19 +3,17 @@
 //! Android freezes WebView JavaScript when backgrounded or locked, and macOS
 //! hides the window to the menu bar or throttles WebViews under App Nap. This
 //! Rust task maintains lightweight `/api/events` SSE connections to each owner
-//! hub (honoring TLS certificate pins), reconciles active calls across
-//! reconnects and `resync` events, triggers bounded native ring alerts on
-//! `call_ring`, and silences them immediately on `call_claimed`.
+//! hub (honoring TLS certificate pins and disabling redirects so bearer tokens
+//! cannot be forwarded across scheme changes), reconciles active calls across
+//! reconnects and `resync` events, deduplicates live rings in a shared registry,
+//! triggers bounded native ring alerts on `call_ring`, and silences them only
+//! when no active calls remain.
 
+use std::collections::HashMap;
 #[cfg(any(target_os = "android", target_os = "macos"))]
-use std::collections::{HashMap, HashSet};
-#[cfg(target_os = "macos")]
-use std::sync::atomic::AtomicUsize;
-#[cfg(any(target_os = "android", target_os = "macos"))]
-use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(any(target_os = "android", target_os = "macos"))]
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 #[cfg(any(target_os = "android", target_os = "macos"))]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -48,17 +46,98 @@ const HEALTHY_STREAM_MIN_SECS: u64 = 10;
 const RECONCILE_TIMEOUT: Duration = Duration::from_secs(10);
 #[allow(dead_code)]
 const MAX_SSE_EVENT_BYTES: usize = 64 * 1024;
-#[cfg(any(target_os = "android", target_os = "macos"))]
 const DEFAULT_CALL_TIMEOUT_MS: u64 = 90_000;
 
 #[cfg_attr(not(any(target_os = "android", target_os = "macos")), allow(dead_code))]
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct MonitorHubTarget {
     pub hub_id: String,
     pub base_url: String,
     pub token: String,
     #[serde(default)]
     pub pin_sha256: Option<String>,
+}
+
+/// Active ringing call entry tracked in the shared native ring registry so
+/// SSE claims, explicit UI cancellations, hub removals, and multi-call
+/// tooltips stay consistent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveRingEntry {
+    chamber_name: String,
+    subject: String,
+}
+
+#[derive(Default)]
+struct ActiveRingRegistry {
+    entries: Mutex<HashMap<(String, String), ActiveRingEntry>>,
+}
+
+impl ActiveRingRegistry {
+    /// Insert a ring entry. Returns `true` if newly inserted, `false` if the
+    /// exact `(hub_id, request_id)` was already active (deduplicating replays).
+    #[allow(dead_code)]
+    fn insert_if_absent(
+        &self,
+        hub_id: &str,
+        request_id: &str,
+        chamber_name: String,
+        subject: String,
+    ) -> bool {
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (hub_id.to_string(), request_id.to_string());
+        if map.contains_key(&key) {
+            return false;
+        }
+        map.insert(
+            key,
+            ActiveRingEntry {
+                chamber_name,
+                subject,
+            },
+        );
+        true
+    }
+
+    /// Remove matching ring(s) and return one remaining live entry (if any).
+    ///
+    /// - Both `hub_id` and `request_id` empty: clears every active ring.
+    /// - `request_id` empty, `hub_id` non-empty: clears every ring for `hub_id`.
+    /// - `request_id` non-empty, `hub_id` non-empty: clears `(hub_id, request_id)`.
+    /// - `request_id` non-empty, `hub_id` empty: clears every ring with that `request_id`.
+    fn remove_matching(&self, hub_id: &str, request_id: &str) -> Option<ActiveRingEntry> {
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        match (hub_id.is_empty(), request_id.is_empty()) {
+            (true, true) => map.clear(),
+            (false, true) => map.retain(|(h, _), _| h != hub_id),
+            (false, false) => {
+                map.remove(&(hub_id.to_string(), request_id.to_string()));
+            }
+            (true, false) => map.retain(|(_, r), _| r != request_id),
+        }
+        map.values().next().cloned()
+    }
+
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    fn ids_for_hub(&self, hub_id: &str) -> Vec<String> {
+        let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        map.keys()
+            .filter(|(h, _)| h == hub_id)
+            .map(|(_, r)| r.clone())
+            .collect()
+    }
+
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    fn contains(&self, hub_id: &str, request_id: &str) -> bool {
+        let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        map.contains_key(&(hub_id.to_string(), request_id.to_string()))
+    }
+
+    fn clear(&self) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -79,37 +158,120 @@ pub struct BackgroundMonitorResult {
 #[derive(Default)]
 pub struct BackgroundCallMonitor {
     config_lock: tokio::sync::Mutex<()>,
-    #[cfg(any(target_os = "android", target_os = "macos"))]
     revision: Arc<AtomicU64>,
-    #[cfg(target_os = "macos")]
-    active_hubs: AtomicUsize,
+    live_hubs: Arc<AtomicUsize>,
+    active_rings: Arc<ActiveRingRegistry>,
+    configured_targets: Mutex<Option<Vec<MonitorHubTarget>>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl BackgroundCallMonitor {
-    fn abort_all(&self) {
-        let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-        for handle in guard.drain(..) {
+    /// Bump revision, abort every running monitor task, and await their
+    /// termination before clearing shared ring state (preventing an obsolete
+    /// task from restarting audio after teardown).
+    async fn abort_and_wait_all(&self) -> u64 {
+        let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+        let handles: Vec<JoinHandle<()>> = {
+            let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for handle in &handles {
             handle.abort();
         }
-        #[cfg(target_os = "macos")]
-        self.active_hubs.store(0, Ordering::Release);
+        for handle in handles {
+            let _ = handle.await;
+        }
+        self.live_hubs.store(0, Ordering::Release);
+        *self
+            .configured_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.active_rings.clear();
+        rev
+    }
+
+    /// Synchronous invalidator for application shutdown (`RunEvent::Exit`).
+    #[allow(dead_code)]
+    pub fn shutdown(&self) {
+        self.revision.fetch_add(1, Ordering::AcqRel);
+        let handles: Vec<JoinHandle<()>> = {
+            let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for handle in handles {
+            handle.abort();
+        }
+        self.live_hubs.store(0, Ordering::Release);
+        *self
+            .configured_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.active_rings.clear();
     }
 
     #[cfg(any(target_os = "android", target_os = "macos"))]
-    fn replace(&self, next: Vec<JoinHandle<()>>) {
+    fn install_tasks(&self, targets: Vec<MonitorHubTarget>, next: Vec<JoinHandle<()>>) {
         let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         for handle in guard.drain(..) {
             handle.abort();
         }
         *guard = next;
+        *self
+            .configured_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(targets);
+    }
+
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    fn matches_live_config(&self, targets: &[MonitorHubTarget]) -> bool {
+        if targets.is_empty() {
+            return false;
+        }
+        let same_targets = self
+            .configured_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+            == Some(targets);
+        if !same_targets {
+            return false;
+        }
+        self.live_hubs.load(Ordering::Acquire) == targets.len()
     }
 }
 
-fn notify_ring(_app: &tauri::AppHandle, _payload: &CallNotificationPayload) -> Result<(), String> {
+/// Decrements `live_hubs` whenever a `run_hub_monitor` task exits (normal
+/// return, 401/403 stop, or abort) so status queries always reflect truth.
+#[cfg(any(target_os = "android", target_os = "macos"))]
+struct LiveHubGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+#[cfg(any(target_os = "android", target_os = "macos"))]
+impl LiveHubGuard {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self { counter }
+    }
+}
+
+#[cfg(any(target_os = "android", target_os = "macos"))]
+impl Drop for LiveHubGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Trigger platform native ring alert. Returns `Ok(true)` when native audio
+/// playback is confirmed active (used on macOS to coordinate Web Audio fallback).
+fn notify_ring(
+    _app: &tauri::AppHandle,
+    _payload: &CallNotificationPayload,
+) -> Result<bool, String> {
     #[cfg(target_os = "android")]
     {
-        show_android_call_notification(_app, _payload)
+        show_android_call_notification(_app, _payload)?;
+        Ok(true)
     }
     #[cfg(target_os = "macos")]
     {
@@ -121,18 +283,26 @@ fn notify_ring(_app: &tauri::AppHandle, _payload: &CallNotificationPayload) -> R
     }
 }
 
-fn clear_ring_notification(
+fn clear_or_refresh_notification(
     _app: &tauri::AppHandle,
     _hub_id: &str,
     _request_id: &str,
+    _remaining: Option<&ActiveRingEntry>,
 ) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
+        let _ = _remaining;
         cancel_android_call_notification(_app, _hub_id, _request_id)
     }
     #[cfg(target_os = "macos")]
     {
-        crate::macos_tray::cancel_macos_call_notification(_app)
+        if let Some(next) = _remaining {
+            let tip = crate::macos_tray::format_ring_tooltip(&next.chamber_name, &next.subject);
+            crate::macos_tray::update_macos_ring_indicator(_app, Some(&tip), false);
+            Ok(())
+        } else {
+            crate::macos_tray::cancel_macos_call_notification(_app)
+        }
     }
     #[cfg(not(any(target_os = "android", target_os = "macos")))]
     {
@@ -291,20 +461,28 @@ fn parse_bg_call_event(event: &str, data: &str) -> Option<BgCallEvent> {
     }
 }
 
-#[cfg(any(target_os = "android", target_os = "macos"))]
-fn remaining_timeout_ms(expires_at_ms: Option<i64>) -> u64 {
+/// Compute remaining ring duration in milliseconds relative to `now_ms`.
+/// Returns `None` if an absolute expiration deadline has already elapsed so
+/// stale calls (e.g. after sleep or delayed SSE delivery) never trigger alerts.
+#[allow(dead_code)]
+fn remaining_timeout_ms_at(expires_at_ms: Option<i64>, now_ms: i64) -> Option<u64> {
     let Some(exp_ms) = expires_at_ms else {
-        return DEFAULT_CALL_TIMEOUT_MS;
+        return Some(DEFAULT_CALL_TIMEOUT_MS);
     };
+    let rem = exp_ms.saturating_sub(now_ms);
+    if rem <= 0 {
+        return None;
+    }
+    Some((rem as u64).clamp(5_000, 600_000))
+}
+
+#[cfg(any(target_os = "android", target_os = "macos"))]
+fn remaining_timeout_ms(expires_at_ms: Option<i64>) -> Option<u64> {
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64;
-    let rem = exp_ms.saturating_sub(now_ms);
-    if rem <= 0 {
-        return 5_000;
-    }
-    (rem as u64).clamp(5_000, 600_000)
+    remaining_timeout_ms_at(expires_at_ms, now_ms)
 }
 
 /// RFC 3986 path-segment percent-encoder (avoids adding a crate dependency to
@@ -343,8 +521,12 @@ fn build_client(target: &MonitorHubTarget, url: &str) -> Result<reqwest::Client,
         require_https(url)?;
         pinned_client(pin)
     } else {
+        // Disable redirects on unpinned clients too so an HTTPS->HTTP redirect
+        // on the same host/port can never leak the owner bearer token over
+        // plaintext.
         reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("Failed to build HTTP client: {e}"))
     }
@@ -355,8 +537,17 @@ fn emit_ring(
     app: &tauri::AppHandle,
     hub_id: &str,
     ring: &RawCallRing,
-    active_rings: &Arc<Mutex<HashMap<String, HashSet<String>>>>,
+    revision: u64,
+    current_rev: &Arc<AtomicU64>,
+    active_rings: &Arc<ActiveRingRegistry>,
 ) {
+    if current_rev.load(Ordering::Acquire) != revision {
+        return;
+    }
+    // Discard already-expired calls before touching notifications or UI.
+    let Some(timeout_ms) = remaining_timeout_ms(ring.expires_at_ms) else {
+        return;
+    };
     let chamber_name = if ring.chamber_name.trim().is_empty() {
         ring.chamber_id.clone()
     } else {
@@ -367,13 +558,18 @@ fn emit_ring(
     } else {
         ring.urgency.clone()
     };
-    let timeout_ms = remaining_timeout_ms(ring.expires_at_ms);
-    {
-        let mut map = active_rings.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(hub_id.to_string())
-            .or_default()
-            .insert(ring.request_id.clone());
+
+    // Deduplicate replayed `call_ring` events for an already-ringing request so
+    // foreground transitions or reconnect snapshots don't re-alert or restart audio.
+    if !active_rings.insert_if_absent(
+        hub_id,
+        &ring.request_id,
+        chamber_name.clone(),
+        ring.subject.clone(),
+    ) {
+        return;
     }
+
     let notif = CallNotificationPayload {
         hub_id: hub_id.to_string(),
         chamber_id: ring.chamber_id.clone(),
@@ -384,7 +580,7 @@ fn emit_ring(
         urgency: urgency.clone(),
         timeout_ms,
     };
-    let _ = notify_ring(app, &notif);
+    let native_audio = notify_ring(app, &notif).unwrap_or(false);
     let _ = app.emit(
         "cryo-bg-call-ring",
         serde_json::json!({
@@ -399,6 +595,7 @@ fn emit_ring(
             "created_at": ring.created_at,
             "expires_at": ring.expires_at,
             "expires_at_ms": ring.expires_at_ms,
+            "native_audio": native_audio,
         }),
     );
 }
@@ -410,26 +607,10 @@ fn emit_claimed(
     chamber_id: &str,
     request_id: &str,
     reason: &str,
-    active_rings: &Arc<Mutex<HashMap<String, HashSet<String>>>>,
+    active_rings: &Arc<ActiveRingRegistry>,
 ) {
-    let still_ringing = {
-        let mut map = active_rings.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(set) = map.get_mut(hub_id) {
-            set.remove(request_id);
-        }
-        map.values().any(|s| !s.is_empty())
-    };
-    #[cfg(target_os = "android")]
-    {
-        let _ = still_ringing;
-        let _ = clear_ring_notification(app, hub_id, request_id);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if !still_ringing {
-            let _ = clear_ring_notification(app, hub_id, request_id);
-        }
-    }
+    let remaining = active_rings.remove_matching(hub_id, request_id);
+    let _ = clear_or_refresh_notification(app, hub_id, request_id, remaining.as_ref());
     let _ = app.emit(
         "cryo-bg-call-claimed",
         serde_json::json!({
@@ -452,7 +633,7 @@ async fn reconcile_ringing_calls(
     auth_header: &str,
     revision: u64,
     current_rev: &Arc<AtomicU64>,
-    active_rings: &Arc<Mutex<HashMap<String, HashSet<String>>>>,
+    active_rings: &Arc<ActiveRingRegistry>,
 ) {
     #[derive(Deserialize)]
     struct RingingResp {
@@ -482,28 +663,24 @@ async fn reconcile_ringing_calls(
         return;
     }
     let live_ids: HashSet<String> = parsed.calls.iter().map(|c| c.request_id.clone()).collect();
-    let stale_ids: Vec<String> = {
-        let map = active_rings.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&target.hub_id)
-            .map(|set| {
-                set.iter()
-                    .filter(|id| !live_ids.contains(*id))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
+    let stale_ids: Vec<String> = active_rings
+        .ids_for_hub(&target.hub_id)
+        .into_iter()
+        .filter(|id| !live_ids.contains(id))
+        .collect();
     for stale in stale_ids {
         emit_claimed(app, &target.hub_id, "", &stale, "reconciled", active_rings);
     }
     for ring in &parsed.calls {
-        let already_known = {
-            let map = active_rings.lock().unwrap_or_else(|e| e.into_inner());
-            map.get(&target.hub_id)
-                .is_some_and(|set| set.contains(&ring.request_id))
-        };
-        if !already_known {
-            emit_ring(app, &target.hub_id, ring, active_rings);
+        if !active_rings.contains(&target.hub_id, &ring.request_id) {
+            emit_ring(
+                app,
+                &target.hub_id,
+                ring,
+                revision,
+                current_rev,
+                active_rings,
+            );
         }
     }
 }
@@ -514,7 +691,8 @@ async fn run_hub_monitor(
     target: MonitorHubTarget,
     revision: u64,
     current_rev: Arc<AtomicU64>,
-    active_rings: Arc<Mutex<HashMap<String, HashSet<String>>>>,
+    _live_guard: LiveHubGuard,
+    active_rings: Arc<ActiveRingRegistry>,
 ) {
     let Ok(events_url) = build_api_url(&target.base_url, "/api/events") else {
         return;
@@ -573,7 +751,14 @@ async fn run_hub_monitor(
                         }
                         match parse_bg_call_event(&ev_name, &data) {
                             Some(BgCallEvent::Ring(ring)) => {
-                                emit_ring(&app, &target.hub_id, &ring, &active_rings);
+                                emit_ring(
+                                    &app,
+                                    &target.hub_id,
+                                    &ring,
+                                    revision,
+                                    &current_rev,
+                                    &active_rings,
+                                );
                             }
                             Some(BgCallEvent::Claimed(claimed)) => {
                                 emit_claimed(
@@ -610,22 +795,8 @@ async fn run_hub_monitor(
             Ok(Ok(resp)) if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 => {
                 // Revoked or unauthorized token: clear any stale rings for this
                 // hub and stop polling until reconfigured.
-                let still_ringing = {
-                    let mut map = active_rings.lock().unwrap_or_else(|e| e.into_inner());
-                    map.remove(&target.hub_id);
-                    map.values().any(|s| !s.is_empty())
-                };
-                #[cfg(target_os = "android")]
-                {
-                    let _ = still_ringing;
-                    let _ = clear_ring_notification(&app, &target.hub_id, "");
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    if !still_ringing {
-                        let _ = clear_ring_notification(&app, &target.hub_id, "");
-                    }
-                }
+                let remaining = active_rings.remove_matching(&target.hub_id, "");
+                let _ = clear_or_refresh_notification(&app, &target.hub_id, "", remaining.as_ref());
                 return;
             }
             Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {}
@@ -646,16 +817,17 @@ async fn run_native_decline_worker(
     targets: HashMap<String, MonitorHubTarget>,
     revision: u64,
     current_rev: Arc<AtomicU64>,
-    active_rings: Arc<Mutex<HashMap<String, HashSet<String>>>>,
+    active_rings: Arc<ActiveRingRegistry>,
 ) {
     loop {
         if current_rev.load(Ordering::Acquire) != revision {
             return;
         }
-        let has_rings = {
-            let map = active_rings.lock().unwrap_or_else(|e| e.into_inner());
-            map.values().any(|s| !s.is_empty())
-        };
+        let has_rings = !active_rings
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
         if let Ok(declines) = crate::shell::take_android_pending_declines(&app) {
             for item in declines {
                 if current_rev.load(Ordering::Acquire) != revision {
@@ -709,6 +881,31 @@ async fn run_native_decline_worker(
     }
 }
 
+#[cfg(any(target_os = "android", target_os = "macos"))]
+fn partition_targets(
+    enabled: bool,
+    targets: Vec<MonitorHubTarget>,
+) -> (Vec<MonitorHubTarget>, Vec<String>) {
+    let mut valid_targets = Vec::new();
+    let mut excluded_hubs = Vec::new();
+    if enabled {
+        for target in targets {
+            if target.token.trim().is_empty()
+                || build_api_url(&target.base_url, "/api/events").is_err()
+            {
+                excluded_hubs.push(target.hub_id);
+                continue;
+            }
+            if valid_targets.len() >= MAX_MONITOR_TARGETS {
+                excluded_hubs.push(target.hub_id);
+                continue;
+            }
+            valid_targets.push(target);
+        }
+    }
+    (valid_targets, excluded_hubs)
+}
+
 #[tauri::command]
 pub async fn configure_background_monitor(
     app: tauri::AppHandle,
@@ -722,7 +919,7 @@ pub async fn configure_background_monitor(
     #[cfg(not(any(target_os = "android", target_os = "macos")))]
     {
         let _ = (app, enabled, targets, request_permission);
-        monitor.abort_all();
+        let _ = monitor.abort_and_wait_all().await;
         Ok(BackgroundMonitorResult {
             supported: false,
             active: false,
@@ -741,30 +938,7 @@ pub async fn configure_background_monitor(
     #[cfg(target_os = "macos")]
     {
         let _ = request_permission;
-        let revision = monitor.revision.fetch_add(1, Ordering::AcqRel) + 1;
-        monitor.abort_all();
-        let _ = clear_ring_notification(&app, "", "");
-
-        let mut valid_targets: Vec<MonitorHubTarget> = Vec::new();
-        let mut excluded_hubs: Vec<String> = Vec::new();
-        if enabled {
-            for target in targets {
-                if target.token.trim().is_empty()
-                    || build_api_url(&target.base_url, "/api/events").is_err()
-                {
-                    excluded_hubs.push(target.hub_id);
-                    continue;
-                }
-                if valid_targets.len() >= MAX_MONITOR_TARGETS {
-                    excluded_hubs.push(target.hub_id);
-                    continue;
-                }
-                valid_targets.push(target);
-            }
-        }
-
-        let active = enabled && !valid_targets.is_empty();
-        let configured_hubs = if active { valid_targets.len() } else { 0 };
+        let (valid_targets, excluded_hubs) = partition_targets(enabled, targets);
         let warning = if !excluded_hubs.is_empty() {
             Some(format!(
                 "Monitoring up to {MAX_MONITOR_TARGETS} hubs; {} additional hub(s) excluded.",
@@ -774,26 +948,43 @@ pub async fn configure_background_monitor(
             None
         };
 
+        // Keep existing SSE streams and active ring registry intact when the
+        // target set has not changed and every monitor task is still live.
+        if enabled && monitor.matches_live_config(&valid_targets) {
+            let live = monitor.live_hubs.load(Ordering::Acquire);
+            return Ok(BackgroundMonitorResult {
+                supported: true,
+                active: live > 0,
+                configured_hubs: live,
+                excluded_hubs,
+                fgs_running: live > 0,
+                notifications_enabled: true,
+                call_channel_enabled: true,
+                full_screen_allowed: true,
+                warning,
+            });
+        }
+
+        let revision = monitor.abort_and_wait_all().await;
+        let _ = clear_or_refresh_notification(&app, "", "", None);
+
+        let active = enabled && !valid_targets.is_empty();
+        let configured_hubs = if active { valid_targets.len() } else { 0 };
+
         if active {
-            let active_rings: Arc<Mutex<HashMap<String, HashSet<String>>>> =
-                Arc::new(Mutex::new(HashMap::new()));
             let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(valid_targets.len());
-            for target in valid_targets {
-                let app_clone = app.clone();
-                let rev_clone = Arc::clone(&monitor.revision);
-                let rings_clone = Arc::clone(&active_rings);
+            for target in &valid_targets {
+                let live_guard = LiveHubGuard::new(Arc::clone(&monitor.live_hubs));
                 handles.push(tauri::async_runtime::spawn(run_hub_monitor(
-                    app_clone,
-                    target,
+                    app.clone(),
+                    target.clone(),
                     revision,
-                    rev_clone,
-                    rings_clone,
+                    Arc::clone(&monitor.revision),
+                    live_guard,
+                    Arc::clone(&monitor.active_rings),
                 )));
             }
-            monitor.replace(handles);
-            monitor
-                .active_hubs
-                .store(configured_hubs, Ordering::Release);
+            monitor.install_tasks(valid_targets, handles);
         }
 
         Ok(BackgroundMonitorResult {
@@ -811,31 +1002,48 @@ pub async fn configure_background_monitor(
 
     #[cfg(target_os = "android")]
     {
-        // Always bump revision and stop obsolete listeners + notifications
-        // independently of whether starting the foreground service succeeds.
-        let revision = monitor.revision.fetch_add(1, Ordering::AcqRel) + 1;
-        monitor.abort_all();
-        let _ = cancel_android_call_notification(&app, "", "");
+        let (valid_targets, excluded_hubs) = partition_targets(enabled, targets);
+        let want_active = enabled && !valid_targets.is_empty();
 
-        let mut valid_targets: Vec<MonitorHubTarget> = Vec::new();
-        let mut excluded_hubs: Vec<String> = Vec::new();
-        if enabled {
-            for target in targets {
-                if target.token.trim().is_empty()
-                    || build_api_url(&target.base_url, "/api/events").is_err()
+        // If already actively monitoring the exact same targets and Android FGS
+        // + permissions remain healthy, preserve live streams & active rings.
+        if want_active
+            && !request_permission.unwrap_or(false)
+            && monitor.matches_live_config(&valid_targets)
+        {
+            if let Ok(status) = crate::shell::get_android_background_monitor_status(&app) {
+                if status.fgs_running && status.notifications_enabled && status.call_channel_enabled
                 {
-                    excluded_hubs.push(target.hub_id);
-                    continue;
+                    let warning = if !status.full_screen_allowed {
+                        Some("Full-screen lock-screen alerts are disabled in Android settings; calls will ring as heads-up notifications.".into())
+                    } else if !excluded_hubs.is_empty() {
+                        Some(format!(
+                            "Monitoring up to {MAX_MONITOR_TARGETS} hubs; {} additional hub(s) excluded.",
+                            excluded_hubs.len()
+                        ))
+                    } else {
+                        None
+                    };
+                    return Ok(BackgroundMonitorResult {
+                        supported: true,
+                        active: true,
+                        configured_hubs: valid_targets.len(),
+                        excluded_hubs,
+                        fgs_running: status.fgs_running,
+                        notifications_enabled: status.notifications_enabled,
+                        call_channel_enabled: status.call_channel_enabled,
+                        full_screen_allowed: status.full_screen_allowed,
+                        warning,
+                    });
                 }
-                if valid_targets.len() >= MAX_MONITOR_TARGETS {
-                    excluded_hubs.push(target.hub_id);
-                    continue;
-                }
-                valid_targets.push(target);
             }
         }
 
-        let want_active = enabled && !valid_targets.is_empty();
+        // Always bump revision, await obsolete tasks, and clear stale
+        // notifications before reconfiguring the foreground service.
+        let revision = monitor.abort_and_wait_all().await;
+        let _ = clear_or_refresh_notification(&app, "", "", None);
+
         let status = crate::shell::set_android_background_monitor(
             &app,
             want_active,
@@ -850,11 +1058,20 @@ pub async fn configure_background_monitor(
         let warning = if want_active && !status.notifications_enabled {
             Some("Notifications are disabled for Cryochamber in Android settings.".into())
         } else if want_active && !status.call_channel_enabled {
-            Some("The \"Incoming agent calls\" notification channel is disabled in Android settings.".into())
+            Some(
+                "The \"Incoming agent calls\" notification channel is disabled in Android settings."
+                    .into(),
+            )
         } else if want_active && !status.fgs_running {
-            Some("Android blocked starting the background listener service. Reopen Cryochamber to retry.".into())
+            Some(
+                "Android blocked starting the background listener service. Reopen Cryochamber to retry."
+                    .into(),
+            )
         } else if actually_active && !status.full_screen_allowed {
-            Some("Full-screen lock-screen alerts are disabled in Android settings; calls will ring as heads-up notifications.".into())
+            Some(
+                "Full-screen lock-screen alerts are disabled in Android settings; calls will ring as heads-up notifications."
+                    .into(),
+            )
         } else if !excluded_hubs.is_empty() {
             Some(format!(
                 "Monitoring up to {MAX_MONITOR_TARGETS} hubs; {} additional hub(s) excluded.",
@@ -871,21 +1088,18 @@ pub async fn configure_background_monitor(
         };
 
         if actually_active {
-            let active_rings: Arc<Mutex<HashMap<String, HashSet<String>>>> =
-                Arc::new(Mutex::new(HashMap::new()));
             let mut target_map = HashMap::new();
             let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(valid_targets.len() + 1);
-            for target in valid_targets {
+            for target in &valid_targets {
                 target_map.insert(target.hub_id.clone(), target.clone());
-                let app_clone = app.clone();
-                let rev_clone = Arc::clone(&monitor.revision);
-                let rings_clone = Arc::clone(&active_rings);
+                let live_guard = LiveHubGuard::new(Arc::clone(&monitor.live_hubs));
                 handles.push(tauri::async_runtime::spawn(run_hub_monitor(
-                    app_clone,
-                    target,
+                    app.clone(),
+                    target.clone(),
                     revision,
-                    rev_clone,
-                    rings_clone,
+                    Arc::clone(&monitor.revision),
+                    live_guard,
+                    Arc::clone(&monitor.active_rings),
                 )));
             }
             handles.push(tauri::async_runtime::spawn(run_native_decline_worker(
@@ -893,9 +1107,9 @@ pub async fn configure_background_monitor(
                 target_map,
                 revision,
                 Arc::clone(&monitor.revision),
-                active_rings,
+                Arc::clone(&monitor.active_rings),
             )));
-            monitor.replace(handles);
+            monitor.install_tasks(valid_targets, handles);
         }
 
         Ok(BackgroundMonitorResult {
@@ -920,12 +1134,13 @@ pub async fn get_background_monitor_status(
     #[cfg(target_os = "android")]
     {
         let status = crate::shell::get_android_background_monitor_status(&_app)?;
+        let configured_hubs = _monitor.live_hubs.load(Ordering::Acquire);
         Ok(BackgroundMonitorResult {
             supported: true,
             active: status.fgs_running
                 && status.notifications_enabled
                 && status.call_channel_enabled,
-            configured_hubs: 0,
+            configured_hubs,
             excluded_hubs: Vec::new(),
             fgs_running: status.fgs_running,
             notifications_enabled: status.notifications_enabled,
@@ -936,7 +1151,7 @@ pub async fn get_background_monitor_status(
     }
     #[cfg(target_os = "macos")]
     {
-        let configured_hubs = _monitor.active_hubs.load(Ordering::Acquire);
+        let configured_hubs = _monitor.live_hubs.load(Ordering::Acquire);
         let active = configured_hubs > 0;
         Ok(BackgroundMonitorResult {
             supported: true,
@@ -969,10 +1184,13 @@ pub async fn get_background_monitor_status(
 #[tauri::command]
 pub async fn cancel_call_notification(
     app: tauri::AppHandle,
+    monitor: tauri::State<'_, BackgroundCallMonitor>,
     hub_id: Option<String>,
     request_id: String,
 ) -> Result<(), String> {
-    clear_ring_notification(&app, hub_id.as_deref().unwrap_or(""), &request_id)
+    let hub = hub_id.as_deref().unwrap_or("");
+    let remaining = monitor.active_rings.remove_matching(hub, &request_id);
+    clear_or_refresh_notification(&app, hub, &request_id, remaining.as_ref())
 }
 
 #[tauri::command]
@@ -992,7 +1210,7 @@ pub async fn trigger_test_ring_notification(app: tauri::AppHandle) -> Result<(),
         urgency: "normal".into(),
         timeout_ms,
     };
-    notify_ring(&app, &payload)
+    notify_ring(&app, &payload).map(|_| ())
 }
 
 #[cfg(test)]
@@ -1075,5 +1293,40 @@ mod tests {
             Some(BgCallEvent::Resync)
         );
         assert!(parse_bg_call_event("log", r#"{"line":"hi"}"#).is_none());
+    }
+
+    #[test]
+    fn remaining_timeout_ms_discards_expired_deadlines_and_clamps_live_ones() {
+        assert_eq!(
+            remaining_timeout_ms_at(None, 1_000),
+            Some(DEFAULT_CALL_TIMEOUT_MS)
+        );
+        assert_eq!(remaining_timeout_ms_at(Some(1_000), 1_000), None);
+        assert_eq!(remaining_timeout_ms_at(Some(500), 1_000), None);
+        assert_eq!(remaining_timeout_ms_at(Some(2_000), 1_000), Some(5_000));
+        assert_eq!(remaining_timeout_ms_at(Some(45_000), 1_000), Some(44_000));
+        assert_eq!(
+            remaining_timeout_ms_at(Some(1_000_000), 1_000),
+            Some(600_000)
+        );
+    }
+
+    #[test]
+    fn active_ring_registry_deduplicates_and_preserves_remaining_calls_on_cancel() {
+        let reg = ActiveRingRegistry::default();
+        assert!(reg.insert_if_absent("hub-a", "req-1", "Fugu".into(), "First".into()));
+        // Duplicate replay does not re-trigger.
+        assert!(!reg.insert_if_absent("hub-a", "req-1", "Fugu".into(), "First".into()));
+        assert!(reg.insert_if_absent("hub-b", "req-2", "Omeco".into(), "Second".into()));
+
+        // Cancelling req-1 keeps req-2 alive and returns it for tray refresh.
+        let rem = reg
+            .remove_matching("hub-a", "req-1")
+            .expect("req-2 should remain");
+        assert_eq!(rem.chamber_name, "Omeco");
+        assert_eq!(rem.subject, "Second");
+
+        // Cancelling req-2 without hub_id still removes it and leaves empty.
+        assert!(reg.remove_matching("", "req-2").is_none());
     }
 }

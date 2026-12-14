@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { IncomingCall } from '../api/types'
 import { registerBackHandler } from '../lib/backStack'
-import { cancelAndroidCallNotification, loadAndroidBgRingPref } from '../lib/androidBgRing'
+import { cancelAndroidCallNotification } from '../lib/androidBgRing'
 import { isMacosTauri } from '../lib/env'
-import { useAppStore } from '../store/appStore'
+import { splitChamberKey } from '../lib/hubKeys'
+import { isNativeRingPlayingFor, useAppStore } from '../store/appStore'
 import { Phone, PhoneOff } from '../components/Icon'
 
 /** Play a soft, non-jarring two-tone Web Audio ring pulse. Silently no-ops if
@@ -48,6 +49,8 @@ export function IncomingCallOverlay({ call }: { call: IncomingCall }) {
   const startCall = useAppStore((s) => s.startCall)
   const clearIncomingCall = useAppStore((s) => s.clearIncomingCall)
   const navigate = useAppStore((s) => s.navigate)
+  const nativeAudioActive = useAppStore((s) => isNativeRingPlayingFor(s, call))
+  const callHub = splitChamberKey(call.chamberId).hubId
   const [declining, setDeclining] = useState(false)
 
   const dialogRef = useRef<HTMLDialogElement>(null)
@@ -56,18 +59,22 @@ export function IncomingCallOverlay({ call }: { call: IncomingCall }) {
   const handleDecline = useCallback(() => {
     if (declining) return
     setDeclining(true)
-    cancelAndroidCallNotification(call.requestId)
-    clearIncomingCall(call.requestId, { chamberId: call.chamberId, reason: 'declined' })
+    cancelAndroidCallNotification(call.requestId, callHub)
+    clearIncomingCall(call.requestId, {
+      hubId: callHub,
+      chamberId: call.chamberId,
+      reason: 'declined',
+    })
     void client?.declineCallRequest?.(call.chamberId, call.requestId).catch(() => {})
-  }, [call.chamberId, call.requestId, clearIncomingCall, client, declining])
+  }, [call.chamberId, call.requestId, callHub, clearIncomingCall, client, declining])
 
   const handleAnswer = useCallback(() => {
-    cancelAndroidCallNotification(call.requestId)
+    cancelAndroidCallNotification(call.requestId, callHub)
     navigate({ name: 'conversation', chamberId: call.chamberId })
     // Call startCall synchronously inside the tap gesture so iOS Safari unlocks
     // Web Audio before CallOverlay mounts.
     startCall(call.chamberId, { callRequestId: call.requestId, callback: false })
-  }, [call.chamberId, call.requestId, navigate, startCall])
+  }, [call.chamberId, call.requestId, callHub, navigate, startCall])
 
   useLayoutEffect(() => {
     const dialog = dialogRef.current
@@ -111,17 +118,22 @@ export function IncomingCallOverlay({ call }: { call: IncomingCall }) {
     }
     const timeoutMs = remainingMs === null ? 10 * 60 * 1000 : Math.min(remainingMs, 15 * 60 * 1000)
     const expiryTimer = setTimeout(() => {
-      cancelAndroidCallNotification(call.requestId)
-      clearIncomingCall(call.requestId, { chamberId: call.chamberId, reason: 'expired' })
+      cancelAndroidCallNotification(call.requestId, callHub)
+      clearIncomingCall(call.requestId, {
+        hubId: callHub,
+        chamberId: call.chamberId,
+        reason: 'expired',
+      })
     }, timeoutMs)
     return () => clearTimeout(expiryTimer)
-  }, [call.chamberId, call.expiresAt, call.expiresAtMs, call.requestId, clearIncomingCall])
+  }, [call.chamberId, call.expiresAt, call.expiresAtMs, call.requestId, callHub, clearIncomingCall])
 
   // Gentle periodic ringtone + Android haptic pattern while ringing.
-  // On macOS with native background ringing active, the native shell already
-  // plays a bounded system chime so we avoid overlapping dual ringtones.
+  // On macOS, suppress Web Audio ONLY while native `afplay` is confirmed active
+  // for this specific call; excluded hubs, foreground-only SSE calls, or audio
+  // launch failures automatically fall back to Web Audio.
   useEffect(() => {
-    if (isMacosTauri() && loadAndroidBgRingPref()) return
+    if (isMacosTauri() && nativeAudioActive) return
     const ring = () => {
       playRingPulse(audioCtxRef)
       if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
@@ -147,7 +159,7 @@ export function IncomingCallOverlay({ call }: { call: IncomingCall }) {
       audioCtxRef.current = null
       if (ctx) void ctx.close().catch(() => {})
     }
-  }, [call.requestId])
+  }, [call.requestId, nativeAudioActive])
 
   return (
     <dialog

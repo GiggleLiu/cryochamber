@@ -68,10 +68,13 @@ Run them from the repository root.
 | `make app-android` | `cargo tauri android build --apk --target aarch64`. See [Android release](#android-release) below for the toolchain and signing setup. |
 | `make app-check` | `cargo fmt --check` + `cargo clippy --all-targets -D warnings` + `cargo test`, run inside `app/src-tauri`. The console's own suite is `make console-check`. |
 
-Local builds without a signing identity remain ad-hoc signed. Customer releases
-require Developer ID signing and notarization. The release workflow refuses to
-publish when signing setup or notarization verification fails. See
-[release operations](../docs/src/operations.md#release-checks) for required secrets.
+Local builds without a signing identity remain ad-hoc signed. In GitHub
+Releases, configuring all six `APPLE_*` secrets produces Developer ID signed
+and notarized `.dmg`/`.app.zip` installers; when none are configured, the
+release workflow attaches ad-hoc signed Apple Silicon installers (first launch
+requires *Privacy & Security → Open Anyway*), and partial secret sets fail
+fast. See [release operations](../docs/src/operations.md#release-checks) for
+required secrets.
 
 ## Release smoke checklist
 

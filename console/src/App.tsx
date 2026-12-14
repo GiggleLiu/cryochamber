@@ -13,7 +13,6 @@ import {
   ackAndroidCallAction,
   cancelAndroidCallNotification,
   drainPendingAndroidCallActions,
-  loadAndroidBgRingPref,
   syncAndroidBackgroundMonitor,
 } from './lib/androidBgRing'
 import { reconcileWebPush } from './lib/webPush'
@@ -60,6 +59,7 @@ export default function App() {
   const roleByHub = useAppStore((s) => s.roleByHub)
   const authFailedHubs = useAppStore((s) => s.authFailedHubs)
   const pinFailedHubs = useAppStore((s) => s.pinFailedHubs)
+  const bgRingPref = useAppStore((s) => s.bgRingPref)
   const view = useAppStore((s) => s.view)
   const connection = useAppStore((s) => s.connection)
   const settingsOpen = useAppStore((s) => s.settingsOpen)
@@ -321,12 +321,13 @@ export default function App() {
   }, [callNotice, setCallNotice])
 
   // Keep native Android / macOS background call monitoring in sync whenever
-  // hubs/roles or auth/pin states change, and rearm on return to foreground.
+  // the user preference, hubs/roles, or auth/pin states change — including
+  // explicitly disabling monitoring when opted out or when hubs are removed.
   useEffect(() => {
     if (!supportsNativeBgRing() || mode !== 'app') return
-    if (!loadAndroidBgRingPref()) return
     const sync = () => {
-      void syncAndroidBackgroundMonitor(true, hubs, roleByHub, {
+      const enabled = useAppStore.getState().bgRingPref
+      void syncAndroidBackgroundMonitor(enabled, hubs, roleByHub, {
         authFailedHubs,
         pinFailedHubs,
       }).catch(() => {})
@@ -337,7 +338,7 @@ export default function App() {
     }
     document.addEventListener('visibilitychange', onVis)
     return () => document.removeEventListener('visibilitychange', onVis)
-  }, [mode, hubs, roleByHub, authFailedHubs, pinFailedHubs])
+  }, [mode, bgRingPref, hubs, roleByHub, authFailedHubs, pinFailedHubs])
 
   // Reconcile browser Web Push subscription on owner startup (re-registers if
   // VAPID key rotated or a prior subscribe failed).
@@ -472,11 +473,26 @@ export default function App() {
           if (hubId && !store.hubs.some((h) => h.id === hubId)) return
           const call = toIncomingCall(raw)
           if (call) {
-            store.setIncomingCall({
-              ...call,
-              chamberId: hubId ? chamberKey(hubId, call.chamberId) : call.chamberId,
-            })
+            if (raw.native_audio === true) {
+              store.setNativeRingPlaying(call.requestId, true, hubId)
+            }
+            store.setIncomingCall(
+              {
+                ...call,
+                chamberId: hubId ? chamberKey(hubId, call.chamberId) : call.chamberId,
+              },
+              { live: true },
+            )
           }
+        })
+          .then((unlisten) => {
+            if (disposed) unlisten()
+            else unlisteners.push(unlisten)
+          })
+          .catch(() => {})
+        void tauriListen<{ request_id?: string }>('cryo-native-ring-stopped', (ev) => {
+          const reqId = ev.payload?.request_id ?? ''
+          useAppStore.getState().setNativeRingPlaying(reqId, false)
         })
           .then((unlisten) => {
             if (disposed) unlisten()

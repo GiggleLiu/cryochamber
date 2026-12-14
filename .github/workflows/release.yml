@@ -293,9 +293,10 @@ jobs:
             xcrun stapler validate "$app"
             spctl --assess --type execute --verbose "$app"
           else
-            codesign --force --deep --sign - "$app"
+            codesign --force --deep --sign - --entitlements app/src-tauri/Entitlements.plist "$app"
             codesign --verify --deep --strict "$app"
           fi
+          codesign -d --entitlements :- "$app" | grep -q "com.apple.security.device.audio-input"
           ditto -c -k --keepParent "$app" "cryochamber-${GITHUB_REF_NAME}-macos-arm64.app.zip"
           staging="$(mktemp -d)"
           cp -R "$app" "$staging/"

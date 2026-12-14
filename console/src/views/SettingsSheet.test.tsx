@@ -487,14 +487,28 @@ describe('macOS native background call ringing', () => {
       value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15',
       configurable: true,
     })
-    const invoke = vi.fn(async (cmd: string) => {
+    let bgActive = false
+    const invoke = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === 'configure_background_monitor') {
+        bgActive = Boolean(args?.enabled)
         return {
           supported: true,
-          active: true,
-          configuredHubs: 1,
+          active: bgActive,
+          configuredHubs: bgActive ? 1 : 0,
           excludedHubs: [],
-          fgsRunning: true,
+          fgsRunning: bgActive,
+          notificationsEnabled: true,
+          callChannelEnabled: true,
+          fullScreenAllowed: true,
+        }
+      }
+      if (cmd === 'get_background_monitor_status') {
+        return {
+          supported: true,
+          active: bgActive,
+          configuredHubs: bgActive ? 1 : 0,
+          excludedHubs: [],
+          fgsRunning: bgActive,
           notificationsEnabled: true,
           callChannelEnabled: true,
           fullScreenAllowed: true,
@@ -546,6 +560,13 @@ describe('macOS native background call ringing', () => {
     await userEvent.click(screen.getByRole('button', { name: /Send test ring/i }))
     await waitFor(() => {
       expect(invoke).toHaveBeenCalledWith('trigger_test_ring_notification', undefined)
+    })
+
+    // Disabling updates reactive bgRingPref immediately so foregrounding
+    // never silently re-enables native monitoring.
+    await userEvent.click(toggle)
+    await waitFor(() => {
+      expect(useAppStore.getState().bgRingPref).toBe(false)
     })
   })
 })

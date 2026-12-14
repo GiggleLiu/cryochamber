@@ -1,6 +1,6 @@
 //! macOS menu bar tray icon, stay-resident window lifecycle, and native
 //! incoming-call alerts (Notification Center banner, bounded system ringtone,
-//! Dock bounce, and bring-to-front).
+//! informational Dock bounce, and bring-to-front).
 //!
 //! Pure formatting/sanitization helpers compile on every target so they are
 //! exercised by `cargo test` everywhere; AppKit / TrayIcon runtime hooks are
@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager, UserAttentionType, WindowEvent,
+    AppHandle, Emitter, Manager, UserAttentionType, WindowEvent,
 };
 
 #[allow(dead_code)]
@@ -35,6 +35,8 @@ const MACOS_RING_SOUND: &str = "/System/Library/Sounds/Glass.aiff";
 const MAX_MACOS_RING_TIMEOUT_MS: u64 = 90_000;
 #[cfg(target_os = "macos")]
 const MIN_MACOS_RING_TIMEOUT_MS: u64 = 3_000;
+#[cfg(target_os = "macos")]
+const OSASCRIPT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Collapse control characters and whitespace to single spaces and truncate
 /// safely on Unicode scalar boundaries.
@@ -72,7 +74,9 @@ pub fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
 }
 
 /// Build `(title, subtitle, body)` arguments for macOS Notification Center.
-/// All values are passed via `osascript` `argv` (never interpolated into source).
+/// Deliberately omits the potentially sensitive `brief` so private context
+/// never appears in process `argv` (`ps`). All values are passed via
+/// `osascript` `argv`, never interpolated into AppleScript source.
 pub fn build_notification_args(payload: &CallNotificationPayload) -> (String, String, String) {
     let title = if payload.urgency.eq_ignore_ascii_case("urgent") {
         "Urgent — Cryochamber".to_string()
@@ -86,14 +90,10 @@ pub fn build_notification_args(payload: &CallNotificationPayload) -> (String, St
         chamber
     };
     let subject = sanitize_single_line(&payload.subject, 120);
-    let brief = sanitize_single_line(&payload.brief, 180);
-    let body = match (subject.is_empty(), brief.is_empty()) {
-        (false, false) if brief != subject => {
-            sanitize_single_line(&format!("{subject} — {brief}"), 180)
-        }
-        (false, _) => subject,
-        (true, false) => brief,
-        (true, true) => "Incoming agent call".to_string(),
+    let body = if subject.is_empty() {
+        "Incoming agent call".to_string()
+    } else {
+        subject
     };
     (title, subtitle, body)
 }
@@ -130,30 +130,45 @@ impl MacosLifecycleState {
     }
 }
 
-/// Coordinates the bounded macOS ringtone playback loop so answering, declining,
-/// cancellation, or app exit stops audio immediately with zero leaked processes.
+/// Coordinates the bounded macOS ringtone and notification subprocesses with
+/// generation-tagged ownership so an obsolete worker can never kill or clear
+/// a newer ring's child process or tray indicator.
 #[cfg(target_os = "macos")]
 #[derive(Default)]
 pub struct MacosRingState {
     generation: Arc<AtomicU64>,
-    active_child: Arc<Mutex<Option<std::process::Child>>>,
+    active_audio: Arc<Mutex<Option<(u64, std::process::Child)>>>,
+    active_notif: Arc<Mutex<Option<(u64, std::process::Child)>>>,
 }
 
 #[cfg(target_os = "macos")]
-impl MacosRingState {
-    fn bump_and_kill(&self) -> u64 {
-        let next = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        if let Ok(mut guard) = self.active_child.lock() {
-            if let Some(mut child) = guard.take() {
+fn kill_child_if_gen(slot: &Mutex<Option<(u64, std::process::Child)>>, target_gen: Option<u64>) {
+    if let Ok(mut guard) = slot.lock() {
+        let should_take = match (&*guard, target_gen) {
+            (Some(_), None) => true,
+            (Some((g, _)), Some(expected)) => *g == expected,
+            (None, _) => false,
+        };
+        if should_take {
+            if let Some((_, mut child)) = guard.take() {
                 let _ = child.kill();
                 let _ = child.wait();
             }
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl MacosRingState {
+    fn bump_and_kill_all(&self) -> u64 {
+        let next = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        kill_child_if_gen(&self.active_audio, None);
+        kill_child_if_gen(&self.active_notif, None);
         next
     }
 
     pub fn stop(&self) {
-        let _ = self.bump_and_kill();
+        let _ = self.bump_and_kill_all();
     }
 }
 
@@ -183,6 +198,8 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             "show" => show_main_window(app),
             "quit" => {
                 app.state::<MacosLifecycleState>().mark_quitting();
+                app.state::<crate::call_monitor::BackgroundCallMonitor>()
+                    .shutdown();
                 app.state::<MacosRingState>().stop();
                 app.exit(0);
             }
@@ -221,9 +238,10 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Update menu bar tray indicator and Dock attention state while ringing.
+/// Update menu bar tray indicator and optionally trigger a single informational
+/// Dock bounce (which auto-stops on macOS instead of bouncing indefinitely).
 #[cfg(target_os = "macos")]
-fn set_tray_ringing(app: &AppHandle, tooltip: Option<&str>) {
+pub fn update_macos_ring_indicator(app: &AppHandle, tooltip: Option<&str>, bounce_dock: bool) {
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         if let Some(tip) = tooltip {
             let _ = tray.set_title(Some(TRAY_RINGING_TITLE));
@@ -233,30 +251,75 @@ fn set_tray_ringing(app: &AppHandle, tooltip: Option<&str>) {
             let _ = tray.set_tooltip(Some(TRAY_DEFAULT_TOOLTIP));
         }
     }
-    if let Some(window) = app.get_webview_window("main") {
-        if tooltip.is_some() {
-            let _ = window.request_user_attention(Some(UserAttentionType::Critical));
-        } else {
-            let _ = window.request_user_attention(None);
+    if bounce_dock {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.request_user_attention(Some(UserAttentionType::Informational));
         }
     }
 }
 
+#[cfg(target_os = "macos")]
+fn wait_child_bounded(
+    slot: &Mutex<Option<(u64, std::process::Child)>>,
+    gen_ref: &AtomicU64,
+    my_gen: u64,
+    deadline: Instant,
+) {
+    loop {
+        if gen_ref.load(Ordering::Acquire) != my_gen || Instant::now() >= deadline {
+            kill_child_if_gen(slot, Some(my_gen));
+            break;
+        }
+        let done = if let Ok(mut guard) = slot.lock() {
+            match guard.as_mut() {
+                Some((g, child)) if *g == my_gen => match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => {
+                        let _ = guard.take();
+                        true
+                    }
+                    Ok(None) => false,
+                },
+                _ => true,
+            }
+        } else {
+            true
+        };
+        if done {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+}
+
 /// Trigger macOS incoming-call alert: update menu bar tray, bring window to
-/// front with Dock bounce, post Notification Center banner via safe `osascript`
-/// argv, and start a bounded cancellable `afplay` ringtone chime.
+/// front with a single informational Dock bounce, post a bounded Notification
+/// Center banner via safe `osascript` argv (without private brief), and start
+/// a bounded generation-tagged `afplay` ringtone chime.
+///
+/// Returns `Ok(true)` when native `afplay` playback actually started on this
+/// call, or `Ok(false)` if `afplay` could not be spawned (so the Console keeps
+/// its Web Audio fallback active).
 #[cfg(target_os = "macos")]
 pub fn show_macos_call_notification(
     app: &AppHandle,
     payload: &CallNotificationPayload,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let tooltip = format_ring_tooltip(&payload.chamber_name, &payload.subject);
-    set_tray_ringing(app, Some(&tooltip));
+    update_macos_ring_indicator(app, Some(&tooltip), true);
     show_main_window(app);
 
+    let ring_state = app.state::<MacosRingState>();
+    let my_gen = ring_state.bump_and_kill_all();
+
+    // Bounded, cancellable Notification Center banner via osascript argv.
     let (title, subtitle, body) = build_notification_args(payload);
+    let notif_gen = Arc::clone(&ring_state.generation);
+    let notif_slot = Arc::clone(&ring_state.active_notif);
     std::thread::spawn(move || {
-        let _ = std::process::Command::new("/usr/bin/osascript")
+        if notif_gen.load(Ordering::Acquire) != my_gen {
+            return;
+        }
+        let spawned = std::process::Command::new("/usr/bin/osascript")
             .arg("-e")
             .arg("on run argv")
             .arg("-e")
@@ -267,70 +330,86 @@ pub fn show_macos_call_notification(
             .arg(&title)
             .arg(&subtitle)
             .arg(&body)
-            .status();
+            .spawn();
+        if let Ok(mut child) = spawned {
+            let installed = if let Ok(mut guard) = notif_slot.lock() {
+                if notif_gen.load(Ordering::Acquire) != my_gen {
+                    false
+                } else {
+                    *guard = Some((my_gen, child));
+                    true
+                }
+            } else {
+                false
+            };
+            if !installed {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            wait_child_bounded(
+                &notif_slot,
+                &notif_gen,
+                my_gen,
+                Instant::now() + OSASCRIPT_TIMEOUT,
+            );
+        }
     });
 
-    let ring_state = app.state::<MacosRingState>();
-    let my_gen = ring_state.bump_and_kill();
+    // Spawn the first `afplay` synchronously so we know truthfully whether
+    // native audio playback succeeded before returning to the caller.
+    let first_child = std::process::Command::new("/usr/bin/afplay")
+        .arg(MACOS_RING_SOUND)
+        .spawn()
+        .ok();
+    let audio_started = first_child.is_some();
+
     let gen_ref = Arc::clone(&ring_state.generation);
-    let child_ref = Arc::clone(&ring_state.active_child);
+    let audio_slot = Arc::clone(&ring_state.active_audio);
     let app_clone = app.clone();
+    let request_id = payload.request_id.clone();
     let timeout_ms = payload
         .timeout_ms
         .clamp(MIN_MACOS_RING_TIMEOUT_MS, MAX_MACOS_RING_TIMEOUT_MS);
 
     std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut pending_child = first_child;
+
         while Instant::now() < deadline && gen_ref.load(Ordering::Acquire) == my_gen {
-            let spawned = std::process::Command::new("/usr/bin/afplay")
-                .arg(MACOS_RING_SOUND)
-                .spawn();
-            if let Ok(child) = spawned {
-                if let Ok(mut guard) = child_ref.lock() {
+            let spawned = pending_child.take().or_else(|| {
+                std::process::Command::new("/usr/bin/afplay")
+                    .arg(MACOS_RING_SOUND)
+                    .spawn()
+                    .ok()
+            });
+            if let Some(mut child) = spawned {
+                let installed = if let Ok(mut guard) = audio_slot.lock() {
                     if gen_ref.load(Ordering::Acquire) != my_gen {
-                        let mut c = child;
-                        let _ = c.kill();
-                        let _ = c.wait();
-                        break;
-                    }
-                    *guard = Some(child);
-                }
-                // Poll briefly so cancel stops audio promptly instead of waiting
-                // for the full sound clip or sleep interval.
-                loop {
-                    if gen_ref.load(Ordering::Acquire) != my_gen || Instant::now() >= deadline {
-                        if let Ok(mut guard) = child_ref.lock() {
-                            if let Some(mut c) = guard.take() {
-                                let _ = c.kill();
-                                let _ = c.wait();
-                            }
-                        }
-                        break;
-                    }
-                    let done = if let Ok(mut guard) = child_ref.lock() {
-                        match guard.as_mut() {
-                            Some(c) => match c.try_wait() {
-                                Ok(Some(_)) => {
-                                    let _ = guard.take();
-                                    true
-                                }
-                                Ok(None) => false,
-                                Err(_) => {
-                                    let _ = guard.take();
-                                    true
-                                }
-                            },
-                            None => true,
-                        }
+                        false
                     } else {
+                        *guard = Some((my_gen, child));
                         true
-                    };
-                    if done {
-                        break;
                     }
-                    std::thread::sleep(Duration::from_millis(120));
+                } else {
+                    false
+                };
+                if !installed {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
                 }
+                wait_child_bounded(&audio_slot, &gen_ref, my_gen, deadline);
+            } else {
+                // Audio failed mid-loop: notify the Console so it can restore
+                // its Web Audio fallback if the call is still on screen.
+                let _ = app_clone.emit(
+                    "cryo-native-ring-stopped",
+                    serde_json::json!({ "request_id": request_id }),
+                );
+                break;
             }
+
             // Pause ~2.2s between chimes while staying responsive to cancellation.
             let next_chime = Instant::now() + Duration::from_millis(2200);
             while Instant::now() < next_chime && Instant::now() < deadline {
@@ -340,21 +419,32 @@ pub fn show_macos_call_notification(
                 std::thread::sleep(Duration::from_millis(150));
             }
         }
-        // Only clear tray/attention if no newer ring has taken over.
-        if gen_ref.load(Ordering::Acquire) == my_gen {
-            set_tray_ringing(&app_clone, None);
+
+        // Only clear tray if no newer ring has taken over (re-checked under
+        // `audio_slot` lock so a concurrent start cannot race the reset).
+        let should_clear = if let Ok(_guard) = audio_slot.lock() {
+            gen_ref.load(Ordering::Acquire) == my_gen
+        } else {
+            false
+        };
+        if should_clear {
+            update_macos_ring_indicator(&app_clone, None, false);
+            let _ = app_clone.emit(
+                "cryo-native-ring-stopped",
+                serde_json::json!({ "request_id": request_id }),
+            );
         }
     });
 
-    Ok(())
+    Ok(audio_started)
 }
 
-/// Immediately stop macOS ringtone playback, reset tray indicator, and clear
-/// Dock bounce.
+/// Immediately stop macOS ringtone/notification subprocesses and reset the
+/// menu bar tray indicator.
 #[cfg(target_os = "macos")]
 pub fn cancel_macos_call_notification(app: &AppHandle) -> Result<(), String> {
     app.state::<MacosRingState>().stop();
-    set_tray_ringing(app, None);
+    update_macos_ring_indicator(app, None, false);
     Ok(())
 }
 
@@ -369,7 +459,7 @@ mod tests {
             chamber_name: "Fugu\n\"Research\"".into(),
             request_id: "req-1".into(),
             subject: "Approve\tdeploy \"v0.4\"?".into(),
-            brief: "Tests passed;\nready to tag.".into(),
+            brief: "SECRET_TOKEN_DO_NOT_LEAK_IN_PS".into(),
             urgency: "normal".into(),
             timeout_ms: 90_000,
         }
@@ -389,24 +479,22 @@ mod tests {
     }
 
     #[test]
-    fn build_notification_args_formats_normal_and_urgent_safely() {
+    fn build_notification_args_excludes_private_brief_and_formats_safely() {
         let p = sample_payload();
         let (title, subtitle, body) = build_notification_args(&p);
         assert_eq!(title, "Cryochamber");
         assert_eq!(subtitle, "Fugu \"Research\"");
-        assert_eq!(
-            body,
-            "Approve deploy \"v0.4\"? — Tests passed; ready to tag."
-        );
+        assert_eq!(body, "Approve deploy \"v0.4\"?");
+        assert!(!body.contains("SECRET_TOKEN"));
         assert!(!subtitle.contains('\n'));
         assert!(!body.contains('\n'));
 
         let mut urgent = p;
         urgent.urgency = "urgent".into();
-        urgent.brief = urgent.subject.clone();
+        urgent.subject.clear();
         let (title, _, body) = build_notification_args(&urgent);
         assert_eq!(title, "Urgent — Cryochamber");
-        assert_eq!(body, "Approve deploy \"v0.4\"?");
+        assert_eq!(body, "Incoming agent call");
     }
 
     #[test]

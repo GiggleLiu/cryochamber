@@ -20,9 +20,7 @@ import {
 } from '../lib/webPush'
 import {
   getAndroidBackgroundMonitorStatus,
-  loadAndroidBgRingPref,
   openAndroidNotificationSettings,
-  saveAndroidBgRingPref,
   syncAndroidBackgroundMonitor,
   testAndroidRingNotification,
 } from '../lib/androidBgRing'
@@ -90,6 +88,8 @@ export function SettingsSheet() {
   const connectionByHub = useAppStore((s) => s.connectionByHub)
   const authFailedHubs = useAppStore((s) => s.authFailedHubs)
   const pinFailedHubs = useAppStore((s) => s.pinFailedHubs)
+  const bgRingPref = useAppStore((s) => s.bgRingPref)
+  const setBgRingPref = useAppStore((s) => s.setBgRingPref)
   const removeHub = useAppStore((s) => s.removeHub)
   const showCompletedArchived = useAppStore((s) => s.showCompletedArchived)
   const setShowCompletedArchived = useAppStore((s) => s.setShowCompletedArchived)
@@ -149,8 +149,7 @@ export function SettingsSheet() {
     if (!isOwner || !showCallsSection) return
     let cancelled = false
     if (app) {
-      const pref = loadAndroidBgRingPref()
-      if (!pref) {
+      if (!bgRingPref) {
         setBgRingEnabled(false)
         setAndroidNeedsSettings(false)
         return
@@ -191,7 +190,7 @@ export function SettingsSheet() {
     return () => {
       cancelled = true
     }
-  }, [app, isOwner, ownerHubId, showCallsSection])
+  }, [app, bgRingPref, isOwner, ownerHubId, showCallsSection])
 
   // App mode's sign-in is its hub list, not a credential.
   if (!creds && !app) return null
@@ -317,7 +316,7 @@ export function SettingsSheet() {
           pinFailedHubs,
         })
         const active = next && result.active
-        saveAndroidBgRingPref(active)
+        setBgRingPref(active)
         setBgRingEnabled(active)
         setAndroidNeedsSettings(
           isAndroidTauri() &&
@@ -350,7 +349,7 @@ export function SettingsSheet() {
         }
       }
     } catch (err) {
-      if (app) saveAndroidBgRingPref(false)
+      if (app) setBgRingPref(false)
       setBgRingEnabled(false)
       setBgRingNote(err instanceof Error ? err.message : 'Could not update background call ring.')
     } finally {
