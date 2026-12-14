@@ -6029,16 +6029,25 @@ fn test_failed_session_with_unread_inbox_schedules_bounded_retry_wake() {
     };
     let (_tx, rx) = mpsc::channel();
 
-    // Advance the simulated clock once the first failed session finishes so
-    // the 1-minute inbox retry wake fires cleanly.
+    // Keep advancing the simulated clock in bounded steps once session 1 starts
+    // so even if session 1 computes `inbox_retry_wake` after an earlier tick,
+    // a subsequent tick still crosses the 1-minute retry deadline. Bound by a
+    // wall-clock deadline + shutdown flag so the test can never hang.
     let clock_advancer = clock.clone();
     let launcher_probe = launcher.clone();
+    let shutdown_flag = Arc::clone(&daemon.shutdown);
     let advancer = std::thread::spawn(move || {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while launcher_probe.session_numbers().is_empty() && std::time::Instant::now() < deadline {
+        while launcher_probe.session_numbers().len() < 2 {
+            if std::time::Instant::now() >= deadline {
+                shutdown_flag.store(true, Ordering::Relaxed);
+                break;
+            }
+            if !launcher_probe.session_numbers().is_empty() {
+                clock_advancer.sleep(std::time::Duration::from_secs(30));
+            }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        clock_advancer.sleep(std::time::Duration::from_secs(120));
     });
 
     daemon
