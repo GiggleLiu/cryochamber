@@ -10,7 +10,7 @@ import { applyTheme, readTheme, type Theme } from '../lib/theme'
 import { Sheet } from '../components/Sheet'
 import { AddHubView } from './AddHubView'
 import { appAccessLink } from '../lib/appBoot'
-import { isAndroidTauri } from '../lib/env'
+import { isAndroidTauri, isMacosTauri, supportsNativeBgRing } from '../lib/env'
 import { normalizeHubUrl } from '../lib/hubKeys'
 import {
   disableWebPush,
@@ -20,9 +20,7 @@ import {
 } from '../lib/webPush'
 import {
   getAndroidBackgroundMonitorStatus,
-  loadAndroidBgRingPref,
   openAndroidNotificationSettings,
-  saveAndroidBgRingPref,
   syncAndroidBackgroundMonitor,
   testAndroidRingNotification,
 } from '../lib/androidBgRing'
@@ -90,6 +88,8 @@ export function SettingsSheet() {
   const connectionByHub = useAppStore((s) => s.connectionByHub)
   const authFailedHubs = useAppStore((s) => s.authFailedHubs)
   const pinFailedHubs = useAppStore((s) => s.pinFailedHubs)
+  const bgRingPref = useAppStore((s) => s.bgRingPref)
+  const setBgRingPref = useAppStore((s) => s.setBgRingPref)
   const removeHub = useAppStore((s) => s.removeHub)
   const showCompletedArchived = useAppStore((s) => s.showCompletedArchived)
   const setShowCompletedArchived = useAppStore((s) => s.setShowCompletedArchived)
@@ -143,14 +143,13 @@ export function SettingsSheet() {
     }
   }, [ownerHub, isOwner, client])
 
-  const showCallsSection = !app || isAndroidTauri()
+  const showCallsSection = !app || supportsNativeBgRing()
 
   useEffect(() => {
     if (!isOwner || !showCallsSection) return
     let cancelled = false
     if (app) {
-      const pref = loadAndroidBgRingPref()
-      if (!pref) {
+      if (!bgRingPref) {
         setBgRingEnabled(false)
         setAndroidNeedsSettings(false)
         return
@@ -159,19 +158,23 @@ export function SettingsSheet() {
         .then((status) => {
           if (cancelled) return
           setBgRingEnabled(status.active)
-          setAndroidNeedsSettings(
-            !status.notificationsEnabled ||
-              !status.callChannelEnabled ||
-              !status.fullScreenAllowed,
-          )
-          if (!status.notificationsEnabled) {
-            setBgRingNote('Notifications are disabled for Cryochamber in Android settings.')
-          } else if (!status.callChannelEnabled) {
-            setBgRingNote('The "Incoming agent calls" channel is disabled in Android settings.')
-          } else if (!status.fullScreenAllowed) {
-            setBgRingNote(
-              'Full-screen lock-screen alerts are disabled in Android settings; calls will ring as heads-up notifications.',
+          if (isAndroidTauri()) {
+            setAndroidNeedsSettings(
+              !status.notificationsEnabled ||
+                !status.callChannelEnabled ||
+                !status.fullScreenAllowed,
             )
+            if (!status.notificationsEnabled) {
+              setBgRingNote('Notifications are disabled for Cryochamber in Android settings.')
+            } else if (!status.callChannelEnabled) {
+              setBgRingNote('The "Incoming agent calls" channel is disabled in Android settings.')
+            } else if (!status.fullScreenAllowed) {
+              setBgRingNote(
+                'Full-screen lock-screen alerts are disabled in Android settings; calls will ring as heads-up notifications.',
+              )
+            }
+          } else {
+            setAndroidNeedsSettings(false)
           }
         })
         .catch(() => {
@@ -187,7 +190,7 @@ export function SettingsSheet() {
     return () => {
       cancelled = true
     }
-  }, [app, isOwner, ownerHubId, showCallsSection])
+  }, [app, bgRingPref, isOwner, ownerHubId, showCallsSection])
 
   // App mode's sign-in is its hub list, not a credential.
   if (!creds && !app) return null
@@ -303,8 +306,8 @@ export function SettingsSheet() {
     setBgRingNote(null)
     try {
       if (app) {
-        if (!isAndroidTauri()) {
-          setBgRingNote('Background call ringing is only supported on Android.')
+        if (!supportsNativeBgRing()) {
+          setBgRingNote('Background call ringing is only supported on Android and macOS.')
           return
         }
         const result = await syncAndroidBackgroundMonitor(next, hubs, roleByHub, {
@@ -313,10 +316,11 @@ export function SettingsSheet() {
           pinFailedHubs,
         })
         const active = next && result.active
-        saveAndroidBgRingPref(active)
+        setBgRingPref(active)
         setBgRingEnabled(active)
         setAndroidNeedsSettings(
-          next &&
+          isAndroidTauri() &&
+            next &&
             (!result.notificationsEnabled ||
               !result.callChannelEnabled ||
               !result.fullScreenAllowed),
@@ -326,7 +330,9 @@ export function SettingsSheet() {
         } else {
           setBgRingNote(
             active
-              ? 'Background ring active — your phone will ring while Cryochamber is minimized.'
+              ? isMacosTauri()
+                ? 'Background ring active — Cryochamber stays in the menu bar and rings when an agent calls.'
+                : 'Background ring active — your phone will ring while Cryochamber is minimized.'
               : 'Background ring disabled.',
           )
         }
@@ -343,7 +349,7 @@ export function SettingsSheet() {
         }
       }
     } catch (err) {
-      if (app) saveAndroidBgRingPref(false)
+      if (app) setBgRingPref(false)
       setBgRingEnabled(false)
       setBgRingNote(err instanceof Error ? err.message : 'Could not update background call ring.')
     } finally {
@@ -550,7 +556,7 @@ export function SettingsSheet() {
                     </span>
                   </button>
                 )}
-                {app && androidNeedsSettings && (
+                {isAndroidTauri() && androidNeedsSettings && (
                   <button
                     className="row"
                     onClick={() => void openAndroidNotificationSettings().catch(() => {})}

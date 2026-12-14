@@ -251,6 +251,7 @@ pub fn get_android_background_monitor_status(
 
 /// Post a native Android high-priority incoming-call notification with ringtone
 /// and lock-screen full-screen intent. Returns an error on non-Android platforms.
+#[allow(dead_code)]
 pub fn show_android_call_notification(
     _app: &tauri::AppHandle,
     _payload: &CallNotificationPayload,
@@ -271,6 +272,7 @@ pub fn show_android_call_notification(
 
 /// Cancel an active native Android incoming-call notification and stop its
 /// ringtone immediately. No-op on non-Android platforms.
+#[allow(dead_code)]
 pub fn cancel_android_call_notification(
     _app: &tauri::AppHandle,
     _hub_id: &str,

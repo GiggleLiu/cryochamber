@@ -1,0 +1,93 @@
+name: macOS
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  changes:
+    name: macOS change scope
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.scope.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'push' && 0 || 2 }}
+      - id: scope
+        # PR checkout is the test merge: its first parent is the base branch.
+        # Push events may carry multiple commits, so compare before..sha when
+        # available. Include `console/` (embedded in the app) and release.yml.
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          paths=(app console .github/workflows/macos.yml .github/workflows/release.yml)
+          if [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            range="$BEFORE_SHA..$HEAD_SHA"
+          else
+            range="HEAD^..HEAD"
+          fi
+          if git diff --quiet $range -- "${paths[@]}"; then
+            echo 'build=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'build=true' >> "$GITHUB_OUTPUT"
+          fi
+
+  dmg:
+    name: Build Apple Silicon macOS DMG
+    needs: changes
+    if: needs.changes.outputs.build == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+          cache-bin: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: console/package-lock.json
+
+      - name: Install tauri-cli
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli@2.11.4
+
+      - name: Build macOS app bundle
+        run: |
+          cd app/src-tauri
+          cargo tauri build --bundles app
+
+      - name: Ad-hoc sign and package DMG + zip
+        run: |
+          app="$(find app/src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app' | head -1)"
+          test -n "$app" || { echo "::error::no .app produced"; exit 1; }
+          codesign --force --deep --sign - --entitlements app/src-tauri/Entitlements.plist "$app"
+          codesign --verify --deep --strict "$app"
+          codesign -d --entitlements :- "$app" | grep -q "com.apple.security.device.audio-input"
+          ditto -c -k --keepParent "$app" cryochamber-macos-arm64.app.zip
+          staging="$(mktemp -d)"
+          cp -R "$app" "$staging/"
+          ln -s /Applications "$staging/Applications"
+          hdiutil create -volname Cryochamber -srcfolder "$staging" -format UDZO \
+            cryochamber-macos-arm64.dmg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cryochamber-macos-arm64-test
+          path: |
+            cryochamber-macos-arm64.dmg
+            cryochamber-macos-arm64.app.zip

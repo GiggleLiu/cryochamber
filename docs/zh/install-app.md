@@ -3,7 +3,7 @@
 **Cryochamber App** 是把 hub 在浏览器里提供的 [Agent Console](./agent-console.md) 装进原生 Tauri 窗口的版本。它带来了浏览器标签页无法提供的能力：
 
 - **同时连接多个 hub 与多份访问链接**，按 **Owned** 与 **Joined** 分类，并通过操作系统网络栈访问每个 hub，不受页面 origin 限制。
-- **Android 原生后台来电响铃**：前台服务在 App 退到后台或锁屏时保持鉴权事件流连接，一旦智能体调用 `cryo-agent call` 立即触发原生来电铃声和全屏来电界面。
+- **原生后台来电响铃（Android 与 macOS）**：Android 通过前台服务在退到后台或锁屏时保持鉴权事件流，智能体调用 `cryo-agent call` 立即触发原生来电铃声和全屏来电界面；macOS 驻留在菜单栏中，来电时弹出系统通知、播放提示铃声、跳动 Dock 图标并将窗口置顶。
 - **原生语音 WebSocket 与 TLS 证书钉定**：所有 HTTP、SSE 与语音房间 WebSocket 均经由 Rust/rustls 传输，支持自签名证书和私有 CA 的显式指纹确认与钉定。
 - **操作系统级凭据保护**：bearer token 保存在 Android Keystore（AES-GCM 加密）或 macOS Keychain 中，而不是浏览器存储。
 
@@ -14,7 +14,7 @@ hub 这边什么都不变。浏览器控制台依然照常可用——打开 `ht
 | 文件 | 适用于 |
 |---|---|
 | `cryochamber-vX.Y.Z-android-arm64.apk` | 64 位 ARM Android 手机与平板 |
-| `cryochamber-vX.Y.Z-macos-arm64.dmg` | Apple Silicon 上的 macOS（配置 Apple Developer ID 公证密钥后随发布产出） |
+| `cryochamber-vX.Y.Z-macos-arm64.dmg` | Apple Silicon 上的 macOS（配置 Apple 公证密钥时为公证签名版，否则为 ad-hoc 签名版） |
 | `cryochamber-vX.Y.Z-macos-arm64.app.zip` | 同一个 macOS App 的 zip 包，适合不想挂载磁盘映像的场景 |
 
 目前没有 Play Store、App Store、Windows 或 Intel Mac 构建。上面列出的就是全部。
@@ -31,11 +31,12 @@ hub 这边什么都不变。浏览器控制台依然照常可用——打开 `ht
 
 ## macOS
 
-配置好 Apple Developer ID 签名与公证凭据时，GitHub Release 会附带已签名并公证的 macOS 安装包；否则可用 `make app-macos` 本地构建 Apple Silicon `.dmg`（见 [`app/README.md`](https://github.com/GiggleLiu/cryochamber/blob/main/app/README.md)）。
+每次 GitHub Release 都会附带 Apple Silicon 安装包（`cryochamber-vX.Y.Z-macos-arm64.dmg` 和 `.app.zip`），也可以使用 `make app-macos` 从源码构建（见 [`app/README.md`](https://github.com/GiggleLiu/cryochamber/blob/main/app/README.md)）。
 
-1. 下载或构建 `cryochamber-vX.Y.Z-macos-arm64.dmg`，打开它，把 **Cryochamber** 拖到 *应用程序*。
-2. **本地 ad-hoc 构建首次启动需要放行。** 本地未公证的构建双击会提示*「无法打开，因为无法验证开发者」*，右键 → **打开** → **打开**即可（在 **macOS 15 Sequoia 及之后**，先让首次启动被拒绝，再到*系统设置 → 隐私与安全性 → **仍要打开***放行）。已签名并公证的发布版可直接双击启动。
+1. 下载 `cryochamber-vX.Y.Z-macos-arm64.dmg`，打开它，把 **Cryochamber** 拖到 *应用程序*。
+2. **ad-hoc 签名构建首次启动需要一次性放行。** 在尚未配置 Apple Developer ID 公证凭据前，发布包使用 ad-hoc 签名（`codesign --deep -s -`），首次打开会提示*「无法打开，因为无法验证开发者」*。在 **macOS 15（Sequoia）及之后**，先让首次启动被拒绝，再到*系统设置 → 隐私与安全性 → **仍要打开***放行；更早版本在*应用程序*中右键 → **打开** → **打开**即可，之后会记住该选择。（配置 Developer ID 凭据后，公证发布版可直接双击启动。）
 3. 填入 hub 地址和访问 token，或把管理员/邀请链接粘贴到 *Admin or invite link*。
+4. 关闭窗口会让 Cryochamber 隐藏到**菜单栏**常驻（按 `Cmd+Q` 或点击菜单栏里的 **Quit Cryochamber** 完全退出）。在 **Settings → Background call ring** 开启后台响铃后，智能体调用 `cryo-agent call` 时会播放系统铃声、在菜单栏显示来电提示、发送通知并将窗口置顶。
 
 仅支持 Apple Silicon。
 

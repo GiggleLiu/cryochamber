@@ -53,6 +53,7 @@ tokio-tungstenite = { version = "0.29", features = [
 # pattern engine. Neither is linked into the shipped app.
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"
+tauri = { version = "2", features = ["tray-icon"] }
 
 [dev-dependencies]
 urlpattern = "0.3"

@@ -86,13 +86,15 @@ Customer macOS releases require these GitHub secrets:
 - `APPLE_CERTIFICATE_PASSWORD` and `APPLE_SIGNING_IDENTITY`.
 - `APPLE_API_ISSUER`, `APPLE_API_KEY`, and `APPLE_API_KEY_CONTENT`, the App Store Connect private key contents.
 
-The pipeline verifies the signature, notarization ticket and Gatekeeper
-assessment. When none of these Apple secrets are configured, the release
-workflow skips the macOS app job (never falling back to ad-hoc signing) so
-crate and Android releases can still ship; a partial set fails fast. Local
-ad-hoc builds remain available for development. Follow the
+When all six Apple secrets are configured, the pipeline builds a Developer ID
+signed and notarized `.app`, verifies the signature, notarization ticket, and
+Gatekeeper assessment, and packages the `.dmg` and `.app.zip`. When none of
+these Apple secrets are configured, the release workflow builds and attaches an
+ad-hoc signed Apple Silicon `.dmg` and `.app.zip` (users approve first launch
+via *Privacy & Security → Open Anyway*); a partial set fails fast so
+misconfigured credentials are caught immediately. Follow the
 [Tauri signing guide](https://v2.tauri.app/distribute/sign/macos/) when provisioning
-credentials. Android uses the existing release keystore secrets.
+Developer ID credentials. Android uses the existing release keystore secrets.
 
 Require PRs and passing component/security checks on `main`, prohibit force
 pushes and deletion, and require the branch to be current before merge. A solo

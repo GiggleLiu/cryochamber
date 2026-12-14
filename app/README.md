@@ -17,11 +17,15 @@ Console bundle (`console/dist`) and gives it capabilities a browser cannot:
   shows the SHA-256 fingerprint, and — if the user confirms it against what the
   operator read out — pins that exact certificate for that hub across HTTP, SSE,
   Voice WebSockets, and Android background call monitoring.
-- **Android native background call ringing.** `CallMonitorService` +
-  `IncomingCallActivity` paired with `src/call_monitor.rs` keep authenticated
-  SSE connections alive while Cryochamber is minimized or the screen is locked,
-  trigger native ringtones and full-screen incoming call UI on `call_ring`, and
-  handle native Decline even when the WebView is dead.
+- **Native background call ringing (Android & macOS).** On Android,
+  `CallMonitorService` + `IncomingCallActivity` paired with `src/call_monitor.rs`
+  keep authenticated SSE connections alive while minimized or locked, trigger
+  native ringtones and full-screen incoming call UI on `call_ring`, and handle
+  native Decline even when the WebView is dead. On macOS, `src/macos_tray.rs`
+  keeps Cryochamber resident in the menu bar when closed, monitors owner hubs
+  over pinned SSE, updates the tray indicator, posts Notification Center alerts,
+  plays a bounded system chime, bounces the Dock icon, and brings the window to
+  front on `call_ring`.
 
 The console itself is unaware of any of this. It reaches the shell through
 `window.__TAURI__` behind an `isTauri()` check (`app.withGlobalTauri = true`),
@@ -64,10 +68,13 @@ Run them from the repository root.
 | `make app-android` | `cargo tauri android build --apk --target aarch64`. See [Android release](#android-release) below for the toolchain and signing setup. |
 | `make app-check` | `cargo fmt --check` + `cargo clippy --all-targets -D warnings` + `cargo test`, run inside `app/src-tauri`. The console's own suite is `make console-check`. |
 
-Local builds without a signing identity remain ad-hoc signed. Customer releases
-require Developer ID signing and notarization. The release workflow refuses to
-publish when signing setup or notarization verification fails. See
-[release operations](../docs/src/operations.md#release-checks) for required secrets.
+Local builds without a signing identity remain ad-hoc signed. In GitHub
+Releases, configuring all six `APPLE_*` secrets produces Developer ID signed
+and notarized `.dmg`/`.app.zip` installers; when none are configured, the
+release workflow attaches ad-hoc signed Apple Silicon installers (first launch
+requires *Privacy & Security → Open Anyway*), and partial secret sets fail
+fast. See [release operations](../docs/src/operations.md#release-checks) for
+required secrets.
 
 ## Release smoke checklist
 

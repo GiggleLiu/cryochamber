@@ -28,11 +28,11 @@
 原生产物构建通过后才发布 crate，最后公开 GitHub release。发布前还需在真实 macOS
 和 Android 设备上完成 `app/README.md` 的安装包测试，记录版本、提交、校验和及结果。
 
-面向用户的 macOS 版本必须使用 Developer ID 签名并完成 notarization。维护者需配置
+面向用户的 macOS 公证版本使用 Developer ID 签名并完成 notarization。维护者需配置
 `APPLE_CERTIFICATE`、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_SIGNING_IDENTITY`、
-`APPLE_API_ISSUER`、`APPLE_API_KEY` 和 `APPLE_API_KEY_CONTENT`。未配置任何 Apple
-凭据时发布流程会跳过 macOS 安装包（不会降级为 ad-hoc 签名），仅配置部分凭据则会直接报错。
-本地开发构建仍可使用 ad-hoc 签名。
+`APPLE_API_ISSUER`、`APPLE_API_KEY` 和 `APPLE_API_KEY_CONTENT`。当以上 6 项 Apple
+凭据全部配置时，发布流程会产出公证安装包；未配置任何 Apple 凭据时会产出并附带 ad-hoc
+签名的 Apple Silicon `.dmg` 与 `.app.zip`（首次启动需在隐私与安全性中放行）；仅配置部分凭据则会直接报错。
 
 `main` 要求 PR 和必需检查通过，禁止强制推送和删除。依赖检查在 PR、发布和定时任务中运行；
 网络失败不能视为通过。两个 Cargo lockfile 均通过 `cargo audit --deny unsound --deny yanked`，

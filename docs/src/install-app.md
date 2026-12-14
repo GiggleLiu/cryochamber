@@ -7,9 +7,11 @@ a browser tab cannot match:
 - **Several hubs and access links at once**, grouped under **Owned** and
   **Joined**, reaching each hub over the OS network stack rather than the
   page's own origin.
-- **Native Android background call ringing**: a foreground service keeps an
-  authenticated event stream open while Cryochamber is minimized or the screen
-  is locked, ringing with a native ringtone and full-screen incoming call UI
+- **Native background call ringing (Android & macOS)**: on Android, a
+  foreground service keeps an authenticated event stream open while minimized or
+  locked with native ringtones and full-screen incoming call UI; on macOS,
+  Cryochamber stays resident in the menu bar, posts Notification Center alerts,
+  plays a system chime, bounces the Dock icon, and brings the window to front
   whenever an agent invokes `cryo-agent call`.
 - **Native Voice Room WebSockets & TLS certificate pinning**: connect voice
   calls and API traffic through Rust/rustls with explicit trust verification for
@@ -30,7 +32,7 @@ The release workflow produces these filenames:
 | File | For |
 |---|---|
 | `cryochamber-vX.Y.Z-android-arm64.apk` | 64-bit ARM Android phones and tablets |
-| `cryochamber-vX.Y.Z-macos-arm64.dmg` | macOS on Apple Silicon (published when Apple Developer ID notarization secrets are configured) |
+| `cryochamber-vX.Y.Z-macos-arm64.dmg` | macOS on Apple Silicon (Developer ID notarized when Apple secrets are configured, otherwise ad-hoc signed) |
 | `cryochamber-vX.Y.Z-macos-arm64.app.zip` | the same macOS app, zipped, if you would rather not mount a disk image |
 
 There is no Play Store, App Store, Windows, or Intel Mac build. What is above
@@ -57,21 +59,29 @@ GitHub rather than Google Play.
 
 ## macOS
 
-Signed and notarized macOS installers are attached to GitHub Releases when
-Apple Developer ID signing secrets are configured; otherwise you can build a
-local Apple Silicon `.dmg` with `make app-macos` (see
+Every GitHub Release attaches Apple Silicon installers
+(`cryochamber-vX.Y.Z-macos-arm64.dmg` and `.app.zip`), or you can build locally
+with `make app-macos` (see
 [`app/README.md`](https://github.com/GiggleLiu/cryochamber/blob/main/app/README.md)).
 
-1. Download or build `cryochamber-vX.Y.Z-macos-arm64.dmg`, open it, and drag
+1. Download `cryochamber-vX.Y.Z-macos-arm64.dmg`, open it, and drag
    **Cryochamber** to *Applications*.
-2. **Local ad-hoc builds need a first-launch approval.** A locally built
-   unsigned/ad-hoc `.app` triggers *"cannot be opened because the developer
-   cannot be verified"*. Right-click → **Open** → **Open** (or on **macOS 15
-   Sequoia and later**, let the first launch be refused, then approve under
-   *System Settings → Privacy & Security → **Open Anyway***). Signed and
-   notarized release builds open normally on double-click.
+2. **Ad-hoc signed builds need a one-time first-launch approval.** Until Apple
+   Developer ID notarization secrets are configured, release `.dmg` builds are
+   ad-hoc signed (`codesign --deep -s -`), so the first launch triggers
+   *"cannot be opened because the developer cannot be verified"*. On **macOS 15
+   (Sequoia) and later**, dismiss the refusal and approve the app under *System
+   Settings → Privacy & Security → **Open Anyway***; on older macOS, right-click
+   **Cryochamber** in *Applications* → **Open** → **Open**. macOS remembers the
+   choice afterwards. (When Developer ID secrets are configured, notarized
+   releases open on double-click.)
 3. Enter a hub address and access token, or paste an admin or invite link into
    *Admin or invite link*.
+4. Closing the window hides Cryochamber to the **menu bar** so it stays ready
+   in the background (`Cmd+Q` or **Quit Cryochamber** in the menu bar exits).
+   Turn on **Settings → Background call ring** so agent-initiated calls
+   (`cryo-agent call`) chime, show a menu bar indicator + macOS notification,
+   and bring the window to front.
 
 Apple Silicon only.
 

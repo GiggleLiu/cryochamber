@@ -226,10 +226,13 @@ export function useEventLoop(): void {
                 try {
                   const call = toIncomingCall(JSON.parse(payload))
                   if (call) {
-                    store.getState().setIncomingCall({
-                      ...call,
-                      chamberId: chamberKey(hubId, call.chamberId),
-                    })
+                    store.getState().setIncomingCall(
+                      {
+                        ...call,
+                        chamberId: chamberKey(hubId, call.chamberId),
+                      },
+                      { live: true },
+                    )
                   }
                 } catch {
                   /* malformed payload */

@@ -133,6 +133,11 @@ call the owner using [`cryo-agent call`](./reference/cli.md#agent-ipc-cryo-agent
     (`CallMonitorService`) over authenticated SSE (honoring TLS certificate
     pins), triggers native ringtones and a full-screen incoming call screen,
     and lets you Answer or Decline directly from the lock screen.
+  - **macOS native app**: stays resident in the menu bar when the window is
+    closed, monitors owner hubs over authenticated SSE (honoring TLS pins),
+    posts a macOS Notification Center alert, plays a bounded system chime,
+    bounces the Dock icon, and brings the window to front so you can answer
+    immediately.
   - **Browser / iOS PWA**: uses standard Web Push notifications (on iOS Safari,
     first *Add to Home Screen* and open the installed PWA, then enable
     **Background call ring** in Settings).

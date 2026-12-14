@@ -831,6 +831,107 @@ describe('Agent-initiated calls UI', () => {
     expect(inCallBtn).toBeDisabled()
   })
 
+  test('provisional answered reservation allows live restored call_ring, while terminal decline does not', () => {
+    const hubId = 'aabbccdd'
+    const call = {
+      chamberId: `${hubId}:cham-a`,
+      chamberName: 'Fugu',
+      requestId: 'req-restore',
+      subject: 'Retry ring',
+      brief: 'Brief',
+      files: [],
+      urgency: 'normal' as const,
+      createdAt: '2026-06-01T10:00:00',
+      expiresAt: '2026-06-01T10:02:00',
+    }
+    const st = useAppStore.getState()
+    st.setIncomingCall(call, { live: true })
+    expect(useAppStore.getState().incomingCall?.requestId).toBe('req-restore')
+
+    // Provisional ticket reservation clears the overlay temporarily.
+    st.clearIncomingCall('req-restore', { hubId, chamberId: `${hubId}:cham-a`, reason: 'answered' })
+    expect(useAppStore.getState().incomingCall).toBeNull()
+
+    // Non-live replay stays suppressed, but an authoritative live restored ring brings it back.
+    st.setIncomingCall(call)
+    expect(useAppStore.getState().incomingCall).toBeNull()
+    st.setIncomingCall(call, { live: true })
+    expect(useAppStore.getState().incomingCall?.requestId).toBe('req-restore')
+
+    // Terminal decline stays permanently suppressed even for live events.
+    st.clearIncomingCall('req-restore', { hubId, chamberId: `${hubId}:cham-a`, reason: 'declined' })
+    st.setIncomingCall(call, { live: true })
+    expect(useAppStore.getState().incomingCall).toBeNull()
+  })
+
+  test('macOS IncomingCallOverlay falls back to Web Audio unless native ringtone is confirmed active', () => {
+    const origUa = navigator.userAgent
+    const origAudioCtx = window.AudioContext
+    let audioCreations = 0
+    class FakeAudioContext {
+      state = 'running'
+      currentTime = 0
+      destination = {}
+      constructor() {
+        audioCreations += 1
+      }
+      createOscillator() {
+        return {
+          type: 'sine',
+          frequency: { value: 0 },
+          connect() {},
+          start() {},
+          stop() {},
+        }
+      }
+      createGain() {
+        return {
+          gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} },
+          connect() {},
+        }
+      }
+      close() {
+        return Promise.resolve()
+      }
+    }
+    try {
+      ;(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {}
+      Object.defineProperty(navigator, 'userAgent', {
+        value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15',
+        configurable: true,
+      })
+      ;(window as unknown as { AudioContext: unknown }).AudioContext = FakeAudioContext
+
+      const hubId = '11223344'
+      const call = {
+        chamberId: `${hubId}:cham-a`,
+        chamberName: 'Ninth Hub',
+        requestId: 'req-excluded',
+        subject: 'Excluded hub call',
+        brief: 'Brief',
+        files: [],
+        urgency: 'normal' as const,
+        createdAt: '2026-06-01T10:00:00',
+        expiresAt: '2026-06-01T10:02:00',
+      }
+      // Without confirmed native audio, Web Audio fallback MUST fire.
+      const { unmount } = render(<IncomingCallOverlay call={call} />)
+      expect(audioCreations).toBe(1)
+      unmount()
+
+      // With confirmed native audio for this specific call, Web Audio is suppressed.
+      audioCreations = 0
+      useAppStore.getState().setNativeRingPlaying('req-excluded', true, hubId)
+      const { unmount: unmount2 } = render(<IncomingCallOverlay call={call} />)
+      expect(audioCreations).toBe(0)
+      unmount2()
+    } finally {
+      delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__
+      Object.defineProperty(navigator, 'userAgent', { value: origUa, configurable: true })
+      ;(window as unknown as { AudioContext: unknown }).AudioContext = origAudioCtx
+    }
+  })
+
   test('startCall increments activeCallSessionId so CallOverlay remounts cleanly per session', () => {
     const s = useAppStore.getState()
     const before = s.activeCallSessionId
