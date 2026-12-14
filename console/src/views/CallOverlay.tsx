@@ -17,6 +17,7 @@ import { useAppStore, useIsOwner } from '../store/appStore'
 import { MessageBody } from '../components/MessageBody'
 import {
   AlertCircle,
+  ChevronDown,
   Close,
   Layers,
   Message,
@@ -61,6 +62,8 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   const client = useAppStore((s) => s.client)
   const mode = useAppStore((s) => s.mode)
   const endCall = useAppStore((s) => s.endCall)
+  const minimized = useAppStore((s) => s.callMinimized)
+  const setMinimized = useAppStore((s) => s.setCallMinimized)
   const callRequestId = useAppStore((s) => s.activeCallRequestId)
   const callCallback = useAppStore((s) => s.activeCallCallback)
   const isOwner = useIsOwner(chamberId)
@@ -82,6 +85,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   const [warning, setWarning] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [handoffNote, setHandoffNote] = useState<string | null>(null)
   const [needsAudioActivation, setNeedsAudioActivation] = useState(false)
   const [confirmEnd, setConfirmEnd] = useState(false)
   const clientRef = useRef(client)
@@ -135,8 +139,12 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   }, [endCall])
 
   useLayoutEffect(() => {
-    const restoreTo = document.activeElement
     const dialog = dialogRef.current
+    if (minimized) {
+      if (dialog?.open && typeof dialog.close === 'function') dialog.close()
+      return
+    }
+    const restoreTo = document.activeElement
     if (dialog && typeof dialog.showModal === 'function' && !dialog.open) {
       dialog.showModal()
     }
@@ -146,7 +154,21 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
       if (dialog?.open && typeof dialog.close === 'function') dialog.close()
       if (restoreTo instanceof HTMLElement && document.contains(restoreTo)) restoreTo.focus()
     }
-  }, [handleBackAction])
+  }, [minimized, handleBackAction])
+
+  // Auto-expand if the call needs attention (autoplay activation, error, or time limit).
+  useEffect(() => {
+    if (minimized && (needsAudioActivation || error || notice)) {
+      setMinimized(false)
+    }
+  }, [minimized, needsAudioActivation, error, notice, setMinimized])
+
+  // Auto-clear transient delegation handoff chip.
+  useEffect(() => {
+    if (!handoffNote) return
+    const t = setTimeout(() => setHandoffNote(null), 6000)
+    return () => clearTimeout(t)
+  }, [handoffNote])
 
   useEffect(() => {
     const activeClient = clientRef.current
@@ -208,6 +230,9 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
         if (cancelled) return
         setCards((prev) => [card, ...prev])
         if (!cardsOpenRef.current) setUnreadCards((n) => n + 1)
+        if (card.kind === 'delegation') {
+          setHandoffNote(card.title || 'Handed off to chamber agent')
+        }
       },
       // Animate audio-reactive orb scales directly on the DOM refs instead of
       // calling React setState at ~80 Hz.
@@ -388,40 +413,93 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
 
   const latestCard = cards[0] ?? null
   const roleBadge = isOwner ? 'Owner' : canAct ? 'Collaborator' : 'Discuss'
+  const statusText = muted && phase === 'listening' ? 'Muted' : phaseLabel(phase, detail)
 
   return (
-    <dialog
-      ref={dialogRef}
-      className="call-overlay"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Voice call"
-      onCancel={(e) => {
-        e.preventDefault()
-        e.stopPropagation()
-        handleBackAction()
-      }}
-    >
-      <header className="call-header">
-        <div className="call-title-block">
-          <strong className="call-room-name">{chamber?.name ?? 'Project call'}</strong>
-          <div className="call-meta">
-            <span className="call-timer">{formatTimer(elapsed)}</span>
-            {maxSecs !== null && (
-              <span className="call-cap"> / {formatTimer(maxSecs)}</span>
-            )}
-            <span className="call-badge">{roleBadge}</span>
+    <>
+      {minimized && (
+        <div
+          className={`call-mini-bar is-${phase}${muted ? ' is-muted' : ''}`}
+          role="region"
+          aria-label="Active voice call"
+        >
+          <button
+            type="button"
+            className="call-mini-main"
+            aria-label={`Return to call with ${chamber?.name ?? 'Project call'}`}
+            onClick={() => setMinimized(false)}
+          >
+            <span className="call-mini-dot" aria-hidden="true" />
+            <span className="call-mini-info">
+              <strong className="call-mini-title">{chamber?.name ?? 'Project call'}</strong>
+              <span className="call-mini-sub">
+                {handoffNote ? `Delegated · ${formatTimer(elapsed)}` : `${statusText} · ${formatTimer(elapsed)}`}
+              </span>
+            </span>
+          </button>
+          <div className="call-mini-actions">
+            <button
+              type="button"
+              className={`call-mini-btn${muted ? ' is-active' : ''}`}
+              aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
+              onClick={toggleMute}
+              disabled={phase === 'ending' || phase === 'ended'}
+            >
+              {muted ? <MicOff size={18} /> : <Mic size={18} />}
+            </button>
+            <button
+              type="button"
+              className="call-mini-btn is-danger"
+              aria-label="End call"
+              onClick={handleHangup}
+            >
+              <PhoneOff size={18} />
+            </button>
           </div>
         </div>
-        <button
-          type="button"
-          className={`call-chip-btn${showCaptions ? ' is-on' : ''}`}
-          aria-pressed={showCaptions}
-          onClick={() => setShowCaptions((v) => !v)}
-        >
-          CC
-        </button>
-      </header>
+      )}
+      <dialog
+        ref={dialogRef}
+        hidden={minimized}
+        className="call-overlay"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Voice call"
+        onCancel={(e) => {
+          e.preventDefault()
+          e.stopPropagation()
+          handleBackAction()
+        }}
+      >
+        <header className="call-header">
+          <button
+            type="button"
+            className="call-header-icon-btn"
+            aria-label="Minimize call"
+            onClick={() => setMinimized(true)}
+            disabled={phase === 'ended' || Boolean(error)}
+          >
+            <ChevronDown size={22} />
+          </button>
+          <div className="call-title-block">
+            <strong className="call-room-name">{chamber?.name ?? 'Project call'}</strong>
+            <div className="call-meta">
+              <span className="call-timer">{formatTimer(elapsed)}</span>
+              {maxSecs !== null && (
+                <span className="call-cap"> / {formatTimer(maxSecs)}</span>
+              )}
+              <span className="call-badge">{roleBadge}</span>
+            </div>
+          </div>
+          <button
+            type="button"
+            className={`call-chip-btn${showCaptions ? ' is-on' : ''}`}
+            aria-pressed={showCaptions}
+            onClick={() => setShowCaptions((v) => !v)}
+          >
+            CC
+          </button>
+        </header>
 
       {confirmEnd && phase !== 'ended' && !error && !notice && (
         <div className="call-banner call-banner-info" role="status">
@@ -493,8 +571,15 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
         </div>
 
         <p className="call-status" role="status">
-          {muted && phase === 'listening' ? 'Muted' : phaseLabel(phase, detail)}
+          {statusText}
         </p>
+
+        {handoffNote && (
+          <div className="call-handoff-chip" role="status">
+            <span className="voice-live-dot" aria-hidden="true" />
+            <span>Handed off to chamber agent · {handoffNote}</span>
+          </div>
+        )}
 
         {showCaptions && captions.length > 0 && (
           <div
@@ -648,5 +733,6 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
         </button>
       </footer>
     </dialog>
+    </>
   )
 }

@@ -21,14 +21,16 @@ import { splitChamberKey } from '../lib/hubKeys'
 import { MessageBody } from '../components/MessageBody'
 import { CallRequestCard } from '../components/CallRequestCard'
 import { CallSummaryCard } from '../components/CallSummaryCard'
-import { Composer } from '../components/Composer'
+import { Composer, hasSavedDraft } from '../components/Composer'
 import { TranscriptSheet, type TranscriptState } from '../components/TranscriptSheet'
 import {
   AlertCircle,
   ArrowDown,
   ChevronLeft,
   Dots,
+  Keyboard,
   Message,
+  Mic,
   Phone,
   UserPlus,
 } from '../components/Icon'
@@ -95,9 +97,13 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
   const mode = useAppStore((s) => s.mode)
   const navigate = useAppStore((s) => s.navigate)
   const startCall = useAppStore((s) => s.startCall)
+  const activeCallChamberId = useAppStore((s) => s.activeCallChamberId)
+  const setCallMinimized = useAppStore((s) => s.setCallMinimized)
+  const creds = useAppStore((s) => s.creds)
   const isOwner = useIsOwner(chamberId)
   const canAct = useCanAct(chamberId)
   const voiceEnabled = useVoiceEnabled(chamberId)
+  const [composerOpen, setComposerOpen] = useState(() => hasSavedDraft(creds, chamberId))
   const [sheet, setSheet] = useState<'invite' | 'controls' | null>(null)
   const [transcriptSheet, setTranscriptSheet] = useState<TranscriptState | null>(null)
 
@@ -145,6 +151,48 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
   const newestMessageId = streamMessages.at(-1)?.id ?? null
   const firstVisible = Math.max(0, streamMessages.length - visibleCount)
   const visibleMessages = streamMessages.slice(firstVisible)
+  const activeCallHere = activeCallChamberId === chamberId
+
+  const latestRingingCall = useMemo(() => {
+    for (let i = streamMessages.length - 1; i >= 0; i -= 1) {
+      const cr = streamMessages[i].callRequest
+      if (cr?.status === 'ringing') return cr
+    }
+    return null
+  }, [streamMessages])
+
+  const latestMissedCall = useMemo(() => {
+    if (!chamber?.hasMissedCall) return null
+    for (let i = streamMessages.length - 1; i >= 0; i -= 1) {
+      const cr = streamMessages[i].callRequest
+      if (cr && (cr.status === 'missed' || cr.status === 'declined')) return cr
+    }
+    return null
+  }, [streamMessages, chamber?.hasMissedCall])
+
+  const handlePrimaryTalk = useCallback(() => {
+    if (activeCallHere) {
+      setCallMinimized(false)
+      return
+    }
+    if (latestRingingCall && isOwner) {
+      startCall(chamberId, { callRequestId: latestRingingCall.request_id, callback: false })
+      return
+    }
+    if (latestMissedCall && isOwner) {
+      startCall(chamberId, { callRequestId: latestMissedCall.request_id, callback: true })
+      return
+    }
+    startCall(chamberId)
+  }, [
+    activeCallHere,
+    chamberId,
+    isOwner,
+    latestMissedCall,
+    latestRingingCall,
+    setCallMinimized,
+    startCall,
+  ])
 
   const scrollToLatest = useCallback((behavior: ScrollBehavior = 'smooth') => {
     const el = scrollRef.current
@@ -371,16 +419,27 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
         >
           <ChevronLeft />
         </button>
-        <h1>
-          <StatusDot running={chamber.running} agentRunning={chamber.agentRunning} />
-          <span className="topbar-title-text">{chamber.name}</span>
-        </h1>
+        <div className="topbar-title-group">
+          <h1>
+            <StatusDot running={chamber.running} agentRunning={chamber.agentRunning} />
+            <span className="topbar-title-text">{chamber.name}</span>
+          </h1>
+          {voiceEnabled && (
+            <span className="topbar-sub">
+              {activeCallHere
+                ? 'Live call in progress'
+                : chamber.agentRunning
+                  ? 'Agent working · Voice ready'
+                  : 'Voice ready 24/7'}
+            </span>
+          )}
+        </div>
         <div className="topbar-actions">
           {voiceEnabled && (
             <button
-              className="icon-btn topbar-call-btn"
-              aria-label="Call project agent"
-              onClick={() => startCall(chamberId)}
+              className={`icon-btn topbar-call-btn${activeCallHere ? ' is-live' : ''}`}
+              aria-label={activeCallHere ? 'Return to call' : 'Call project agent'}
+              onClick={handlePrimaryTalk}
             >
               <Phone size={20} />
             </button>
@@ -421,12 +480,23 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
 
           {loaded && messages.length === 0 && !loadError && (
             <div className="empty-state">
-              {voiceEnabled ? <Phone size={40} /> : <Message size={40} />}
+              {voiceEnabled ? (
+                <button
+                  type="button"
+                  className="empty-voice-orb"
+                  aria-label={`Talk to ${chamber.name}`}
+                  onClick={handlePrimaryTalk}
+                >
+                  <Mic size={30} />
+                </button>
+              ) : (
+                <Message size={40} />
+              )}
               <h2>{voiceEnabled ? `Talk to ${chamber.name}` : 'No messages yet'}</h2>
               <p>
                 {voiceEnabled
                   ? canAct
-                    ? 'Tap Call to discuss technical details by voice, or send a text instruction below.'
+                    ? 'Start a live voice call about this project — or tap the keyboard below to send an async note.'
                     : 'Tap Call below to start a live voice call about this project.'
                   : 'Send the first instruction and this project’s agent picks it up.'}
               </p>
@@ -560,33 +630,90 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
       </div>
 
       {canAct ? (
-        <>
-          {chamber.running === false ? (
-            <p className="asleep-note is-stopped" role="status">
-              Chamber is not running — messages will wait in its inbox until it is started
-            </p>
-          ) : !chamber.agentRunning ? (
-            <p className="asleep-note" role="status">
-              {`Agent is asleep — messages will be read at the next wake${
-                chamber.nextWakeDisplay ? ` · ${chamber.nextWakeDisplay}` : ''
+        voiceEnabled && !composerOpen ? (
+          <div className="voice-room-dock">
+            <button
+              type="button"
+              className={`voice-talk-hero${
+                activeCallHere
+                  ? ' is-live'
+                  : (latestRingingCall || chamber.hasMissedCall) && isOwner
+                    ? ' is-urgent'
+                    : ''
               }`}
-            </p>
-          ) : null}
-          <Composer
-            chamberId={chamberId}
-            onCall={voiceEnabled ? () => startCall(chamberId) : undefined}
-          />
-        </>
+              onClick={handlePrimaryTalk}
+            >
+              {activeCallHere ? (
+                <>
+                  <span className="voice-live-dot" aria-hidden="true" />
+                  <span>Return to call</span>
+                </>
+              ) : latestRingingCall && isOwner ? (
+                <>
+                  <Phone size={20} />
+                  <span>Answer {chamber.name}</span>
+                </>
+              ) : chamber.hasMissedCall && isOwner ? (
+                <>
+                  <Phone size={20} />
+                  <span>Call back {chamber.name}</span>
+                </>
+              ) : (
+                <>
+                  <Mic size={20} />
+                  <span>Talk to {chamber.name}</span>
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              className="voice-dock-secondary"
+              aria-label="Type a message"
+              onClick={() => setComposerOpen(true)}
+            >
+              <Keyboard size={20} />
+            </button>
+          </div>
+        ) : (
+          <>
+            {chamber.running === false ? (
+              <p className="asleep-note is-stopped" role="status">
+                Chamber is not running — messages will wait in its inbox until it is started
+              </p>
+            ) : !chamber.agentRunning ? (
+              <p className="asleep-note" role="status">
+                {`Agent is asleep — messages will be read at the next wake${
+                  chamber.nextWakeDisplay ? ` · ${chamber.nextWakeDisplay}` : ''
+                }`}
+              </p>
+            ) : null}
+            <Composer
+              chamberId={chamberId}
+              onCall={voiceEnabled ? handlePrimaryTalk : undefined}
+              onCollapse={voiceEnabled ? () => setComposerOpen(false) : undefined}
+              autoFocus={voiceEnabled && composerOpen}
+            />
+          </>
+        )
       ) : (
         <div className="visitor-call-dock">
           {voiceEnabled ? (
             <button
               type="button"
-              className="visitor-call-hero"
-              onClick={() => startCall(chamberId)}
+              className={`visitor-call-hero${activeCallHere ? ' is-live' : ''}`}
+              onClick={handlePrimaryTalk}
             >
-              <Phone size={20} />
-              <span>Call {chamber.name}</span>
+              {activeCallHere ? (
+                <>
+                  <span className="voice-live-dot" aria-hidden="true" />
+                  <span>Return to call</span>
+                </>
+              ) : (
+                <>
+                  <Phone size={20} />
+                  <span>Call {chamber.name}</span>
+                </>
+              )}
             </button>
           ) : (
             <p className="visitor-readonly-note" role="status">

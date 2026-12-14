@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import type { Chamber } from '../api/types'
+import type { Chamber, ChamberMessage } from '../api/types'
 import {
   hubIdOf,
   isOwnerFor,
@@ -13,6 +13,38 @@ import { initial, listTimeLabel, messageSeconds, previewText, tileColor } from '
 import { splitChamberKey } from '../lib/hubKeys'
 import { NewChamberSheet } from './NewChamberSheet'
 import { StatusDot } from '../components/StatusDot'
+
+function formatCallDurationShort(secs?: number): string {
+  if (!secs || secs <= 0) return ''
+  const m = Math.floor(secs / 60)
+  const s = secs % 60
+  return m > 0 ? `${m}m ${s}s` : `${s}s`
+}
+
+function rowPreview(last: ChamberMessage | undefined): string {
+  if (!last) return ''
+  const snippet = previewText(last.body)
+  if (last.kind === 'call_summary') {
+    const dur = formatCallDurationShort(last.callMeta?.duration_secs)
+    return dur ? `Call (${dur}) · ${snippet}` : `Call · ${snippet}`
+  }
+  if (last.kind === 'call_request') {
+    const subj = last.callRequest?.subject?.trim()
+    return subj ? `Call request: ${subj}` : snippet
+  }
+  return snippet
+}
+
+function latestMissedRequest(msgs: ChamberMessage[] | undefined) {
+  if (!msgs) return null
+  for (let i = msgs.length - 1; i >= 0; i -= 1) {
+    const cr = msgs[i].callRequest
+    if (cr && (cr.status === 'missed' || cr.status === 'declined' || cr.status === 'ringing')) {
+      return { request: cr, message: msgs[i] }
+    }
+  }
+  return null
+}
 
 /** How the folded chambers are counted on the reveal row. Naming both kinds
  * only when both exist keeps the row from claiming an archive that is empty. */
@@ -86,6 +118,8 @@ export function ProjectsView() {
   const roleByHub = useAppStore((s) => s.roleByHub)
   const voiceEnabled = useAppStore((s) => s.voiceEnabled)
   const voiceEnabledByHub = useAppStore((s) => s.voiceEnabledByHub)
+  const activeCallChamberId = useAppStore((s) => s.activeCallChamberId)
+  const setCallMinimized = useAppStore((s) => s.setCallMinimized)
   const startCall = useAppStore((s) => s.startCall)
   const ownerFor = (c: Chamber) => isOwnerFor({ hubRole, roleByHub }, c.id)
   const canCall = (c: Chamber) => voiceEnabledFor({ voiceEnabled, voiceEnabledByHub }, c.id)
@@ -123,6 +157,35 @@ export function ProjectsView() {
   // never has a second hub to name.
   const showHubs = mode === 'app' && hubs.length > 1
 
+  const isChamberCallable = (c: Chamber): boolean => {
+    if (!canCall(c)) return false
+    const hub = mode === 'app' ? hubs.find((h) => h.id === hubIdOf(c)) : undefined
+    if (!hub) return true
+    return !pinFailedHubs.includes(hub.id) && connectionByHub[hub.id] !== 'offline'
+  }
+
+  // Surface missed agent calls right at the top of the home screen as a 1-tap
+  // hotline strip so you never have to hunt through the list to call back.
+  const missedAttention = active.filter((c) => c.hasMissedCall && isChamberCallable(c))
+
+  function startOrCallback(c: Chamber) {
+    if (activeCallChamberId === c.id) {
+      setCallMinimized(false)
+      return
+    }
+    if (c.hasMissedCall && ownerFor(c)) {
+      const missed = latestMissedRequest(messagesByChamber[c.id])
+      if (missed) {
+        startCall(c.id, {
+          callRequestId: missed.request.request_id,
+          callback: missed.request.status !== 'ringing',
+        })
+        return
+      }
+    }
+    startCall(c.id)
+  }
+
   function card(c: Chamber) {
     // `hubIdOf`, never `c.hubId`: a row hydrated from the cache carries its hub
     // in its key alone. Resolve the hub in app mode regardless of whether
@@ -139,8 +202,9 @@ export function ProjectsView() {
       c.id,
     )
     const last = messagesByChamber[c.id]?.at(-1)
-    const preview = last ? previewText(last.body) : ''
+    const preview = rowPreview(last)
     const showQuickCall = canCall(c) && !unreachable && !pinFailed
+    const inCallHere = activeCallChamberId === c.id
     return (
       <li key={c.id} className="stream-row">
         <button
@@ -199,11 +263,21 @@ export function ProjectsView() {
         {showQuickCall && (
           <button
             type="button"
-            className="room-row-call"
-            aria-label={`Call ${c.name}`}
-            onClick={() => startCall(c.id)}
+            className={`room-row-talk${inCallHere ? ' is-live' : c.hasMissedCall ? ' is-missed' : ''}`}
+            aria-label={inCallHere ? `Return to call with ${c.name}` : `Call ${c.name}`}
+            onClick={() => startOrCallback(c)}
           >
-            <Phone size={18} />
+            {inCallHere ? (
+              <>
+                <span className="voice-live-dot" aria-hidden="true" />
+                <span>In call</span>
+              </>
+            ) : (
+              <>
+                <Phone size={15} />
+                <span>{c.hasMissedCall ? 'Call back' : 'Talk'}</span>
+              </>
+            )}
           </button>
         )}
       </li>
@@ -232,6 +306,40 @@ export function ProjectsView() {
 
       <div className="projects-scroll">
         {loading && <SkeletonList />}
+
+        {!loading && missedAttention.length > 0 && (
+          <section className="hotline-attention" aria-label="Missed calls">
+            {missedAttention.map((c) => {
+              const missed = latestMissedRequest(messagesByChamber[c.id])
+              const summary = missed?.request.subject?.trim() || 'Agent tried to reach you'
+              return (
+                <div key={c.id} className="hotline-card">
+                  <button
+                    type="button"
+                    className="hotline-card-main"
+                    onClick={() => navigate({ name: 'conversation', chamberId: c.id })}
+                  >
+                    <span className="hotline-card-icon" aria-hidden="true">
+                      <Phone size={16} />
+                    </span>
+                    <span className="hotline-card-text">
+                      <strong>{c.name} tried to call</strong>
+                      <span>{summary}</span>
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="hotline-callback-btn"
+                    aria-label={`Call back ${c.name}`}
+                    onClick={() => startOrCallback(c)}
+                  >
+                    Call back
+                  </button>
+                </div>
+              )
+            })}
+          </section>
+        )}
 
         {!loading && mode !== 'app' &&
           active.length === 0 &&

@@ -69,6 +69,7 @@ export default function App() {
   const accessNotice = useAppStore((s) => s.accessNotice)
   const activeCallChamberId = useAppStore((s) => s.activeCallChamberId)
   const activeCallSessionId = useAppStore((s) => s.activeCallSessionId)
+  const callMinimized = useAppStore((s) => s.callMinimized)
   const incomingCall = useAppStore((s) => s.incomingCall)
   const [inviteToken] = useState<string | typeof MALFORMED_INVITE | null>(takeInviteToken)
   const [downloadNote, setDownloadNote] = useState<string | null>(null)
@@ -544,7 +545,7 @@ export default function App() {
     connection === 'offline' || (connection === 'connecting' && chambersLoaded)
 
   return (
-    <div className="app">
+    <div className={`app${activeCallChamberId && callMinimized ? ' has-mini-call' : ''}`}>
       <div className="banner-stack">
         {showReconnecting && (
           <div className="banner" role="status">Reconnecting</div>
@@ -570,13 +571,13 @@ export default function App() {
         )}
       </div>
       <ErrorBoundary>
+        {activeCallChamberId && (
+          <CallOverlay key={activeCallSessionId} chamberId={activeCallChamberId} />
+        )}
         {view.name === 'conversation' ? (
           <ConversationView key={view.chamberId} chamberId={view.chamberId} />
         ) : (
           <ProjectsView />
-        )}
-        {activeCallChamberId && (
-          <CallOverlay key={activeCallSessionId} chamberId={activeCallChamberId} />
         )}
         {!activeCallChamberId && incomingCall && (
           <IncomingCallOverlay key={`${incomingCall.chamberId}::${incomingCall.requestId}`} call={incomingCall} />

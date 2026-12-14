@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react'
+import { act, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { vi } from 'vitest'
 import { ConversationView } from './ConversationView'
@@ -117,7 +117,44 @@ describe('Voice Room access tiers', () => {
     expect(screen.getByRole('status')).toHaveTextContent(/voice calls are not enabled/i)
   })
 
-  test('an Owner with voice enabled sees both the composer and Start voice call actions', async () => {
+  test('an Owner with voice enabled gets the voice-first Talk dock with 1-tap keyboard toggle', async () => {
+    useAppStore.setState({
+      creds: ownerCreds,
+      selfName: ownerCreds.name,
+      hubRole: 'owner',
+      hubAccess: 'owner',
+      voiceEnabled: true,
+      client: fakeClient(),
+      chambers: [makeChamber({ agentRunning: false })],
+    })
+    render(<ConversationView chamberId="cham-a" />)
+    await screen.findByText(/Discussed the gateway architecture/)
+
+    // Voice-first default: prominent Talk button, keyboard collapsed, no gloomy asleep banner.
+    expect(screen.getByRole('button', { name: 'Talk to alpha' })).toBeInTheDocument()
+    expect(screen.getByText('Voice ready 24/7')).toBeInTheDocument()
+    expect(screen.queryByRole('textbox')).toBeNull()
+    expect(screen.queryByText(/Agent is asleep/)).toBeNull()
+    expect(screen.getByRole('button', { name: 'Call project agent' })).toBeInTheDocument()
+
+    // Expanding the keyboard reveals the text composer and the asleep note for async mail.
+    await userEvent.click(screen.getByRole('button', { name: 'Type a message' }))
+    expect(screen.getByRole('textbox')).toBeInTheDocument()
+    expect(screen.getByText(/Agent is asleep/)).toBeInTheDocument()
+
+    // Collapsing returns cleanly to the voice-first dock.
+    await userEvent.click(screen.getByRole('button', { name: 'Hide keyboard' }))
+    expect(screen.queryByRole('textbox')).toBeNull()
+
+    // Tapping Talk starts the voice call immediately.
+    await userEvent.click(screen.getByRole('button', { name: 'Talk to alpha' }))
+    expect(useAppStore.getState().activeCallChamberId).toBe('cham-a')
+  })
+
+  test('saved text draft auto-opens the composer even in voice-first mode', async () => {
+    const { draftKey } = await import('../lib/outbox')
+    const { accountKey } = await import('../lib/account')
+    localStorage.setItem(draftKey(accountKey(ownerCreds), 'cham-a'), 'unfinished draft')
     useAppStore.setState({
       creds: ownerCreds,
       selfName: ownerCreds.name,
@@ -129,12 +166,7 @@ describe('Voice Room access tiers', () => {
     })
     render(<ConversationView chamberId="cham-a" />)
     await screen.findByText(/Discussed the gateway architecture/)
-
-    expect(screen.getByRole('textbox')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Call project agent' })).toBeInTheDocument()
-    const callBtn = screen.getByRole('button', { name: 'Start voice call' })
-    await userEvent.click(callBtn)
-    expect(useAppStore.getState().activeCallChamberId).toBe('cham-a')
+    expect(screen.getByRole('textbox')).toHaveValue('unfinished draft')
   })
 })
 
@@ -890,5 +922,157 @@ describe('Agent-initiated calls UI', () => {
       'm10',
       'm11',
     ])
+  })
+
+  test('CallOverlay minimizes into a live bar without restarting the call and expands cleanly', async () => {
+    const origAudioCtx = window.AudioContext
+    const origMediaDevices = navigator.mediaDevices
+    const startSpy = vi
+      .spyOn(VoiceSession.prototype, 'start')
+      .mockImplementation(async () => new Promise<void>(() => {}))
+    const disposeSpy = vi.spyOn(VoiceSession.prototype, 'dispose').mockImplementation(() => {})
+    try {
+      const client = fakeClient({
+        createVoiceTicket: vi.fn(async () => ({ ws_path: '/api/chambers/cham-a/voice?ticket=t' })),
+      })
+      useAppStore.setState({
+        creds: ownerCreds,
+        selfName: ownerCreds.name,
+        hubRole: 'owner',
+        hubAccess: 'owner',
+        voiceEnabled: true,
+        client,
+        chambers: [makeChamber()],
+      })
+      useAppStore.getState().startCall('cham-a')
+      const sessionId = useAppStore.getState().activeCallSessionId
+
+      render(<CallOverlay chamberId="cham-a" />)
+      expect(screen.getByRole('dialog', { name: 'Voice call' })).toBeInTheDocument()
+
+      await userEvent.click(screen.getByRole('button', { name: 'Minimize call' }))
+      expect(useAppStore.getState().callMinimized).toBe(true)
+      const bar = screen.getByRole('region', { name: 'Active voice call' })
+      expect(bar).toHaveTextContent('alpha')
+      expect(disposeSpy).not.toHaveBeenCalled()
+
+      // Tapping Mute on the mini bar toggles mute without expanding.
+      await userEvent.click(screen.getByRole('button', { name: 'Mute microphone' }))
+      expect(screen.getByRole('button', { name: 'Unmute microphone' })).toBeInTheDocument()
+      expect(useAppStore.getState().callMinimized).toBe(true)
+
+      // Calling startCall on the same chamber while minimized expands instead of restarting.
+      act(() => {
+        useAppStore.getState().startCall('cham-a')
+      })
+      expect(useAppStore.getState().callMinimized).toBe(false)
+      expect(useAppStore.getState().activeCallSessionId).toBe(sessionId)
+      expect(startSpy).toHaveBeenCalledTimes(1)
+
+      // Minimize again and expand via the mini bar tap.
+      await userEvent.click(await screen.findByRole('button', { name: 'Minimize call' }))
+      await userEvent.click(screen.getByRole('button', { name: 'Return to call with alpha' }))
+      expect(useAppStore.getState().callMinimized).toBe(false)
+    } finally {
+      startSpy.mockRestore()
+      disposeSpy.mockRestore()
+      ;(window as unknown as { AudioContext: unknown }).AudioContext = origAudioCtx
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        value: origMediaDevices,
+      })
+    }
+  })
+
+  test('ProjectsView shows a missed-call hotline strip at top and formats call summary previews', async () => {
+    const missedReqMsg: ChamberMessage = {
+      id: 'outbox/call-req-hotline.md',
+      chamberId: 'cham-a',
+      direction: 'outbox',
+      sender: 'agent',
+      subject: 'Call request: Review decoder bench',
+      body: 'Benchmarks finished.',
+      timestamp: '2026-06-01T10:00:00',
+      session: 1,
+      isQuestion: false,
+      kind: 'call_request',
+      callRequest: {
+        request_id: 'req-hot-1',
+        subject: 'Review decoder bench',
+        urgency: 'urgent',
+        status: 'missed',
+      },
+    }
+    const summaryChamber = makeChamber({ id: 'cham-b', name: 'beta' })
+    useAppStore.setState({
+      creds: ownerCreds,
+      selfName: ownerCreds.name,
+      hubRole: 'owner',
+      hubAccess: 'owner',
+      voiceEnabled: true,
+      client: fakeClient(),
+      chambers: [makeChamber({ hasMissedCall: true }), summaryChamber],
+      messagesByChamber: {
+        'cham-a': [missedReqMsg],
+        'cham-b': [makeCallSummary({ chamberId: 'cham-b' })],
+      },
+      chambersLoaded: true,
+    })
+
+    render(<ProjectsView />)
+    const strip = screen.getByRole('region', { name: 'Missed calls' })
+    expect(strip).toHaveTextContent('alpha tried to call')
+    expect(strip).toHaveTextContent('Review decoder bench')
+    expect(screen.getByText(/Call \(2m 15s\)/)).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Call back alpha' }))
+    const st = useAppStore.getState()
+    expect(st.activeCallChamberId).toBe('cham-a')
+    expect(st.activeCallRequestId).toBe('req-hot-1')
+    expect(st.activeCallCallback).toBe(true)
+  })
+
+  test('ConversationView voice dock switches primary CTA to Call back when a call was missed', async () => {
+    const missedReqMsg: ChamberMessage = {
+      id: 'outbox/call-req-dock.md',
+      chamberId: 'cham-a',
+      direction: 'outbox',
+      sender: 'agent',
+      subject: 'Call request: Check benchmark',
+      body: 'Ready to walk through results.',
+      timestamp: '2026-06-01T10:00:00',
+      session: 1,
+      isQuestion: false,
+      kind: 'call_request',
+      callRequest: {
+        request_id: 'req-dock-1',
+        subject: 'Check benchmark',
+        urgency: 'urgent',
+        status: 'missed',
+      },
+    }
+    const client = fakeClient({
+      getMessages: vi.fn(async () => [missedReqMsg]),
+      getMessagePage: vi.fn(async () => ({ messages: [missedReqMsg], next: null })),
+    })
+    useAppStore.setState({
+      creds: ownerCreds,
+      selfName: ownerCreds.name,
+      hubRole: 'owner',
+      hubAccess: 'owner',
+      voiceEnabled: true,
+      client,
+      chambers: [makeChamber({ hasMissedCall: true })],
+      messagesByChamber: { 'cham-a': [missedReqMsg] },
+      loadedChambers: ['cham-a'],
+    })
+
+    render(<ConversationView chamberId="cham-a" />)
+    const hero = await screen.findByRole('button', { name: 'Call back alpha' })
+    await userEvent.click(hero)
+    const st = useAppStore.getState()
+    expect(st.activeCallChamberId).toBe('cham-a')
+    expect(st.activeCallRequestId).toBe('req-dock-1')
+    expect(st.activeCallCallback).toBe(true)
   })
 })

@@ -28,8 +28,347 @@
 }
 .room-row-call:active { background: var(--brand-btn); color: var(--on-brand-btn); transform: scale(0.94); }
 
+/* Voice-first room row pill button ("Talk" / "Call back" / "In call") */
+.room-row-talk {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex: none;
+  min-height: 36px;
+  padding: 0 13px;
+  margin-right: var(--sp-3);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--brand-btn);
+  background: var(--brand-tint);
+  border-radius: var(--r-full);
+  white-space: nowrap;
+  transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease),
+    transform var(--dur-1) var(--ease);
+}
+.room-row-talk:active { background: var(--brand-btn); color: var(--on-brand-btn); transform: scale(0.95); }
+.room-row-talk.is-missed {
+  color: #ffffff;
+  background: #d93025;
+}
+.room-row-talk.is-missed:active { background: #b42318; }
+.room-row-talk.is-live {
+  color: var(--on-brand-btn);
+  background: var(--brand-btn);
+}
+
+/* Home screen Missed-Call Hotline Attention Strip */
+.hotline-attention {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-3) var(--sp-4) var(--sp-2);
+}
+.hotline-card {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-2) var(--sp-3);
+  background: var(--danger-tint);
+  border: 1px solid rgba(217, 45, 32, 0.22);
+  border-radius: var(--r-lg);
+}
+.hotline-card-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  text-align: left;
+  padding: 2px 0;
+}
+.hotline-card-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  color: #ffffff;
+  background: #d93025;
+  border-radius: var(--r-full);
+}
+.hotline-card-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.hotline-card-text strong {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.hotline-card-text span {
+  font-size: var(--fs-xs);
+  color: var(--ink-2);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.hotline-callback-btn {
+  flex: none;
+  min-height: 36px;
+  padding: 0 var(--sp-3);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: #ffffff;
+  background: #d93025;
+  border-radius: var(--r-full);
+  white-space: nowrap;
+  transition: background-color var(--dur-1) var(--ease), transform var(--dur-1) var(--ease);
+}
+.hotline-callback-btn:active { background: #b42318; transform: scale(0.95); }
+
+/* Topbar title + voice readiness subtitle */
+.topbar-title-group {
+  grid-column: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  padding: 4px 0;
+}
+.topbar-title-group h1 {
+  width: 100%;
+  line-height: 1.2;
+}
+.topbar-sub {
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+  color: var(--ink-3);
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+/* Voice-first Room Bottom Dock (Talk primary, Keyboard 1-tap away) */
+.voice-room-dock {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  background: var(--surface);
+  border-top: 1px solid var(--line);
+  padding: var(--sp-3) max(var(--sp-4), var(--gutter), env(safe-area-inset-right))
+    calc(var(--sp-3) + env(safe-area-inset-bottom))
+    max(var(--sp-4), var(--gutter), env(safe-area-inset-left));
+}
+.voice-talk-hero {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  min-height: 50px;
+  padding: var(--sp-3) var(--sp-5);
+  font-size: var(--fs-md);
+  font-weight: 600;
+  color: var(--on-brand-btn);
+  background: var(--brand-btn);
+  border-radius: var(--r-full);
+  box-shadow: var(--shadow-1);
+  transition: background-color var(--dur-1) var(--ease), transform var(--dur-1) var(--ease);
+}
+.voice-talk-hero:active { background: var(--brand-btn-press); transform: scale(0.985); }
+.voice-talk-hero.is-urgent {
+  color: #ffffff;
+  background: #d93025;
+}
+.voice-talk-hero.is-urgent:active { background: #b42318; }
+.voice-talk-hero.is-live,
+.visitor-call-hero.is-live {
+  background: #0d6e3f;
+  color: #ffffff;
+}
+.voice-dock-secondary {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 50px;
+  height: 50px;
+  color: var(--ink-2);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-full);
+  transition: background-color var(--dur-1) var(--ease), transform var(--dur-1) var(--ease);
+}
+.voice-dock-secondary:active { background: var(--surface-press); transform: scale(0.94); }
+.composer-collapse-btn { color: var(--ink-3); }
+
+/* Voice-first empty state tappable orb */
+.empty-voice-orb {
+  display: grid;
+  place-items: center;
+  width: 72px;
+  height: 72px;
+  color: var(--on-brand-btn);
+  background: var(--brand-btn);
+  border-radius: var(--r-full);
+  box-shadow: 0 8px 24px rgba(7, 193, 96, 0.28);
+  transition: transform var(--dur-1) var(--ease), background-color var(--dur-1) var(--ease);
+}
+.empty-voice-orb:active { background: var(--brand-btn-press); transform: scale(0.94); }
+
+/* Pulsing live call indicator dot */
+.voice-live-dot {
+  display: inline-block;
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border-radius: var(--r-full);
+  background: #4ade80;
+  box-shadow: 0 0 0 0 rgba(74, 222, 128, 0.65);
+  animation: call-dot-pulse 1.6s ease-out infinite;
+}
+@keyframes call-dot-pulse {
+  0% { box-shadow: 0 0 0 0 rgba(74, 222, 128, 0.65); }
+  70% { box-shadow: 0 0 0 8px rgba(74, 222, 128, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(74, 222, 128, 0); }
+}
+
+/* Minimizable live call top bar (sits in normal flow above .topbar — zero overlap) */
+.call-mini-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding: calc(var(--sp-2) + env(safe-area-inset-top))
+    max(var(--sp-3), var(--gutter), env(safe-area-inset-right))
+    var(--sp-2)
+    max(var(--sp-3), var(--gutter), env(safe-area-inset-left));
+  color: #f3f5f7;
+  background: linear-gradient(90deg, #0d3b27 0%, #0a2920 100%);
+  border-bottom: 1px solid rgba(59, 227, 137, 0.28);
+  z-index: 35;
+}
+.app.has-mini-call .topbar { padding-top: 0; }
+.app.has-mini-call .banner-stack {
+  top: calc(var(--bar-h) + env(safe-area-inset-top) + 3.5rem);
+}
+.call-mini-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  text-align: left;
+  padding: 2px 4px;
+  border-radius: var(--r-sm);
+}
+.call-mini-main:active { background: rgba(255, 255, 255, 0.08); }
+.call-mini-dot {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: var(--r-full);
+  background: #3be389;
+  animation: call-dot-pulse 1.6s ease-out infinite;
+}
+.call-mini-bar.is-speaking .call-mini-dot { background: #5eead4; }
+.call-mini-bar.is-muted .call-mini-dot { background: #f59e0b; animation: none; }
+.call-mini-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.call-mini-title {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  line-height: 1.2;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.call-mini-sub {
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: rgba(243, 245, 247, 0.78);
+  line-height: 1.2;
+}
+.call-mini-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex: none;
+}
+.call-mini-btn {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  color: #f3f5f7;
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: var(--r-full);
+  transition: transform var(--dur-1) var(--ease), background-color var(--dur-1) var(--ease);
+}
+.call-mini-btn.is-active {
+  color: #0b1610;
+  background: #f3f5f7;
+}
+.call-mini-btn.is-danger {
+  color: #ffffff;
+  background: #e53935;
+}
+.call-mini-btn:active:not(:disabled) { transform: scale(0.92); }
+.call-mini-btn:disabled { opacity: 0.4; }
+
+.call-header-icon-btn {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 40px;
+  height: 40px;
+  color: rgba(243, 245, 247, 0.9);
+  background: rgba(255, 255, 255, 0.1);
+  border-radius: var(--r-full);
+  transition: background-color var(--dur-1) var(--ease), transform var(--dur-1) var(--ease);
+}
+.call-header-icon-btn:active:not(:disabled) {
+  background: rgba(255, 255, 255, 0.2);
+  transform: scale(0.94);
+}
+.call-header-icon-btn:disabled { opacity: 0.35; }
+
+.call-handoff-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  max-width: 100%;
+  padding: 6px 14px;
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  color: #d8f5e5;
+  background: rgba(22, 110, 68, 0.42);
+  border: 1px solid rgba(59, 227, 137, 0.36);
+  border-radius: var(--r-full);
+}
+.call-handoff-chip span:last-child {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 /* Topbar & Composer call triggers */
 .topbar-call-btn { color: var(--brand); }
+.topbar-call-btn.is-live {
+  color: var(--on-brand-btn);
+  background: var(--brand-btn);
+}
 .room-call-btn {
   display: grid;
   place-items: center;
@@ -249,6 +588,7 @@
   padding: var(--sp-3) var(--sp-4);
 }
 .call-title-block {
+  flex: 1 1 auto;
   min-width: 0;
   display: flex;
   flex-direction: column;

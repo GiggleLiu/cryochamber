@@ -307,6 +307,9 @@ export interface AppState {
   /** Monotonic per-call session identity so CallOverlay always mounts fresh
    * (zero stale mute/captions/cards across call switches). */
   activeCallSessionId: number
+  /** True when the active CallOverlay is collapsed into the floating live bar
+   * so the user can browse rooms, transcripts, or plan.md while talking. */
+  callMinimized: boolean
   /** Currently ringing agent-initiated incoming call, if any (head of queue). */
   incomingCall: IncomingCall | null
   incomingCalls: IncomingCall[]
@@ -363,6 +366,7 @@ export interface AppState {
   ): void
   startCall(chamberId: string, opts?: { callRequestId?: string; callback?: boolean }): void
   endCall(): void
+  setCallMinimized(minimized: boolean): void
   setIncomingCall(call: IncomingCall | null): void
   clearIncomingCall(requestId?: string, opts?: { hubId?: string; chamberId?: string; reason?: string }): void
   reconcileHubCalls(hubId: string, liveCalls: IncomingCall[]): void
@@ -431,6 +435,7 @@ const initialData = {
   activeCallRequestId: null as string | null,
   activeCallCallback: false,
   activeCallSessionId: 0,
+  callMinimized: false,
   incomingCall: null as IncomingCall | null,
   incomingCalls: [] as IncomingCall[],
   resolvedCallIds: {} as Record<string, number>,
@@ -555,6 +560,7 @@ export const useAppStore = create<AppState>()((set, get) => {
         activeCallChamberId: null,
         activeCallRequestId: null,
         activeCallCallback: false,
+        callMinimized: false,
         incomingCall: null,
         incomingCalls: [],
         resolvedCallIds: {},
@@ -729,6 +735,7 @@ export const useAppStore = create<AppState>()((set, get) => {
         pinFailedHubs: state.pinFailedHubs.filter((id) => id !== hubId),
         activeCallChamberId,
         activeCallRequestId,
+        callMinimized: activeCallChamberId === null ? false : state.callMinimized,
         incomingCalls: survivingIncoming,
         incomingCall: survivingIncoming[0] ?? null,
         // A conversation on a forgotten hub has nowhere left to talk to.
@@ -763,6 +770,14 @@ export const useAppStore = create<AppState>()((set, get) => {
       })),
 
     startCall: (chamberId, opts) => {
+      // If already on a live call with this chamber (e.g. minimized while
+      // browsing) and no new callRequestId was passed, just expand it instead
+      // of tearing down and restarting the active voice session.
+      const current = get()
+      if (current.activeCallChamberId === chamberId && !opts?.callRequestId) {
+        if (current.callMinimized) set({ callMinimized: false })
+        return
+      }
       // Unlock AudioContext synchronously while still inside the tap gesture
       // (required on iOS Safari before React mounts CallOverlay).
       prewarmVoiceAudio()
@@ -789,6 +804,7 @@ export const useAppStore = create<AppState>()((set, get) => {
           activeCallRequestId: reqId,
           activeCallCallback: opts?.callback === true,
           activeCallSessionId: state.activeCallSessionId + 1,
+          callMinimized: false,
           incomingCalls: nextIncoming,
           incomingCall: nextIncoming[0] ?? null,
           resolvedCallIds: resolved,
@@ -804,8 +820,13 @@ export const useAppStore = create<AppState>()((set, get) => {
         activeCallChamberId: null,
         activeCallRequestId: null,
         activeCallCallback: false,
+        callMinimized: false,
       })
     },
+    setCallMinimized: (minimized) =>
+      set((state) =>
+        state.activeCallChamberId ? { callMinimized: minimized } : { callMinimized: false },
+      ),
     setIncomingCall: (call) =>
       set((state) => {
         if (!call) return { incomingCall: null, incomingCalls: [] }
