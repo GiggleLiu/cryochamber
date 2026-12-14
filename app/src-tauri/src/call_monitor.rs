@@ -51,6 +51,7 @@ const MAX_SSE_EVENT_BYTES: usize = 64 * 1024;
 #[cfg(target_os = "android")]
 const DEFAULT_CALL_TIMEOUT_MS: u64 = 90_000;
 
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 #[derive(Debug, Clone, Deserialize)]
 pub struct MonitorHubTarget {
     pub hub_id: String,
