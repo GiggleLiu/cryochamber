@@ -15,6 +15,7 @@ fn chamber_entry(id: &str, path: std::path::PathBuf, archived: bool) -> ChamberE
         wake_imminent: false,
         has_open_question: false,
         has_missed_call: false,
+        latest_missed_call: None,
         task: None,
         last_message_preview: None,
         completed: false,

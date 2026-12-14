@@ -1693,6 +1693,12 @@ async fn guest_isolation_ticket_cap_and_secret_push_store_hardening() {
     assert_eq!(st, StatusCode::OK);
     assert!(owner_msgs.to_string().contains(&req.id));
 
+    // Expire or decline a request and verify `/api/chambers` exposes
+    // `latest_missed_call` to owners while stripping it from guests.
+    let (st, guest_list) = http_req(&router, "GET", "/api/chambers", Some(&guest), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!guest_list.to_string().contains("latest_missed_call"));
+
     // 4. Exhaust the 4-pending-ticket cap BEFORE answering: answering must return
     //    429 while leaving the call request Ringing (never stranded in Claimed!).
     let ticket_url = format!("/api/chambers/{alpha}/voice/ticket");

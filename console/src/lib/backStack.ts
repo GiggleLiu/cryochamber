@@ -15,6 +15,11 @@ export function registerBackHandler(handler: BackHandler): () => void {
   }
 }
 
+/** True when `handler` is the topmost open modal surface in LIFO open order. */
+export function isTopBackHandler(handler: BackHandler): boolean {
+  return stack.length > 0 && stack[stack.length - 1] === handler
+}
+
 /** Invoke handlers from topmost to bottommost until one consumes the back action. */
 export function dispatchBack(): boolean {
   for (let i = stack.length - 1; i >= 0; i -= 1) {

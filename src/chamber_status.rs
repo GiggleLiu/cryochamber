@@ -368,6 +368,8 @@ pub struct ChamberOverview {
     pub wake_imminent: bool,
     pub has_open_question: bool,
     pub has_missed_call: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_missed_call: Option<crate::call_request::MissedCallSummary>,
     pub task: Option<String>,
     pub last_message_preview: Option<String>,
     pub completed: bool,
@@ -522,6 +524,12 @@ pub fn overview(dir: &Path) -> ChamberOverview {
 
     let (running, agent_running) = runtime_flags(state.as_ref());
 
+    let latest_missed_call = crate::call_request::latest_unhandled_missed_call(
+        dir,
+        latest_human_inbox_timestamp(&store),
+        chrono::Local::now().naive_local(),
+    );
+
     ChamberOverview {
         running,
         agent_running,
@@ -530,11 +538,8 @@ pub fn overview(dir: &Path) -> ChamberOverview {
         wake_imminent: wake_imminent(next_wake.as_deref()),
         next_wake,
         has_open_question: has_open_question_for(&store),
-        has_missed_call: crate::call_request::has_unhandled_missed_call(
-            dir,
-            latest_human_inbox_timestamp(&store),
-            chrono::Local::now().naive_local(),
-        ),
+        has_missed_call: latest_missed_call.is_some(),
+        latest_missed_call,
         task: crate::log::session_task(current),
         last_message_preview: last_message_preview(dir),
         completed: crate::log::session_plan_complete(current).is_some(),

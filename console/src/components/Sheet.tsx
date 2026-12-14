@@ -1,5 +1,7 @@
 import { useLayoutEffect, useRef, type ReactNode } from 'react'
-import { registerBackHandler } from '../lib/backStack'
+import { isTopBackHandler, registerBackHandler } from '../lib/backStack'
+import { useAppStore } from '../store/appStore'
+import { MiniCallBar } from './MiniCallBar'
 import { ChevronLeft, Close } from './Icon'
 
 /**
@@ -26,6 +28,9 @@ export function Sheet({
 }) {
   const rootRef = useRef<HTMLDialogElement>(null)
   const closeRef = useRef<HTMLButtonElement>(null)
+  const hasMiniCall = useAppStore(
+    (s) => Boolean(s.activeCallChamberId && s.callMinimized && s.activeCallBarState),
+  )
   // The Escape handler must call whatever onClose the parent passed *last*,
   // while the effect below runs only once. Every caller passes an inline
   // lambda, and the conversation re-renders on each SSE status event; keying
@@ -46,21 +51,19 @@ export function Sheet({
     // Native modality keeps Tab and pointer input out of underlying sheets.
     dialog?.showModal()
     closeRef.current?.focus()
+    const backHandler = () => {
+      onCloseRef.current()
+      return true
+    }
+    const unregisterBack = registerBackHandler(backHandler)
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.defaultPrevented) return
-      // Dialogs stack (sheets, image lightbox, CallOverlay). Only the topmost
-      // open dialog may consume Escape, or one keypress closes the whole stack.
-      const open = document.querySelectorAll('dialog[open]')
-      if (open.length > 0 && open[open.length - 1] !== rootRef.current) return
-      const sheets = document.querySelectorAll('.sheet[role="dialog"]')
-      if (sheets[sheets.length - 1] !== rootRef.current) return
+      // Route Escape strictly by LIFO modal open order so an auto-expanded
+      // CallOverlay (or stacked sheet) consumes Escape even when DOM order differs.
+      if (!isTopBackHandler(backHandler)) return
       e.preventDefault()
       onCloseRef.current()
     }
-    const unregisterBack = registerBackHandler(() => {
-      onCloseRef.current()
-      return true
-    })
     document.addEventListener('keydown', onKey)
     return () => {
       unregisterBack()
@@ -73,7 +76,7 @@ export function Sheet({
   }, [])
   return (
     <dialog
-      className="sheet"
+      className={`sheet${hasMiniCall ? ' has-mini-call' : ''}`}
       ref={rootRef}
       role="dialog"
       aria-label={label}
@@ -84,6 +87,7 @@ export function Sheet({
         onCloseRef.current()
       }}
     >
+      {hasMiniCall && <MiniCallBar />}
       <header className="topbar">
         <h2>{title}</h2>
         <button

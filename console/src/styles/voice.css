@@ -35,8 +35,8 @@
   justify-content: center;
   gap: 6px;
   flex: none;
-  min-height: 36px;
-  padding: 0 13px;
+  min-height: var(--tap);
+  padding: 0 14px;
   margin-right: var(--sp-3);
   font-size: var(--fs-xs);
   font-weight: 600;
@@ -48,6 +48,7 @@
     transform var(--dur-1) var(--ease);
 }
 .room-row-talk:active { background: var(--brand-btn); color: var(--on-brand-btn); transform: scale(0.95); }
+.room-row-talk:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
 .room-row-talk.is-missed {
   color: #ffffff;
   background: #d93025;
@@ -116,8 +117,8 @@
 }
 .hotline-callback-btn {
   flex: none;
-  min-height: 36px;
-  padding: 0 var(--sp-3);
+  min-height: var(--tap);
+  padding: 0 var(--sp-4);
   font-size: var(--fs-xs);
   font-weight: 600;
   color: #ffffff;
@@ -127,6 +128,7 @@
   transition: background-color var(--dur-1) var(--ease), transform var(--dur-1) var(--ease);
 }
 .hotline-callback-btn:active { background: #b42318; transform: scale(0.95); }
+.hotline-callback-btn:focus-visible { outline: 2px solid var(--danger); outline-offset: 2px; }
 
 /* Topbar title + voice readiness subtitle */
 .topbar-title-group {
@@ -180,20 +182,39 @@
   background: var(--brand-btn);
   border-radius: var(--r-full);
   box-shadow: var(--shadow-1);
+  overflow: hidden;
   transition: background-color var(--dur-1) var(--ease), transform var(--dur-1) var(--ease);
 }
-.voice-talk-hero:active { background: var(--brand-btn-press); transform: scale(0.985); }
+.voice-talk-hero svg,
+.visitor-call-hero svg { flex: none; }
+.voice-talk-label {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.voice-talk-hero:active:not(:disabled) { background: var(--brand-btn-press); transform: scale(0.985); }
+.voice-talk-hero:disabled,
+.visitor-call-hero:disabled { opacity: 0.45; cursor: default; }
+.voice-talk-hero:focus-visible,
+.visitor-call-hero:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+  box-shadow: var(--shadow-1), var(--focus-ring);
+}
 .voice-talk-hero.is-urgent {
   color: #ffffff;
   background: #d93025;
 }
-.voice-talk-hero.is-urgent:active { background: #b42318; }
+.voice-talk-hero.is-urgent:active:not(:disabled) { background: #b42318; }
+.voice-talk-hero.is-urgent:focus-visible { outline-color: var(--danger); }
 .voice-talk-hero.is-live,
 .visitor-call-hero.is-live {
   background: #0d6e3f;
   color: #ffffff;
 }
 .voice-dock-secondary {
+  position: relative;
   display: grid;
   place-items: center;
   flex: none;
@@ -206,6 +227,18 @@
   transition: background-color var(--dur-1) var(--ease), transform var(--dur-1) var(--ease);
 }
 .voice-dock-secondary:active { background: var(--surface-press); transform: scale(0.94); }
+.voice-dock-secondary:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+.voice-dock-secondary.has-pending::after {
+  content: "";
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 8px;
+  height: 8px;
+  border-radius: var(--r-full);
+  background: var(--warn);
+}
+.composer-slot[hidden] { display: none; }
 .composer-collapse-btn { color: var(--ink-3); }
 
 /* Voice-first empty state tappable orb */
@@ -220,7 +253,13 @@
   box-shadow: 0 8px 24px rgba(7, 193, 96, 0.28);
   transition: transform var(--dur-1) var(--ease), background-color var(--dur-1) var(--ease);
 }
-.empty-voice-orb:active { background: var(--brand-btn-press); transform: scale(0.94); }
+.empty-voice-orb:active:not(:disabled) { background: var(--brand-btn-press); transform: scale(0.94); }
+.empty-voice-orb:disabled { opacity: 0.45; cursor: default; }
+.empty-voice-orb:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 3px;
+  box-shadow: 0 8px 24px rgba(7, 193, 96, 0.28), var(--focus-ring);
+}
 
 /* Pulsing live call indicator dot */
 .voice-live-dot {
@@ -255,21 +294,33 @@
   border-bottom: 1px solid rgba(59, 227, 137, 0.28);
   z-index: 35;
 }
-.app.has-mini-call .topbar { padding-top: 0; }
+.call-mini-bar.is-warning {
+  background: linear-gradient(90deg, #5a3808 0%, #3d2405 100%);
+  border-bottom-color: rgba(245, 158, 11, 0.45);
+}
+.call-mini-bar.is-warning .call-mini-dot { background: #fbbf24; }
+.call-mini-bar.is-warning .call-mini-sub { color: #fde68a; }
+/* Scope safe-area padding reset strictly to headers sitting directly under a
+   mini-bar — never strip safe-area insets from sheets that have no mini-bar. */
+.app.has-mini-call > .projects > .topbar,
+.app.has-mini-call > .conversation > .topbar,
+.sheet.has-mini-call > .topbar { padding-top: 0; }
 .app.has-mini-call .banner-stack {
-  top: calc(var(--bar-h) + env(safe-area-inset-top) + 3.5rem);
+  top: calc(var(--bar-h) + env(safe-area-inset-top) + 3.75rem);
 }
 .call-mini-main {
   flex: 1 1 auto;
   min-width: 0;
+  min-height: var(--tap);
   display: flex;
   align-items: center;
   gap: var(--sp-2);
   text-align: left;
-  padding: 2px 4px;
+  padding: 2px 6px;
   border-radius: var(--r-sm);
 }
 .call-mini-main:active { background: rgba(255, 255, 255, 0.08); }
+.call-mini-main:focus-visible { outline: 2px solid #3be389; outline-offset: 2px; }
 .call-mini-dot {
   flex: none;
   width: 10px;
@@ -309,13 +360,14 @@
 .call-mini-btn {
   display: grid;
   place-items: center;
-  width: 36px;
-  height: 36px;
+  width: var(--tap);
+  height: var(--tap);
   color: #f3f5f7;
   background: rgba(255, 255, 255, 0.14);
   border-radius: var(--r-full);
   transition: transform var(--dur-1) var(--ease), background-color var(--dur-1) var(--ease);
 }
+.call-mini-btn:focus-visible { outline: 2px solid #f3f5f7; outline-offset: 2px; }
 .call-mini-btn.is-active {
   color: #0b1610;
   background: #f3f5f7;
@@ -331,13 +383,14 @@
   display: grid;
   place-items: center;
   flex: none;
-  width: 40px;
-  height: 40px;
+  width: var(--tap);
+  height: var(--tap);
   color: rgba(243, 245, 247, 0.9);
   background: rgba(255, 255, 255, 0.1);
   border-radius: var(--r-full);
   transition: background-color var(--dur-1) var(--ease), transform var(--dur-1) var(--ease);
 }
+.call-header-icon-btn:focus-visible { outline: 2px solid #f3f5f7; outline-offset: 2px; }
 .call-header-icon-btn:active:not(:disabled) {
   background: rgba(255, 255, 255, 0.2);
   transform: scale(0.94);

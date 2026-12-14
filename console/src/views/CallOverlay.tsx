@@ -2,8 +2,10 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { HubClient } from '../api/hubClient'
 import { HubRouter } from '../api/hubRouter'
 import { isUnauthorized } from '../api/types'
-import { registerBackHandler } from '../lib/backStack'
+import { isTopBackHandler, registerBackHandler } from '../lib/backStack'
+import { registerActiveCallBarControls } from '../lib/activeCallBar'
 import { splitChamberKey } from '../lib/hubKeys'
+import { MiniCallBar } from '../components/MiniCallBar'
 import {
   AudioActivationRequiredError,
   buildVoiceWsUrl,
@@ -61,9 +63,11 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   const chamber = useAppStore((s) => s.chambers.find((c) => c.id === chamberId))
   const client = useAppStore((s) => s.client)
   const mode = useAppStore((s) => s.mode)
+  const hubs = useAppStore((s) => s.hubs)
   const endCall = useAppStore((s) => s.endCall)
   const minimized = useAppStore((s) => s.callMinimized)
   const setMinimized = useAppStore((s) => s.setCallMinimized)
+  const setActiveCallBarState = useAppStore((s) => s.setActiveCallBarState)
   const callRequestId = useAppStore((s) => s.activeCallRequestId)
   const callCallback = useAppStore((s) => s.activeCallCallback)
   const isOwner = useIsOwner(chamberId)
@@ -108,6 +112,11 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
     () => (mode === 'app' ? splitChamberKey(chamberId).chamberId : chamberId),
     [mode, chamberId],
   )
+  const hubLabel = useMemo(() => {
+    if (mode !== 'app' || hubs.length <= 1) return undefined
+    const hid = splitChamberKey(chamberId).hubId
+    return hubs.find((h) => h.id === hid)?.label || undefined
+  }, [mode, hubs, chamberId])
   const fetchBlob = useMemo(
     () => (client ? (url: string) => client.fetchBlobFor(chamberId, url) : undefined),
     [client, chamberId],
@@ -149,8 +158,16 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
       dialog.showModal()
     }
     const unregister = registerBackHandler(handleBackAction)
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return
+      if (!isTopBackHandler(handleBackAction)) return
+      e.preventDefault()
+      handleBackAction()
+    }
+    document.addEventListener('keydown', onKey)
     return () => {
       unregister()
+      document.removeEventListener('keydown', onKey)
       if (dialog?.open && typeof dialog.close === 'function') dialog.close()
       if (restoreTo instanceof HTMLElement && document.contains(restoreTo)) restoreTo.focus()
     }
@@ -230,7 +247,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
         if (cancelled) return
         setCards((prev) => [card, ...prev])
         if (!cardsOpenRef.current) setUnreadCards((n) => n + 1)
-        if (card.kind === 'delegation') {
+        if (card.kind === 'delegated' || card.kind === 'delegation') {
           setHandoffNote(card.title || 'Handed off to chamber agent')
         }
       },
@@ -312,6 +329,9 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
               ? { callRequestId, callback: callCallback || attempt > 0 }
               : undefined,
           )
+          if (callRequestId) {
+            useAppStore.getState().confirmCallRequestClaimed(chamberId, callRequestId)
+          }
           return buildVoiceWsUrl(baseUrl, ticket.ws_path)
         }, hub)
       } catch (err) {
@@ -414,50 +434,50 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   const latestCard = cards[0] ?? null
   const roleBadge = isOwner ? 'Owner' : canAct ? 'Collaborator' : 'Discuss'
   const statusText = muted && phase === 'listening' ? 'Muted' : phaseLabel(phase, detail)
+  const canMinimize = !needsAudioActivation && !error && !notice && phase !== 'ended'
+
+  const barActionsRef = useRef({ toggleMute, handleHangup })
+  barActionsRef.current = { toggleMute, handleHangup }
+
+  useEffect(() => {
+    return registerActiveCallBarControls({
+      toggleMute: () => barActionsRef.current.toggleMute(),
+      hangup: () => barActionsRef.current.handleHangup(),
+    })
+  }, [])
+
+  useEffect(() => {
+    setActiveCallBarState({
+      chamberId,
+      chamberName: chamber?.name ?? 'Project call',
+      hubLabel,
+      phase,
+      statusText,
+      elapsed,
+      muted,
+      warning,
+      handoffNote,
+    })
+  }, [
+    chamberId,
+    chamber?.name,
+    hubLabel,
+    phase,
+    statusText,
+    elapsed,
+    muted,
+    warning,
+    handoffNote,
+    setActiveCallBarState,
+  ])
+
+  useEffect(() => {
+    return () => setActiveCallBarState(null)
+  }, [setActiveCallBarState])
 
   return (
     <>
-      {minimized && (
-        <div
-          className={`call-mini-bar is-${phase}${muted ? ' is-muted' : ''}`}
-          role="region"
-          aria-label="Active voice call"
-        >
-          <button
-            type="button"
-            className="call-mini-main"
-            aria-label={`Return to call with ${chamber?.name ?? 'Project call'}`}
-            onClick={() => setMinimized(false)}
-          >
-            <span className="call-mini-dot" aria-hidden="true" />
-            <span className="call-mini-info">
-              <strong className="call-mini-title">{chamber?.name ?? 'Project call'}</strong>
-              <span className="call-mini-sub">
-                {handoffNote ? `Delegated · ${formatTimer(elapsed)}` : `${statusText} · ${formatTimer(elapsed)}`}
-              </span>
-            </span>
-          </button>
-          <div className="call-mini-actions">
-            <button
-              type="button"
-              className={`call-mini-btn${muted ? ' is-active' : ''}`}
-              aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
-              onClick={toggleMute}
-              disabled={phase === 'ending' || phase === 'ended'}
-            >
-              {muted ? <MicOff size={18} /> : <Mic size={18} />}
-            </button>
-            <button
-              type="button"
-              className="call-mini-btn is-danger"
-              aria-label="End call"
-              onClick={handleHangup}
-            >
-              <PhoneOff size={18} />
-            </button>
-          </div>
-        </div>
-      )}
+      {minimized && <MiniCallBar />}
       <dialog
         ref={dialogRef}
         hidden={minimized}
@@ -477,7 +497,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
             className="call-header-icon-btn"
             aria-label="Minimize call"
             onClick={() => setMinimized(true)}
-            disabled={phase === 'ended' || Boolean(error)}
+            disabled={!canMinimize}
           >
             <ChevronDown size={22} />
           </button>

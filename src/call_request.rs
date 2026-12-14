@@ -537,21 +537,30 @@ fn expire_stale_unlocked(
     expired
 }
 
-/// True iff this chamber has an unhandled missed or declined agent call newer
-/// than (or at the same second as) both the latest human inbox reply and any
-/// completed/active call.
-pub fn has_unhandled_missed_call(
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissedCallSummary {
+    pub request_id: String,
+    pub subject: String,
+    pub urgency: CallUrgency,
+    pub created_at: String,
+}
+
+/// Most recent unhandled missed or declined agent call newer than (or at the
+/// same second as) both the latest human inbox reply and any completed/active
+/// call. Used by `/api/chambers` so clients have an authoritative `request_id`
+/// for callbacks even before room history loads.
+pub fn latest_unhandled_missed_call(
     chamber_dir: &Path,
     last_human_reply: Option<NaiveDateTime>,
     now: NaiveDateTime,
-) -> bool {
+) -> Option<MissedCallSummary> {
     let dir = requests_dir(chamber_dir);
     if !dir.exists() {
-        return false;
+        return None;
     }
     let all = load_all_unlocked(chamber_dir);
     if all.is_empty() {
-        return false;
+        return None;
     }
     let latest_answered_ts = all
         .iter()
@@ -574,32 +583,55 @@ pub fn has_unhandled_missed_call(
         (None, None) => None,
     };
 
-    all.iter().any(|r| {
-        let is_unhandled_state = matches!(
-            r.status,
-            CallRequestStatus::Missed | CallRequestStatus::Declined
-        ) || (r.status == CallRequestStatus::Ringing
-            && r.is_expired_at(now))
-            || (r.is_reservation_expired_at(now)
-                && r.prior_status.unwrap_or(CallRequestStatus::Ringing)
-                    == CallRequestStatus::Ringing
-                && r.is_expired_at(now));
-        if !is_unhandled_state {
-            return false;
-        }
-        let Some(ts) = r
-            .ended_at
-            .as_deref()
-            .and_then(|s| NaiveDateTime::parse_from_str(s, CALL_TIMESTAMP_FMT).ok())
-            .or_else(|| r.expires_datetime())
-            .or_else(|| r.created_datetime())
-        else {
-            return false;
-        };
-        // Consistent with `has_unanswered_question`: timestamps have 1-second
-        // precision, so same-second equality does not prove the reply came after.
-        clear_watermark.is_none_or(|wm| ts >= wm)
-    })
+    all.into_iter()
+        .filter_map(|r| {
+            let is_unhandled_state = matches!(
+                r.status,
+                CallRequestStatus::Missed | CallRequestStatus::Declined
+            ) || (r.status == CallRequestStatus::Ringing
+                && r.is_expired_at(now))
+                || (r.is_reservation_expired_at(now)
+                    && r.prior_status.unwrap_or(CallRequestStatus::Ringing)
+                        == CallRequestStatus::Ringing
+                    && r.is_expired_at(now));
+            if !is_unhandled_state {
+                return None;
+            }
+            let ts = r
+                .ended_at
+                .as_deref()
+                .and_then(|s| NaiveDateTime::parse_from_str(s, CALL_TIMESTAMP_FMT).ok())
+                .or_else(|| r.expires_datetime())
+                .or_else(|| r.created_datetime())?;
+            // Consistent with `has_unanswered_question`: timestamps have 1-second
+            // precision, so same-second equality does not prove the reply came after.
+            if !clear_watermark.is_none_or(|wm| ts >= wm) {
+                return None;
+            }
+            Some((ts, r))
+        })
+        .max_by(|(ts_a, a), (ts_b, b)| {
+            ts_a.cmp(ts_b)
+                .then_with(|| a.created_at.cmp(&b.created_at))
+                .then_with(|| a.id.cmp(&b.id))
+        })
+        .map(|(_, r)| MissedCallSummary {
+            request_id: r.id,
+            subject: r.subject,
+            urgency: r.urgency,
+            created_at: r.created_at,
+        })
+}
+
+/// True iff this chamber has an unhandled missed or declined agent call newer
+/// than (or at the same second as) both the latest human inbox reply and any
+/// completed/active call.
+pub fn has_unhandled_missed_call(
+    chamber_dir: &Path,
+    last_human_reply: Option<NaiveDateTime>,
+    now: NaiveDateTime,
+) -> bool {
+    latest_unhandled_missed_call(chamber_dir, last_human_reply, now).is_some()
 }
 
 /// Stage a new outbound call request in `Creating` status after checking all

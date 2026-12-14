@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { vi } from 'vitest'
 import { ConversationView } from './ConversationView'
@@ -6,6 +6,7 @@ import { CallOverlay } from './CallOverlay'
 import { IncomingCallOverlay } from './IncomingCallOverlay'
 import { ProjectsView } from './ProjectsView'
 import { SettingsTab } from './controls/SettingsTab'
+import { Sheet } from '../components/Sheet'
 import {
   AudioActivationRequiredError,
   buildVoiceWsUrl,
@@ -241,7 +242,7 @@ describe('ProjectsView quick call button', () => {
       chambers: [makeChamber()],
     })
     render(<ProjectsView />)
-    const callBtn = screen.getByRole('button', { name: 'Call alpha' })
+    const callBtn = screen.getByRole('button', { name: 'Talk to alpha' })
     await userEvent.click(callBtn)
     expect(useAppStore.getState().activeCallChamberId).toBe('cham-a')
   })
@@ -1025,7 +1026,7 @@ describe('Agent-initiated calls UI', () => {
     expect(strip).toHaveTextContent('Review decoder bench')
     expect(screen.getByText(/Call \(2m 15s\)/)).toBeInTheDocument()
 
-    await userEvent.click(screen.getByRole('button', { name: 'Call back alpha' }))
+    await userEvent.click(within(strip).getByRole('button', { name: 'Call back alpha' }))
     const st = useAppStore.getState()
     expect(st.activeCallChamberId).toBe('cham-a')
     expect(st.activeCallRequestId).toBe('req-hot-1')
@@ -1074,5 +1075,278 @@ describe('Agent-initiated calls UI', () => {
     expect(st.activeCallChamberId).toBe('cham-a')
     expect(st.activeCallRequestId).toBe('req-dock-1')
     expect(st.activeCallCallback).toBe(true)
+  })
+
+  test('starting another call while already in a call is refused without dropping or unmuting', () => {
+    useAppStore.setState({
+      creds: ownerCreds,
+      selfName: ownerCreds.name,
+      hubRole: 'owner',
+      hubAccess: 'owner',
+      voiceEnabled: true,
+      chambers: [makeChamber({ id: 'cham-a', name: 'alpha' }), makeChamber({ id: 'cham-b', name: 'beta' })],
+    })
+    expect(useAppStore.getState().startCall('cham-a')).toBe(true)
+    const firstSession = useAppStore.getState().activeCallSessionId
+    useAppStore.getState().setCallMinimized(true)
+
+    // Trying to call cham-b or a historical callback card while cham-a is live must be refused.
+    expect(useAppStore.getState().startCall('cham-b')).toBe(false)
+    expect(useAppStore.getState().activeCallChamberId).toBe('cham-a')
+    expect(useAppStore.getState().activeCallSessionId).toBe(firstSession)
+    expect(useAppStore.getState().callNotice).toMatch(/End your current voice call/i)
+
+    expect(
+      useAppStore.getState().startCall('cham-a', { callRequestId: 'old-req', callback: true }),
+    ).toBe(false)
+    expect(useAppStore.getState().activeCallSessionId).toBe(firstSession)
+  })
+
+  test('ProjectsView uses authoritative latestMissedCall on cold cache and never places an ordinary call without a requestId', async () => {
+    useAppStore.setState({
+      creds: ownerCreds,
+      selfName: ownerCreds.name,
+      hubRole: 'owner',
+      hubAccess: 'owner',
+      voiceEnabled: true,
+      connection: 'live',
+      chambersLoaded: true,
+      chambers: [
+        makeChamber({
+          id: 'cham-a',
+          name: 'alpha',
+          hasMissedCall: true,
+          latestMissedCall: {
+            requestId: 'req-index-9',
+            subject: 'Index-provided brief',
+            urgency: 'urgent',
+            createdAt: '2026-06-01T10:00:00',
+          },
+        }),
+        makeChamber({
+          id: 'cham-b',
+          name: 'beta',
+          hasMissedCall: true,
+          latestMissedCall: null,
+        }),
+      ],
+      messagesByChamber: {},
+    })
+
+    render(<ProjectsView />)
+    const strip = screen.getByRole('region', { name: 'Missed calls' })
+    expect(strip).toHaveTextContent('Index-provided brief')
+
+    // Authoritative latestMissedCall binds requestId even with zero cached messages.
+    await userEvent.click(within(strip).getByRole('button', { name: 'Call back alpha' }))
+    expect(useAppStore.getState().activeCallChamberId).toBe('cham-a')
+    expect(useAppStore.getState().activeCallRequestId).toBe('req-index-9')
+    expect(useAppStore.getState().activeCallCallback).toBe(true)
+
+    // End first call; tapping beta (hasMissedCall without requestId on older hub) navigates instead of calling.
+    act(() => {
+      useAppStore.getState().endCall()
+    })
+    await userEvent.click(within(strip).getByRole('button', { name: 'Open beta missed call' }))
+    expect(useAppStore.getState().activeCallChamberId).toBeNull()
+    expect(useAppStore.getState().view).toEqual({ name: 'conversation', chamberId: 'cham-b' })
+  })
+
+  test('collapsing the composer preserves in-flight uploads, transfers focus, and late whoami keeps active composer open', async () => {
+    let resolveUpload!: (url: string) => void
+    const uploadPromise = new Promise<string>((resolve) => {
+      resolveUpload = resolve
+    })
+    const client = fakeClient({
+      uploadFile: vi.fn(() => uploadPromise),
+    })
+    useAppStore.setState({
+      creds: ownerCreds,
+      selfName: ownerCreds.name,
+      hubRole: 'owner',
+      hubAccess: 'owner',
+      voiceEnabled: false,
+      client,
+      chambers: [makeChamber({ agentRunning: true })],
+    })
+
+    render(<ConversationView chamberId="cham-a" />)
+    await screen.findByText(/Discussed the gateway architecture/)
+
+    // User begins typing before whoami flips voiceEnabled to true.
+    const box = screen.getByRole('textbox')
+    await userEvent.type(box, 'keep typing')
+    act(() => {
+      useAppStore.getState().setVoiceEnabled(true)
+    })
+    // Composer must stay open instead of vanishing mid-edit.
+    expect(screen.getByRole('textbox')).toHaveValue('keep typing')
+
+    // Stage an attachment that is still uploading, then collapse the composer.
+    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement
+    const file = new File(['hello'], 'notes.txt', { type: 'text/plain' })
+    await userEvent.upload(fileInput, file)
+    expect(screen.getByText('notes.txt')).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Hide keyboard' }))
+    const typeBtn = screen.getByRole('button', { name: 'Type a message' })
+    expect(document.activeElement).toBe(typeBtn)
+
+    // Finish the upload while collapsed, then reopen: file must still be ready!
+    await act(async () => {
+      resolveUpload('/api/chambers/cham-a/files/notes.txt')
+      await Promise.resolve()
+    })
+    await userEvent.click(typeBtn)
+    expect(screen.getByText('notes.txt')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled()
+  })
+
+  test('failed callback pre-ticket preserves missed status; stale ringing history cannot resurrect resolved calls', () => {
+    const olderDeclined: ChamberMessage = {
+      id: 'outbox/call-req-old.md',
+      chamberId: 'cham-a',
+      direction: 'outbox',
+      sender: 'agent',
+      subject: 'Older',
+      body: 'Older',
+      timestamp: '2026-06-01T09:00:00',
+      session: 1,
+      isQuestion: false,
+      kind: 'call_request',
+      callRequest: { request_id: 'req-old', subject: 'Older', urgency: 'normal', status: 'declined' },
+    }
+    const newerMissed: ChamberMessage = {
+      id: 'outbox/call-req-new.md',
+      chamberId: 'cham-a',
+      direction: 'outbox',
+      sender: 'agent',
+      subject: 'Newer',
+      body: 'Newer',
+      timestamp: '2026-06-01T10:00:00',
+      session: 1,
+      isQuestion: false,
+      kind: 'call_request',
+      callRequest: { request_id: 'req-new', subject: 'Newer', urgency: 'urgent', status: 'missed' },
+    }
+    useAppStore.setState({
+      creds: ownerCreds,
+      hubRole: 'owner',
+      voiceEnabled: true,
+      chambers: [makeChamber({ hasMissedCall: true })],
+      messagesByChamber: { 'cham-a': [olderDeclined, newerMissed] },
+    })
+
+    // Starting a callback and ending before createVoiceTicket must leave req-new as 'missed'.
+    useAppStore.getState().startCall('cham-a', { callRequestId: 'req-new', callback: true })
+    useAppStore.getState().endCall()
+    expect(useAppStore.getState().messagesByChamber['cham-a'][1].callRequest?.status).toBe('missed')
+
+    // Terminal SSE decline cannot be reverted back to 'ringing' by a stale history fetch.
+    useAppStore.getState().clearIncomingCall('req-ring-1', { chamberId: 'cham-a', reason: 'declined' })
+    const staleRing: ChamberMessage = {
+      ...newerMissed,
+      id: 'outbox/call-req-ring.md',
+      callRequest: { request_id: 'req-ring-1', subject: 'Stale', urgency: 'normal', status: 'ringing' },
+    }
+    useAppStore.getState().setMessages('cham-a', [staleRing])
+    expect(useAppStore.getState().messagesByChamber['cham-a'][0].callRequest?.status).toBe('declined')
+  })
+
+  test('minimized call stays accessible inside Sheet, delegated cards & warnings surface, and Escape respects LIFO stack', async () => {
+    let capturedCallbacks: ConstructorParameters<typeof VoiceSession>[0] | null = null
+    const startSpy = vi.spyOn(VoiceSession.prototype, 'start').mockImplementation(async function (
+      this: VoiceSession,
+    ) {
+      capturedCallbacks = (this as unknown as { cb: ConstructorParameters<typeof VoiceSession>[0] }).cb
+      return new Promise<void>(() => {})
+    })
+    const disposeSpy = vi.spyOn(VoiceSession.prototype, 'dispose').mockImplementation(() => {})
+    try {
+      const client = fakeClient({
+        createVoiceTicket: vi.fn(async () => ({ ws_path: '/api/chambers/cham-a/voice?ticket=t' })),
+      })
+      useAppStore.setState({
+        creds: ownerCreds,
+        hubRole: 'owner',
+        hubAccess: 'owner',
+        voiceEnabled: true,
+        client,
+        chambers: [makeChamber()],
+      })
+      useAppStore.getState().startCall('cham-a')
+      const onSheetClose = vi.fn()
+
+      const { rerender } = render(
+        <>
+          <CallOverlay chamberId="cham-a" />
+          <Sheet title="Transcript" label="Call transcript" onClose={onSheetClose}>
+            <p>Transcript body</p>
+          </Sheet>
+        </>,
+      )
+
+      // Minimize the call while Sheet is open: MiniCallBar renders inside the Sheet!
+      act(() => {
+        useAppStore.getState().setCallMinimized(true)
+      })
+      const sheetDialog = screen.getByRole('dialog', { name: 'Call transcript' })
+      expect(sheetDialog).toHaveTextContent('alpha')
+
+      // Wire-format `delegated` card activates the handoff chip/indicator, and `warning` surfaces in mini-bar.
+      act(() => {
+        capturedCallbacks?.onCard({
+          id: 'c1',
+          kind: 'delegated',
+          title: 'Queued for agent: Run tests',
+          body: 'Run cargo test',
+        })
+      })
+      expect(sheetDialog).toHaveTextContent(/Delegated/)
+
+      act(() => {
+        capturedCallbacks?.onWarning('1 minute remaining on this voice call.')
+      })
+      expect(sheetDialog).toHaveTextContent('1 minute remaining on this voice call.')
+
+      // Auto-expand CallOverlay on error (so CallOverlay is now TOPMOST in LIFO stack over Sheet).
+      act(() => {
+        capturedCallbacks?.onError('Provider disconnected')
+      })
+      rerender(
+        <>
+          <CallOverlay chamberId="cham-a" />
+          <Sheet title="Transcript" label="Call transcript" onClose={onSheetClose}>
+            <p>Transcript body</p>
+          </Sheet>
+        </>,
+      )
+      expect(useAppStore.getState().callMinimized).toBe(false)
+
+      // Pressing Escape must close CallOverlay (topmost), NOT the underlying Sheet!
+      await userEvent.keyboard('{Escape}')
+      expect(onSheetClose).not.toHaveBeenCalled()
+      expect(useAppStore.getState().activeCallChamberId).toBeNull()
+    } finally {
+      startSpy.mockRestore()
+      disposeSpy.mockRestore()
+    }
+  })
+
+  test('offline hub disables voice calls in ConversationView instead of advertising Voice ready 24/7', async () => {
+    useAppStore.setState({
+      creds: ownerCreds,
+      selfName: ownerCreds.name,
+      hubRole: 'owner',
+      hubAccess: 'owner',
+      voiceEnabled: true,
+      connection: 'offline',
+      client: fakeClient(),
+      chambers: [makeChamber({ agentRunning: false })],
+    })
+    render(<ConversationView chamberId="cham-a" />)
+    await screen.findByText(/Discussed the gateway architecture/)
+    expect(screen.getByText('Offline — voice unavailable')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Talk to alpha' })).toBeDisabled()
   })
 })

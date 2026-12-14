@@ -16,6 +16,13 @@ export interface CallRequestMeta {
   status?: 'ringing' | 'claimed' | 'completed' | 'declined' | 'missed'
 }
 
+export interface MissedCallSummary {
+  requestId: string
+  subject: string
+  urgency: 'normal' | 'urgent'
+  createdAt: string
+}
+
 export interface IncomingCall {
   chamberId: string
   chamberName: string
@@ -60,6 +67,7 @@ export interface Chamber {
   archived: boolean
   hasOpenQuestion: boolean
   hasMissedCall?: boolean
+  latestMissedCall?: MissedCallSummary | null
 }
 
 export interface ChamberMessage {
