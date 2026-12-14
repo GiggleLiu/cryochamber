@@ -586,3 +586,168 @@
 }
 .call-hangup-btn:disabled { opacity: 0.5; }
 
+/* Agent-initiated call request cards & incoming call ring overlay */
+.call-request-card {
+  margin: 0 0 var(--sp-3);
+  padding: var(--sp-3) var(--sp-4);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--brand);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-1);
+}
+.call-request-status {
+  font-size: var(--fs-xs);
+  color: var(--ink-3);
+}
+.call-request-action-btn {
+  flex: none;
+  min-height: 36px;
+  padding: 0 var(--sp-3);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--on-brand-btn);
+  background: var(--brand-btn);
+  border-radius: var(--r-full);
+  transition: background-color var(--dur-1) var(--ease), transform var(--dur-1) var(--ease);
+}
+.call-request-action-btn:active { background: var(--brand-btn-press); transform: scale(0.96); }
+.call-urgency-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--brand);
+  background: var(--brand-tint);
+  border-radius: var(--r-full);
+}
+.call-urgency-pill.is-urgent {
+  color: #ffffff;
+  background: #d93025;
+}
+
+.incoming-call-overlay {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  max-width: none;
+  height: var(--vvh, 100dvh);
+  max-height: none;
+  margin: 0;
+  padding: max(var(--sp-5), env(safe-area-inset-top)) var(--sp-4)
+    max(var(--sp-5), env(safe-area-inset-bottom));
+  border: none;
+  display: grid;
+  place-items: center;
+  color: #f3f5f7;
+  background: radial-gradient(circle at 50% 25%, #163020 0%, #0b1410 70%);
+  z-index: 60;
+}
+.incoming-call-overlay::backdrop { background: rgba(5, 10, 8, 0.78); }
+.incoming-call-card {
+  width: min(100%, 400px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: var(--sp-3);
+}
+.incoming-call-pulse {
+  display: grid;
+  place-items: center;
+  width: 96px;
+  height: 96px;
+  border-radius: var(--r-full);
+  background: rgba(34, 197, 94, 0.16);
+  animation: call-ring-pulse 1.8s ease-out infinite;
+}
+.incoming-call-avatar {
+  display: grid;
+  place-items: center;
+  width: 68px;
+  height: 68px;
+  border-radius: var(--r-full);
+  color: #ffffff;
+  background: var(--brand-btn);
+  box-shadow: 0 6px 24px rgba(22, 163, 74, 0.45);
+}
+@keyframes call-ring-pulse {
+  0% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.42); }
+  75% { box-shadow: 0 0 0 22px rgba(34, 197, 94, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0); }
+}
+.incoming-call-badge-row { display: flex; justify-content: center; }
+.incoming-call-chamber {
+  margin: 0;
+  font-size: var(--fs-xl);
+  font-weight: 700;
+  color: #ffffff;
+}
+.incoming-call-subject {
+  margin: 0;
+  font-size: var(--fs-md);
+  font-weight: 600;
+  color: rgba(243, 245, 247, 0.94);
+}
+.incoming-call-brief {
+  margin: 0;
+  max-height: 150px;
+  overflow-y: auto;
+  padding: var(--sp-2) var(--sp-3);
+  font-size: var(--fs-sm);
+  line-height: var(--lh-loose);
+  color: rgba(243, 245, 247, 0.8);
+  background: rgba(255, 255, 255, 0.07);
+  border-radius: var(--r-md);
+  text-align: left;
+  width: 100%;
+}
+.incoming-call-files {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+}
+.incoming-call-file-chip {
+  padding: 2px 8px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: rgba(243, 245, 247, 0.85);
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: var(--r-sm);
+}
+.incoming-call-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 36px;
+  margin-top: var(--sp-4);
+}
+.incoming-call-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 78px;
+  height: 78px;
+  border-radius: var(--r-full);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: #ffffff;
+  transition: transform var(--dur-1) var(--ease);
+}
+.incoming-call-btn:active:not(:disabled) { transform: scale(0.93); }
+.incoming-call-btn.is-decline {
+  background: #e53935;
+  box-shadow: 0 4px 18px rgba(229, 57, 53, 0.45);
+}
+.incoming-call-btn.is-answer {
+  background: #16a34a;
+  box-shadow: 0 4px 18px rgba(22, 163, 74, 0.5);
+}
+
+

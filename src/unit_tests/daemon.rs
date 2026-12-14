@@ -315,6 +315,7 @@ struct FakeSessionEffects {
     reply_failure: Option<String>,
     claim_failure: Option<String>,
     replies: Vec<(ReplyAuthor, String, NaiveDateTime, bool)>,
+    call_requests: Vec<crate::call_request::CallRequest>,
     inbox_messages: Vec<(String, crate::message::Message)>,
     archived_inbox: Vec<(String, crate::message::Message)>,
     archived_outbox: Vec<(String, crate::message::Message)>,
@@ -329,6 +330,7 @@ impl FakeSessionEffects {
             reply_failure: None,
             claim_failure: None,
             replies: Vec::new(),
+            call_requests: Vec::new(),
             inbox_messages: Vec::new(),
             archived_inbox: Vec::new(),
             archived_outbox: Vec::new(),
@@ -441,6 +443,34 @@ impl SessionEffects for FakeSessionEffects {
         self.replies
             .push((author, text.to_string(), timestamp, is_question));
         Ok(())
+    }
+
+    fn request_call(
+        &mut self,
+        subject: &str,
+        brief: &str,
+        files: &[String],
+        urgency: crate::call_request::CallUrgency,
+        timestamp: NaiveDateTime,
+    ) -> Result<crate::call_request::CallRequest> {
+        let req = crate::call_request::CallRequest {
+            id: format!("req-{}", self.call_requests.len() + 1),
+            subject: subject.to_string(),
+            brief: brief.to_string(),
+            files: files.to_vec(),
+            urgency,
+            status: crate::call_request::CallRequestStatus::Ringing,
+            created_at: timestamp
+                .format(crate::call_request::CALL_TIMESTAMP_FMT)
+                .to_string(),
+            expires_at: (timestamp + chrono::TimeDelta::seconds(90))
+                .format(crate::call_request::CALL_TIMESTAMP_FMT)
+                .to_string(),
+            claimed_at: None,
+            ended_at: None,
+        };
+        self.call_requests.push(req.clone());
+        Ok(req)
     }
 
     fn todo_add(&mut self, text: &str, at: &str) -> Result<u32> {
@@ -6065,5 +6095,66 @@ fn test_failed_session_with_unread_inbox_schedules_bounded_retry_wake() {
         launcher.session_numbers().len(),
         2,
         "unread inbox after failed session must schedule a bounded retry wake"
+    );
+}
+
+#[test]
+fn test_drive_active_session_call_request_satisfies_outbound_invariant() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = chrono::NaiveDate::from_ymd_opt(2026, 3, 1)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+    let clock = Arc::new(TestClock::new(now));
+    let daemon = Daemon::new_with_clock(dir.path().to_path_buf(), clock.clone());
+    let cryo_state = test_cryo_state();
+    let mut runtime = FakeSessionRuntime::new(
+        vec![
+            Ok(Some(crate::socket::Request::Call {
+                subject: "Architecture trade-off".into(),
+                brief: "Need a quick voice sync on option A vs B.".into(),
+                files: vec!["src/lib.rs".into()],
+                urgency: "urgent".into(),
+            })),
+            Ok(Some(crate::socket::Request::Hibernate {
+                complete: false,
+                exit_code: 0,
+                summary: Some("Requested call".into()),
+                linger: Some(0),
+            })),
+        ],
+        vec![
+            Ok(None),
+            Ok(None),
+            Ok(Some(ChildExitStatus { code: Some(0) })),
+        ],
+    );
+    let mut effects = FakeSessionEffects::new_with_pending_todo();
+
+    let outcome = daemon
+        .drive_active_session(
+            &mut runtime,
+            &mut effects,
+            test_session_context_with_inbox(&cryo_state, vec![], 60, clock.monotonic_now()),
+            begin_test_logger(dir.path()),
+        )
+        .unwrap();
+
+    assert_eq!(outcome, SessionLoopOutcome::Hibernate);
+    let responses = runtime.responses();
+    assert_eq!(responses.len(), 2);
+    assert!(responses[0].0, "call request should succeed: {responses:?}");
+    assert!(responses[0].1.contains("Call request placed"));
+    assert_eq!(responses[1], (true, "Hibernating.".into()));
+    assert_eq!(effects.call_requests.len(), 1);
+    assert_eq!(effects.call_requests[0].subject, "Architecture trade-off");
+    assert_eq!(
+        effects.call_requests[0].urgency,
+        crate::call_request::CallUrgency::Urgent
+    );
+    assert!(
+        effects.replies.is_empty(),
+        "placing a call satisfies invariant 1; daemon must not write a missing-outbound fallback: {:?}",
+        effects.replies
     );
 }

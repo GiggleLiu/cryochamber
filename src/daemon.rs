@@ -402,7 +402,9 @@ impl Daemon {
                 });
                 Ok(false)
             }
-            DaemonRequest::Send { .. } | DaemonRequest::Hibernate { .. } => {
+            DaemonRequest::Send { .. }
+            | DaemonRequest::Call { .. }
+            | DaemonRequest::Hibernate { .. } => {
                 let _ = responder.respond(&crate::socket::Response {
                     ok: false,
                     message:
@@ -1039,6 +1041,67 @@ impl Daemon {
                             false,
                             format!("Failed to write message: {e}"),
                         );
+                    }
+                }
+            }
+            DaemonRequest::Call {
+                subject,
+                brief,
+                files,
+                urgency,
+            } => {
+                if subject.trim().is_empty() || brief.trim().is_empty() {
+                    Self::respond_best_effort(
+                        runtime,
+                        false,
+                        "call request refused: --subject and --brief cannot be empty.".into(),
+                    );
+                    return Ok(());
+                }
+                let parsed_urgency = match crate::call_request::CallUrgency::parse(&urgency) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        Self::respond_best_effort(runtime, false, format!("{e}"));
+                        return Ok(());
+                    }
+                };
+                let has_claimed_batch = state.inbox_state.has_claimed_batch();
+                match effects.request_call(
+                    &subject,
+                    &brief,
+                    &files,
+                    parsed_urgency,
+                    self.clock.local_now(),
+                ) {
+                    Ok(req) => {
+                        if has_claimed_batch {
+                            state.inbox_state.complete_agent_send();
+                        } else {
+                            state.inbox_state.record_status_send();
+                        }
+                        state.logger.log_event(&format!(
+                            "call requested: id={} urgency={} subject=\"{}\"",
+                            req.id,
+                            req.urgency.as_str(),
+                            req.subject
+                        ))?;
+                        Self::respond_best_effort(
+                            runtime,
+                            true,
+                            format!(
+                                "Call request placed (id: {}, expires: {}). When answered, the \
+                                 voice assistant will brief the human and post a Call Summary \
+                                 (or send delegated tasks to your inbox). You may hibernate with \
+                                 a linger window (e.g. `cryo-agent hibernate --linger 300`).",
+                                req.id, req.expires_at
+                            ),
+                        );
+                    }
+                    Err(e) => {
+                        state
+                            .logger
+                            .log_event(&format!("call request refused: {e}"))?;
+                        Self::respond_best_effort(runtime, false, format!("{e}"));
                     }
                 }
             }

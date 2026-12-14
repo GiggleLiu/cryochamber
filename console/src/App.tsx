@@ -16,6 +16,7 @@ import { LoginView } from './views/LoginView'
 import { ProjectsView } from './views/ProjectsView'
 import { ConversationView } from './views/ConversationView'
 import { CallOverlay } from './views/CallOverlay'
+import { IncomingCallOverlay } from './views/IncomingCallOverlay'
 import { SettingsSheet } from './views/SettingsSheet'
 import { UpdateBar } from './components/UpdateBar'
 import { ErrorBoundary } from './components/ErrorBoundary'
@@ -54,6 +55,7 @@ export default function App() {
   const chambersLoaded = useAppStore((s) => s.chambersLoaded)
   const accessNotice = useAppStore((s) => s.accessNotice)
   const activeCallChamberId = useAppStore((s) => s.activeCallChamberId)
+  const incomingCall = useAppStore((s) => s.incomingCall)
   const [inviteToken] = useState<string | typeof MALFORMED_INVITE | null>(takeInviteToken)
   const [downloadNote, setDownloadNote] = useState<string | null>(null)
   const [openedLink, setOpenedLink] = useState<string | null>(null)
@@ -363,6 +365,7 @@ export default function App() {
           <ProjectsView />
         )}
         {activeCallChamberId && <CallOverlay chamberId={activeCallChamberId} />}
+        {!activeCallChamberId && incomingCall && <IncomingCallOverlay call={incomingCall} />}
         {settingsOpen && <SettingsSheet />}
         {openedLink && (
           <Sheet title="Add hub" label="Add hub" onClose={() => setOpenedLink(null)}>

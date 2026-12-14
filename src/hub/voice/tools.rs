@@ -557,6 +557,7 @@ pub async fn execute_tool(ctx: &ToolExecCtx, name: &str, args_json: &str) -> Too
                         shared_from: None,
                         kind: None,
                         call_meta: None,
+                        call_request: None,
                     });
                     let card = VisualCard {
                         id: uuid::Uuid::new_v4().to_string(),

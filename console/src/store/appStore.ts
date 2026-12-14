@@ -7,6 +7,7 @@ import {
   type Chamber,
   type ChamberMessage,
   type Credentials,
+  type IncomingCall,
 } from '../api/types'
 import { chamberKey, legacyHubIdFor, splitChamberKey } from '../lib/hubKeys'
 import type { HubAccount, HubsBackend } from './hubs'
@@ -221,6 +222,12 @@ export interface AppState {
   voiceEnabled: boolean
   /** Chamber currently hosting an active live voice call overlay, if any. */
   activeCallChamberId: string | null
+  /** Optional agent-initiated call request bound to the active voice call. */
+  activeCallRequestId: string | null
+  /** Whether the active voice call is an explicit callback on a past request. */
+  activeCallCallback: boolean
+  /** Currently ringing agent-initiated incoming call, if any. */
+  incomingCall: IncomingCall | null
   /** Version of the hub serving this console; null until whoami answers. */
   hubVersion: string | null
   showCompletedArchived: boolean
@@ -269,8 +276,10 @@ export interface AppState {
       version?: string | null
     },
   ): void
-  startCall(chamberId: string): void
+  startCall(chamberId: string, opts?: { callRequestId?: string; callback?: boolean }): void
   endCall(): void
+  setIncomingCall(call: IncomingCall | null): void
+  clearIncomingCall(requestId?: string): void
   markHubAuthFailed(hubId: string): void
   markHubPinFailed(hubId: string): void
   navigate(v: View, options?: { replace?: boolean }): void
@@ -332,6 +341,9 @@ const initialData = {
   hubAccess: null as AccessLevel | null,
   voiceEnabled: false,
   activeCallChamberId: null as string | null,
+  activeCallRequestId: null as string | null,
+  activeCallCallback: false,
+  incomingCall: null as IncomingCall | null,
   hubVersion: null as string | null,
   showCompletedArchived: false,
   connection: 'connecting' as Connection,
@@ -643,16 +655,41 @@ export const useAppStore = create<AppState>()((set, get) => {
             : { ...state.versionByHub, [hubId]: who.version },
       })),
 
-    startCall: (chamberId) => {
+    startCall: (chamberId, opts) => {
       // Unlock AudioContext synchronously while still inside the tap gesture
       // (required on iOS Safari before React mounts CallOverlay).
       prewarmVoiceAudio()
-      set({ activeCallChamberId: chamberId })
+      set((state) => ({
+        activeCallChamberId: chamberId,
+        activeCallRequestId: opts?.callRequestId ?? null,
+        activeCallCallback: opts?.callback === true,
+        incomingCall:
+          opts?.callRequestId && state.incomingCall?.requestId === opts.callRequestId
+            ? null
+            : state.incomingCall,
+      }))
     },
     endCall: () => {
       discardPrewarmedVoiceAudio()
-      set({ activeCallChamberId: null })
+      set({
+        activeCallChamberId: null,
+        activeCallRequestId: null,
+        activeCallCallback: false,
+      })
     },
+    setIncomingCall: (call) =>
+      set((state) => {
+        if (!call) return { incomingCall: null }
+        // Don't ring again for a call we are already answering.
+        if (state.activeCallRequestId === call.requestId) return state
+        return { incomingCall: call }
+      }),
+    clearIncomingCall: (requestId) =>
+      set((state) => {
+        if (!state.incomingCall) return state
+        if (requestId && state.incomingCall.requestId !== requestId) return state
+        return { incomingCall: null }
+      }),
 
     markHubAuthFailed: (hubId) =>
       set((state) =>

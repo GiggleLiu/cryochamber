@@ -48,6 +48,10 @@ pub struct CallRecord {
     pub cited_files: Vec<String>,
     pub cited_urls: Vec<(String, String)>,
     pub delegated_tasks: Vec<String>,
+    /// Optional agent-initiated outbound call request ID / subject when this
+    /// session answered a `cryo-agent call` ring.
+    pub call_request_id: Option<String>,
+    pub call_request_subject: Option<String>,
 }
 
 impl CallRecord {
@@ -113,14 +117,25 @@ pub async fn finalize_call(
             );
             metadata.insert("call_id".into(), rec_for_blocking.call_id.clone());
             metadata.insert("transcript".into(), transcript_rel);
+            if let Some(ref req_id) = rec_for_blocking.call_request_id {
+                metadata.insert("call_request_id".into(), req_id.clone());
+            }
 
-            let msg = crate::message::Message {
-                from: "voice".into(),
-                subject: format!(
+            let subject = match &rec_for_blocking.call_request_subject {
+                Some(topic) => format!(
+                    "Agent call: {} ({})",
+                    topic,
+                    format_duration(rec_for_blocking.duration_secs)
+                ),
+                None => format!(
                     "Voice call with {} ({})",
                     rec_for_blocking.caller,
                     format_duration(rec_for_blocking.duration_secs)
                 ),
+            };
+            let msg = crate::message::Message {
+                from: "voice".into(),
+                subject,
                 body: summary_body,
                 timestamp: Local::now().naive_local(),
                 metadata,
@@ -152,6 +167,7 @@ pub async fn finalize_call(
         shared_from: None,
         kind: Some("call_summary".into()),
         call_meta,
+        call_request: None,
     });
     Ok(Some(id))
 }

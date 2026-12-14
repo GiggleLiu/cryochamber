@@ -19,6 +19,7 @@ import { sortByKey } from '../api/hubClient'
 import { ApiError, isUnauthorized } from '../api/types'
 import { splitChamberKey } from '../lib/hubKeys'
 import { MessageBody } from '../components/MessageBody'
+import { CallRequestCard } from '../components/CallRequestCard'
 import { CallSummaryCard } from '../components/CallSummaryCard'
 import { Composer } from '../components/Composer'
 import { TranscriptSheet, type TranscriptState } from '../components/TranscriptSheet'
@@ -447,12 +448,15 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
             const seconds = messageSeconds(m)
             const gap = !prev || seconds - messageSeconds(prev) >= GAP_SECONDS
             const isCallSummary = m.kind === 'call_summary'
-            const isSelf = !isCallSummary && m.sender === selfName
+            const isCallRequest = m.kind === 'call_request'
+            const isCard = isCallSummary || isCallRequest
+            const isSelf = !isCard && m.sender === selfName
             const grouped =
-              !isCallSummary &&
+              !isCard &&
               !gap &&
               !!prev &&
               prev.kind !== 'call_summary' &&
+              prev.kind !== 'call_request' &&
               prev.sender === m.sender
             const rich = isRichMessage(m.body)
             return (
@@ -468,6 +472,16 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
                     fetchBlob={fetchBlob}
                     hubChamberId={hubChamberId}
                     onOpenTranscript={(title, relPath) => void openTranscript(title, relPath)}
+                  />
+                ) : isCallRequest ? (
+                  <CallRequestCard
+                    message={m}
+                    fetchBlob={fetchBlob}
+                    hubChamberId={hubChamberId}
+                    canCallBack={voiceEnabled && isOwner}
+                    onCallBack={(requestId, callback) =>
+                      startCall(chamberId, { callRequestId: requestId, callback })
+                    }
                   />
                 ) : (
                   <div

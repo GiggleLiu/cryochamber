@@ -67,10 +67,15 @@ impl StreamScope {
         let chamber_id = match event {
             SseEvent::NewMessage { chamber_id, .. }
             | SseEvent::StatusChange { chamber_id }
-            | SseEvent::LogLine { chamber_id, .. } => Some(chamber_id.as_str()),
+            | SseEvent::LogLine { chamber_id, .. }
+            | SseEvent::CallRing { chamber_id, .. }
+            | SseEvent::CallClaimed { chamber_id, .. } => Some(chamber_id.as_str()),
             SseEvent::IndexChanged => None,
         };
-        let is_log = matches!(event, SseEvent::LogLine { .. });
+        let is_owner_only = matches!(
+            event,
+            SseEvent::LogLine { .. } | SseEvent::CallRing { .. } | SseEvent::CallClaimed { .. }
+        );
         let guest_scope: Option<Vec<String>> = match self {
             Self::Unfiltered => return true,
             Self::Frozen(chambers) => Some(chambers.clone()),
@@ -85,7 +90,8 @@ impl StreamScope {
         match guest_scope {
             None => true,
             Some(chambers) => {
-                !is_log && chamber_id.is_none_or(|id| crate::hub::auth::scope_covers(&chambers, id))
+                !is_owner_only
+                    && chamber_id.is_none_or(|id| crate::hub::auth::scope_covers(&chambers, id))
             }
         }
     }
@@ -113,6 +119,10 @@ pub async fn get_events(
     ctx: Option<axum::Extension<Arc<AuthCtx>>>,
     token: Option<axum::Extension<BearerToken>>,
 ) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+    let is_owner_stream = matches!(
+        role.as_ref().map(|axum::Extension(r)| r),
+        None | Some(Role::Owner)
+    );
     let scope = match (role, ctx, token) {
         // Public mode: the guard supplied the store and the credential, so the
         // stream re-authorizes live — for the owner exactly as for a guest.
@@ -126,6 +136,14 @@ pub async fn get_events(
         _ => StreamScope::Unfiltered,
     };
     let rx = app.tx.subscribe();
+    let initial_rings: Vec<Tick> = if is_owner_stream {
+        collect_initial_ringing_calls(&app)
+            .into_iter()
+            .map(|ev| Tick::Event(Box::new(ev)))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let events = BroadcastStream::new(rx).map(|result| match result {
         Ok(event) => Tick::Event(Box::new(event)),
         Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(_)) => Tick::Resync,
@@ -140,8 +158,8 @@ pub async fn get_events(
     // `take_while` ends the response the first time the credential no longer
     // resolves — on the next event, or on the next re-auth tick if idle. The
     // client sees EOF, reconnects, and is told 401.
-    let stream = events
-        .merge(reauth)
+    let stream = tokio_stream::iter(initial_rings)
+        .chain(events.merge(reauth))
         .take_while(move |_| scope_for_end.still_authorized())
         .filter_map(move |tick| {
             let event = match tick {
@@ -168,6 +186,7 @@ pub async fn get_events(
                     shared_from,
                     kind,
                     call_meta,
+                    call_request,
                 } => Event::default()
                     .event("message")
                     .json_data(json!({
@@ -183,6 +202,43 @@ pub async fn get_events(
                         "shared_from": shared_from,
                         "kind": kind,
                         "call_meta": call_meta,
+                        "call_request": call_request,
+                    }))
+                    .unwrap(),
+                SseEvent::CallRing {
+                    chamber_id,
+                    chamber_name,
+                    request_id,
+                    subject,
+                    brief,
+                    files,
+                    urgency,
+                    created_at,
+                    expires_at,
+                } => Event::default()
+                    .event("call_ring")
+                    .json_data(json!({
+                        "chamber_id": chamber_id,
+                        "chamber_name": chamber_name,
+                        "request_id": request_id,
+                        "subject": subject,
+                        "brief": brief,
+                        "files": files,
+                        "urgency": urgency,
+                        "created_at": created_at,
+                        "expires_at": expires_at,
+                    }))
+                    .unwrap(),
+                SseEvent::CallClaimed {
+                    chamber_id,
+                    request_id,
+                    reason,
+                } => Event::default()
+                    .event("call_claimed")
+                    .json_data(json!({
+                        "chamber_id": chamber_id,
+                        "request_id": request_id,
+                        "reason": reason,
                     }))
                     .unwrap(),
                 SseEvent::StatusChange { chamber_id } => Event::default()
@@ -198,6 +254,39 @@ pub async fn get_events(
             Some(Ok(ev))
         });
     Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+/// Snapshot any currently ringing outbound call requests across active chambers
+/// so an owner who connects or resumes from background mid-ring immediately
+/// receives the `call_ring` event without a separate REST roundtrip.
+fn collect_initial_ringing_calls(app: &AppState) -> Vec<SseEvent> {
+    let entries: Vec<_> = {
+        let idx = app.chambers.read().unwrap_or_else(|e| e.into_inner());
+        idx.values()
+            .filter(|e| !e.archived)
+            .map(|e| (e.id.clone(), e.name.clone(), e.path.clone()))
+            .collect()
+    };
+    let now = chrono::Local::now().naive_local();
+    let mut out = Vec::new();
+    for (chamber_id, chamber_name, path) in entries {
+        if let Ok((ringing, _expired)) = crate::call_request::list_ringing(&path, now) {
+            for req in ringing {
+                out.push(SseEvent::CallRing {
+                    chamber_id: chamber_id.clone(),
+                    chamber_name: chamber_name.clone(),
+                    request_id: req.id,
+                    subject: req.subject,
+                    brief: req.brief,
+                    files: req.files,
+                    urgency: req.urgency.as_str().to_string(),
+                    created_at: req.created_at,
+                    expires_at: req.expires_at,
+                });
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

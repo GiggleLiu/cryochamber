@@ -8,6 +8,26 @@ export interface CallSummaryMeta {
   call_id?: string
 }
 
+export interface CallRequestMeta {
+  request_id: string
+  subject: string
+  urgency: 'normal' | 'urgent'
+  files?: string[]
+  status?: 'ringing' | 'claimed' | 'completed' | 'declined' | 'missed'
+}
+
+export interface IncomingCall {
+  chamberId: string
+  chamberName: string
+  requestId: string
+  subject: string
+  brief: string
+  files: string[]
+  urgency: 'normal' | 'urgent'
+  createdAt: string
+  expiresAt: string
+}
+
 /** The whole identity on a hub: the bearer token, the name the hub labels
  * this token's messages with (`whoami.name`), and the role behind it. Origin
  * is implicit — the console is served by the hub it talks to. */
@@ -55,6 +75,7 @@ export interface ChamberMessage {
   isQuestion: boolean
   kind?: string
   callMeta?: CallSummaryMeta
+  callRequest?: CallRequestMeta
 }
 
 /** The sort/watermark key: timestamp first, id as the tie-breaker. String

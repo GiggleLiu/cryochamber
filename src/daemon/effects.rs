@@ -14,6 +14,14 @@ pub(super) trait SessionEffects {
         timestamp: NaiveDateTime,
         is_question: bool,
     ) -> Result<()>;
+    fn request_call(
+        &mut self,
+        subject: &str,
+        brief: &str,
+        files: &[String],
+        urgency: crate::call_request::CallUrgency,
+        timestamp: NaiveDateTime,
+    ) -> Result<crate::call_request::CallRequest>;
     fn todo_add(&mut self, text: &str, at: &str) -> Result<u32>;
     fn todo_done(&mut self, id: u32) -> Result<()>;
     fn todo_remove(&mut self, id: u32) -> Result<()>;
@@ -130,6 +138,51 @@ impl SessionEffects for FsSessionEffects<'_> {
             is_question,
         };
         super::inbox::send(self.dir, msg)
+    }
+
+    fn request_call(
+        &mut self,
+        subject: &str,
+        brief: &str,
+        files: &[String],
+        urgency: crate::call_request::CallUrgency,
+        timestamp: NaiveDateTime,
+    ) -> Result<crate::call_request::CallRequest> {
+        let outbound_cfg = crate::hub::voice::config::load_voice_config()
+            .ok()
+            .flatten()
+            .map(|c| c.outbound_calls)
+            .unwrap_or_default();
+        let req = crate::call_request::create_call_request(
+            self.dir,
+            subject,
+            brief,
+            files,
+            urgency,
+            timestamp,
+            &outbound_cfg,
+        )?;
+        let mut metadata = std::collections::BTreeMap::new();
+        metadata.insert("kind".into(), "call_request".into());
+        metadata.insert("call_request_id".into(), req.id.clone());
+        metadata.insert("call_subject".into(), req.subject.clone());
+        metadata.insert("call_urgency".into(), req.urgency.as_str().to_string());
+        if !req.files.is_empty() {
+            metadata.insert("call_files".into(), req.files.join(","));
+        }
+        if let Some(ref thread_id) = self.thread {
+            metadata.insert("thread_id".into(), thread_id.clone());
+        }
+        let msg = crate::message::Message {
+            from: ReplyAuthor::Agent.from().to_string(),
+            subject: format!("Call request: {}", req.subject),
+            body: req.brief.clone(),
+            timestamp,
+            metadata,
+            is_question: false,
+        };
+        super::inbox::send(self.dir, msg)?;
+        Ok(req)
     }
 
     fn todo_add(&mut self, text: &str, at: &str) -> Result<u32> {

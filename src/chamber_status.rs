@@ -262,6 +262,66 @@ pub fn call_summary_meta(msg: &Message) -> Option<CallSummaryMeta> {
     })
 }
 
+/// Structured metadata for a `kind = "call_request"` outbox message produced
+/// when the chamber agent calls `cryo-agent call`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CallRequestMeta {
+    pub request_id: String,
+    pub subject: String,
+    pub urgency: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+/// Extract structured call-request metadata from a mailbox message's
+/// frontmatter, enriching live `status` from `<chamber>/calls/requests/<id>.json`
+/// when `chamber_dir` is available.
+pub fn call_request_meta(msg: &Message, chamber_dir: Option<&Path>) -> Option<CallRequestMeta> {
+    if msg.metadata.get("kind").map(String::as_str) != Some("call_request") {
+        return None;
+    }
+    let request_id = msg.metadata.get("call_request_id")?.clone();
+    let subject = msg
+        .metadata
+        .get("call_subject")
+        .cloned()
+        .unwrap_or_else(|| msg.subject.clone());
+    let urgency = msg
+        .metadata
+        .get("call_urgency")
+        .cloned()
+        .unwrap_or_else(|| "normal".into());
+    let files = msg
+        .metadata
+        .get("call_files")
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let status = chamber_dir
+        .and_then(|dir| {
+            crate::call_request::peek_call_request(
+                dir,
+                &request_id,
+                chrono::Local::now().naive_local(),
+            )
+        })
+        .map(|req| req.status.as_str().to_string());
+    Some(CallRequestMeta {
+        request_id,
+        subject,
+        urgency,
+        files,
+        status,
+    })
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ChamberMessage {
     pub id: String,
@@ -278,6 +338,8 @@ pub struct ChamberMessage {
     pub kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub call_meta: Option<CallSummaryMeta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call_request: Option<CallRequestMeta>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -368,11 +430,11 @@ pub fn messages(dir: &Path) -> Vec<ChamberMessage> {
     let store = MessageStore::new(dir.to_path_buf());
     let sessions = message_sessions(dir);
     let mut all = Vec::new();
-    collect_messages(&store, &sessions, "inbox/archive", "inbox", &mut all);
-    collect_messages(&store, &sessions, "inbox", "inbox", &mut all);
-    collect_messages(&store, &sessions, "outbox", "outbox", &mut all);
-    collect_messages(&store, &sessions, "outbox/archive", "outbox", &mut all);
-    collect_messages(&store, &sessions, "outbox/failed", "outbox", &mut all);
+    collect_messages(&store, dir, &sessions, "inbox/archive", "inbox", &mut all);
+    collect_messages(&store, dir, &sessions, "inbox", "inbox", &mut all);
+    collect_messages(&store, dir, &sessions, "outbox", "outbox", &mut all);
+    collect_messages(&store, dir, &sessions, "outbox/archive", "outbox", &mut all);
+    collect_messages(&store, dir, &sessions, "outbox/failed", "outbox", &mut all);
     all.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
     all
 }
@@ -394,6 +456,7 @@ pub fn message_page(dir: &Path, before: Option<&str>, limit: usize) -> anyhow::R
         .into_iter()
         .map(|(source, filename, msg)| {
             message_model(
+                dir,
                 &filename,
                 &msg,
                 source.split('/').next().unwrap(),
@@ -577,6 +640,7 @@ fn session_for_message(
 
 fn collect_messages(
     store: &MessageStore,
+    dir: &Path,
     sessions: &[crate::log::SessionSummary],
     source: &str,
     direction: &str,
@@ -592,12 +656,15 @@ fn collect_messages(
     };
     if let Ok(messages) = messages {
         for (filename, msg) in messages {
-            out.push(message_model(&filename, &msg, direction, source, sessions));
+            out.push(message_model(
+                dir, &filename, &msg, direction, source, sessions,
+            ));
         }
     }
 }
 
 fn message_model(
+    dir: &Path,
     filename: &str,
     msg: &Message,
     direction: &str,
@@ -617,6 +684,7 @@ fn message_model(
         shared_from: msg.metadata.get("shared_from").cloned(),
         kind: msg.metadata.get("kind").cloned(),
         call_meta: call_summary_meta(msg),
+        call_request: call_request_meta(msg, Some(dir)),
     }
 }
 

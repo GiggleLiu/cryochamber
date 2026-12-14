@@ -60,6 +60,8 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   const client = useAppStore((s) => s.client)
   const mode = useAppStore((s) => s.mode)
   const endCall = useAppStore((s) => s.endCall)
+  const callRequestId = useAppStore((s) => s.activeCallRequestId)
+  const callCallback = useAppStore((s) => s.activeCallCallback)
   const isOwner = useIsOwner(chamberId)
 
   const [attempt, setAttempt] = useState(0)
@@ -272,7 +274,12 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
         // Prepare microphone & AudioContext first so the 30s voice ticket is
         // minted only after permission is granted, immediately before connecting.
         await session.start(async () => {
-          const ticket = await client.createVoiceTicket!(chamberId)
+          const ticket = await client.createVoiceTicket!(
+            chamberId,
+            callRequestId
+              ? { callRequestId, callback: callCallback || attempt > 0 }
+              : undefined,
+          )
           return buildVoiceWsUrl(baseUrl, ticket.ws_path)
         }, hub)
       } catch (err) {
@@ -294,7 +301,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
       session.dispose()
       sessionRef.current = null
     }
-  }, [chamberId, client, endCall, attempt])
+  }, [chamberId, client, endCall, attempt, callRequestId, callCallback])
 
   // Auto-scroll live captions when pinned near the bottom, stopping if the user
   // scrolls up to re-read an earlier turn.
