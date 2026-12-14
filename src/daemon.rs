@@ -9,9 +9,6 @@
 
 use anyhow::{Context, Result};
 use chrono::{Local, NaiveDateTime};
-use notify::{RecommendedWatcher, RecursiveMode, Watcher};
-use signal_hook::consts::{SIGINT, SIGTERM};
-use signal_hook::flag;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -40,191 +37,6 @@ impl Clock for SystemClock {
 
     fn sleep(&self, duration: Duration) {
         std::thread::sleep(duration);
-    }
-}
-
-/// Events the daemon responds to.
-#[derive(Debug, PartialEq)]
-pub enum DaemonEvent {
-    /// New file appeared in a watched inbox/source directory.
-    InboxChanged { paths: Vec<PathBuf> },
-    /// SIGTERM or SIGINT received.
-    Shutdown,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WaitError {
-    Timeout,
-    Disconnected,
-}
-
-trait EventSource {
-    fn recv_timeout(&self, timeout: Duration) -> Result<DaemonEvent, WaitError>;
-    fn drain_inbox_changed(&self, paths: &mut Vec<PathBuf>);
-}
-
-impl EventSource for mpsc::Receiver<DaemonEvent> {
-    fn recv_timeout(&self, timeout: Duration) -> Result<DaemonEvent, WaitError> {
-        self.recv_timeout(timeout).map_err(Into::into)
-    }
-
-    fn drain_inbox_changed(&self, paths: &mut Vec<PathBuf>) {
-        while let Ok(DaemonEvent::InboxChanged { paths: more_paths }) = self.try_recv() {
-            paths.extend(more_paths);
-        }
-    }
-}
-
-impl From<mpsc::RecvTimeoutError> for WaitError {
-    fn from(value: mpsc::RecvTimeoutError) -> Self {
-        match value {
-            mpsc::RecvTimeoutError::Timeout => Self::Timeout,
-            mpsc::RecvTimeoutError::Disconnected => Self::Disconnected,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum IdleWaitOutcome {
-    WakeFromInbox { paths: Vec<PathBuf> },
-    WakeFromSchedule,
-    Shutdown,
-    Disconnected,
-    StayIdle,
-}
-
-/// Wait for an inbox/shutdown event or for the scheduled wake deadline to arrive.
-///
-/// The caller typically caps `timeout` far below the real wake deadline so the
-/// daemon stays responsive to shutdown and idle-loop housekeeping. Because of
-/// that cap, a bare timeout is NOT sufficient evidence the wake fired — this
-/// function re-queries `now_fn` on timeout and only reports
-/// `WakeFromSchedule` when the deadline has actually been reached. Otherwise
-/// it reports `StayIdle` so the caller loops back to sleep.
-fn wait_for_idle_event(
-    source: &impl EventSource,
-    timeout: Duration,
-    scheduled_wake: Option<NaiveDateTime>,
-    now_fn: impl FnOnce() -> NaiveDateTime,
-) -> IdleWaitOutcome {
-    match source.recv_timeout(timeout) {
-        Ok(DaemonEvent::InboxChanged { mut paths }) => {
-            source.drain_inbox_changed(&mut paths);
-            IdleWaitOutcome::WakeFromInbox {
-                paths: dedupe_paths(paths),
-            }
-        }
-        Ok(DaemonEvent::Shutdown) => IdleWaitOutcome::Shutdown,
-        Err(WaitError::Timeout) => match scheduled_wake {
-            Some(deadline) if now_fn() >= deadline => IdleWaitOutcome::WakeFromSchedule,
-            _ => IdleWaitOutcome::StayIdle,
-        },
-        Err(WaitError::Disconnected) => IdleWaitOutcome::Disconnected,
-    }
-}
-
-fn dedupe_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    let mut deduped = Vec::new();
-    for path in paths {
-        if !deduped.iter().any(|existing| existing == &path) {
-            deduped.push(path);
-        }
-    }
-    deduped
-}
-
-/// True if a `WakeFromInbox` event should be dropped instead of spawning a
-/// new session.
-///
-/// The notify watcher forwards file-arrival events under `messages/inbox`
-/// (creates and renames into the directory; atomic tmp+rename writers only
-/// produce the latter), including any rename shuffling caused by
-/// `MessageStore` archiving a batch the agent claimed mid-session (e.g. after
-/// mail rejected its parked hibernate). Those events sit
-/// queued on the channel while the session is active and would otherwise
-/// look like a fresh wake once the idle loop resumes, even though the inbox
-/// is empty. Ignore the wake iff all three hold:
-///   (a) `paths` is non-empty — an empty path list carries no evidence about
-///       which files arrived, so it must always wake regardless of inbox
-///       state (fail open).
-///   (b) every path lies inside `inbox_dir` — a mixed batch (e.g. some other
-///       watched dir) must still wake.
-///   (c) the caller has already determined the inbox is empty. A listing
-///       error must be treated as non-empty (fail open — wake rather than
-///       risk stranding a message unread).
-fn should_ignore_inbox_wake(paths: &[PathBuf], inbox_dir: &Path, inbox_empty: bool) -> bool {
-    if paths.is_empty() || !inbox_empty {
-        return false;
-    }
-    paths.iter().all(|path| path_is_within(inbox_dir, path))
-}
-
-/// Canonicalize-or-fallback containment check. A stale watcher path usually
-/// no longer exists (it was archived away), so canonicalizing it directly
-/// fails; canonicalizing only the raw path while the root resolves symlinks
-/// (e.g. macOS `/var` → `/private/var` temp dirs) would make the two sides
-/// disagree. Resolve the path's parent directory instead — for inbox events
-/// that is the inbox dir itself, which still exists — and re-attach the file
-/// name. Any residual mismatch returns false, which fails open into a wake.
-fn path_is_within(root: &Path, path: &Path) -> bool {
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    if let Ok(path) = path.canonicalize() {
-        return path.starts_with(&root);
-    }
-    match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) => {
-            let parent = parent
-                .canonicalize()
-                .unwrap_or_else(|_| parent.to_path_buf());
-            parent.join(name).starts_with(&root)
-        }
-        _ => path.starts_with(&root),
-    }
-}
-
-/// Watches one or more directories for new files and sends events to a
-/// channel. Historically this only watched `messages/inbox/`, but it now
-/// accepts an arbitrary list of paths configured via `watch_dirs`.
-pub struct InboxWatcher {
-    _watcher: RecommendedWatcher,
-}
-
-impl InboxWatcher {
-    /// Start watching the given directories. Sends `DaemonEvent::InboxChanged`
-    /// with changed paths to `tx` when a new file is created in any of them.
-    pub fn start(paths: &[PathBuf], tx: mpsc::Sender<DaemonEvent>) -> Result<Self> {
-        if paths.is_empty() {
-            anyhow::bail!("InboxWatcher requires at least one path");
-        }
-
-        let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-            if let Ok(event) = res {
-                // Atomic writers (tmp-file + rename, e.g. feishu-collaborate's
-                // inbox writer) never produce a Create event: the file appears
-                // via a rename-into-dir instead. Treat those as new files too.
-                let is_new_file = event.kind.is_create()
-                    || matches!(
-                        event.kind,
-                        notify::EventKind::Modify(notify::event::ModifyKind::Name(
-                            notify::event::RenameMode::To
-                                | notify::event::RenameMode::Both
-                                | notify::event::RenameMode::Any,
-                        ))
-                    );
-                if is_new_file {
-                    let _ = tx.send(DaemonEvent::InboxChanged { paths: event.paths });
-                }
-            }
-        })
-        .context("Failed to create file watcher")?;
-
-        for path in paths {
-            watcher
-                .watch(path, RecursiveMode::NonRecursive)
-                .with_context(|| format!("Failed to watch {}", path.display()))?;
-        }
-
-        Ok(Self { _watcher: watcher })
     }
 }
 
@@ -268,13 +80,24 @@ impl SessionLoopOutcome {
     }
 }
 
+mod diagnostics;
 pub(super) mod dialog;
 mod effects;
 mod inbox;
 mod request;
 mod schedule;
 mod session;
+mod startup;
+mod watcher;
 
+pub use watcher::{DaemonEvent, InboxWatcher};
+
+use diagnostics::{
+    agent_retry_backoff, crash_diagnostic_reference, daemon_missing_outbound_text,
+    daemon_unanswered_reply_text, inbox_retry_delay_minutes, ipc_protocol_response,
+    resolve_child_exit, resolve_interrupted_session, session_has_retry_blocking_side_effects,
+    session_prompt_notice, SessionInterruption, MAX_AGENT_RETRIES,
+};
 use effects::{ReplyAuthor, SessionEffects};
 use inbox::SessionInboxState;
 use schedule::{
@@ -283,6 +106,13 @@ use schedule::{
 };
 #[cfg(test)]
 use schedule::{detect_delayed_wake, WAKE_TIME_FMT};
+use startup::{
+    resolve_watch_dirs, watcher_startup_notice, StartupDiagnostics, StartupPlatform,
+    StartupResources, SystemStartupPlatform, WatcherStartupNotice,
+};
+use watcher::{should_ignore_inbox_wake, wait_for_idle_event, IdleWaitOutcome};
+#[cfg(test)]
+use watcher::{EventSource, WaitError};
 
 #[cfg(test)]
 use request::TodoRequest;
@@ -294,26 +124,6 @@ use request::{
 #[cfg(test)]
 use session::ChildExitStatus;
 use session::{ProcessSessionLauncher, SessionLauncher, SessionRuntime};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SessionInterruption {
-    Shutdown,
-    Timeout,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct InterruptedSessionDecision {
-    outcome: SessionLoopOutcome,
-    finish_reason: &'static str,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ChildExitDecision {
-    outcome: SessionLoopOutcome,
-    finish_reason: &'static str,
-    quick_exit: bool,
-    retryable: bool,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LoopControl {
@@ -370,50 +180,6 @@ struct EventLoopMutations<'a> {
 /// failing write hot.
 const TODO_CLAIM_RETRY_DELAY: Duration = Duration::from_secs(60);
 
-/// Backoff cap (minutes) when unread inbox messages remain after repeated
-/// unsuccessful sessions, so stranded mail always retries without busy-looping.
-const INBOX_RETRY_CAP_MINUTES: i64 = 60;
-
-/// Compute bounded exponential retry delay for unread inbox messages left
-/// behind after a failed session: 1m, 2m, 4m, 8m, 16m, 32m, capped at 60m.
-fn inbox_retry_delay_minutes(consecutive_failures: u32) -> i64 {
-    let shift = consecutive_failures.saturating_sub(1).min(6);
-    (1_i64 << shift).min(INBOX_RETRY_CAP_MINUTES)
-}
-
-/// Non-disclosing pointer appended to crash fallback messages. Raw agent
-/// stdout/stderr stays in the owner-only `cryo-agent.log` so invite holders
-/// and external sync bridges never receive unsanitized diagnostics or secrets.
-fn crash_diagnostic_reference(session_number: u32) -> String {
-    if session_number > 0 {
-        format!(
-            "\n\nDiagnostics for session #{session_number} are in the owner log (`cryo-agent.log`)."
-        )
-    } else {
-        "\n\nDiagnostics are in the owner log (`cryo-agent.log`).".to_string()
-    }
-}
-
-fn daemon_unanswered_reply_text(clean_hibernate: bool) -> &'static str {
-    if clean_hibernate {
-        "(daemon: agent hibernated without replying)"
-    } else {
-        "(daemon: agent crashed before replying)"
-    }
-}
-
-fn daemon_missing_outbound_text(clean_hibernate: bool) -> &'static str {
-    if clean_hibernate {
-        "(daemon: agent hibernated without sending anything)"
-    } else {
-        "(daemon: agent crashed before sending)"
-    }
-}
-
-fn session_has_retry_blocking_side_effects(inbox_state: &SessionInboxState) -> bool {
-    inbox_state.has_claimed_batch() || inbox_state.has_agent_outbound_message()
-}
-
 /// Response released to a parked hibernate when new inbox mail arrives inside
 /// the reply window: the sleep is rejected, the agent handles the work.
 pub(super) const HIBERNATE_LINGER_INBOX_RESPONSE: &str =
@@ -425,213 +191,6 @@ pub(super) const HIBERNATE_LINGER_INBOX_RESPONSE: &str =
 /// session with a proper wake prompt.
 pub(super) const HIBERNATE_LINGER_TODO_DUE_RESPONSE: &str =
     "Hibernating. (A TODO is due; the daemon will run it in a fresh session.)";
-
-/// Retry transient agent-runner failures before surfacing a final daemon
-/// fallback. The count is retries after the initial attempt.
-const MAX_AGENT_RETRIES: usize = 10;
-
-fn agent_retry_backoff(retry_number: usize) -> Duration {
-    debug_assert!(retry_number >= 1);
-    Duration::from_secs(1_u64 << retry_number.saturating_sub(1).min(63))
-}
-
-fn ipc_protocol_response(protocol_version: u32) -> crate::socket::Response {
-    let daemon_version = crate::socket::IPC_PROTOCOL_VERSION;
-    if protocol_version == daemon_version {
-        return crate::socket::Response {
-            ok: true,
-            message: format!("IPC protocol {daemon_version}"),
-        };
-    }
-
-    crate::socket::Response {
-        ok: false,
-        message: format!(
-            "IPC protocol mismatch: daemon uses {daemon_version}, client uses {protocol_version}. \
-             Run `cryo restart` after installing matching `cryo` and `cryo-agent` binaries."
-        ),
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct StartupDiagnostics {
-    registry_warning: Option<String>,
-    watcher_warning: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WatcherStartupNotice<'a> {
-    Warning(&'a str),
-    Started,
-    Silent,
-}
-
-/// Resolve the configured watch directories into absolute filesystem paths.
-/// Relative entries are interpreted against the chamber directory. Paths that
-/// do not currently exist are filtered out; the daemon does not auto-create
-/// arbitrary watch targets (other than the canonical `messages/inbox` already
-/// scaffolded by `cryo init`).
-fn resolve_watch_dirs(chamber_dir: &Path, configured: &[PathBuf]) -> Vec<PathBuf> {
-    configured
-        .iter()
-        .map(|p| {
-            if p.is_absolute() {
-                p.clone()
-            } else {
-                chamber_dir.join(p)
-            }
-        })
-        .filter(|p| p.exists())
-        .collect()
-}
-
-fn watcher_startup_notice(
-    watcher_warning: Option<&str>,
-    watcher_started: bool,
-) -> WatcherStartupNotice<'_> {
-    match (watcher_warning, watcher_started) {
-        (Some(warning), _) => WatcherStartupNotice::Warning(warning),
-        (None, true) => WatcherStartupNotice::Started,
-        (None, false) => WatcherStartupNotice::Silent,
-    }
-}
-
-#[derive(Debug)]
-struct StartupResources<S, W> {
-    sock_path: PathBuf,
-    server: S,
-    watcher: Option<W>,
-    diagnostics: StartupDiagnostics,
-}
-
-trait StartupPlatform {
-    type Server;
-    type Watcher;
-
-    fn register_signal_handlers(&self, shutdown: &Arc<AtomicBool>) -> Result<()>;
-    fn bind_socket_server(&self, sock_path: &Path) -> Result<Self::Server>;
-    fn register_registry(&self, dir: &Path, sock_path: &Path) -> Result<()>;
-    fn start_inbox_watcher(
-        &self,
-        paths: &[PathBuf],
-        tx: mpsc::Sender<DaemonEvent>,
-    ) -> Result<Self::Watcher>;
-}
-
-struct SystemStartupPlatform;
-
-impl StartupPlatform for SystemStartupPlatform {
-    type Server = crate::socket::SocketServer;
-    type Watcher = InboxWatcher;
-
-    fn register_signal_handlers(&self, shutdown: &Arc<AtomicBool>) -> Result<()> {
-        flag::register(SIGTERM, Arc::clone(shutdown))
-            .context("Failed to register SIGTERM handler")?;
-        flag::register(SIGINT, Arc::clone(shutdown))
-            .context("Failed to register SIGINT handler")?;
-        Ok(())
-    }
-
-    fn bind_socket_server(&self, sock_path: &Path) -> Result<Self::Server> {
-        let server = crate::socket::SocketServer::bind(sock_path)?;
-        server.set_nonblocking(true)?;
-        Ok(server)
-    }
-
-    fn register_registry(&self, dir: &Path, sock_path: &Path) -> Result<()> {
-        crate::registry::register(dir, Some(sock_path))?;
-        Ok(())
-    }
-
-    fn start_inbox_watcher(
-        &self,
-        paths: &[PathBuf],
-        tx: mpsc::Sender<DaemonEvent>,
-    ) -> Result<Self::Watcher> {
-        InboxWatcher::start(paths, tx)
-    }
-}
-
-fn resolve_interrupted_session(
-    interruption: SessionInterruption,
-    hibernate_outcome: Option<SessionLoopOutcome>,
-) -> InterruptedSessionDecision {
-    match (interruption, hibernate_outcome) {
-        (SessionInterruption::Shutdown, Some(outcome)) => InterruptedSessionDecision {
-            outcome,
-            finish_reason: "daemon shutdown — using agent's hibernate outcome",
-        },
-        (SessionInterruption::Timeout, Some(outcome)) => InterruptedSessionDecision {
-            outcome,
-            finish_reason: "session timeout — using agent's hibernate outcome",
-        },
-        (SessionInterruption::Shutdown, None) => InterruptedSessionDecision {
-            outcome: SessionLoopOutcome::ValidationFailed {
-                quick_exit: false,
-                retryable: false,
-            },
-            finish_reason: "daemon shutdown — agent terminated",
-        },
-        (SessionInterruption::Timeout, None) => InterruptedSessionDecision {
-            outcome: SessionLoopOutcome::ValidationFailed {
-                quick_exit: false,
-                retryable: false,
-            },
-            finish_reason: "session timeout — agent killed",
-        },
-    }
-}
-
-const QUICK_EXIT_THRESHOLD: Duration = Duration::from_secs(5);
-
-fn resolve_child_exit(
-    hibernate_outcome: Option<SessionLoopOutcome>,
-    elapsed: Duration,
-    exit_code: Option<i32>,
-) -> ChildExitDecision {
-    if let Some(outcome) = hibernate_outcome {
-        return ChildExitDecision {
-            outcome,
-            finish_reason: "session complete",
-            quick_exit: false,
-            retryable: false,
-        };
-    }
-
-    let quick_exit = elapsed < QUICK_EXIT_THRESHOLD;
-    let retryable = exit_code.is_some_and(|code| code != 0) || quick_exit;
-    ChildExitDecision {
-        outcome: SessionLoopOutcome::ValidationFailed {
-            quick_exit,
-            retryable,
-        },
-        finish_reason: "agent exited without hibernate",
-        quick_exit,
-        retryable,
-    }
-}
-
-const PREVIOUS_SESSION_CRASH_NOTICE: &str =
-    "PREVIOUS SESSION CRASHED: The agent exited without calling \
-     `cryo-agent hibernate`. Any inbox messages the previous session \
-     received were already archived when they were read. Check \
-     `messages/inbox/archive/` if you need to inspect them, then send \
-     a human-visible response via \
-     `cryo-agent send` if the user is still waiting for a response. \
-     Any TODO that triggered the crashed wake has been re-queued \
-     with an `(attempt k)` suffix and an exponential delay.";
-
-fn session_prompt_notice(
-    delayed_wake: Option<&str>,
-    previous_session_crashed: bool,
-) -> Option<String> {
-    match (delayed_wake, previous_session_crashed) {
-        (Some(delayed), true) => Some(format!("{delayed}\n\n{PREVIOUS_SESSION_CRASH_NOTICE}")),
-        (Some(delayed), false) => Some(delayed.to_string()),
-        (None, true) => Some(PREVIOUS_SESSION_CRASH_NOTICE.to_string()),
-        (None, false) => None,
-    }
-}
 
 /// Persists `CryoState` to disk. Abstracted so tests can inject a stub
 /// that fails on demand, covering the "disk write failed mid-loop" paths
