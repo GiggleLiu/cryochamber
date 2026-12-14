@@ -76,14 +76,14 @@ test('gear opens settings', async () => {
 test('empty state message when nothing visible', () => {
   useAppStore.setState({ chambers: [] })
   render(<ProjectsView />)
-  expect(screen.getByText(/no projects/i)).toBeInTheDocument()
+  expect(screen.getByText(/no chambers yet/i)).toBeInTheDocument()
 })
 
 test('skeleton rows stand in for the list until the first register lands', () => {
   useAppStore.setState({ chambers: [], connection: 'connecting' })
   const { container } = render(<ProjectsView />)
   expect(container.querySelectorAll('.skeleton-row').length).toBeGreaterThan(0)
-  expect(screen.queryByText(/no projects/i)).toBeNull()
+  expect(screen.queryByText(/no chambers yet/i)).toBeNull()
 })
 
 describe('agent status dots', () => {
@@ -441,7 +441,7 @@ test('an owner whose chambers are all put away is told where they went', () => {
     ],
   })
   render(<ProjectsView />)
-  expect(screen.getByRole('heading', { name: 'No active projects' })).toBeInTheDocument()
+  expect(screen.getByRole('heading', { name: 'No active chambers' })).toBeInTheDocument()
   expect(screen.getByText(/2 completed or archived/)).toBeInTheDocument()
-  expect(screen.queryByText('No projects yet')).toBeNull()
+  expect(screen.queryByText('No chambers yet')).toBeNull()
 })

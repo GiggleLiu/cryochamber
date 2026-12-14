@@ -76,6 +76,17 @@ test('a rejected token shows an error and keeps the form', async () => {
   expect(useAppStore.getState().creds).toBeNull()
 })
 
+test('a network error explains connectivity rather than rejecting the token', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => {
+    throw new TypeError('Failed to fetch')
+  }))
+  render(<LoginView />)
+  await userEvent.type(await screen.findByLabelText(/access token/i), TOKEN)
+  await userEvent.click(screen.getByRole('button', { name: /sign in/i }))
+  expect(await screen.findByRole('alert')).toHaveTextContent(/could not reach the hub/i)
+  expect(useAppStore.getState().creds).toBeNull()
+})
+
 test('renders a stored login reason above the form', async () => {
   useAppStore.setState({
     loginReason: 'Your session is no longer valid — please sign in again.',

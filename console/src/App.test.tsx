@@ -4,7 +4,7 @@ import App, { takeInviteToken } from './App'
 import { useAppStore, resetAppStore } from './store/appStore'
 import { saveCredentials } from './store/auth'
 import { appAccessLink, setAppRuntime } from './lib/appBoot'
-import { MemoryHubsBackend } from './store/hubs'
+import { makeHubAccount, MemoryHubsBackend } from './store/hubs'
 
 const creds = { token: 'tok', name: 'Alice', role: 'owner' as const }
 
@@ -406,5 +406,76 @@ describe('the app shell', () => {
       ),
     )
     expect(screen.getByLabelText(/access token/i)).toHaveValue(token)
+  })
+
+  test('external links open via open_external_url and Android Back unwinds overlays before minimizing', async () => {
+    const invoke = vi.fn(async (cmd: string) => (cmd === 'take_opened_urls' ? [] : undefined))
+    ;(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {}
+    ;(window as unknown as { __TAURI__?: unknown }).__TAURI__ = {
+      core: { invoke },
+      event: { listen: vi.fn(async () => vi.fn()) },
+    }
+    const backend = new MemoryHubsBackend()
+    const hub = makeHubAccount({
+      url: 'https://hub.example',
+      label: 'Hub 1',
+      token: 'ab'.repeat(16),
+      name: 'Alice',
+      role: 'owner',
+      trust: { kind: 'https' },
+    })
+    await backend.save([hub])
+    setAppRuntime({
+      backend,
+      transportFor: () =>
+        (async (url: RequestInfo | URL) => {
+          const s = String(url)
+          if (s.endsWith('/api/whoami')) {
+            return new Response(JSON.stringify({ role: 'owner', name: 'Alice' }), { status: 200 })
+          }
+          if (s.endsWith('/api/host-config')) {
+            return new Response(JSON.stringify({ default_agent: 'agy' }), { status: 200 })
+          }
+          if (s.includes('/messages')) {
+            return new Response(JSON.stringify({ messages: [], next: null }), { status: 200 })
+          }
+          return new Response(JSON.stringify([{ id: 'cham-a', name: 'alpha' }]), { status: 200 })
+        }) as typeof fetch,
+    })
+
+    render(<App />)
+    await screen.findByRole('heading', { name: 'Chambers' })
+
+    // Open a chamber, then open Settings, then click external link, then unwind with Android Back.
+    await userEvent.click(await screen.findByRole('button', { name: /alpha/ }))
+    expect(useAppStore.getState().view.name).toBe('conversation')
+    act(() => {
+      useAppStore.getState().setSettingsOpen(true)
+    })
+    const feedback = await screen.findByRole('link', { name: /send feedback/i })
+    await userEvent.click(feedback)
+    expect(invoke).toHaveBeenCalledWith(
+      'open_external_url',
+      expect.objectContaining({ url: expect.stringContaining('github.com/GiggleLiu/cryochamber') }),
+    )
+
+    // First Back closes Settings sheet.
+    act(() => {
+      window.dispatchEvent(new CustomEvent('cryo:android-back'))
+    })
+    expect(useAppStore.getState().settingsOpen).toBe(false)
+    expect(useAppStore.getState().view.name).toBe('conversation')
+
+    // Second Back leaves Conversation back to Chambers list.
+    act(() => {
+      window.dispatchEvent(new CustomEvent('cryo:android-back'))
+    })
+    expect(useAppStore.getState().view.name).toBe('projects')
+
+    // Third Back on root screen minimizes the Android app.
+    act(() => {
+      window.dispatchEvent(new CustomEvent('cryo:android-back'))
+    })
+    expect(invoke).toHaveBeenCalledWith('minimize_app', undefined)
   })
 })

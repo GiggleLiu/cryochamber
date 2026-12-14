@@ -4,12 +4,21 @@ import { isSseStall } from '../api/sse'
 import { HubClient } from '../api/hubClient'
 import { HubRouter, type ConsoleClient } from '../api/hubRouter'
 import { chamberKey } from '../lib/hubKeys'
+import { isCertPinMismatch } from '../lib/pinnedFetch'
 import { useAppStore } from '../store/appStore'
 import { emitChamberEvent } from '../store/chamberEvents'
 
 /** Thrown out of the SSE callback when the hub says the chamber index changed:
  * the loop unwinds to its top and re-registers. */
 class ReregisterSignal extends Error {}
+
+/** Thrown when the browser comes back online or resumes from background after
+ * sleeping long enough that a mobile NAT/TCP socket may be half-open. */
+class WakeReconnectSignal extends Error {}
+
+/** Minimum time spent hidden before returning to foreground triggers a
+ * proactive SSE reconnect (avoids thrashing on quick app switches). */
+const FOREGROUND_RECONNECT_MS = 3_000
 
 /** How long an SSE connection must stay open, with no event at all, before it
  * counts as healthy enough to reset the backoff. */
@@ -35,6 +44,7 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
     const finish = () => {
       clearTimeout(timer)
       document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('online', finish)
       signal?.removeEventListener('abort', finish)
       resolve()
     }
@@ -43,6 +53,7 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
     }
     timer = setTimeout(finish, ms)
     document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('online', finish)
     signal?.addEventListener('abort', finish, { once: true })
   })
 }
@@ -126,6 +137,26 @@ export function useEventLoop(): void {
             backoff = 1000
           }
           const healthTimer = setTimeout(markHealthy, SSE_HEALTHY_MS)
+          // Per-stream controller so waking from mobile sleep or regaining
+          // network cuts a half-open SSE socket immediately without tearing
+          // down the outer loop.
+          const streamAbort = new AbortController()
+          let hiddenAt: number | null = null
+          const onOuterAbort = () => streamAbort.abort(abort.signal.reason)
+          const onOnline = () => streamAbort.abort(new WakeReconnectSignal())
+          const onVisibility = () => {
+            if (document.visibilityState === 'hidden') {
+              hiddenAt = Date.now()
+            } else if (hiddenAt !== null && Date.now() - hiddenAt >= FOREGROUND_RECONNECT_MS) {
+              hiddenAt = null
+              streamAbort.abort(new WakeReconnectSignal())
+            } else {
+              hiddenAt = null
+            }
+          }
+          abort.signal.addEventListener('abort', onOuterAbort, { once: true })
+          window.addEventListener('online', onOnline)
+          document.addEventListener('visibilitychange', onVisibility)
           try {
             await client.events((event, payload) => {
               markHealthy()
@@ -184,9 +215,12 @@ export function useEventLoop(): void {
                 // malformed payload: skip (the index signal is thrown above,
                 // outside this try, so it is never swallowed here)
               }
-            }, abort.signal)
+            }, streamAbort.signal)
           } finally {
             clearTimeout(healthTimer)
+            abort.signal.removeEventListener('abort', onOuterAbort)
+            window.removeEventListener('online', onOnline)
+            document.removeEventListener('visibilitychange', onVisibility)
           }
           if (stopped) return
           // Stream ended cleanly → the loop reconnects, but there is a gap
@@ -205,10 +239,9 @@ export function useEventLoop(): void {
             if (stopped) return
             continue
           }
-          if (isSseStall(e)) {
-            // A half-open connection: nothing arrived for SSE_STALL_MS but the
-            // socket never closed. The hub is not known to be down, so this is
-            // not a failure to back off from — reconnect now, at the floor.
+          if (e instanceof WakeReconnectSignal || isSseStall(e)) {
+            // A half-open or backgrounded socket: reconnect immediately without
+            // exponential backoff penalty.
             backoff = 1000
             store.getState().setConnectionForHub(hubId, 'connecting')
             continue
@@ -216,6 +249,13 @@ export function useEventLoop(): void {
           // A 401 already signed the app out inside the client; this loop's
           // job is only to stop — this hub's, not the other hubs'.
           if (isUnauthorized(e)) return
+          // A pinned TLS certificate mismatch will never heal by retrying:
+          // surface it distinctly so the operator can re-pin the hub in place.
+          if (isCertPinMismatch(e)) {
+            if (hubId) store.getState().markHubPinFailed(hubId)
+            store.getState().setConnectionForHub(hubId, 'offline')
+            return
+          }
           store.getState().setConnectionForHub(hubId, 'offline')
           await sleep(backoff, abort.signal)
           backoff = Math.min(backoff * 2, 30000)

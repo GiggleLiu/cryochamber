@@ -1,5 +1,8 @@
 /** Shared attachment helpers. Fetching is the client's job (it owns the token
  * and the 401 hook); what stays here is everything about the href and the save. */
+import { isAndroidTauri } from './env'
+import { b64encode } from './pinnedFetch'
+import { tauriInvoke } from './tauri'
 
 /** Chamber attachment routes: /api/chambers/{id}/files/{name}. They need the
  * Authorization header, so a plain navigation would 401. */
@@ -56,9 +59,33 @@ export function filenameFromHref(href: string): string {
   }
 }
 
-/** Save a blob under `name` via a temporary anchor. The object URL is revoked
- * lazily — Safari aborts the save when it is revoked synchronously. */
-export function triggerBlobDownload(blob: Blob, name: string): void {
+async function blobToUint8Array(blob: Blob): Promise<Uint8Array> {
+  if (typeof blob.arrayBuffer === 'function') {
+    return new Uint8Array(await blob.arrayBuffer())
+  }
+  const buffer = await new Promise<ArrayBuffer>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(reader.result as ArrayBuffer)
+    reader.onerror = () => reject(reader.error ?? new Error('Could not read file'))
+    reader.readAsArrayBuffer(blob)
+  })
+  return new Uint8Array(buffer)
+}
+
+/** Save a blob under `name`. On Android Tauri, WebView drops `blob:` anchor
+ * downloads, so bytes go through the native `FileProvider` share/save bridge.
+ * Everywhere else uses a temporary anchor whose object URL is revoked lazily
+ * (Safari aborts the save if revoked synchronously). */
+export async function triggerBlobDownload(blob: Blob, name: string): Promise<void> {
+  if (isAndroidTauri()) {
+    const bytes = await blobToUint8Array(blob)
+    await tauriInvoke('save_or_share_file', {
+      filename: name,
+      mime: blob.type || 'application/octet-stream',
+      dataB64: b64encode(bytes),
+    })
+    return
+  }
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
   link.href = url
@@ -75,5 +102,5 @@ export async function downloadUpload(
   url: string,
 ): Promise<void> {
   const blob = await fetchBlob(url)
-  triggerBlobDownload(blob, filenameFromHref(url))
+  await triggerBlobDownload(blob, filenameFromHref(url))
 }

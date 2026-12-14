@@ -23,6 +23,7 @@ import {
 import { accountKey } from '../lib/account'
 import { resetChamberEvents } from './chamberEvents'
 import { writeViewHash } from '../lib/hashRoute'
+import { discardPrewarmedVoiceAudio, prewarmVoiceAudio } from '../lib/voiceSession'
 
 /** Per account: whether the projects list shows the completed and archived
  * folds. A name is reusable and a token is not, so the preference is keyed on
@@ -196,6 +197,10 @@ export interface AppState {
   /** Hubs whose token the hub refused: one hub signing out must not sign the
    * app out, so the failure is a note on that hub's row instead. */
   authFailedHubs: string[]
+  /** Hubs whose TLS certificate no longer matches the user's pinned fingerprint. */
+  pinFailedHubs: string[]
+  /** True when app boot could not read saved hub credentials from device storage. */
+  hubLoadFailed: boolean
   view: View
   settingsOpen: boolean
   /** A newer console build is installed and waiting; the UpdateBar offers a
@@ -236,6 +241,7 @@ export interface AppState {
     hubs: HubAccount[],
     backend: HubsBackend,
     makeClient: (hub: HubAccount) => HubClient,
+    loadFailed?: boolean,
   ): void
   /** Add an access link, or refresh the metadata for that exact URL+token.
    * Different tokens on one hub remain separate because their scopes can expose
@@ -266,13 +272,14 @@ export interface AppState {
   startCall(chamberId: string): void
   endCall(): void
   markHubAuthFailed(hubId: string): void
+  markHubPinFailed(hubId: string): void
   navigate(v: View, options?: { replace?: boolean }): void
   setSettingsOpen(open: boolean): void
   setUpdateAvailable(v: boolean): void
   setChambers(list: Chamber[]): void
   /** Merge fresh liveness into the chambers already on screen. */
   updateChamberStatus(list: Chamber[]): void
-  setMessages(chamberId: string, msgs: ChamberMessage[]): void
+  setMessages(chamberId: string, msgs: ChamberMessage[], options?: { preserveOlder?: boolean }): void
   applyMessage(m: ChamberMessage): void
   markRead(chamberId: string): void
   /** Forget a chamber we no longer have access to: it leaves the list, its
@@ -310,6 +317,8 @@ const initialData = {
   versionByHub: {} as Record<string, string | null>,
   connectionByHub: {} as Record<string, Connection>,
   authFailedHubs: [] as string[],
+  pinFailedHubs: [] as string[],
+  hubLoadFailed: false,
   view: { name: 'projects' } as View,
   settingsOpen: false,
   updateAvailable: false,
@@ -461,7 +470,7 @@ export const useAppStore = create<AppState>()((set, get) => {
       set({ ...initialData, loginReason: reason ?? null })
     },
 
-    initApp: (hubs, backend, makeClient) => {
+    initApp: (hubs, backend, makeClient, loadFailed = false) => {
       hubClientFactory = makeClient
       // Hydrate from every hub's cache before a single round-trip, as browser
       // mode does at sign-in: the list and recent messages paint immediately,
@@ -506,6 +515,9 @@ export const useAppStore = create<AppState>()((set, get) => {
         // With no hubs there is no index to wait for — the app shows Add Hub.
         chambersLoaded: hubs.length === 0,
         authFailedHubs: [],
+        pinFailedHubs: [],
+        hubLoadFailed: loadFailed,
+        ...(loadFailed ? {} : { loginReason: null }),
         view: { name: 'projects' },
         showCompletedArchived: loadAppShowCompleted(),
       })
@@ -545,6 +557,9 @@ export const useAppStore = create<AppState>()((set, get) => {
         // Every caller has just authenticated this token, so whatever the old
         // one failed with is history.
         authFailedHubs: state.authFailedHubs.filter((id) => id !== hub.id),
+        pinFailedHubs: state.pinFailedHubs.filter((id) => id !== hub.id),
+        hubLoadFailed: false,
+        loginReason: null,
       })
       await state.hubsBackend?.save(hubs)
     },
@@ -595,6 +610,7 @@ export const useAppStore = create<AppState>()((set, get) => {
         connectionByHub,
         connection: aggregateConnection(connectionByHub),
         authFailedHubs: state.authFailedHubs.filter((id) => id !== hubId),
+        pinFailedHubs: state.pinFailedHubs.filter((id) => id !== hubId),
         activeCallChamberId,
         // A conversation on a forgotten hub has nowhere left to talk to.
         view: leavingConversation ? { name: 'projects' } : state.view,
@@ -627,14 +643,29 @@ export const useAppStore = create<AppState>()((set, get) => {
             : { ...state.versionByHub, [hubId]: who.version },
       })),
 
-    startCall: (chamberId) => set({ activeCallChamberId: chamberId }),
-    endCall: () => set({ activeCallChamberId: null }),
+    startCall: (chamberId) => {
+      // Unlock AudioContext synchronously while still inside the tap gesture
+      // (required on iOS Safari before React mounts CallOverlay).
+      prewarmVoiceAudio()
+      set({ activeCallChamberId: chamberId })
+    },
+    endCall: () => {
+      discardPrewarmedVoiceAudio()
+      set({ activeCallChamberId: null })
+    },
 
     markHubAuthFailed: (hubId) =>
       set((state) =>
         state.authFailedHubs.includes(hubId)
           ? state
           : { authFailedHubs: [...state.authFailedHubs, hubId] },
+      ),
+
+    markHubPinFailed: (hubId) =>
+      set((state) =>
+        state.pinFailedHubs.includes(hubId)
+          ? state
+          : { pinFailedHubs: [...state.pinFailedHubs, hubId] },
       ),
 
     navigate: (v, options) => {
@@ -695,17 +726,23 @@ export const useAppStore = create<AppState>()((set, get) => {
     },
 
     /** The mailbox fetch is the whole history: it replaces what we had, except
-     * live messages newer than anything fetched (they raced the fetch). */
-    setMessages: (chamberId, msgs) => {
+     * live messages newer than anything fetched (they raced the fetch), and —
+     * when `preserveOlder` is set for a reconnect refresh of page 1 — older
+     * pages the user already scrolled back into. */
+    setMessages: (chamberId, msgs, options) => {
       set((state) => {
+        const existing = state.messagesByChamber[chamberId] ?? []
+        const oldest = msgs.length ? messageKey(msgs[0]) : ''
         const newest = msgs.length ? messageKey(msgs[msgs.length - 1]) : ''
-        const raced = (state.messagesByChamber[chamberId] ?? []).filter(
-          (m) => messageKey(m) > newest,
-        )
+        const raced = existing.filter((m) => messageKey(m) > newest)
+        const older =
+          options?.preserveOlder && msgs.length > 0
+            ? existing.filter((m) => messageKey(m) < oldest)
+            : []
         return {
           messagesByChamber: {
             ...state.messagesByChamber,
-            [chamberId]: mergeMessages(msgs, raced),
+            [chamberId]: mergeMessages(older, msgs, raced),
           },
           loadedChambers: state.loadedChambers.includes(chamberId)
             ? state.loadedChambers
@@ -799,7 +836,9 @@ export const useAppStore = create<AppState>()((set, get) => {
     setConnectionForHub: (hubId, c) =>
       set((state) => {
         const connectionByHub = { ...state.connectionByHub, [hubId]: c }
-        return { connectionByHub, connection: aggregateConnection(connectionByHub) }
+        const pinFailedHubs =
+          c === 'live' ? state.pinFailedHubs.filter((id) => id !== hubId) : state.pinFailedHubs
+        return { connectionByHub, pinFailedHubs, connection: aggregateConnection(connectionByHub) }
       }),
 
     setHubRole: (role) => set({ hubRole: role }),

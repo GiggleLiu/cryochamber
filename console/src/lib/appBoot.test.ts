@@ -55,6 +55,21 @@ describe('parseInviteLink', () => {
       parseInviteLink('cryochamber://add?hub=ftp%3A%2F%2Fhub.local#invite=' + 'a'.repeat(32)),
     ).toBeNull()
   })
+
+  it('extracts invite links from Android shared text and data:text/plain URIs', () => {
+    const token = 'd'.repeat(32)
+    expect(
+      parseInviteLink(`Check out my project room: https://box.example/#invite=${token}.`),
+    ).toEqual({
+      url: 'https://box.example',
+      token,
+    })
+    const encoded = encodeURIComponent(`Join here: cryochamber://add?hub=https%3A%2F%2Fbox.example#invite=${token}`)
+    expect(parseInviteLink(`data:text/plain;charset=utf-8,${encoded}`)).toEqual({
+      url: 'https://box.example',
+      token,
+    })
+  })
 })
 
 describe('bootApp', () => {

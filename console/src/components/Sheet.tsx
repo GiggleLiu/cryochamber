@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, type ReactNode } from 'react'
+import { registerBackHandler } from '../lib/backStack'
 import { ChevronLeft, Close } from './Icon'
 
 /**
@@ -46,17 +47,23 @@ export function Sheet({
     dialog?.showModal()
     closeRef.current?.focus()
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return
-      // Sheets stack: a detail sheet opens over the one that listed it, and
-      // both are listening on the document. Only the topmost may take the key,
-      // or one Escape would close the whole stack.
-      const open = document.querySelectorAll('.sheet[role="dialog"]')
-      if (open[open.length - 1] !== rootRef.current) return
+      if (e.key !== 'Escape' || e.defaultPrevented) return
+      // Dialogs stack (sheets, image lightbox, CallOverlay). Only the topmost
+      // open dialog may consume Escape, or one keypress closes the whole stack.
+      const open = document.querySelectorAll('dialog[open]')
+      if (open.length > 0 && open[open.length - 1] !== rootRef.current) return
+      const sheets = document.querySelectorAll('.sheet[role="dialog"]')
+      if (sheets[sheets.length - 1] !== rootRef.current) return
       e.preventDefault()
       onCloseRef.current()
     }
+    const unregisterBack = registerBackHandler(() => {
+      onCloseRef.current()
+      return true
+    })
     document.addEventListener('keydown', onKey)
     return () => {
+      unregisterBack()
       document.removeEventListener('keydown', onKey)
       dialog?.close()
       // Where the focus came from is where it belongs when this closes —

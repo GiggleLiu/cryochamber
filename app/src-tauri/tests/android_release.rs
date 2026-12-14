@@ -1,5 +1,7 @@
 const GRADLE: &str = include_str!("../gen/android/app/build.gradle.kts");
 const MANIFEST: &str = include_str!("../gen/android/app/src/main/AndroidManifest.xml");
+const MAIN_ACTIVITY: &str =
+    include_str!("../gen/android/app/src/main/java/com/cryochamber/console/MainActivity.kt");
 const MACOS_PLIST: &str = include_str!("../Info.plist");
 const RELEASE_WORKFLOW: &str = include_str!("../../../.github/workflows/release.yml");
 const BRAND_ICON: &[u8] = include_bytes!("../icons/android/mipmap-xxxhdpi/ic_launcher.png");
@@ -42,4 +44,14 @@ fn native_shell_declares_microphone_permissions_for_voice_calls() {
     assert!(MANIFEST.contains("android.permission.RECORD_AUDIO"));
     assert!(MANIFEST.contains("android.permission.MODIFY_AUDIO_SETTINGS"));
     assert!(MACOS_PLIST.contains("NSMicrophoneUsageDescription"));
+}
+
+#[test]
+fn mobile_and_macos_shell_support_deep_links_insets_and_back_navigation() {
+    assert!(MANIFEST.contains("android:windowSoftInputMode=\"adjustResize\""));
+    assert!(MAIN_ACTIVITY.contains("WindowInsetsCompat.Type.ime()"));
+    assert!(MAIN_ACTIVITY.contains("OnBackPressedCallback"));
+    assert!(MAIN_ACTIVITY.contains("cryo:android-back"));
+    assert!(MACOS_PLIST.contains("<key>CFBundleURLTypes</key>"));
+    assert!(MACOS_PLIST.contains("<string>cryochamber</string>"));
 }

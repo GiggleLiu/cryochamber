@@ -1,7 +1,8 @@
 import { FilePreview } from './FilePreview'
 import { fileSize } from '../lib/attachments'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { sanitizeHtml } from './sanitize'
+import { registerBackHandler } from '../lib/backStack'
 import {
   chamberFileHref,
   filenameFromHref,
@@ -72,7 +73,7 @@ export function MessageBody({
   // must revoke the object URL it just made instead of caching it.
   const mounted = useRef(true)
   const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null)
-  const lightboxRef = useRef<HTMLDivElement>(null)
+  const lightboxRef = useRef<HTMLDialogElement>(null)
   const lightboxRestoreRef = useRef<HTMLElement | null>(null)
   // One inline alert slot for anything the body itself could not do: an
   // attachment that would not load, a clipboard that refused.
@@ -252,16 +253,31 @@ export function MessageBody({
   }, [])
 
   // A modal must take focus when it opens and return it when it closes, or a
-  // keyboard user lands at an arbitrary point in the message thread.
-  useEffect(() => {
+  // keyboard user lands at an arbitrary point in the message thread. Mounting
+  // on a native `<dialog>` puts the lightbox in the browser top-layer above any
+  // open Sheet or CallOverlay and keeps Escape from dismissing the parent Sheet.
+  useLayoutEffect(() => {
     if (!lightbox) return
-    lightboxRef.current?.focus()
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setLightbox(null)
+    const dialog = lightboxRef.current
+    if (dialog && typeof dialog.showModal === 'function' && !dialog.open) {
+      dialog.showModal()
     }
-    document.addEventListener('keydown', onKey)
+    dialog?.focus()
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      e.preventDefault()
+      e.stopPropagation()
+      setLightbox(null)
+    }
+    const unregisterBack = registerBackHandler(() => {
+      setLightbox(null)
+      return true
+    })
+    document.addEventListener('keydown', onKey, true)
     return () => {
-      document.removeEventListener('keydown', onKey)
+      unregisterBack()
+      document.removeEventListener('keydown', onKey, true)
+      if (dialog?.open && typeof dialog.close === 'function') dialog.close()
       const restoreTo = lightboxRestoreRef.current
       lightboxRestoreRef.current = null
       if (restoreTo && document.contains(restoreTo)) restoreTo.focus()
@@ -305,7 +321,7 @@ export function MessageBody({
     if (!fetchBlob) return
     try {
       const blob = await fetchBlob(href)
-      triggerBlobDownload(blob, name)
+      await triggerBlobDownload(blob, name)
       setNotice(null)
     } catch (e) {
       if (isUnauthorized(e)) return
@@ -429,17 +445,22 @@ export function MessageBody({
         </p>
       )}
       {lightbox && (
-        <div
+        <dialog
           className="lightbox"
           ref={lightboxRef}
           role="dialog"
           aria-modal="true"
           aria-label={lightbox.alt || 'Image'}
           tabIndex={-1}
+          onCancel={(e) => {
+            e.preventDefault()
+            e.stopPropagation()
+            setLightbox(null)
+          }}
           onClick={() => setLightbox(null)}
         >
           <img src={lightbox.src} alt={lightbox.alt} />
-        </div>
+        </dialog>
       )}
     </>
   )

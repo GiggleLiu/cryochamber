@@ -72,7 +72,7 @@ export async function bootApp(rt: AppRuntime): Promise<void> {
     loadError = HUB_LOAD_ERROR
   }
   const makeClient = makeClientFactory(rt)
-  useAppStore.getState().initApp(hubs, rt.backend, makeClient)
+  useAppStore.getState().initApp(hubs, rt.backend, makeClient, Boolean(loadError))
   if (loadError) useAppStore.setState({ loginReason: loadError })
   for (const hub of hubs) {
     void makeClient(hub)
@@ -118,15 +118,11 @@ export function appAccessLink(url: string, token: string): string {
   return link.toString()
 }
 
-/**
- * A browser invite link or `cryochamber://add` app link, split into the hub it
- * points at and the token it carries. Anything else is `null`, so the caller
- * can leave the form alone.
- */
-export function parseInviteLink(text: string): { url: string; token: string } | null {
+/** Try parsing a single candidate URL as an invite or `cryochamber://add` link. */
+function parseInviteUrlCandidate(candidate: string): { url: string; token: string } | null {
   let parsed: URL
   try {
-    parsed = new URL(text.trim())
+    parsed = new URL(candidate.trim())
   } catch {
     return null
   }
@@ -146,6 +142,37 @@ export function parseInviteLink(text: string): { url: string; token: string } | 
     }
   } catch {
     return null
+  }
+  return null
+}
+
+const EMBEDDED_INVITE_RE = /(?:cryochamber:\/\/add\?[^\s<>'")]+|https?:\/\/[^\s<>'")]+)#invite=[0-9a-f]{32,}/gi
+
+/**
+ * A browser invite link, `cryochamber://add` app link, or Android shared text
+ * (including `data:text/plain,...` URIs or messages with surrounding prose),
+ * split into the hub it points at and the token it carries. Anything else is
+ * `null`, so the caller can leave the form alone.
+ */
+export function parseInviteLink(text: string): { url: string; token: string } | null {
+  let raw = text.trim()
+  if (!raw) return null
+  // Android `ACTION_SEND` text/plain intents can arrive as `data:text/plain,...`.
+  const dataPrefix = /^data:text\/plain(?:;[^,]*)?,/i.exec(raw)
+  if (dataPrefix) {
+    const payload = raw.slice(dataPrefix[0].length)
+    try {
+      raw = decodeURIComponent(payload).trim()
+    } catch {
+      raw = payload.trim()
+    }
+  }
+  const direct = parseInviteUrlCandidate(raw)
+  if (direct) return direct
+  for (const match of raw.matchAll(EMBEDDED_INVITE_RE)) {
+    const trimmed = match[0].replace(/[.,!?;:)\]]+$/, '')
+    const parsed = parseInviteUrlCandidate(trimmed)
+    if (parsed) return parsed
   }
   return null
 }

@@ -75,6 +75,7 @@ export function ProjectsView() {
   const mode = useAppStore((s) => s.mode)
   const hubs = useAppStore((s) => s.hubs)
   const connectionByHub = useAppStore((s) => s.connectionByHub)
+  const pinFailedHubs = useAppStore((s) => s.pinFailedHubs)
   const navigate = useAppStore((s) => s.navigate)
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen)
   // Per row, never per session: a token can own one hub and be a guest on the
@@ -129,14 +130,15 @@ export function ProjectsView() {
     // Only a hub we have actually failed to reach is unreachable. "Connecting"
     // is a call still in flight, and saying it is down would be a verdict the
     // app has not got yet.
-    const unreachable = hub ? connectionByHub[hub.id] === 'offline' : false
+    const pinFailed = hub ? pinFailedHubs.includes(hub.id) : false
+    const unreachable = hub ? !pinFailed && connectionByHub[hub.id] === 'offline' : false
     const count = unreadCount(
       { messagesByChamber, lastReadByChamber, selfName, selfNameByHub },
       c.id,
     )
     const last = messagesByChamber[c.id]?.at(-1)
     const preview = last ? previewText(last.body) : ''
-    const showQuickCall = canCall(c) && !unreachable
+    const showQuickCall = canCall(c) && !unreachable && !pinFailed
     return (
       <li key={c.id} className="stream-row">
         <button
@@ -155,9 +157,9 @@ export function ProjectsView() {
             {/* Which hub, and — when that hub is down — that everything on this
                 row is the last thing it said rather than the current state. */}
             {hub && (
-              <span className={`hub-chip${unreachable ? ' is-unreachable' : ''}`}>
+              <span className={`hub-chip${unreachable || pinFailed ? ' is-unreachable' : ''}`}>
                 {hub.label}
-                {unreachable && ' · unreachable'}
+                {pinFailed ? ' · cert changed' : unreachable ? ' · unreachable' : ''}
               </span>
             )}
             {c.hasOpenQuestion && (
@@ -229,7 +231,7 @@ export function ProjectsView() {
                   toggle off has projects — the empty state must say where. */}
               {!showGroups && completedList.length + archivedList.length > 0 ? (
                 <>
-                  <h2>No active projects</h2>
+                  <h2>No active chambers</h2>
                   <p>
                     {completedList.length + archivedList.length} completed or archived — turn on
                     “Show completed &amp; archived” in Settings to see them.
@@ -237,8 +239,8 @@ export function ProjectsView() {
                 </>
               ) : (
                 <>
-                  <h2>No projects yet</h2>
-                  <p>Every chamber this token can reach shows up here as a project.</p>
+                  <h2>No chambers yet</h2>
+                  <p>Every chamber this token can reach shows up here.</p>
                 </>
               )}
             </div>
