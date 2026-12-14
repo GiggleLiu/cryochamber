@@ -63,9 +63,19 @@ pub async fn get_status(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, StatusCode> {
     let (path, _) = app.resolve(&id).ok_or(StatusCode::NOT_FOUND)?;
-    tokio::task::spawn_blocking(move || Json(status_json(&path)))
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    let workspace = app.workspace_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut value = status_json(&path);
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert(
+                "managed_by_hub".into(),
+                Value::Bool(crate::hub::lifecycle::is_hub_managed_dir(&workspace, &path)),
+            );
+        }
+        Json(value)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 #[derive(Deserialize)]
@@ -550,6 +560,41 @@ pub async fn post_unarchive(
     let (path, _entry) = app.resolve(&id).ok_or(StatusCode::NOT_FOUND)?;
     let result = run_blocking_lifecycle(app, path, crate::hub::lifecycle::unarchive_chamber).await;
     Ok(Json(lifecycle_status_json(result, "Unarchived")))
+}
+
+pub async fn post_delete(
+    State(app): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, StatusCode> {
+    let (path, _entry) = app.resolve(&id).ok_or(StatusCode::NOT_FOUND)?;
+    app.watchers.drop_watcher(&path);
+    let workspace = app.workspace_dir.clone();
+    let delete_path = path.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        crate::hub::lifecycle::delete_chamber(&workspace, &delete_path)
+    })
+    .await;
+    app.watchers.drop_watcher(&path);
+    app.refresh();
+    let result = match result {
+        Ok(r) => r,
+        Err(e) => Err(anyhow::anyhow!("Lifecycle task failed: {e}")),
+    };
+    match result {
+        Ok(outcome) => {
+            let message = if outcome.deleted_files {
+                "Deleted chamber"
+            } else {
+                "Removed from Cryohub (files on disk were kept)"
+            };
+            Ok(Json(json!({
+                "ok": true,
+                "message": message,
+                "deleted_files": outcome.deleted_files,
+            })))
+        }
+        Err(e) => Ok(Json(json!({"ok": false, "message": e.to_string()}))),
+    }
 }
 
 fn lifecycle_status_json(result: anyhow::Result<()>, success_message: &str) -> Value {

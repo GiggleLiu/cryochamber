@@ -4,15 +4,23 @@ import { AgentSelect } from '../../components/AgentSelect'
 import { useAppStore } from '../../store/appStore'
 import { isUnauthorized } from '../../api/types'
 
+const HIDDEN_SETTINGS_KEYS = new Set([
+  'agent',
+  'project_dirs',
+  'watch_dirs',
+  'zulip_poll_interval',
+])
+
+function isVisibleConfigRow(row: { key: string; value: string }): boolean {
+  if (HIDDEN_SETTINGS_KEYS.has(row.key)) return false
+  if (row.key === 'max_session_duration' && row.value.trim() === '3600') return false
+  return true
+}
+
 /**
- * `cryo.toml` — the runner is editable, the rest is read-only and masked.
- *
- * The hub never sends the raw file (it can hold a provider API key), so
- * `has_config` plus `settings_rows` is all there is to read, and an unparseable
- * file is reported rather than echoed. The agent is the one exception: it is
- * the setting an operator changes often enough that "go edit a file on the
- * host" is the wrong answer, and it carries no secret. It is shown once — as
- * the dropdown — and filtered out of the read-only rows below.
+ * `cryo.toml` — the agent runner is editable; attached project folders are
+ * shown read-only (configured on the host or cloned at chamber creation), and
+ * internal daemon plumbing (`watch_dirs`, `zulip_poll_interval`) stays hidden.
  */
 export function SettingsTab({
   status,
@@ -31,45 +39,6 @@ export function SettingsTab({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [saved, setSaved] = useState<{ restart: boolean; override: boolean } | null>(null)
-  const initialDirs = (status.project_dirs ?? []).join('\n')
-  const [dirsText, setDirsText] = useState(initialDirs)
-  // Track the last observed prop separately from the last saved editor value so
-  // saving does not immediately snap back while the status refresh is in flight
-  // (or if that refresh fails).
-  const [lastPropDirs, setLastPropDirs] = useState(initialDirs)
-  const [savedDirs, setSavedDirs] = useState(initialDirs)
-  const [dirsBusy, setDirsBusy] = useState(false)
-  const [dirsError, setDirsError] = useState<string | null>(null)
-  const [dirsSaved, setDirsSaved] = useState(false)
-  if (initialDirs !== lastPropDirs) {
-    setLastPropDirs(initialDirs)
-    setSavedDirs(initialDirs)
-    setDirsText(initialDirs)
-  }
-
-  async function saveProjectDirs() {
-    if (!client?.setProjectDirs || dirsBusy) return
-    setDirsBusy(true)
-    setDirsError(null)
-    setDirsSaved(false)
-    const dirs = dirsText
-      .split('\n')
-      .map((s) => s.trim())
-      .filter(Boolean)
-    try {
-      const updated = await client.setProjectDirs(chamberId, dirs)
-      const nextText = updated.join('\n')
-      setSavedDirs(nextText)
-      setDirsText(nextText)
-      setDirsSaved(true)
-      onAgentChanged()
-    } catch (e) {
-      if (isUnauthorized(e)) return
-      setDirsError(e instanceof Error ? e.message : 'Could not update project directories.')
-    } finally {
-      setDirsBusy(false)
-    }
-  }
 
   // The hub emits `status` every few seconds while a session runs, and the file
   // can also be edited on the host, so the dropdown has to follow it. Keyed on
@@ -111,47 +80,10 @@ export function SettingsTab({
   }
 
   if (!status.has_config) return <p className="tab-empty">No cryo.toml in this chamber.</p>
-  const rows = status.settings_rows.filter(
-    (row) => row.key !== 'agent' && row.key !== 'project_dirs',
-  )
+  const projectDirs = (status.project_dirs ?? []).filter((d) => d.trim().length > 0)
+  const rows = status.settings_rows.filter(isVisibleConfigRow)
   return (
     <>
-      <p className="group-label">Project folders</p>
-      <div className="group project-dirs-box">
-        <textarea
-          className="project-dirs-input"
-          aria-label="Project folders"
-          rows={2}
-          placeholder="/path/to/repo (one per line, read-only)"
-          value={dirsText}
-          disabled={!client?.setProjectDirs || dirsBusy}
-          onChange={(e) => {
-            setDirsText(e.target.value)
-            setDirsSaved(false)
-          }}
-        />
-        <div className="project-dirs-actions">
-          <button
-            type="button"
-            className="btn-primary"
-            disabled={!client?.setProjectDirs || dirsBusy || dirsText === savedDirs}
-            onClick={() => void saveProjectDirs()}
-          >
-            {dirsBusy ? 'Saving…' : 'Save folders'}
-          </button>
-        </div>
-      </div>
-      {dirsError && (
-        <p className="group-hint" role="alert">
-          {dirsError}
-        </p>
-      )}
-      {dirsSaved && (
-        <p className="group-hint" role="status">
-          Saved. New voice calls will read from these folders.
-        </p>
-      )}
-
       <p className="group-label">Agent</p>
       <div className="group">
         <AgentSelect label="Agent" value={agent} disabled={!client || busy} onChange={chooseAgent} />
@@ -172,6 +104,24 @@ export function SettingsTab({
           starts.
         </p>
       ) : null}
+
+      {projectDirs.length > 0 && (
+        <>
+          <p className="group-label">Project folders</p>
+          <ul className="group disclosure-list" aria-label="Project folders">
+            {projectDirs.map((dir) => (
+              <li key={dir}>
+                <div className="row">
+                  <span className="project-dir-path">{dir}</span>
+                </div>
+              </li>
+            ))}
+          </ul>
+          <p className="group-hint">
+            Read-only in the console. Configured in <code>cryo.toml</code> on the host.
+          </p>
+        </>
+      )}
 
       {status.settings_rows.length === 0 ? (
         <p className="tab-empty">(could not parse cryo.toml — open it on disk)</p>

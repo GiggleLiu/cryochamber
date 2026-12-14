@@ -93,9 +93,19 @@ async fn guard(allowed: &[String], req: Request, next: Next) -> Response {
     // as browser-originated and must clear both guards.
     if let Some(host) = request_host(&req) {
         if !host_is_allowed(host, allowed) {
+            if req.uri().path().ends_with("/voice") {
+                eprintln!("[voice:security] rejected 403: host {host:?} not in allowlist");
+            }
             return StatusCode::FORBIDDEN.into_response();
         }
         if is_state_changing(req.method()) && !csrf_ok(&req) {
+            if req.uri().path().contains("/voice") {
+                eprintln!(
+                    "[voice:security] rejected 403: CSRF check failed for {} {}",
+                    req.method(),
+                    req.uri().path()
+                );
+            }
             return StatusCode::FORBIDDEN.into_response();
         }
     }

@@ -473,6 +473,7 @@ impl SessionEffects for FakeSessionEffects {
             prior_status: None,
             unanswered_reason: None,
             unanswered_notified: false,
+            dismissed: false,
         };
         self.call_requests.push(req.clone());
         Ok(req)

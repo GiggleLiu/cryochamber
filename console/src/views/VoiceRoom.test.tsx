@@ -118,7 +118,7 @@ describe('Voice Room access tiers', () => {
     expect(screen.getByRole('status')).toHaveTextContent(/voice calls are not enabled/i)
   })
 
-  test('an Owner with voice enabled gets the voice-first Talk dock with 1-tap keyboard toggle', async () => {
+  test('an Owner with voice enabled gets a single WeChat-style Call/Keyboard dock with upload always visible', async () => {
     useAppStore.setState({
       creds: ownerCreds,
       selfName: ownerCreds.name,
@@ -131,25 +131,79 @@ describe('Voice Room access tiers', () => {
     render(<ConversationView chamberId="cham-a" />)
     await screen.findByText(/Discussed the gateway architecture/)
 
-    // Voice-first default: prominent Talk button, keyboard collapsed, no gloomy asleep banner.
-    expect(screen.getByRole('button', { name: 'Talk to alpha' })).toBeInTheDocument()
+    // Voice-first default: ONE Call pill (concise "Call" text), Keyboard toggle on left, Attach file on right, NO topbar call button.
+    const callBtn = screen.getByRole('button', { name: 'Call alpha' })
+    expect(callBtn).toHaveTextContent(/^Call$/)
+    expect(screen.getByRole('button', { name: 'Switch to keyboard' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Attach file' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Call project agent' })).toBeNull()
     expect(screen.getByText('Voice ready 24/7')).toBeInTheDocument()
     expect(screen.queryByRole('textbox')).toBeNull()
     expect(screen.queryByText(/Agent is asleep/)).toBeNull()
-    expect(screen.getByRole('button', { name: 'Call project agent' })).toBeInTheDocument()
 
-    // Expanding the keyboard reveals the text composer and the asleep note for async mail.
-    await userEvent.click(screen.getByRole('button', { name: 'Type a message' }))
+    // Switching to keyboard reveals the text composer, asleep note, Switch to voice, Attach file, and Send.
+    await userEvent.click(screen.getByRole('button', { name: 'Switch to keyboard' }))
     expect(screen.getByRole('textbox')).toBeInTheDocument()
+    expect(document.activeElement).toBe(screen.getByRole('textbox'))
+    expect(screen.getByRole('button', { name: 'Switch to voice' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Attach file' })).toBeInTheDocument()
     expect(screen.getByText(/Agent is asleep/)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Call alpha' })).toBeNull()
 
-    // Collapsing returns cleanly to the voice-first dock.
-    await userEvent.click(screen.getByRole('button', { name: 'Hide keyboard' }))
+    // Switching back to voice returns cleanly to the Call bar and restores focus to the mode toggle.
+    await userEvent.click(screen.getByRole('button', { name: 'Switch to voice' }))
     expect(screen.queryByRole('textbox')).toBeNull()
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Switch to keyboard' }))
 
-    // Tapping Talk starts the voice call immediately.
-    await userEvent.click(screen.getByRole('button', { name: 'Talk to alpha' }))
+    // Tapping Call starts the voice call immediately.
+    await userEvent.click(screen.getByRole('button', { name: 'Call alpha' }))
     expect(useAppStore.getState().activeCallChamberId).toBe('cham-a')
+  })
+
+  test('attaching a file from voice mode switches to keyboard mode ready to send', async () => {
+    const client = fakeClient({
+      uploadFile: vi.fn(async () => '/api/chambers/cham-a/files/spec.txt'),
+    })
+    useAppStore.setState({
+      creds: ownerCreds,
+      selfName: ownerCreds.name,
+      hubRole: 'owner',
+      hubAccess: 'owner',
+      voiceEnabled: true,
+      client,
+      chambers: [makeChamber({ agentRunning: true })],
+    })
+    render(<ConversationView chamberId="cham-a" />)
+    await screen.findByText(/Discussed the gateway architecture/)
+
+    // Starts in voice mode with Attach file available right in the dock.
+    expect(screen.queryByRole('textbox')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Attach file' })).toBeInTheDocument()
+
+    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement
+    const file = new File(['hello'], 'spec.txt', { type: 'text/plain' })
+    await userEvent.upload(fileInput, file)
+
+    // Picking a file switches to text mode with the staged file ready to send.
+    expect(screen.getByRole('textbox')).toBeInTheDocument()
+    expect(screen.getByText('spec.txt')).toBeInTheDocument()
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled())
+  })
+
+  test('empty voice room shows only a single Call entrance (no duplicate topbar or empty-state orb button)', async () => {
+    const client = fakeClient({ getMessages: vi.fn(async () => []) })
+    useAppStore.setState({
+      creds: ownerCreds,
+      selfName: ownerCreds.name,
+      hubRole: 'owner',
+      hubAccess: 'owner',
+      voiceEnabled: true,
+      client,
+      chambers: [makeChamber()],
+    })
+    render(<ConversationView chamberId="cham-a" />)
+    expect(await screen.findByText('Ready to talk')).toBeInTheDocument()
+    expect(screen.getAllByRole('button', { name: /Call alpha/i })).toHaveLength(1)
   })
 
   test('saved text draft auto-opens the composer even in voice-first mode', async () => {
@@ -230,7 +284,7 @@ describe('Call summary card and transcript drawer', () => {
 })
 
 describe('ProjectsView quick call button', () => {
-  test('shows a 1-tap Call button per room when voice is enabled', async () => {
+  test('shows an icon-only 1-tap Call button per room when voice is enabled', async () => {
     useAppStore.setState({
       creds: ownerCreds,
       selfName: ownerCreds.name,
@@ -242,13 +296,14 @@ describe('ProjectsView quick call button', () => {
       chambers: [makeChamber()],
     })
     render(<ProjectsView />)
-    const callBtn = screen.getByRole('button', { name: 'Talk to alpha' })
+    const callBtn = screen.getByRole('button', { name: 'Call alpha' })
+    expect(callBtn).toHaveTextContent('')
     await userEvent.click(callBtn)
     expect(useAppStore.getState().activeCallChamberId).toBe('cham-a')
   })
 })
 
-describe('SettingsTab project folders editor', () => {
+describe('SettingsTab project folders list', () => {
   function baseStatus(overrides: Partial<ChamberStatus> = {}): ChamberStatus {
     return {
       running: false,
@@ -268,37 +323,32 @@ describe('SettingsTab project folders editor', () => {
       session_summary: null,
       completed: false,
       completion_summary: null,
-      project_dirs: ['/home/user/repo-a'],
+      project_dirs: ['/home/user/repo-a', '/home/user/repo-b'],
       ...overrides,
     }
   }
 
-  test('saves edited project folders to the hub and triggers refresh', async () => {
+  test('displays attached project folders read-only and hides the section when empty', () => {
     const client = fakeClient()
-    const onAgentChanged = vi.fn()
     useAppStore.setState({ client })
-    render(
-      <SettingsTab status={baseStatus()} chamberId="cham-a" onAgentChanged={onAgentChanged} />,
+    const { rerender } = render(
+      <SettingsTab status={baseStatus()} chamberId="cham-a" onAgentChanged={vi.fn()} />,
     )
 
-    const textarea = screen.getByLabelText('Project folders')
-    expect(textarea).toHaveValue('/home/user/repo-a')
+    const list = screen.getByRole('list', { name: 'Project folders' })
+    expect(list).toHaveTextContent('/home/user/repo-a')
+    expect(list).toHaveTextContent('/home/user/repo-b')
+    expect(screen.queryByRole('textbox', { name: 'Project folders' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Save folders' })).toBeNull()
 
-    await userEvent.clear(textarea)
-    await userEvent.type(textarea, '/home/user/repo-a{enter}/home/user/repo-b')
-    await userEvent.click(screen.getByRole('button', { name: 'Save folders' }))
-
-    await waitFor(() =>
-      expect(client.setProjectDirs).toHaveBeenCalledWith('cham-a', [
-        '/home/user/repo-a',
-        '/home/user/repo-b',
-      ]),
+    rerender(
+      <SettingsTab
+        status={baseStatus({ project_dirs: [] })}
+        chamberId="cham-a"
+        onAgentChanged={vi.fn()}
+      />,
     )
-    await waitFor(() => expect(onAgentChanged).toHaveBeenCalled())
-    expect(await screen.findByText(/Saved\. New voice calls/i)).toBeInTheDocument()
-    // Saved folders stay visible immediately while status refresh is pending.
-    expect(textarea).toHaveValue('/home/user/repo-a\n/home/user/repo-b')
-    expect(screen.getByRole('button', { name: 'Save folders' })).toBeDisabled()
+    expect(screen.queryByRole('list', { name: 'Project folders' })).toBeNull()
   })
 })
 
@@ -1188,16 +1238,18 @@ describe('Agent-initiated calls UI', () => {
     await userEvent.upload(fileInput, file)
     expect(screen.getByText('notes.txt')).toBeInTheDocument()
 
-    await userEvent.click(screen.getByRole('button', { name: 'Hide keyboard' }))
-    const typeBtn = screen.getByRole('button', { name: 'Type a message' })
-    expect(document.activeElement).toBe(typeBtn)
+    await userEvent.click(screen.getByRole('button', { name: 'Switch to voice' }))
+    const keyboardBtn = screen.getByRole('button', { name: 'Switch to keyboard' })
+    expect(document.activeElement).toBe(keyboardBtn)
+    // Staged file stays visible even in voice mode!
+    expect(screen.getByText('notes.txt')).toBeInTheDocument()
 
-    // Finish the upload while collapsed, then reopen: file must still be ready!
+    // Finish the upload while in voice mode, then switch back to keyboard: file must still be ready!
     await act(async () => {
       resolveUpload('/api/chambers/cham-a/files/notes.txt')
       await Promise.resolve()
     })
-    await userEvent.click(typeBtn)
+    await userEvent.click(keyboardBtn)
     expect(screen.getByText('notes.txt')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled()
   })
@@ -1347,6 +1399,274 @@ describe('Agent-initiated calls UI', () => {
     render(<ConversationView chamberId="cham-a" />)
     await screen.findByText(/Discussed the gateway architecture/)
     expect(screen.getByText('Offline — voice unavailable')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Talk to alpha' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Call alpha' })).toBeDisabled()
+  })
+
+  test('VoiceSession retries once on transient pre-open code 1006 and surfaces CSP violations without retrying', async () => {
+    const origAudioCtx = window.AudioContext
+    const origWorklet = window.AudioWorkletNode
+    const origMediaDevices = navigator.mediaDevices
+    const origWebSocket = window.WebSocket
+
+    class FakeAudioCtx {
+      state = 'running'
+      destination = {}
+      audioWorklet = { addModule: vi.fn(async () => {}) }
+      resume = vi.fn(async () => {})
+      close = vi.fn(async () => {})
+      createMediaStreamSource = vi.fn(() => ({ connect: vi.fn(), disconnect: vi.fn() }))
+      createGain = vi.fn(() => ({ gain: { value: 0 }, connect: vi.fn(), disconnect: vi.fn() }))
+    }
+    class FakeWorkletNode {
+      port = { onmessage: null as unknown, postMessage: vi.fn() }
+      connect = vi.fn()
+      disconnect = vi.fn()
+    }
+    ;(window as unknown as { AudioContext: unknown }).AudioContext = FakeAudioCtx
+    ;(window as unknown as { AudioWorkletNode: unknown }).AudioWorkletNode = FakeWorkletNode
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn(async () => ({ getTracks: () => [{ stop: vi.fn() }] })),
+      },
+    })
+
+    try {
+      // Case 1: First attempt drops pre-open with code 1006; automatic retry opens cleanly.
+      const urls: string[] = []
+      let mode: 'retry-then-open' | 'csp-block' = 'retry-then-open'
+      class FakeWebSocket {
+        static OPEN = 1
+        static CONNECTING = 0
+        readyState = 0
+        binaryType = 'blob'
+        onopen: (() => void) | null = null
+        onmessage: ((e: { data: unknown }) => void) | null = null
+        onerror: (() => void) | null = null
+        onclose: ((e: { code: number; reason: string }) => void) | null = null
+        send = vi.fn()
+        close = vi.fn(() => {
+          this.readyState = 3
+        })
+        constructor(url: string) {
+          urls.push(url)
+          queueMicrotask(() => {
+            if (mode === 'retry-then-open') {
+              if (urls.length === 1) {
+                this.onerror?.()
+                this.onclose?.({ code: 1006, reason: '' })
+              } else {
+                this.readyState = 1
+                this.onopen?.()
+              }
+            } else {
+              const ev = new Event('securitypolicyviolation') as Event & {
+                effectiveDirective: string
+                blockedURI: string
+              }
+              ev.effectiveDirective = 'connect-src'
+              ev.blockedURI = url
+              window.dispatchEvent(ev)
+              this.onerror?.()
+              this.onclose?.({ code: 1006, reason: '' })
+            }
+          })
+        }
+      }
+      ;(window as unknown as { WebSocket: unknown }).WebSocket = FakeWebSocket
+
+      const onClosed = vi.fn()
+      const session1 = new VoiceSession({
+        onPhase: () => {},
+        onReady: () => {},
+        onCaption: () => {},
+        onCard: () => {},
+        onLevel: () => {},
+        onWarning: () => {},
+        onError: () => {},
+        onSummaryReady: () => {},
+        onClosed,
+      })
+      await session1.start('wss://hub.example/api/chambers/fugu/voice?ticket=abc')
+      expect(urls).toEqual([
+        'wss://hub.example/api/chambers/fugu/voice?ticket=abc',
+        'wss://hub.example/api/chambers/fugu/voice?ticket=abc',
+      ])
+      expect(session1.isConnected()).toBe(true)
+      expect(onClosed).not.toHaveBeenCalled()
+      session1.dispose()
+
+      // Case 2: CSP securitypolicyviolation reports reload guidance and does NOT retry.
+      urls.length = 0
+      mode = 'csp-block'
+      const session2 = new VoiceSession({
+        onPhase: () => {},
+        onReady: () => {},
+        onCaption: () => {},
+        onCard: () => {},
+        onLevel: () => {},
+        onWarning: () => {},
+        onError: () => {},
+        onSummaryReady: () => {},
+        onClosed: () => {},
+      })
+      await expect(
+        session2.start('wss://hub.example/api/chambers/fugu/voice?ticket=def'),
+      ).rejects.toThrow(/blocked by page CSP \(connect-src\)/)
+      expect(urls).toHaveLength(1)
+
+      // Case 3: Delayed error/close on failed Socket 1 cannot kill healthy Socket 2,
+      // and dispose() during an in-flight connect aborts the pending socket immediately.
+      const sockets: FakeWebSocket[] = []
+      class TrackingWebSocket extends FakeWebSocket {
+        constructor(url: string) {
+          super(url)
+          sockets.push(this)
+        }
+      }
+      ;(window as unknown as { WebSocket: unknown }).WebSocket = TrackingWebSocket
+      urls.length = 0
+      mode = 'retry-then-open'
+      const onError3 = vi.fn()
+      const onClosed3 = vi.fn()
+      const session3 = new VoiceSession({
+        onPhase: () => {},
+        onReady: () => {},
+        onCaption: () => {},
+        onCard: () => {},
+        onLevel: () => {},
+        onWarning: () => {},
+        onError: onError3,
+        onSummaryReady: () => {},
+        onClosed: onClosed3,
+      })
+      await session3.start('wss://hub.example/api/chambers/fugu/voice?ticket=ghi')
+      expect(sockets).toHaveLength(2)
+      // Simulate delayed events firing on already-failed socket 1 after socket 2 opened.
+      sockets[0].onerror?.()
+      sockets[0].onclose?.({ code: 1006, reason: '' })
+      expect(onError3).not.toHaveBeenCalled()
+      expect(onClosed3).not.toHaveBeenCalled()
+      expect(session3.isConnected()).toBe(true)
+      session3.dispose()
+
+      // Case 4: dispose() mid-connect closes the pending WebSocket immediately.
+      const pendingSockets: Array<{ close: ReturnType<typeof vi.fn>; readyState: number }> = []
+      class HangingWebSocket {
+        static OPEN = 1
+        static CONNECTING = 0
+        readyState = 0
+        binaryType = 'blob'
+        onopen: (() => void) | null = null
+        onmessage: ((e: { data: unknown }) => void) | null = null
+        onerror: (() => void) | null = null
+        onclose: ((e: { code: number; reason: string }) => void) | null = null
+        send = vi.fn()
+        close = vi.fn(() => {
+          this.readyState = 3
+        })
+        constructor() {
+          pendingSockets.push(this)
+        }
+      }
+      ;(window as unknown as { WebSocket: unknown }).WebSocket = HangingWebSocket
+      const session4 = new VoiceSession({
+        onPhase: () => {},
+        onReady: () => {},
+        onCaption: () => {},
+        onCard: () => {},
+        onLevel: () => {},
+        onWarning: () => {},
+        onError: () => {},
+        onSummaryReady: () => {},
+        onClosed: () => {},
+      })
+      const startPromise = session4.start('wss://hub.example/api/chambers/fugu/voice?ticket=jkl')
+      await vi.waitFor(() => expect(pendingSockets).toHaveLength(1))
+      session4.dispose()
+      await expect(startPromise).rejects.toThrow(/canceled before connecting/)
+      expect(pendingSockets[0].close).toHaveBeenCalledTimes(1)
+    } finally {
+      ;(window as unknown as { AudioContext: unknown }).AudioContext = origAudioCtx
+      ;(window as unknown as { AudioWorkletNode: unknown }).AudioWorkletNode = origWorklet
+      ;(window as unknown as { WebSocket: unknown }).WebSocket = origWebSocket
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        value: origMediaDevices,
+      })
+    }
+  })
+
+  test('owner can dismiss missed call notifications from both ProjectsView strip and ConversationView card', async () => {
+    const dismissCallRequest = vi.fn(async () => {})
+    const missedMsg: ChamberMessage = {
+      id: 'outbox/call-req-miss.md',
+      chamberId: 'cham-a',
+      direction: 'outbox',
+      timestamp: '2026-12-14T13:30:19',
+      sender: 'agent',
+      subject: 'Call request: 1-min reminder',
+      body: 'Time is up.',
+      session: 3,
+      isQuestion: false,
+      kind: 'call_request',
+      callRequest: {
+        request_id: 'req-dismiss-1',
+        subject: '1-min reminder',
+        urgency: 'normal',
+        status: 'missed',
+      },
+    }
+    const client = fakeClient({ dismissCallRequest })
+    useAppStore.setState({
+      creds: ownerCreds,
+      selfName: ownerCreds.name,
+      hubRole: 'owner',
+      hubAccess: 'owner',
+      voiceEnabled: true,
+      connection: 'live',
+      client,
+      chambers: [
+        makeChamber({
+          hasMissedCall: true,
+          latestMissedCall: {
+            requestId: 'req-dismiss-1',
+            subject: '1-min reminder',
+            urgency: 'normal',
+            createdAt: '2026-12-14T13:30:19',
+          },
+        }),
+      ],
+      messagesByChamber: { 'cham-a': [missedMsg] },
+      loadedChambers: ['cham-a'],
+    })
+
+    const { unmount } = render(<ProjectsView />)
+    const strip = screen.getByRole('region', { name: 'Missed calls' })
+    await userEvent.click(within(strip).getByRole('button', { name: 'Dismiss missed call from alpha' }))
+    expect(dismissCallRequest).toHaveBeenCalledWith('cham-a', 'req-dismiss-1')
+    expect(useAppStore.getState().chambers[0].hasMissedCall).toBe(false)
+    expect(screen.queryByRole('region', { name: 'Missed calls' })).not.toBeInTheDocument()
+    unmount()
+
+    // Re-arm and verify Dismiss inside ConversationView CallRequestCard too.
+    dismissCallRequest.mockClear()
+    useAppStore.setState({
+      chambers: [
+        makeChamber({
+          hasMissedCall: true,
+          latestMissedCall: {
+            requestId: 'req-dismiss-1',
+            subject: '1-min reminder',
+            urgency: 'normal',
+            createdAt: '2026-12-14T13:30:19',
+          },
+        }),
+      ],
+    })
+    render(<ConversationView chamberId="cham-a" />)
+    await userEvent.click(screen.getByRole('button', { name: 'Dismiss' }))
+    expect(dismissCallRequest).toHaveBeenCalledWith('cham-a', 'req-dismiss-1')
+    expect(useAppStore.getState().chambers[0].hasMissedCall).toBe(false)
   })
 })

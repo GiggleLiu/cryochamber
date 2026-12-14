@@ -128,6 +128,10 @@ pub fn build_router_with_config(
             post(crate::hub::routes::voice::post_decline_call_request),
         )
         .route(
+            "/api/chambers/{id}/calls/requests/{req_id}/dismiss",
+            post(crate::hub::routes::voice::post_dismiss_call_request),
+        )
+        .route(
             "/api/push/vapid-key",
             get(crate::hub::routes::push::get_vapid_key),
         )
@@ -166,6 +170,10 @@ pub fn build_router_with_config(
         .route(
             "/api/chambers/{id}/unarchive",
             post(crate::hub::routes::chamber::post_unarchive),
+        )
+        .route(
+            "/api/chambers/{id}/delete",
+            post(crate::hub::routes::chamber::post_delete),
         )
         .route(
             "/api/chambers/{id}/sync",

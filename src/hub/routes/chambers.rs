@@ -34,16 +34,159 @@ pub fn validate_chamber_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct NewChamberPayload {
     pub name: String,
+    /// Optional agent command for this chamber (falls back to the hub default).
+    #[serde(default)]
+    pub agent: Option<String>,
+    /// Optional remote Git repository URL to clone into `<chamber>/repo` and
+    /// attach as `project_dirs` in `cryo.toml`.
+    #[serde(default)]
+    pub git_url: Option<String>,
+    #[serde(default)]
     pub api_key_provider: Option<String>,
+    #[serde(default)]
     pub api_key: Option<String>,
+    #[serde(default)]
     pub model: Option<String>,
     /// Start the chamber after scaffolding. Optional on the wire so existing
     /// API clients retain the original create-only behavior.
     #[serde(default)]
     pub start: bool,
+}
+
+/// Validate a user-supplied remote Git URL. Accepts `https://`, `http://`,
+/// `ssh://`, and SCP-style `user@host:path` remotes while rejecting local
+/// paths, `file://`, `ext::` command-execution transports, leading `-` option
+/// injection, whitespace, and control characters.
+pub fn validate_git_url(raw: &str) -> Result<String, String> {
+    let url = raw.trim();
+    if url.is_empty() {
+        return Err("git URL is empty".to_string());
+    }
+    if url.len() > 2048 {
+        return Err("git URL is too long".to_string());
+    }
+    if url.starts_with('-') {
+        return Err("git URL contains illegal characters".to_string());
+    }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("git URL must not contain whitespace or control characters".to_string());
+    }
+
+    if let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .or_else(|| url.strip_prefix("ssh://"))
+    {
+        let Some((authority, path)) = rest.split_once('/') else {
+            return Err("git URL must include a host and repository path".to_string());
+        };
+        if authority.is_empty() || authority.starts_with('-') || path.is_empty() {
+            return Err("git URL must include a host and repository path".to_string());
+        }
+        return Ok(url.to_string());
+    }
+
+    if url.contains("://") || url.contains("::") {
+        return Err(
+            "git URL must use https://, http://, ssh://, or git@host:owner/repo format".to_string(),
+        );
+    }
+
+    if let Some((user_host, path)) = url.split_once(':') {
+        let Some((user, host)) = user_host.split_once('@') else {
+            return Err(
+                "git URL must use https://, http://, ssh://, or git@host:owner/repo format"
+                    .to_string(),
+            );
+        };
+        let valid_user = !user.is_empty()
+            && !user.starts_with('-')
+            && user
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+        let valid_host = !host.is_empty()
+            && !host.starts_with('-')
+            && !host.starts_with('.')
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'));
+        let valid_path = !path.is_empty()
+            && !path.starts_with('-')
+            && !path.starts_with('/')
+            && !path.split('/').any(|seg| seg == "..");
+        if valid_user && valid_host && valid_path {
+            return Ok(url.to_string());
+        }
+    }
+
+    Err("git URL must use https://, http://, ssh://, or git@host:owner/repo format".to_string())
+}
+
+fn redact_url_credentials(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find("://") {
+        let prefix_end = idx + 3;
+        out.push_str(&rest[..prefix_end]);
+        rest = &rest[prefix_end..];
+        // Authority ends at the next `/`, whitespace, quote, or end of string.
+        let auth_end = rest
+            .find(|c: char| c == '/' || c.is_whitespace() || c == '\'' || c == '"')
+            .unwrap_or(rest.len());
+        let auth = &rest[..auth_end];
+        if let Some(at) = auth.rfind('@') {
+            out.push_str("***@");
+            out.push_str(&auth[at + 1..]);
+        } else {
+            out.push_str(auth);
+        }
+        rest = &rest[auth_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+async fn clone_git_repo(git_url: &str, dest: &std::path::Path) -> Result<(), String> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "-c",
+            "protocol.file.allow=never",
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "clone",
+            "--",
+            git_url,
+        ])
+        .arg(dest)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let output = tokio::time::timeout(std::time::Duration::from_secs(120), cmd.output())
+        .await
+        .map_err(|_| "git clone timed out after 120 seconds".to_string())?
+        .map_err(|e| format!("failed to run git clone: {e}"))?;
+
+    if output.status.success() {
+        return Ok(());
+    }
+
+    let stderr = redact_url_credentials(String::from_utf8_lossy(&output.stderr).trim());
+    let detail = stderr
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("unknown error")
+        .trim();
+    let truncated: String = detail.chars().take(300).collect();
+    Err(format!("git clone failed: {truncated}"))
 }
 
 /// List chambers. An invite sees only the chambers its token is scoped to —
@@ -117,16 +260,63 @@ pub async fn post_refresh(State(app): State<Arc<AppState>>) -> Json<Value> {
     Json(serde_json::to_value(&list).unwrap_or(Value::Array(vec![])))
 }
 
+struct RemoveDirOnDrop(Option<std::path::PathBuf>);
+
+impl RemoveDirOnDrop {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RemoveDirOnDrop {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
 pub async fn post_new(
     State(app): State<Arc<AppState>>,
     Json(payload): Json<NewChamberPayload>,
 ) -> (StatusCode, Json<Value>) {
+    post_new_with_cloner(app, payload, |url, dest| async move {
+        clone_git_repo(&url, &dest).await
+    })
+    .await
+}
+
+pub(crate) async fn post_new_with_cloner<F, Fut>(
+    app: Arc<AppState>,
+    payload: NewChamberPayload,
+    clone_fn: F,
+) -> (StatusCode, Json<Value>)
+where
+    F: FnOnce(String, std::path::PathBuf) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
     if let Err(e) = validate_chamber_name(&payload.name) {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e })),
         );
     }
+    let git_url = match trim_option(&payload.git_url) {
+        Some(raw) => match validate_git_url(&raw) {
+            Ok(valid) => Some(valid),
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": e })),
+                );
+            }
+        },
+        None => None,
+    };
     let provider_config = match ProviderConfigInput::from_payload(&payload) {
         Ok(provider_config) => provider_config,
         Err(e) => {
@@ -137,21 +327,25 @@ pub async fn post_new(
         }
     };
 
-    let default_agent = app
-        .default_agent
-        .read()
-        .map(|agent| agent.clone())
-        .unwrap_or_else(|_| crate::config::default_agent());
+    let explicit_agent = trim_option(&payload.agent);
+    let chosen_agent = match explicit_agent {
+        Some(ref agent) => agent.clone(),
+        None => app
+            .default_agent
+            .read()
+            .map(|agent| agent.clone())
+            .unwrap_or_else(|_| crate::config::default_agent()),
+    };
     if provider_config.as_ref().is_some_and(|p| p.model.is_some()) {
-        if let Some(error) = model_refusal(&default_agent) {
+        if let Some(error) = model_refusal(&chosen_agent) {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({ "error": error })),
             );
         }
     }
-    if payload.start {
-        if let Err(error) = crate::hub::lifecycle::validate_agent_command(&default_agent) {
+    if payload.start || explicit_agent.is_some() {
+        if let Err(error) = crate::hub::lifecycle::validate_agent_command(&chosen_agent) {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
@@ -200,13 +394,38 @@ pub async fn post_new(
         }
     }
 
-    if let Err(e) = crate::protocol::scaffold_chamber(&target, &default_agent) {
+    let mut rollback = RemoveDirOnDrop::new(target.clone());
+
+    let cloned_repo = if let Some(url) = git_url {
+        let repo_dir = target.join("repo");
+        if let Err(e) = clone_fn(url, repo_dir.clone()).await {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e })),
+            );
+        }
+        Some(repo_dir.canonicalize().unwrap_or(repo_dir))
+    } else {
+        None
+    };
+
+    if let Err(e) = crate::protocol::scaffold_chamber(&target, &chosen_agent) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({
                 "error": format!("scaffold failed: {e}")
             })),
         );
+    }
+    if let Some(repo_dir) = cloned_repo {
+        if let Err(e) = attach_project_dir(&target, repo_dir) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": format!("config failed: {e}")
+                })),
+            );
+        }
     }
     if let Some(provider_config) = provider_config {
         if let Err(e) = write_provider_config(&target, &provider_config) {
@@ -228,6 +447,7 @@ pub async fn post_new(
             );
         }
     }
+    rollback.disarm();
 
     let start_error = if payload.start {
         let target = target.clone();
@@ -370,6 +590,19 @@ fn model_refusal(agent_cmd: &str) -> Option<String> {
              `default_agent` in cryohub.toml before creating a chamber with a model"
         )),
     }
+}
+
+fn attach_project_dir(
+    target: &std::path::Path,
+    repo_dir: std::path::PathBuf,
+) -> anyhow::Result<()> {
+    let config_path = crate::config::config_path(target);
+    let mut config = crate::config::load_config(&config_path)?.unwrap_or_default();
+    if !config.project_dirs.contains(&repo_dir) {
+        config.project_dirs.push(repo_dir);
+    }
+    crate::config::save_config(&config_path, &config)?;
+    Ok(())
 }
 
 fn write_provider_config(

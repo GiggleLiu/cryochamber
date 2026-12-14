@@ -3,7 +3,7 @@ import { useAppStore } from '../store/appStore'
 import { draftKey, sendViaOutbox } from '../lib/outbox'
 import { accountKey } from '../lib/account'
 import { IMAGE_EXT_RE } from '../lib/images'
-import { ArrowUp, ChevronDown, Paperclip, Phone } from './Icon'
+import { ArrowUp, Keyboard, Mic, Paperclip, Phone } from './Icon'
 import { attachmentMarkdown, fileSize } from '../lib/attachments'
 import type { Credentials } from '../api/types'
 
@@ -37,23 +37,28 @@ function hasHardwareKeyboard(): boolean {
   return typeof window.matchMedia === 'function' && window.matchMedia('(hover: hover) and (pointer: fine)').matches
 }
 
+export interface VoiceDockProps {
+  /** True when the bottom bar is in voice mode (showing the Call pill). */
+  active: boolean
+  /** Short visible text on the Call pill ("Call", "Call back", "Answer", "Return to call"). */
+  label: string
+  /** Full accessible name including chamber context (e.g. "Call alpha"). */
+  ariaLabel: string
+  variant: 'default' | 'urgent' | 'live'
+  disabled: boolean
+  onCall: () => void
+  onModeChange: (voiceMode: boolean) => void
+}
+
 /** The key remounts drafts and upload state when switching conversations. */
 export function Composer({
   chamberId,
-  onCall,
-  onCollapse,
-  autoFocus = false,
-  visible = true,
+  voiceDock,
   onUserActivity,
-  onPendingUploadsChange,
 }: {
   chamberId: string
-  onCall?: () => void
-  onCollapse?: () => void
-  autoFocus?: boolean
-  visible?: boolean
+  voiceDock?: VoiceDockProps
   onUserActivity?: () => void
-  onPendingUploadsChange?: (hasPending: boolean) => void
 }) {
   const creds = useAppStore(s => s.creds)
   const account = creds ? accountKey(creds) : 'app'
@@ -63,12 +68,8 @@ export function Composer({
       key={key}
       chamberId={chamberId}
       storageKey={key}
-      onCall={onCall}
-      onCollapse={onCollapse}
-      autoFocus={autoFocus}
-      visible={visible}
+      voiceDock={voiceDock}
       onUserActivity={onUserActivity}
-      onPendingUploadsChange={onPendingUploadsChange}
     />
   )
 }
@@ -76,21 +77,13 @@ export function Composer({
 function DraftComposer({
   chamberId,
   storageKey,
-  onCall,
-  onCollapse,
-  autoFocus,
-  visible,
+  voiceDock,
   onUserActivity,
-  onPendingUploadsChange,
 }: {
   chamberId: string
   storageKey: string
-  onCall?: () => void
-  onCollapse?: () => void
-  autoFocus: boolean
-  visible: boolean
+  voiceDock?: VoiceDockProps
   onUserActivity?: () => void
-  onPendingUploadsChange?: (hasPending: boolean) => void
 }) {
   const client = useAppStore(s => s.client)
   const [text, setText] = useState(() => localStorage.getItem(storageKey) ?? '')
@@ -105,11 +98,14 @@ function DraftComposer({
   const [notice, setNotice] = useState('')
   const [isDrop, setIsDrop] = useState(false)
   const ta = useRef<HTMLTextAreaElement>(null)
+  const modeBtn = useRef<HTMLButtonElement>(null)
+  const focusNext = useRef<'textarea' | 'mode' | null>(null)
   const input = useRef<HTMLInputElement>(null)
   const alive = useRef(true)
   const busy = useRef(false)
   const previews = useRef(new Set<string>())
   const pending = files.some(f => f.state !== 'ready')
+  const voiceActive = Boolean(voiceDock?.active)
 
   useEffect(() => {
     alive.current = true
@@ -117,11 +113,14 @@ function DraftComposer({
     return () => { alive.current = false; urls.forEach(url => URL.revokeObjectURL(url)) }
   }, [])
   useEffect(() => {
-    if (visible && autoFocus) ta.current?.focus()
-  }, [visible, autoFocus])
-  useEffect(() => {
-    onPendingUploadsChange?.(files.some(f => f.state !== 'ready'))
-  }, [files, onPendingUploadsChange])
+    if (!voiceActive && focusNext.current === 'textarea') {
+      focusNext.current = null
+      ta.current?.focus()
+    } else if (voiceActive && focusNext.current === 'mode') {
+      focusNext.current = null
+      modeBtn.current?.focus()
+    }
+  }, [voiceActive])
   useEffect(() => {
     if (text) localStorage.setItem(storageKey, text)
     else localStorage.removeItem(storageKey)
@@ -135,7 +134,7 @@ function DraftComposer({
     if (!ta.current) return
     ta.current.style.height = 'auto'
     ta.current.style.height = `${ta.current.scrollHeight + ta.current.offsetHeight - ta.current.clientHeight}px`
-  }, [text])
+  }, [text, voiceActive])
 
   // One upload at a time uses the existing authenticated transport on web and native.
   useEffect(() => {
@@ -156,7 +155,7 @@ function DraftComposer({
   }, [files, client, chamberId])
 
   function addFiles(incoming: File[]) {
-    onUserActivity?.()
+    if (!incoming.length) return
     setNotice('')
     const added: StagedFile[] = []
     for (const file of incoming) {
@@ -167,7 +166,10 @@ function DraftComposer({
       if (preview) previews.current.add(preview)
       added.push({ id: crypto.randomUUID(), name: file.name, size: file.size, file, preview, state: 'queued' })
     }
-    setFiles(current => [...current, ...added])
+    if (added.length > 0) {
+      onUserActivity?.()
+      setFiles(current => [...current, ...added])
+    }
   }
 
   function remove(file: StagedFile) {
@@ -201,35 +203,92 @@ function DraftComposer({
         <button type="button" className="attachment-remove" aria-label={`Remove ${file.name}`} onClick={() => remove(file)}>×</button>
       </li>)}
     </ul>}
-    <div className="composer">
-      {onCollapse && (
+    <input ref={input} type="file" aria-label="Attach file" hidden multiple onChange={e => { addFiles(Array.from(e.target.files ?? [])); e.target.value = '' }} />
+    {voiceDock?.active ? (
+      <div className="composer composer-voice">
+        <button
+          ref={modeBtn}
+          type="button"
+          className="icon-btn dock-mode-btn"
+          aria-label="Switch to keyboard"
+          onClick={() => {
+            focusNext.current = 'textarea'
+            voiceDock.onModeChange(false)
+          }}
+        >
+          <Keyboard size={21} />
+        </button>
         <button
           type="button"
-          className="icon-btn composer-collapse-btn"
-          aria-label="Hide keyboard"
-          onClick={onCollapse}
+          className={`voice-call-pill${
+            voiceDock.variant === 'live'
+              ? ' is-live'
+              : voiceDock.variant === 'urgent'
+                ? ' is-urgent'
+                : ''
+          }`}
+          aria-label={voiceDock.ariaLabel}
+          disabled={voiceDock.disabled}
+          onClick={voiceDock.onCall}
         >
-          <ChevronDown size={20} />
+          {voiceDock.variant === 'live' ? (
+            <span className="voice-live-dot" aria-hidden="true" />
+          ) : (
+            <Phone size={18} />
+          )}
+          <span className="voice-talk-label">{voiceDock.label}</span>
         </button>
-      )}
-      <button type="button" className="icon-btn" aria-label="Attach file" onClick={() => input.current?.click()}><Paperclip size={21} /></button>
-      <input ref={input} type="file" aria-label="Attach file" hidden multiple onChange={e => { addFiles(Array.from(e.target.files ?? [])); e.target.value = '' }} />
-      <textarea ref={ta} rows={1} value={text} aria-label="Message" placeholder="Message the agent…"
-        onFocus={() => onUserActivity?.()}
-        onChange={e => { onUserActivity?.(); setText(e.target.value) }}
-        onPaste={e => { onUserActivity?.(); const pasted = Array.from(e.clipboardData.files); if (pasted.length) { e.preventDefault(); addFiles(pasted) } }}
-        onKeyDown={e => { if (!e.nativeEvent.isComposing && e.key === 'Enter' && !e.shiftKey && hasHardwareKeyboard()) { e.preventDefault(); send() } }} />
-      <button type="button" className="send-btn" aria-label="Send" onClick={send} disabled={pending || (!text.trim() && !files.length)}><ArrowUp size={21} /></button>
-      {onCall && (
         <button
           type="button"
-          className="room-call-btn"
-          aria-label="Start voice call"
-          onClick={onCall}
+          className="icon-btn"
+          aria-label="Attach file"
+          onClick={() => input.current?.click()}
         >
-          <Phone size={19} />
+          <Paperclip size={21} />
         </button>
-      )}
-    </div>
+      </div>
+    ) : (
+      <div className="composer">
+        {voiceDock ? (
+          <button
+            ref={modeBtn}
+            type="button"
+            className="icon-btn dock-mode-btn"
+            aria-label="Switch to voice"
+            onClick={() => {
+              focusNext.current = 'mode'
+              voiceDock.onModeChange(true)
+            }}
+          >
+            <Mic size={20} />
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="Attach file"
+            onClick={() => input.current?.click()}
+          >
+            <Paperclip size={21} />
+          </button>
+        )}
+        <textarea ref={ta} rows={1} value={text} aria-label="Message" placeholder="Message the agent…"
+          onFocus={() => onUserActivity?.()}
+          onChange={e => { onUserActivity?.(); setText(e.target.value) }}
+          onPaste={e => { onUserActivity?.(); const pasted = Array.from(e.clipboardData.files); if (pasted.length) { e.preventDefault(); addFiles(pasted) } }}
+          onKeyDown={e => { if (!e.nativeEvent.isComposing && e.key === 'Enter' && !e.shiftKey && hasHardwareKeyboard()) { e.preventDefault(); send() } }} />
+        {voiceDock && (
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="Attach file"
+            onClick={() => input.current?.click()}
+          >
+            <Paperclip size={21} />
+          </button>
+        )}
+        <button type="button" className="send-btn" aria-label="Send" onClick={send} disabled={pending || (!text.trim() && !files.length)}><ArrowUp size={21} /></button>
+      </div>
+    )}
   </div>
 }

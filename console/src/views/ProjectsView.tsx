@@ -128,6 +128,8 @@ export function ProjectsView() {
   const activeCallChamberId = useAppStore((s) => s.activeCallChamberId)
   const setCallMinimized = useAppStore((s) => s.setCallMinimized)
   const startCall = useAppStore((s) => s.startCall)
+  const client = useAppStore((s) => s.client)
+  const updateChamberStatus = useAppStore((s) => s.updateChamberStatus)
   const ownerFor = (c: Chamber) => isOwnerFor({ hubRole, roleByHub }, c.id)
   const callableFor = (c: Chamber) =>
     isVoiceCallable(
@@ -200,6 +202,11 @@ export function ProjectsView() {
     startCall(c.id)
   }
 
+  function dismissMissed(c: Chamber, requestId: string) {
+    updateChamberStatus([{ ...c, hasMissedCall: false, latestMissedCall: null }])
+    void client?.dismissCallRequest?.(c.id, requestId).catch(() => {})
+  }
+
   function card(c: Chamber) {
     // `hubIdOf`, never `c.hubId`: a row hydrated from the cache carries its hub
     // in its key alone. Resolve the hub in app mode regardless of whether
@@ -255,15 +262,6 @@ export function ProjectsView() {
                 Missed call
               </span>
             )}
-            {c.hasOpenQuestion && !c.hasMissedCall && (
-              <span
-                className="question-badge"
-                title="Open question — agent is waiting on you"
-                aria-label="Open question — the agent is waiting on you"
-              >
-                ?
-              </span>
-            )}
           </span>
           {last && <span className="stream-meta">{listTimeLabel(messageSeconds(last))}</span>}
           {count > 0 && (
@@ -281,7 +279,7 @@ export function ProjectsView() {
         {showQuickCall && (
           <button
             type="button"
-            className={`room-row-talk${inCallHere ? ' is-live' : isRowMissed ? ' is-missed' : ''}`}
+            className={`room-row-call${inCallHere ? ' is-live' : isRowMissed ? ' is-missed' : ''}`}
             aria-label={
               inCallHere
                 ? `Return to call with ${c.name}${rowLabelSuffix}`
@@ -289,21 +287,11 @@ export function ProjectsView() {
                   ? `Call back ${c.name}${rowLabelSuffix}`
                   : isRowMissed
                     ? `Open ${c.name}${rowLabelSuffix} missed call`
-                    : `Talk to ${c.name}${rowLabelSuffix}`
+                    : `Call ${c.name}${rowLabelSuffix}`
             }
             onClick={() => startOrCallback(c)}
           >
-            {inCallHere ? (
-              <>
-                <span className="voice-live-dot" aria-hidden="true" />
-                <span>In call</span>
-              </>
-            ) : (
-              <>
-                <Phone size={15} />
-                <span>{rowMissedTarget ? 'Call back' : isRowMissed ? 'Open' : 'Talk'}</span>
-              </>
-            )}
+            <Phone size={18} />
           </button>
         )}
       </li>
@@ -368,6 +356,17 @@ export function ProjectsView() {
                   >
                     {missed ? 'Call back' : 'Open'}
                   </button>
+                  {missed && (
+                    <button
+                      type="button"
+                      className="hotline-dismiss-btn"
+                      aria-label={`Dismiss missed call from ${c.name}${a11ySuffix}`}
+                      title="Dismiss"
+                      onClick={() => dismissMissed(c, missed.requestId)}
+                    >
+                      ×
+                    </button>
+                  )}
                 </div>
               )
             })}

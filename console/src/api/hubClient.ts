@@ -225,6 +225,9 @@ export interface ChamberStatus {
   has_config: boolean
   settings_rows: SettingsRow[]
   project_dirs?: string[]
+  /** True when the chamber directory lives directly under cryohub's chamber root
+   * so Delete removes its files; false when external (Delete only unregisters). */
+  managed_by_hub?: boolean
   task: string | null
   session_summary: string | null
   completed: boolean
@@ -232,17 +235,27 @@ export interface ChamberStatus {
 }
 
 /** Every lifecycle route the hub actually serves. There is no `wake` route. */
-export type LifecycleAction = 'start' | 'stop' | 'restart' | 'reset' | 'archive' | 'unarchive'
+export type LifecycleAction =
+  | 'start'
+  | 'stop'
+  | 'restart'
+  | 'reset'
+  | 'archive'
+  | 'unarchive'
+  | 'delete'
 
 /** The `{ok, message}` shape every lifecycle action answers with. */
 export interface ActionResult {
   ok: boolean
   message: string
+  deleted_files?: boolean
 }
 
 export interface NewChamberPayload {
   name: string
   start?: boolean
+  agent?: string
+  git_url?: string
   api_key_provider?: string
   api_key?: string
   model?: string
@@ -435,6 +448,14 @@ export class HubClient {
   async declineCallRequest(chamberId: string, requestId: string): Promise<void> {
     await this.request(
       `/api/chambers/${encodeURIComponent(chamberId)}/calls/requests/${encodeURIComponent(requestId)}/decline`,
+      { method: 'POST' },
+    )
+  }
+
+  /** Owner-only dismissal of a missed or declined call notification. */
+  async dismissCallRequest(chamberId: string, requestId: string): Promise<void> {
+    await this.request(
+      `/api/chambers/${encodeURIComponent(chamberId)}/calls/requests/${encodeURIComponent(requestId)}/dismiss`,
       { method: 'POST' },
     )
   }

@@ -1,63 +1,120 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { type NewChamberPayload } from '../api/hubClient'
 import { HubRouter } from '../api/hubRouter'
 import { useAppStore } from '../store/appStore'
 import { useOwnerHub } from '../hooks/useOwnerHub'
 import { chamberKey } from '../lib/hubKeys'
 import { isUnauthorized } from '../api/types'
+import { AgentSelect } from '../components/AgentSelect'
 import { Sheet } from '../components/Sheet'
 import { AlertCircle } from '../components/Icon'
 
-/**
- * Validate the form and shape the request body, or return the message to show.
- *
- * The provider block is all-or-nothing on purpose: a chamber configured with a
- * provider but no key scaffolds fine and then fails on its first wake, which is
- * a much worse place to find out. Wording matches the hub's own 400 messages so
- * client-side and server-side refusals read the same.
- */
+/** Derive a clean default chamber name from a remote Git URL, e.g.
+ * `https://github.com/org/fugu.git` → `fugu`, `git@github.com:org/my-repo` → `my-repo`. */
+export function chamberNameFromGitUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '')
+  if (!trimmed) return ''
+  const withoutGit = trimmed.replace(/\.git$/i, '')
+  const tail = withoutGit.split(/[/:]/).pop() ?? ''
+  return tail
+    .replace(/^\.+/, '')
+    .replace(/[^A-Za-z0-9._-]/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 64)
+}
+
+/** Validate an optional Git remote URL before posting to the hub. Mirrors the
+ * hub's `validate_git_url` guard so mistakes report immediately on the phone. */
+export function validateGitUrlClient(raw: string): string | null {
+  const url = raw.trim()
+  if (!url) return null
+  if (url.length > 2048) return 'git URL is too long'
+  if (url.startsWith('-')) return 'git URL contains illegal characters'
+  if (/[\s\p{Cc}]/u.test(url)) return 'git URL must not contain whitespace or control characters'
+
+  const schemeMatch = /^(https|http|ssh):\/\/([^/]+)\/(.+)$/.exec(url)
+  if (schemeMatch) {
+    if (schemeMatch[2].startsWith('-')) return 'git URL must include a host and repository path'
+    return null
+  }
+  if (url.includes('://') || url.includes('::')) {
+    return 'git URL must use https://, http://, ssh://, or git@host:owner/repo format'
+  }
+  const scpMatch = /^([A-Za-z0-9._-]+)@([A-Za-z0-9.-]+):(.+)$/.exec(url)
+  if (
+    scpMatch &&
+    !scpMatch[1].startsWith('-') &&
+    !scpMatch[2].startsWith('-') &&
+    !scpMatch[2].startsWith('.') &&
+    !scpMatch[3].startsWith('-') &&
+    !scpMatch[3].startsWith('/') &&
+    !scpMatch[3].split('/').includes('..')
+  ) {
+    return null
+  }
+  return 'git URL must use https://, http://, ssh://, or git@host:owner/repo format'
+}
+
+/** Validate the form and shape the request body, or return the message to show. */
 export function buildNewChamberPayload(fields: {
   name: string
-  provider: string
-  apiKey: string
-  model: string
-  providerOpen: boolean
+  agent?: string
+  gitUrl?: string
 }): NewChamberPayload | string {
   const name = fields.name.trim()
-  const provider = fields.provider.trim()
-  const apiKey = fields.apiKey.trim()
-  const model = fields.model.trim()
+  const agent = (fields.agent ?? '').trim()
+  const gitUrl = (fields.gitUrl ?? '').trim()
   if (!name) return 'name is empty'
-  const configuring = fields.providerOpen || provider !== '' || apiKey !== '' || model !== ''
-  if (!configuring) return { name, start: true }
-  if (!provider) return 'api key provider is empty'
-  if (!apiKey) return 'api key is empty'
+  const gitErr = validateGitUrlClient(gitUrl)
+  if (gitErr) return gitErr
   return {
     name,
     start: true,
-    api_key_provider: provider,
-    api_key: apiKey,
-    ...(model ? { model } : {}),
+    ...(agent ? { agent } : {}),
+    ...(gitUrl ? { git_url: gitUrl } : {}),
   }
 }
 
-/** Create a chamber from the phone. The models.dev catalogue the control panel
- * offered is deliberately out of scope — these are plain text fields.
- *
- * A chamber is created *on a hub*, so app mode asks which one when the app owns
- * more than one; browser mode has a single hub and no question to ask. */
+/** Create a chamber from the phone: name, optional Git remote link to clone
+ * into the chamber, and which agent runner to use (defaulting to the hub's
+ * configured default agent). */
 export function NewChamberSheet({ onClose }: { onClose: () => void }) {
   const client = useAppStore((s) => s.client)
   const navigate = useAppStore((s) => s.navigate)
   const { ownedHubs, ownerHubId, ownerHub, chooseHub } = useOwnerHub()
+  const [gitUrl, setGitUrl] = useState('')
   const [name, setName] = useState('')
-  const [provider, setProvider] = useState('')
-  const [apiKey, setApiKey] = useState('')
-  const [model, setModel] = useState('')
-  const [providerOpen, setProviderOpen] = useState(false)
+  const [agent, setAgent] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const lastAutoNameRef = useRef('')
+  const userPickedAgentRef = useRef(false)
   const hub = ownerHub
+
+  useEffect(() => {
+    if (!hub) return
+    let cancelled = false
+    userPickedAgentRef.current = false
+    setAgent('')
+    if (typeof hub.hostConfig !== 'function') return
+    void hub
+      .hostConfig()
+      .then((cfg) => {
+        if (cancelled || userPickedAgentRef.current || useAppStore.getState().client !== client) {
+          return
+        }
+        if (typeof cfg.default_agent === 'string') setAgent(cfg.default_agent)
+      })
+      .catch(() => {
+        // Optional hint: if hostConfig fails or is absent on an older hub, the
+        // server falls back to its default_agent when `agent` is omitted.
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [hub, client])
+
   // Dismissing mid-request would drop the outcome on the floor: a failure's
   // message would land on an unmounted sheet, and a success would still
   // navigate into a chamber the user just walked away from. The sheet stays
@@ -66,9 +123,18 @@ export function NewChamberSheet({ onClose }: { onClose: () => void }) {
     if (!busy) onClose()
   }, [busy, onClose])
 
+  function handleGitUrlChange(nextUrl: string) {
+    setGitUrl(nextUrl)
+    const derived = chamberNameFromGitUrl(nextUrl)
+    if (name.trim() === '' || name === lastAutoNameRef.current) {
+      setName(derived)
+      lastAutoNameRef.current = derived
+    }
+  }
+
   async function create() {
     if (!hub || busy) return
-    const payload = buildNewChamberPayload({ name, provider, apiKey, model, providerOpen })
+    const payload = buildNewChamberPayload({ name, agent, gitUrl })
     if (typeof payload === 'string') {
       setError(payload)
       return
@@ -83,11 +149,6 @@ export function NewChamberSheet({ onClose }: { onClose: () => void }) {
     const stale = () => useAppStore.getState().client !== client
     try {
       const { id, start_error: startError } = await hub.createChamber(payload)
-      // The index changed, so re-read it rather than waiting for the `index`
-      // event the hub also emits — the new chamber has to exist in the store
-      // before we can navigate into it. In app mode the read goes through the
-      // router, which stamps the hub on every row; browser mode's rows are the
-      // hub's own ids and `hubId` is `''`, which is that whole list.
       const list =
         client instanceof HubRouter ? await client.listChambersFor(hubId) : await hub.listChambers()
       if (stale()) return
@@ -118,9 +179,6 @@ export function NewChamberSheet({ onClose }: { onClose: () => void }) {
       )}
 
       <div className="group">
-        {/* Which host the chamber is created on. With a single owned hub the
-            question has one answer and asking it would be noise. Frozen while
-            a create is in flight: the request is already on its way to one. */}
         {ownedHubs.length > 1 && (
           <label className="row">
             Hub
@@ -140,10 +198,25 @@ export function NewChamberSheet({ onClose }: { onClose: () => void }) {
           </label>
         )}
         <label className="row">
+          Git repo
+          <input
+            className="row-input"
+            type="url"
+            value={gitUrl}
+            disabled={busy}
+            placeholder="https://github.com/org/repo.git"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            onChange={(e) => handleGitUrlChange(e.target.value)}
+          />
+        </label>
+        <label className="row">
           Name
           <input
             className="row-input"
             value={name}
+            disabled={busy}
             placeholder="my-chamber"
             autoCapitalize="none"
             autoCorrect="off"
@@ -151,61 +224,28 @@ export function NewChamberSheet({ onClose }: { onClose: () => void }) {
             onChange={(e) => setName(e.target.value)}
           />
         </label>
+        <AgentSelect
+          label="Agent"
+          value={agent}
+          disabled={busy}
+          onChange={(next) => {
+            userPickedAgentRef.current = true
+            setAgent(next)
+          }}
+        />
       </div>
-
-      <details
-        className="group group-spaced"
-        open={providerOpen}
-        onToggle={(e) => setProviderOpen(e.currentTarget.open)}
-      >
-        <summary className="row">API key provider</summary>
-        <label className="row">
-          Provider
-          <input
-            className="row-input"
-            value={provider}
-            placeholder="provider-id"
-            autoCapitalize="none"
-            autoCorrect="off"
-            spellCheck={false}
-            onChange={(e) => setProvider(e.target.value)}
-          />
-        </label>
-        <label className="row">
-          Model
-          <input
-            className="row-input"
-            value={model}
-            placeholder="model-id"
-            autoCapitalize="none"
-            autoCorrect="off"
-            spellCheck={false}
-            onChange={(e) => setModel(e.target.value)}
-          />
-        </label>
-        <label className="row">
-          API key
-          <input
-            className="row-input"
-            type="password"
-            value={apiKey}
-            placeholder="sk-..."
-            autoComplete="off"
-            autoCapitalize="none"
-            autoCorrect="off"
-            spellCheck={false}
-            onChange={(e) => setApiKey(e.target.value)}
-          />
-        </label>
-      </details>
       <p className="group-hint">
-        The key is written into the chamber&apos;s own <code>cryo.toml</code> on the hub; the
-        console never stores it.
+        Optional Git remote link: clones the repository into the chamber so the voice and chamber
+        agents can inspect it.
       </p>
 
       <div className="sheet-action">
         <button className="btn-primary" onClick={create} disabled={busy}>
-          {busy ? 'Creating and starting…' : 'Create and start'}
+          {busy
+            ? gitUrl.trim()
+              ? 'Cloning and starting…'
+              : 'Creating and starting…'
+            : 'Create and start'}
         </button>
       </div>
     </Sheet>

@@ -23,6 +23,7 @@ export interface ConsoleClient {
   setProjectDirs?(chamberKey: string, projectDirs: string[]): Promise<string[]>
   createVoiceTicket?(chamberKey: string, opts?: VoiceTicketOptions): Promise<VoiceTicketResponse>
   declineCallRequest?(chamberKey: string, requestId: string): Promise<void>
+  dismissCallRequest?(chamberKey: string, requestId: string): Promise<void>
   chamberTodos(chamberKey: string): Promise<TodoItem[]>
   lifecycle(chamberKey: string, action: LifecycleAction): Promise<ActionResult>
   fetchBlobFor(chamberKey: string, url: string): Promise<Blob>
@@ -134,6 +135,11 @@ export class HubRouter implements ConsoleClient {
   async declineCallRequest(key: string, requestId: string): Promise<void> {
     const { client, chamberId } = this.resolve(key)
     return client.declineCallRequest(chamberId, requestId)
+  }
+
+  async dismissCallRequest(key: string, requestId: string): Promise<void> {
+    const { client, chamberId } = this.resolve(key)
+    return client.dismissCallRequest(chamberId, requestId)
   }
 
   async listRingingCallsFor(hubId: string): Promise<IncomingCall[]> {

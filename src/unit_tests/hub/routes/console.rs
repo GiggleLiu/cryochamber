@@ -493,3 +493,24 @@ fn the_csp_lets_the_inlined_katex_face_load() {
         .expect("CONSOLE_CSP declares font-src");
     assert_eq!(font_src, "font-src 'self' data:");
 }
+
+#[test]
+fn the_csp_allows_websocket_upgrades_for_voice_calls() {
+    let connect_src = CONSOLE_CSP
+        .split(';')
+        .map(str::trim)
+        .find(|d| d.starts_with("connect-src"))
+        .expect("CONSOLE_CSP declares connect-src");
+    assert_eq!(connect_src, "connect-src 'self' wss: ws:");
+}
+
+#[tokio::test]
+async fn html_304_not_modified_still_carries_csp_header() {
+    let (_ws, _dist, router) = console_router();
+    let first = request(router.clone(), "GET", "/", &[]).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let etag = header(&first, "etag").to_string();
+    let second = request(router, "GET", "/", &[("if-none-match", etag.as_str())]).await;
+    assert_eq!(second.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(header(&second, "content-security-policy"), CONSOLE_CSP);
+}

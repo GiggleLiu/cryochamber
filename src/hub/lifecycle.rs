@@ -103,6 +103,83 @@ pub fn reset_chamber(dir: &Path) -> Result<PathBuf> {
     crate::lifecycle::reset_chamber(dir)
 }
 
+/// True when `chamber_dir` is a real, non-symlink chamber directory created
+/// directly inside `workspace_dir` (i.e. hub-managed, safe to delete from disk).
+/// External directories registered via `cryo start` outside `workspace_dir`
+/// return `false` so Cryohub only unregisters them and never deletes user repos.
+pub fn is_hub_managed_dir(workspace_dir: &Path, chamber_dir: &Path) -> bool {
+    is_hub_managed_child_dir(workspace_dir, chamber_dir)
+        && crate::config::config_path(chamber_dir).is_file()
+}
+
+fn is_hub_managed_child_dir(workspace_dir: &Path, chamber_dir: &Path) -> bool {
+    let Ok(ws) = workspace_dir.canonicalize() else {
+        return false;
+    };
+    let Ok(ch) = chamber_dir.canonicalize() else {
+        return false;
+    };
+    if ch == ws || ch.parent() != Some(ws.as_path()) {
+        return false;
+    }
+    std::fs::symlink_metadata(&ch)
+        .map(|m| !m.file_type().is_symlink() && m.is_dir())
+        .unwrap_or(false)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeleteOutcome {
+    /// True when the chamber directory under `workspace_dir` was deleted from
+    /// disk; false when an external chamber was only unregistered from Cryohub.
+    pub deleted_files: bool,
+}
+
+/// Delete a chamber from Cryohub:
+///   1. Stop the daemon (and uninstall any OS service) under the lifecycle lock.
+///   2. If the chamber lives directly inside `workspace_dir`, remove `cryo.toml`
+///      under the lock (preventing any racing restart or rediscovery), unregister
+///      it from the registry, and recursively delete its directory.
+///   3. If the chamber lives outside `workspace_dir`, never delete files on
+///      disk — only unregister it from Cryohub's registry.
+pub fn delete_chamber(workspace_dir: &Path, dir: &Path) -> Result<DeleteOutcome> {
+    let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let managed = {
+        let _lifecycle_lock = crate::lifecycle::acquire_lifecycle_lock(&canonical)?;
+        crate::lifecycle::stop_chamber_locked(&canonical)?;
+        let managed = is_hub_managed_dir(workspace_dir, &canonical);
+        if managed {
+            // Serialize against any in-flight voice call summary write before
+            // tearing down the directory.
+            let _reset_lock = crate::lifecycle::chamber_reset_lock(&canonical)?;
+            let config_path = crate::config::config_path(&canonical);
+            if config_path.exists() {
+                std::fs::remove_file(&config_path)
+                    .with_context(|| format!("failed to remove {}", config_path.display()))?;
+            }
+        }
+        managed
+    };
+
+    // Unregister after stopping the daemon (so daemon shutdown's `unregister`
+    // cannot resurrect the entry) and before deleting the directory.
+    crate::registry::forget_chamber(&canonical)?;
+
+    if managed {
+        anyhow::ensure!(
+            is_hub_managed_child_dir(workspace_dir, &canonical),
+            "refusing to delete directory outside hub chamber root: {}",
+            canonical.display()
+        );
+        std::fs::remove_dir_all(&canonical).with_context(|| {
+            format!("failed to delete chamber directory {}", canonical.display())
+        })?;
+    }
+
+    Ok(DeleteOutcome {
+        deleted_files: managed,
+    })
+}
+
 #[cfg(test)]
 fn wait_for_live_daemon_until(dir: &Path, deadline: std::time::Instant) -> Result<()> {
     crate::lifecycle::wait_for_live_daemon_until(dir, deadline)

@@ -35,5 +35,5 @@
 本地开发构建仍可使用 ad-hoc 签名。
 
 `main` 要求 PR 和必需检查通过，禁止强制推送和删除。依赖检查在 PR、发布和定时任务中运行；
-网络失败不能视为通过。原生 Linux 的 GTK3/GLib 上游维护问题需在支持 Linux 安装包前解决。
-维护者应在 2026-12-01 前复查，详情见英文操作指南。
+网络失败不能视为通过。两个 Cargo lockfile 均通过 `cargo audit --deny unsound --deny yanked`，
+详情见[英文操作指南](../operations.html)。

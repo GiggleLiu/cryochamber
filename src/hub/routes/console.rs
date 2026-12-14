@@ -50,12 +50,13 @@ use axum::{
 
 use crate::hub::mime::mime_for;
 
-/// Applied to every HTML the console route emits. Same-origin everything;
-/// `unsafe-inline` styles because KaTeX emits inline `style=`; models.dev is
-/// the provider catalog the New Chamber sheet fetches; `data:` fonts because
-/// Vite inlines the smallest KaTeX face as a data:font/woff2 URI.
+/// Applied to every HTML the console route emits. Same-origin everything plus
+/// explicit `wss:` / `ws:` in `connect-src` (strict CSP / WebKit / mobile
+/// browsers can otherwise block WebSocket upgrades under `'self'`);
+/// `unsafe-inline` styles because KaTeX emits inline `style=`; `data:` fonts
+/// because Vite inlines the smallest KaTeX face as a data:font/woff2 URI.
 pub const CONSOLE_CSP: &str = "default-src 'self'; frame-src blob:; img-src 'self' data: blob:; \
-    connect-src 'self' https://models.dev; style-src 'self' 'unsafe-inline'; \
+    connect-src 'self' wss: ws:; style-src 'self' 'unsafe-inline'; \
     font-src 'self' data:; frame-ancestors 'none'; base-uri 'none'";
 
 /// The built console compiled into the binary. `console/dist/` is created by
@@ -202,33 +203,65 @@ fn etag_matches(if_none_match: &str, etag: &str) -> bool {
     if_none_match.split(',').any(|t| strip(t) == want)
 }
 
+fn csp_etag_suffix() -> String {
+    // Deterministic 64-bit FNV-1a fingerprint of CONSOLE_CSP so any CSP change
+    // invalidates stale cached HTML ETags even when index.html bytes didn't change.
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in CONSOLE_CSP.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn effective_etag(raw_etag: &str, is_html: bool) -> String {
+    if !is_html {
+        return raw_etag.to_string();
+    }
+    let suffix = csp_etag_suffix();
+    if let Some(stripped) = raw_etag.strip_suffix('"') {
+        format!("{stripped}-{suffix}\"")
+    } else {
+        format!("{raw_etag}-{suffix}")
+    }
+}
+
 fn serve_file(file: ConsoleFile, if_none_match: Option<&str>) -> Response {
     let cache = cache_control_for(&file.name);
+    let content_type = mime_for(&file.name);
+    let is_html = content_type.starts_with("text/html");
+    let etag = effective_etag(&file.etag, is_html);
     if let Some(inm) = if_none_match {
-        if etag_matches(inm, &file.etag) {
-            return (
+        if etag_matches(inm, &etag) {
+            let mut resp = (
                 StatusCode::NOT_MODIFIED,
                 [
-                    (header::ETAG, file.etag.clone()),
+                    (header::ETAG, etag),
                     (header::CACHE_CONTROL, cache.to_string()),
                 ],
             )
                 .into_response();
+            if is_html {
+                resp.headers_mut().insert(
+                    header::CONTENT_SECURITY_POLICY,
+                    header::HeaderValue::from_static(CONSOLE_CSP),
+                );
+            }
+            return resp;
         }
     }
-    let content_type = mime_for(&file.name);
     let mut resp = (
         [
             (header::CONTENT_TYPE, content_type.to_string()),
             (header::CACHE_CONTROL, cache.to_string()),
-            (header::ETAG, file.etag.clone()),
+            (header::ETAG, etag),
         ],
         file.bytes.into_owned(),
     )
         .into_response();
     // Only HTML executes anything, so only HTML needs the policy — putting it
     // on a script or an image would be noise the browser ignores.
-    if content_type.starts_with("text/html") {
+    if is_html {
         resp.headers_mut().insert(
             header::CONTENT_SECURITY_POLICY,
             header::HeaderValue::from_static(CONSOLE_CSP),

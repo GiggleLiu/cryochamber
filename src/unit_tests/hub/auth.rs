@@ -54,6 +54,7 @@ fn classification_matches_spec_matrix() {
         (Method::POST, "/api/chambers/x1/start", OwnerOnly),
         (Method::POST, "/api/chambers/x1/stop", OwnerOnly),
         (Method::POST, "/api/chambers/x1/reset", OwnerOnly),
+        (Method::POST, "/api/chambers/x1/delete", OwnerOnly),
         (Method::GET, "/api/chambers/x1/sync", OwnerOnly),
         // Working state, not conversation: owner-only even in scope.
         (Method::GET, "/api/chambers/x1/status", OwnerOnly),

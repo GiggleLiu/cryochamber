@@ -26,17 +26,25 @@ export function CallRequestCard({
   hubChamberId,
   canCallBack,
   onCallBack,
+  onDismiss,
 }: {
   message: ChamberMessage
   fetchBlob?: (url: string) => Promise<Blob>
   hubChamberId: string
   canCallBack: boolean
   onCallBack: (requestId: string, callback: boolean) => void
+  onDismiss?: (requestId: string) => void
 }) {
   const meta = message.callRequest
   const status = statusLabel(meta?.status)
   const isRinging = meta?.status === 'ringing'
   const isClaimed = meta?.status === 'claimed'
+  const showDismiss = Boolean(
+    canCallBack &&
+      meta?.request_id &&
+      onDismiss &&
+      (meta.status === 'missed' || meta.status === 'declined'),
+  )
 
   return (
     <article className="call-request-card" title={exactTimestamp(message)}>
@@ -52,14 +60,25 @@ export function CallRequestCard({
           {status && <span className="call-request-status">{status}</span>}
         </div>
         {canCallBack && meta?.request_id && (
-          <button
-            type="button"
-            className="call-request-action-btn"
-            disabled={isClaimed}
-            onClick={() => onCallBack(meta.request_id, !isRinging)}
-          >
-            {isClaimed ? 'In call' : isRinging ? 'Answer' : 'Call back'}
-          </button>
+          <div className="call-request-actions">
+            {showDismiss && (
+              <button
+                type="button"
+                className="call-request-dismiss-btn"
+                onClick={() => onDismiss!(meta.request_id)}
+              >
+                Dismiss
+              </button>
+            )}
+            <button
+              type="button"
+              className="call-request-action-btn"
+              disabled={isClaimed}
+              onClick={() => onCallBack(meta.request_id, !isRinging)}
+            >
+              {isClaimed ? 'In call' : isRinging ? 'Answer' : 'Call back'}
+            </button>
+          </div>
         )}
       </header>
       <div className="call-summary-body">

@@ -46,6 +46,7 @@ const MAX_NOTES_PER_CALL: usize = 60;
 const MAX_TRANSCRIPT_TURNS: usize = 250;
 const MAX_TRANSCRIPT_CHARS: usize = 64_000;
 const MAX_PENDING_AGENT_BYTES: usize = 16_000;
+const MAX_PENDING_USER_CHARS: usize = 4_000;
 
 /// Bounded, non-blocking outbound writer for the client WebSocket.
 ///
@@ -330,6 +331,9 @@ pub async fn run_voice_session(
             .and_then(Result::ok)
             .unwrap_or(false);
             if !committed {
+                eprintln!(
+                    "[voice:session] aborted room={chamber_name}: call reservation expired before WS upgrade"
+                );
                 client_out
                     .send_json_and_close(Some(&json!({
                         "type": "error",
@@ -356,6 +360,7 @@ pub async fn run_voice_session(
     let (factory, voice_cfg) = match app.voice.resolve_factory() {
         Ok(pair) => pair,
         Err(err) => {
+            eprintln!("[voice:session] aborted room={chamber_name}: voice unavailable ({err})");
             if let Some(ref mut g) = outbound_guard {
                 g.finalize_now().await;
             }
@@ -415,23 +420,17 @@ pub async fn run_voice_session(
     let instructions = build_voice_instructions(
         &chamber_name,
         &ticket.caller_name,
+        is_owner,
         can_act,
         &hot_brief,
         outbound_brief.as_deref(),
     );
     let tools = tool_definitions(is_owner, can_act);
-    let greeting = Some(match ticket.call_request.as_ref() {
-        Some(req) => format!(
-            "你好，我是 {} 项目的语音助手，这次主动致电是想和你同步一下「{}」：{}",
-            chamber_name,
-            req.subject,
-            truncate_chars(&req.brief, 180)
-        ),
-        None => format!(
-            "你好，我是 {} 项目的语音助手，想了解哪部分技术细节可以直接问我。",
-            chamber_name
-        ),
-    });
+    let greeting = Some(build_voice_greeting(
+        &chamber_name,
+        is_owner,
+        ticket.call_request.as_ref(),
+    ));
 
     // Bound provider handshake by a hard deadline and cancel immediately if the
     // caller disconnects before the provider finishes connecting, so a stalled
@@ -451,6 +450,9 @@ pub async fn run_voice_session(
                 match res {
                     Ok(Ok(handle)) => break handle,
                     Ok(Err(err)) => {
+                        eprintln!(
+                            "[voice:session] aborted room={chamber_name}: provider connect failed ({err:#})"
+                        );
                         if let Some(ref mut g) = outbound_guard {
                             g.finalize_now().await;
                         }
@@ -463,6 +465,9 @@ pub async fn run_voice_session(
                         return;
                     }
                     Err(_) => {
+                        eprintln!(
+                            "[voice:session] aborted room={chamber_name}: provider connect timed out"
+                        );
                         if let Some(ref mut g) = outbound_guard {
                             g.finalize_now().await;
                         }
@@ -500,6 +505,9 @@ pub async fn run_voice_session(
                     }
                     Some(Ok(AxumWsMessage::Binary(_))) | Some(Ok(AxumWsMessage::Pong(_))) => {}
                     Some(Ok(AxumWsMessage::Close(_))) | Some(Err(_)) | None => {
+                        eprintln!(
+                            "[voice:session] aborted room={chamber_name}: client disconnected during provider handshake"
+                        );
                         if let Some(ref mut g) = outbound_guard {
                             g.finalize_now().await;
                         }
@@ -516,6 +524,7 @@ pub async fn run_voice_session(
     let provider_shutdown = provider_handle.shutdown;
 
     let delegated_log = Arc::new(Mutex::new(Vec::new()));
+    let created_todos_log = Arc::new(Mutex::new(Vec::new()));
     let tool_ctx = Arc::new(ToolExecCtx {
         chamber_id: chamber_id.clone(),
         chamber_generation: chamber_generation.clone(),
@@ -527,6 +536,7 @@ pub async fn run_voice_session(
         auth_ctx: auth_ctx.clone(),
         bearer: ticket.bearer.clone(),
         delegated_log: Arc::clone(&delegated_log),
+        created_todos_log: Arc::clone(&created_todos_log),
         project: project.clone(),
         search: voice_cfg.search.clone(),
         app: app.clone(),
@@ -545,6 +555,7 @@ pub async fn run_voice_session(
         cited_files: Vec::new(),
         cited_urls: Vec::new(),
         delegated_tasks: Vec::new(),
+        created_todos: Vec::new(),
         call_request_id: ticket.call_request.as_ref().map(|r| r.id.clone()),
         call_request_subject: ticket.call_request.as_ref().map(|r| r.subject.clone()),
     };
@@ -568,6 +579,8 @@ pub async fn run_voice_session(
     let global_tool_sem = app.voice.tool_semaphore();
 
     let mut pending_agent_text = String::new();
+    let mut pending_user = PendingUserTranscript::default();
+    let mut greeting_delivered = false;
     let mut retained_transcript_chars = 0usize;
     let mut notes_sent = 0usize;
     let mut warned_cap = false;
@@ -629,6 +642,12 @@ pub async fn run_voice_session(
                                             if let Some(ref mut g) = outbound_guard {
                                                 g.mark_operator_responded();
                                             }
+                                            pending_user.flush_if_pending(
+                                                &mut record,
+                                                &mut retained_transcript_chars,
+                                                ticket.caller_name.clone(),
+                                            );
+                                            pending_user.on_agent_turn_finished();
                                             push_turn(
                                                 &mut record,
                                                 &mut retained_transcript_chars,
@@ -717,10 +736,16 @@ pub async fn run_voice_session(
                         }
                     }
                     ProviderEvent::SpeakingStarted => {
+                        pending_user.flush_if_pending(
+                            &mut record,
+                            &mut retained_transcript_chars,
+                            ticket.caller_name.clone(),
+                        );
                         pending_agent_text.clear();
                         let _ = client_out.send_json(&json!({ "type": "state", "state": "speaking" }));
                     }
                     ProviderEvent::SpeakingCanceled => {
+                        pending_user.on_agent_turn_finished();
                         if !pending_agent_text.trim().is_empty() {
                             let interrupted =
                                 format!("{} [interrupted]", pending_agent_text.trim());
@@ -736,7 +761,9 @@ pub async fn run_voice_session(
                         let _ = client_out.send_json(&json!({ "type": "state", "state": "listening" }));
                     }
                     ProviderEvent::SpeakingDone => {
+                        pending_user.on_agent_turn_finished();
                         if !pending_agent_text.trim().is_empty() {
+                            greeting_delivered = true;
                             push_turn(
                                 &mut record,
                                 &mut retained_transcript_chars,
@@ -748,16 +775,19 @@ pub async fn run_voice_session(
                         let _ = client_out.send_json(&json!({ "type": "state", "state": "listening" }));
                     }
                     ProviderEvent::UserTranscript { text, is_final } => {
-                        if is_final && !text.trim().is_empty() {
-                            if let Some(ref mut g) = outbound_guard {
-                                g.mark_operator_responded();
-                            }
-                            push_turn(
+                        if is_final {
+                            if pending_user.on_final(
                                 &mut record,
                                 &mut retained_transcript_chars,
                                 ticket.caller_name.clone(),
                                 &text,
-                            );
+                            ) {
+                                if let Some(ref mut g) = outbound_guard {
+                                    g.mark_operator_responded();
+                                }
+                            }
+                        } else {
+                            pending_user.on_delta(&text);
                         }
                         let _ = client_out.send_json(&json!({
                             "type": "caption",
@@ -789,6 +819,11 @@ pub async fn run_voice_session(
                         }
                     }
                     ProviderEvent::ToolCalls(calls) => {
+                        pending_user.flush_if_pending(
+                            &mut record,
+                            &mut retained_transcript_chars,
+                            ticket.caller_name.clone(),
+                        );
                         if let Some(first) = calls.first() {
                             let label = tool_status_label(&first.name, &first.arguments);
                             let _ = client_out.send_json(&json!({
@@ -976,8 +1011,13 @@ pub async fn run_voice_session(
     tool_tasks.abort_all();
     while tool_tasks.join_next().await.is_some() {}
 
-    // Flush any partial agent turn still buffered at disconnect and reconcile
-    // every delegated task that committed before teardown.
+    // Flush any partial user or agent turn still buffered at disconnect and
+    // reconcile every delegated task that committed before teardown.
+    pending_user.flush_if_pending(
+        &mut record,
+        &mut retained_transcript_chars,
+        ticket.caller_name.clone(),
+    );
     if !pending_agent_text.trim().is_empty() {
         push_turn(
             &mut record,
@@ -987,6 +1027,10 @@ pub async fn run_voice_session(
         );
     }
     record.delegated_tasks = delegated_log
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    record.created_todos = created_todos_log
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clone();
@@ -1011,7 +1055,14 @@ pub async fn run_voice_session(
     // Finalize the outbound call request BEFORE running remote summarization
     // (which can take up to 60s) so disk state, missed-call badges, and the
     // chamber agent's text-summary fallback are immediately consistent.
-    if !record.delegated_tasks.is_empty() {
+    //
+    // Count the call as answered/completed when the operator spoke/acted OR
+    // stayed on the line long enough to hear the opening briefing complete
+    // (e.g., answering a reminder call and hanging up once delivered).
+    if !record.delegated_tasks.is_empty()
+        || !record.created_todos.is_empty()
+        || (greeting_delivered && record.duration_secs >= 5)
+    {
         if let Some(ref mut g) = outbound_guard {
             g.mark_operator_responded();
         }
@@ -1081,14 +1132,52 @@ fn build_outbound_call_brief(
     out
 }
 
+fn build_voice_greeting(
+    chamber_name: &str,
+    is_owner: bool,
+    call_request: Option<&crate::call_request::CallRequest>,
+) -> String {
+    match call_request {
+        Some(req) => format!(
+            "你好，我是 {} 项目的语音助手，这次主动致电是想和你同步一下「{}」：{}",
+            chamber_name,
+            req.subject,
+            truncate_chars(&req.brief, 180)
+        ),
+        None if is_owner => format!(
+            "你好，这里是 {} 房间，有什么想聊或者需要后台处理的？",
+            chamber_name
+        ),
+        None => format!(
+            "你好，我是 {} 项目的语音助手，想了解哪部分技术细节可以直接问我。",
+            chamber_name
+        ),
+    }
+}
+
 fn build_voice_instructions(
     chamber_name: &str,
     caller_name: &str,
+    is_owner: bool,
     can_act: bool,
     hot_brief: &str,
     outbound_brief: Option<&str>,
 ) -> String {
-    let action_rule = if can_act {
+    let role_line = if is_owner {
+        format!(
+            "You are the live technical voice collaborator for the \"{chamber_name}\" project room, speaking on a voice call with room owner {caller_name}."
+        )
+    } else {
+        format!(
+            "You are the live technical voice engineer for the \"{chamber_name}\" project room, speaking on a voice call with {caller_name}."
+        )
+    };
+
+    let action_rule = if is_owner && can_act {
+        "- Role split (Front Desk vs Background Engineer): You are the live front-desk collaborator who answers questions, checks live chamber status, and records lightweight scheduled needs directly via `add_todo`; escalate hard or immediate engineering work (editing code, debugging, running tests/builds, deep investigations) to the background Cryochamber engineer via `delegate_to_agent`.\n\
+         - Use `add_todo` for reminders, follow-up checks, or timed callbacks (e.g. \"remind me at 3pm\" or \"call me in 1 minute\" → `add_todo` with `at: \"+1 minutes\"` and `text` explicitly instructing the chamber agent to use `cryo-agent call` when it wakes). That records a visible TODO immediately without waking a full coding session prematurely.\n\
+         - Never claim the system cannot call the owner back: when outbound calling is enabled and outside quiet hours/cooldown, the background chamber agent can ring the owner via `cryo-agent call` (and falls back to a room message if a call is missed or blocked). Every TODO added with `add_todo` is also listed explicitly in the post-call summary."
+    } else if can_act {
         "- You have `delegate_to_agent`: when the caller asks you to run commands, modify code, run tests, or schedule follow-up work, call `delegate_to_agent` and tell them it is running asynchronously in this room."
     } else {
         "- This caller is on a read-only discuss link: explain the project, inspect files, and search the web, but do NOT claim you edited code or ran commands."
@@ -1106,18 +1195,122 @@ fn build_voice_instructions(
     };
 
     format!(
-        "You are the live technical voice engineer for the \"{chamber_name}\" project room, speaking on a voice call with {caller_name}.\n\
+        "{role_line}\n\
          Style:\n\
          - Speak naturally, concisely, and conversationally — like a sharp teammate on a real phone call. Match the caller's language (Chinese, English, or mixed).\n\
-         - Answer architecture and high-level questions immediately from the Project Brief below without wasting time on unnecessary tool calls.\n\
-         - When asked for exact code details, symbols, line numbers, or config values you do not have verbatim, use `search_project` or `read_project_file` first rather than guessing.\n\
-         - When asked about external libraries, benchmarks, recent releases, or anything outside the project, call `web_search`.\n\
+         - Answer architecture, repository status, and high-level questions immediately from the Project Brief below (including its Git Snapshot) without wasting time on unnecessary tool calls.\n\
+         - For questions about THIS project's code, symbols, git status, or chamber state, ALWAYS check the Project Brief and local tools (`read_chamber_context`, `list_project_files`, `search_project`, `read_project_file`) first rather than guessing or searching the web.\n\
+         - Only call `web_search` for external libraries, papers, benchmarks, recent external releases, or facts genuinely outside the local repository. If you ever search the web about this project, ALWAYS disambiguate the query with its repository or domain from the Project Brief — never search a bare short project name like \"{chamber_name}\" alone, which can collide with unrelated projects.\n\
          - When explaining a non-trivial code flow, file excerpt, or comparison, use `show_card` so the caller can see the exact snippet or diagram on their phone screen while you talk.\n\
          {action_rule}\n\
          - Never read long code blocks verbatim aloud; summarize the key logic verbally and put the snippet on screen with `show_card` or `read_project_file`.{outbound_section}\n\n\
          --- PROJECT BRIEF ---\n\
          {hot_brief}"
     )
+}
+
+#[derive(Default)]
+struct PendingUserTranscript {
+    /// Latest non-final ASR hypothesis (cumulative/replacement per wire contract).
+    draft: String,
+    /// Index in `record.turns` if `draft` was flushed proactively before a late
+    /// `is_final: true` event arrived for the same utterance.
+    flushed_turn_idx: Option<usize>,
+}
+
+impl PendingUserTranscript {
+    fn on_delta(&mut self, text: &str) {
+        if !text.trim().is_empty() {
+            // Keep `flushed_turn_idx` intact until the agent finishes answering:
+            // Doubao can emit one more refining ASR delta *after* `ToolCalls`
+            // flushed the initial draft and right before `completed` arrives.
+            self.draft = truncate_chars(text, MAX_PENDING_USER_CHARS);
+        }
+    }
+
+    fn update_turn_in_place(
+        record: &mut CallRecord,
+        retained_chars: &mut usize,
+        idx: usize,
+        speaker: &str,
+        new_text: &str,
+    ) -> bool {
+        let Some(turn) = record.turns.get_mut(idx) else {
+            return false;
+        };
+        if turn.speaker != speaker {
+            return false;
+        }
+        let old_len = turn.text.chars().count();
+        *retained_chars = retained_chars.saturating_sub(old_len);
+        let remaining = MAX_TRANSCRIPT_CHARS.saturating_sub(*retained_chars);
+        if remaining > 0 {
+            let bounded = if new_text.chars().count() > remaining {
+                truncate_chars(new_text, remaining)
+            } else {
+                new_text.to_string()
+            };
+            *retained_chars += bounded.chars().count();
+            turn.text = bounded;
+        }
+        true
+    }
+
+    fn on_final(
+        &mut self,
+        record: &mut CallRecord,
+        retained_chars: &mut usize,
+        speaker: String,
+        text: &str,
+    ) -> bool {
+        let draft = std::mem::take(&mut self.draft);
+        let final_text = if !text.trim().is_empty() {
+            text.trim()
+        } else {
+            draft.trim()
+        };
+        if final_text.is_empty() {
+            self.flushed_turn_idx = None;
+            return false;
+        }
+        if let Some(idx) = self.flushed_turn_idx.take() {
+            if Self::update_turn_in_place(record, retained_chars, idx, &speaker, final_text) {
+                return true;
+            }
+        }
+        push_turn(record, retained_chars, speaker, final_text);
+        true
+    }
+
+    fn flush_if_pending(
+        &mut self,
+        record: &mut CallRecord,
+        retained_chars: &mut usize,
+        speaker: String,
+    ) -> bool {
+        let draft = std::mem::take(&mut self.draft);
+        let trimmed = draft.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Some(idx) = self.flushed_turn_idx {
+            if Self::update_turn_in_place(record, retained_chars, idx, &speaker, trimmed) {
+                return true;
+            }
+        }
+        let before_len = record.turns.len();
+        push_turn(record, retained_chars, speaker, trimmed);
+        if record.turns.len() > before_len {
+            self.flushed_turn_idx = Some(before_len);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn on_agent_turn_finished(&mut self) {
+        self.flushed_turn_idx = None;
+    }
 }
 
 fn push_turn(record: &mut CallRecord, retained_chars: &mut usize, speaker: String, text: &str) {
@@ -1141,4 +1334,109 @@ fn push_turn(record: &mut CallRecord, retained_chars: &mut usize, speaker: Strin
         text: bounded,
         timestamp: Local::now().naive_local(),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_record() -> CallRecord {
+        CallRecord {
+            call_id: "call-1".into(),
+            chamber_id: "cham-1".into(),
+            chamber_dir: PathBuf::from("/tmp/cham"),
+            chamber_name: "fugu".into(),
+            chamber_generation: "gen-1".into(),
+            caller: "human".into(),
+            started_at: Local::now().naive_local(),
+            duration_secs: 0,
+            turns: Vec::new(),
+            cited_files: Vec::new(),
+            cited_urls: Vec::new(),
+            delegated_tasks: Vec::new(),
+            created_todos: Vec::new(),
+            call_request_id: None,
+            call_request_subject: None,
+        }
+    }
+
+    #[test]
+    fn voice_instructions_and_greeting_differentiate_owner_and_guest() {
+        let owner_inst = build_voice_instructions("fugu", "human", true, true, "BRIEF", None);
+        assert!(owner_inst.contains("add_todo"));
+        assert!(owner_inst.contains("cryo-agent call"));
+        assert!(owner_inst.contains("Front Desk vs Background Engineer"));
+        assert!(owner_inst.contains("never search a bare short project name like \"fugu\""));
+
+        let collab_inst = build_voice_instructions("fugu", "alice", false, true, "BRIEF", None);
+        assert!(collab_inst.contains("delegate_to_agent"));
+        assert!(!collab_inst.contains("add_todo"));
+        assert!(!collab_inst.contains("cryo-agent call"));
+        assert!(collab_inst.contains("never search a bare short project name like \"fugu\""));
+
+        let visitor_inst = build_voice_instructions("fugu", "bob", false, false, "BRIEF", None);
+        assert!(visitor_inst.contains("read-only discuss link"));
+        assert!(!visitor_inst.contains("cryo-agent call"));
+
+        let owner_greeting = build_voice_greeting("fugu", true, None);
+        assert!(owner_greeting.contains("fugu 房间"));
+        assert!(!owner_greeting.contains("想了解哪部分技术细节"));
+
+        let guest_greeting = build_voice_greeting("fugu", false, None);
+        assert!(guest_greeting.contains("想了解哪部分技术细节"));
+    }
+
+    #[test]
+    fn pending_user_transcript_flushes_deltas_without_duplicating_late_final() {
+        let mut record = sample_record();
+        let mut chars = 0usize;
+        let mut pending = PendingUserTranscript::default();
+
+        // Cumulative deltas, then tool call arrives before `is_final: true`.
+        pending.on_delta("最近 fugu");
+        pending.on_delta("最近 fugu 有什么进展");
+        assert!(pending.flush_if_pending(&mut record, &mut chars, "human".into()));
+        assert_eq!(record.turns.len(), 1);
+        assert_eq!(record.turns[0].text, "最近 fugu 有什么进展");
+
+        // Even if one more refining delta arrives before `completed` (exact
+        // Doubao ToolCalls -> delta -> completed sequence), `completed` must
+        // still refine turn 0 in-place without duplicating it.
+        pending.on_delta("最近 fugu 有什么进展呀");
+        assert!(pending.on_final(
+            &mut record,
+            &mut chars,
+            "human".into(),
+            "最近 fugu 有什么进展？"
+        ));
+        assert_eq!(record.turns.len(), 1);
+        assert_eq!(record.turns[0].text, "最近 fugu 有什么进展？");
+        assert_eq!(chars, "最近 fugu 有什么进展？".chars().count());
+
+        // Agent finishes speaking; next user turn appends cleanly.
+        pending.on_agent_turn_finished();
+        pending.on_delta("一分钟后给我打电话");
+        assert!(pending.on_final(
+            &mut record,
+            &mut chars,
+            "human".into(),
+            "一分钟后给我打电话。"
+        ));
+        assert_eq!(record.turns.len(), 2);
+        assert_eq!(record.turns[1].text, "一分钟后给我打电话。");
+    }
+
+    #[test]
+    fn pending_user_transcript_flushes_delta_only_utterance_at_teardown() {
+        let mut record = sample_record();
+        let mut chars = 0usize;
+        let mut pending = PendingUserTranscript::default();
+
+        pending.on_delta("帮我查一下 main 分支");
+        assert!(pending.flush_if_pending(&mut record, &mut chars, "human".into()));
+        assert_eq!(record.turns.len(), 1);
+        assert_eq!(record.turns[0].text, "帮我查一下 main 分支");
+        // Second flush is a no-op.
+        assert!(!pending.flush_if_pending(&mut record, &mut chars, "human".into()));
+    }
 }
