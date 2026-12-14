@@ -12,6 +12,7 @@ fn test_save_and_load_state() {
         agent_override: Some("opencode test".to_string()),
         max_session_duration_override: None,
         instance_id: None,
+        run_id: None,
         session_active: false,
         previous_session_crashed: false,
     };
@@ -42,6 +43,7 @@ fn test_lock_mechanism() {
         agent_override: None,
         max_session_duration_override: None,
         instance_id: None,
+        run_id: None,
         session_active: false,
         previous_session_crashed: false,
     };
@@ -62,6 +64,7 @@ fn test_is_locked_dead_process() {
         agent_override: None,
         max_session_duration_override: None,
         instance_id: None,
+        run_id: None,
         session_active: false,
         previous_session_crashed: false,
     };
@@ -77,6 +80,7 @@ fn test_is_locked_no_pid() {
         agent_override: None,
         max_session_duration_override: None,
         instance_id: None,
+        run_id: None,
         session_active: false,
         previous_session_crashed: false,
     };
@@ -116,6 +120,7 @@ fn test_previous_session_crashed_default_false_and_skipped_when_false() {
         agent_override: None,
         max_session_duration_override: None,
         instance_id: None,
+        run_id: None,
         session_active: false,
         previous_session_crashed: false,
     };
@@ -137,6 +142,7 @@ fn test_previous_session_crashed_true_roundtrip() {
         agent_override: None,
         max_session_duration_override: None,
         instance_id: None,
+        run_id: None,
         session_active: false,
         previous_session_crashed: true,
     };
@@ -194,6 +200,7 @@ fn test_override_fields_roundtrip() {
         agent_override: Some("claude".to_string()),
         max_session_duration_override: Some(1800),
         instance_id: None,
+        run_id: None,
         session_active: false,
         previous_session_crashed: false,
     };
@@ -214,6 +221,7 @@ fn test_none_overrides_not_serialized() {
         agent_override: None,
         max_session_duration_override: None,
         instance_id: None,
+        run_id: None,
         session_active: false,
         previous_session_crashed: false,
     };

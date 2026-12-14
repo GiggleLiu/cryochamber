@@ -88,10 +88,6 @@ pub fn build_router_with_config(
             get(crate::hub::routes::chamber::get_status),
         )
         .route(
-            "/api/chambers/{id}/threads",
-            get(crate::hub::routes::chamber::get_threads),
-        )
-        .route(
             "/api/chambers/{id}/messages",
             get(crate::hub::routes::chamber::get_messages),
         )
@@ -282,6 +278,26 @@ pub fn announce_owner_token(token: &str) {
 /// all. `cryohub start` normally creates it a moment earlier; this call is what
 /// covers `cryohub daemon` after someone deletes the store.
 pub async fn serve(host: &str, port: u16, public: bool) -> anyhow::Result<()> {
+    crate::hub::config::validate_bind_policy(host, public)?;
+
+    // Resolve the bind address up front so open (unauthenticated) mode cannot
+    // be tricked into binding a non-loopback address via DNS or `/etc/hosts`.
+    let bind_addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to resolve bind host '{host}:{port}': {e}"))?
+        .collect();
+    if bind_addrs.is_empty() {
+        anyhow::bail!("bind host '{host}:{port}' resolved to no addresses");
+    }
+    if !public {
+        if let Some(non_loopback) = bind_addrs.iter().find(|addr| !addr.ip().is_loopback()) {
+            anyhow::bail!(
+                "Refusing to bind open (unauthenticated) mode to non-loopback address {non_loopback} \
+                 (resolved from '{host}'). Use 127.0.0.1 or enable --public."
+            );
+        }
+    }
+
     let ctx = if public {
         // Mint but do not print: this path is normally a launchd/systemd unit
         // whose stdout is a 0644 log file. The token is recoverable from the
@@ -306,17 +322,9 @@ pub async fn serve(host: &str, port: u16, public: bool) -> anyhow::Result<()> {
         }
         None => build_router_with_state(app),
     };
-    let addr = format!("{host}:{port}");
-    // The warning is about binding a non-loopback interface *unauthenticated*.
-    // In public mode the bearer guard is exactly the fix it recommends, so
-    // repeating it there would train operators to ignore it.
-    if !public && !host.starts_with("127.") && host != "localhost" {
-        eprintln!(
-            "Warning: cryohub is binding on {host} — lifecycle actions (start/stop/restart) are exposed without auth. Use 127.0.0.1, or start with --public, unless you know what you're doing."
-        );
-    }
-    println!("Cryochamber hub: http://{addr}");
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    let listener = tokio::net::TcpListener::bind(bind_addrs.as_slice()).await?;
+    let bound = listener.local_addr()?;
+    println!("Cryochamber hub: http://{bound}");
     axum::serve(listener, router).await?;
     Ok(())
 }

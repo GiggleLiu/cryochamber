@@ -1,6 +1,6 @@
 # Makefile for cryochamber
 
-.PHONY: help build test fmt fmt-check clippy check clean example-clean coverage run-plan logo example example-start-all example-cancel example-hub time check-agent check-round-trip check-service check-mock cli console-build console-check app-dev app-macos app-android app-check book book-serve book-deploy copilot-review release
+.PHONY: help build test fmt fmt-check clippy check clean example-clean coverage run-plan logo example example-start-all example-cancel example-hub time check-agent check-round-trip check-service check-mock cli console-build console-check app-dev app-macos app-android app-check book book-serve copilot-review release
 
 RUNNER ?= codex
 CLAUDE_MODEL ?= opus
@@ -40,9 +40,8 @@ help:
 	@echo "  book-serve   - Build and serve the full book (en + zh) at :3000"
 	@echo "  book-serve-live - mdbook serve with live reload (English book only; zh links 404 here)"
 	@echo "  book-serve-zh - Serve the Chinese book locally with live reload"
-	@echo "  book-deploy  - Deploy mdbook to GitHub Pages (gh-pages branch)"
 	@echo "  copilot-review - Request Copilot code review on current PR"
-	@echo "  release V=x.y.z - Tag and push a release (triggers CI publish)"
+	@echo "  release V=x.y.z - Bump versions on a release branch (open PR, then tag vV on main)"
 	@echo ""
 	@echo "  Set RUNNER=claude to use Claude instead of Codex (default: codex)"
 	@echo "  Override CODEX_MODEL or CLAUDE_MODEL to pick a different model"
@@ -68,17 +67,13 @@ clippy:
 	cargo clippy --all-targets -- -D warnings
 
 # Quick check before commit
-check: fmt-check clippy test console-check bridge-check
+check: fmt-check clippy test console-check
 	@echo "All checks passed!"
 
 # Type-check and unit-test the Agent Console. Uses `npm ci` so the lockfile is
 # never rewritten by a local run.
 console-check:
 	cd console && npm ci && npx tsc --noEmit && npx vitest run
-
-.PHONY: bridge-check
-bridge-check:
-	cd .claude/skills/chat-bridge/scripts && python3 -m unittest discover -s tests
 
 # Generate coverage report (requires: cargo install cargo-llvm-cov)
 coverage:
@@ -390,28 +385,15 @@ book-serve-zh:
 	@command -v mdbook >/dev/null 2>&1 || { echo "Installing mdbook..."; cargo install mdbook; }
 	MDBOOK_BOOK__LANGUAGE=zh MDBOOK_BOOK__SRC=docs/zh MDBOOK_OUTPUT__HTML__SEARCH__ENABLE=false mdbook serve -d book/zh --open
 
-# Deploy mdbook to GitHub Pages (gh-pages branch)
-book-deploy: book
-	@echo "=== Deploying to gh-pages ==="
-	@TMPDIR=$$(mktemp -d); \
-	cp -r book/* "$$TMPDIR/"; \
-	cd "$$TMPDIR" && \
-	git init && \
-	git checkout -b gh-pages && \
-	git add -A && \
-	git commit -m "Deploy mdbook" && \
-	git remote add origin "$$(cd "$(CURDIR)" && git remote get-url origin)" && \
-	git push --force origin gh-pages; \
-	rm -rf "$$TMPDIR"; \
-	echo "=== Deployed to gh-pages ==="
-
-# Tag and push a release (triggers CI publish to crates.io)
+# Bump versions across Cargo.toml and Tauri on a release branch.
+# Because `main` requires PRs, open a PR with the bump commit, merge it, then:
+#   git checkout main && git pull && git tag -a v$(V) -m "Release v$(V)" && git push origin v$(V)
 # Usage: make release V=x.y.z
 release: console-build
 ifndef V
 	$(error Usage: make release V=x.y.z)
 endif
-	@echo "Releasing v$(V)..."
+	@echo "Bumping version to v$(V)..."
 	perl -i -pe 's/^version = ".*"/version = "$(V)"/' Cargo.toml
 	cargo check
 	git add Cargo.toml Cargo.lock
@@ -420,9 +402,7 @@ endif
 	cargo metadata --manifest-path app/src-tauri/Cargo.toml --format-version 1 >/dev/null
 	git add app/src-tauri/tauri.conf.json app/src-tauri/Cargo.toml app/src-tauri/Cargo.lock
 	git commit -m "release: v$(V)"
-	git tag -a "v$(V)" -m "Release v$(V)"
-	git push origin main --tags
-	@echo "v$(V) pushed — CI will publish to crates.io"
+	@echo "Committed version bump v$(V). Open a PR, merge to main, then tag and push v$(V)."
 
 # Request Copilot code review on the current PR
 # Requires: gh extension install ChrisCarini/gh-copilot-review

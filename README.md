@@ -101,7 +101,7 @@ developer notes live in [`console/README.md`](console/README.md).
 
 ## Development
 
-For source changes, run `make check` for Rust, Console, and chat-bridge checks,
+For source changes, run `make check` for Rust and Console checks,
 then `cd console && npm run e2e` for browser tests. Browser tests require
 `npx playwright install chromium` once. Native shell checks use `make app-check`
 and the platform dependencies described in [app/README.md](app/README.md).

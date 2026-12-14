@@ -209,7 +209,7 @@ impl AppState {
     #[cfg(not(test))]
     pub fn wire_watchers(&self) {
         let (paths, entries): (BTreeSet<PathBuf>, Vec<(String, PathBuf)>) = {
-            let idx = self.chambers.read().unwrap();
+            let idx = self.chambers.read().unwrap_or_else(|e| e.into_inner());
             watcher_targets(&idx)
         };
         for (id, path) in entries {

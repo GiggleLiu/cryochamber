@@ -37,6 +37,10 @@ pub struct CallRecord {
     pub chamber_id: String,
     pub chamber_dir: PathBuf,
     pub chamber_name: String,
+    /// Chamber reset generation observed when the call started. Finalization
+    /// commits transcript + summary only if the chamber is still in this same
+    /// generation under the chamber reset lock.
+    pub chamber_generation: String,
     pub caller: String,
     pub started_at: NaiveDateTime,
     pub duration_secs: u64,
@@ -64,10 +68,13 @@ pub async fn finalize_call(
         return Ok(None);
     }
 
+    // Run optional remote LLM summarization first (pure read of `record` in
+    // memory, no disk writes yet), then acquire the chamber reset lock once to
+    // verify the chamber has not been reset and commit transcript + summary
+    // together atomically within the same generation.
     let rec_for_blocking = record.clone();
-    let (transcript_rel, summary_body) =
-        tokio::task::spawn_blocking(move || -> Result<(String, String)> {
-            let transcript_rel = write_transcript(&rec_for_blocking)?;
+    let committed = tokio::task::spawn_blocking(
+        move || -> Result<Option<(String, crate::message::Message)>> {
             let raw_summary = match summarizer {
                 Some(cfg) => match summarize_via_llm(&cfg, &rec_for_blocking) {
                     Ok(text) if !text.trim().is_empty() => text,
@@ -83,33 +90,54 @@ pub async fn finalize_call(
             // caller-supplied notes or transcripts can never trigger local
             // file attachment uploads on Zulip-synced chambers.
             let summary_body = neutralize_local_markdown_links(&raw_summary);
-            Ok((transcript_rel, summary_body))
-        })
-        .await??;
 
-    let mut metadata = BTreeMap::new();
-    metadata.insert("kind".into(), "call_summary".into());
-    metadata.insert("caller".into(), record.caller.clone());
-    metadata.insert("duration_secs".into(), record.duration_secs.to_string());
-    metadata.insert("call_id".into(), record.call_id.clone());
-    metadata.insert("transcript".into(), transcript_rel);
+            let _reset_lock =
+                crate::lifecycle::chamber_reset_lock(&rec_for_blocking.chamber_dir)?;
+            let current_gen = crate::lifecycle::chamber_generation(&rec_for_blocking.chamber_dir);
+            if current_gen != rec_for_blocking.chamber_generation {
+                eprintln!(
+                    "[voice] chamber {} was reset during call {}; skipping stale summary publication",
+                    rec_for_blocking.chamber_name, rec_for_blocking.call_id
+                );
+                return Ok(None);
+            }
 
-    let msg = crate::message::Message {
-        from: "voice".into(),
-        subject: format!(
-            "Voice call with {} ({})",
-            record.caller,
-            format_duration(record.duration_secs)
-        ),
-        body: summary_body,
-        timestamp: Local::now().naive_local(),
-        metadata,
-        is_question: false,
+            let transcript_rel = write_transcript(&rec_for_blocking)?;
+
+            let mut metadata = BTreeMap::new();
+            metadata.insert("kind".into(), "call_summary".into());
+            metadata.insert("caller".into(), rec_for_blocking.caller.clone());
+            metadata.insert(
+                "duration_secs".into(),
+                rec_for_blocking.duration_secs.to_string(),
+            );
+            metadata.insert("call_id".into(), rec_for_blocking.call_id.clone());
+            metadata.insert("transcript".into(), transcript_rel);
+
+            let msg = crate::message::Message {
+                from: "voice".into(),
+                subject: format!(
+                    "Voice call with {} ({})",
+                    rec_for_blocking.caller,
+                    format_duration(rec_for_blocking.duration_secs)
+                ),
+                body: summary_body,
+                timestamp: Local::now().naive_local(),
+                metadata,
+                is_question: false,
+            };
+
+            let store = MessageStore::new(rec_for_blocking.chamber_dir.clone());
+            let written = store.send_out(&msg)?;
+            let id = message_id_for_path("outbox", &written);
+            Ok(Some((id, msg)))
+        },
+    )
+    .await??;
+
+    let Some((id, msg)) = committed else {
+        return Ok(None);
     };
-
-    let store = MessageStore::new(record.chamber_dir.clone());
-    let written = store.send_out(&msg)?;
-    let id = message_id_for_path("outbox", &written);
     let call_meta = call_summary_meta(&msg).map(Box::new);
     let _ = tx.send(SseEvent::NewMessage {
         id: id.clone(),

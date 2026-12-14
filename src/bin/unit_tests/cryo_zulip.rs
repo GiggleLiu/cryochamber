@@ -227,3 +227,24 @@ fn sync_service_uses_crash_only_restart_policy() {
         "always-restart would respawn after a clean Halt: {snippet}"
     );
 }
+
+#[test]
+fn should_externalize_local_links_only_for_direct_agent_messages() {
+    let agent_msg = mk("agent", "Reply", "See [plot](plot.png)");
+    assert!(should_externalize_local_links(&agent_msg));
+
+    let mut summary = mk("agent", "Voice call", "See [secret](plan.md)");
+    summary
+        .metadata
+        .insert("kind".to_string(), "call_summary".to_string());
+    assert!(!should_externalize_local_links(&summary));
+
+    let mut shared = mk("agent", "Shared", "See [secret](plan.md)");
+    shared
+        .metadata
+        .insert("shared_from".to_string(), "inbox/1.md".to_string());
+    assert!(!should_externalize_local_links(&shared));
+
+    let guest_msg = mk("guest", "Note", "See [secret](plan.md)");
+    assert!(!should_externalize_local_links(&guest_msg));
+}

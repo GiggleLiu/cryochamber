@@ -60,48 +60,56 @@ fn entry_filename(dir: &Path) -> String {
     format!("{:016x}.json", hasher.finish())
 }
 
+fn registry_lock(reg: &Path) -> Result<crate::persistence::FileLock> {
+    crate::persistence::FileLock::lock_exclusive(&reg.join(".registry.lock"))
+        .context("failed to acquire chamber registry lock")
+}
+
 /// Remember a chamber in the user registry without marking it running.
 pub fn remember_chamber(dir: &Path) -> Result<()> {
-    write_entry(
-        dir,
-        DaemonEntry {
-            pid: None,
-            dir: dir.to_string_lossy().to_string(),
-            socket_path: None,
-            archived: read_archived(dir),
-        },
-    )
+    let reg = registry_dir()?;
+    let _lock = registry_lock(&reg)?;
+    let existing = read_entry_in(&reg, dir);
+    let entry = DaemonEntry {
+        pid: existing.as_ref().and_then(|e| e.pid),
+        dir: dir.to_string_lossy().to_string(),
+        socket_path: existing.as_ref().and_then(|e| e.socket_path.clone()),
+        archived: existing.map(|e| e.archived).unwrap_or(false),
+    };
+    write_entry_in(&reg, dir, &entry)
 }
 
 /// Register this daemon in the user registry.
 pub fn register(dir: &Path, socket_path: Option<&Path>) -> Result<()> {
-    write_entry(
+    let reg = registry_dir()?;
+    let _lock = registry_lock(&reg)?;
+    let archived = read_entry_in(&reg, dir)
+        .map(|e| e.archived)
+        .unwrap_or(false);
+    write_entry_in(
+        &reg,
         dir,
-        DaemonEntry {
+        &DaemonEntry {
             pid: Some(std::process::id()),
             dir: dir.to_string_lossy().to_string(),
             socket_path: socket_path.map(|p| p.to_string_lossy().to_string()),
-            archived: read_archived(dir),
+            archived,
         },
     )
 }
 
-/// Read the persisted `archived` flag for a chamber, defaulting to `false`
-/// when there is no entry yet or it cannot be parsed. Used to carry the flag
-/// across `register`/`unregister`/`remember_chamber`, which otherwise rewrite
-/// the whole entry.
-fn read_archived(dir: &Path) -> bool {
-    read_entry(dir).map(|e| e.archived).unwrap_or(false)
-}
-
 /// Return whether a chamber is archived in the hub registry.
 pub fn is_archived(dir: &Path) -> bool {
-    read_archived(dir)
+    let Ok(reg) = registry_dir() else {
+        return false;
+    };
+    read_entry_in(&reg, dir)
+        .map(|e| e.archived)
+        .unwrap_or(false)
 }
 
 /// Read the current on-disk entry for a chamber, if any.
-fn read_entry(dir: &Path) -> Option<DaemonEntry> {
-    let reg = registry_dir().ok()?;
+fn read_entry_in(reg: &Path, dir: &Path) -> Option<DaemonEntry> {
     let path = reg.join(entry_filename(dir));
     let content = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&content).ok()
@@ -110,20 +118,21 @@ fn read_entry(dir: &Path) -> Option<DaemonEntry> {
 /// Set the hub `archived` flag for a chamber, preserving all other fields.
 /// Creates a minimal entry if none exists yet.
 pub fn set_archived(dir: &Path, archived: bool) -> Result<()> {
-    let mut entry = read_entry(dir).unwrap_or_else(|| DaemonEntry {
+    let reg = registry_dir()?;
+    let _lock = registry_lock(&reg)?;
+    let mut entry = read_entry_in(&reg, dir).unwrap_or_else(|| DaemonEntry {
         pid: None,
         dir: dir.to_string_lossy().to_string(),
         socket_path: None,
         archived: false,
     });
     entry.archived = archived;
-    write_entry(dir, entry)
+    write_entry_in(&reg, dir, &entry)
 }
 
-fn write_entry(dir: &Path, entry: DaemonEntry) -> Result<()> {
-    let reg = registry_dir()?;
+fn write_entry_in(reg: &Path, dir: &Path, entry: &DaemonEntry) -> Result<()> {
     let path = reg.join(entry_filename(dir));
-    std::fs::write(&path, serde_json::to_string(&entry)?)?;
+    crate::persistence::write_atomic(&path, serde_json::to_string(entry)?)?;
     Ok(())
 }
 
@@ -157,13 +166,22 @@ pub fn fingerprint() -> u64 {
 
 /// Mark this daemon as stopped while preserving the chamber entry.
 pub fn unregister(dir: &Path) {
+    let Ok(reg) = registry_dir() else {
+        return;
+    };
+    let Ok(_lock) = registry_lock(&reg) else {
+        return;
+    };
+    let archived = read_entry_in(&reg, dir)
+        .map(|e| e.archived)
+        .unwrap_or(false);
     let entry = DaemonEntry {
         pid: None,
         dir: dir.to_string_lossy().to_string(),
         socket_path: None,
-        archived: read_archived(dir),
+        archived,
     };
-    let _ = write_entry(dir, entry);
+    let _ = write_entry_in(&reg, dir, &entry);
 }
 
 /// List all remembered chambers. Missing chamber directories are pruned;
@@ -174,9 +192,11 @@ pub fn list() -> Result<Vec<DaemonEntry>> {
         file_path: PathBuf,
         canonical_file: PathBuf,
         is_canonical_file: bool,
+        dirty: bool,
     }
 
     let reg = registry_dir()?;
+    let _lock = registry_lock(&reg)?;
     let mut entries = std::collections::BTreeMap::<PathBuf, Candidate>::new();
     let mut remove_paths = Vec::new();
 
@@ -198,6 +218,8 @@ pub fn list() -> Result<Vec<DaemonEntry>> {
         let mut entry: DaemonEntry = match serde_json::from_str(&content) {
             Ok(e) => e,
             Err(_) => {
+                // Held under `.registry.lock` with atomic writers, so invalid
+                // JSON is genuine corruption rather than a concurrent write.
                 let _ = std::fs::remove_file(&file_path);
                 continue;
             }
@@ -209,10 +231,12 @@ pub fn list() -> Result<Vec<DaemonEntry>> {
             continue;
         }
 
+        let mut dirty = false;
         if let Some(pid) = entry.pid {
             if !crate::process::is_pid_alive(pid) {
                 entry.pid = None;
                 entry.socket_path = None;
+                dirty = true;
             }
         }
 
@@ -223,6 +247,7 @@ pub fn list() -> Result<Vec<DaemonEntry>> {
             is_canonical_file: file_path == canonical_file,
             file_path,
             canonical_file,
+            dirty,
         };
 
         match entries.entry(canonical) {
@@ -243,13 +268,13 @@ pub fn list() -> Result<Vec<DaemonEntry>> {
     let mut out = Vec::new();
     for candidate in entries.into_values() {
         if candidate.file_path != candidate.canonical_file {
-            std::fs::write(
+            crate::persistence::write_atomic(
                 &candidate.canonical_file,
                 serde_json::to_string(&candidate.entry)?,
             )?;
             remove_paths.push(candidate.file_path);
-        } else {
-            std::fs::write(
+        } else if candidate.dirty {
+            crate::persistence::write_atomic(
                 &candidate.file_path,
                 serde_json::to_string(&candidate.entry)?,
             )?;

@@ -203,6 +203,10 @@ pub struct ToolExecCtx {
     pub can_act: bool,
     /// Authenticated role for rate limiting (`None` in loopback open mode).
     pub auth_role: Option<Role>,
+    /// Live auth store + bearer token for re-authorizing mutating tools right
+    /// before writing so a revoked credential cannot delegate work.
+    pub auth_ctx: Option<Arc<crate::hub::auth::AuthCtx>>,
+    pub bearer: Option<String>,
     /// Records delegated task summaries immediately upon inbox write so a
     /// hang-up during a parallel tool batch never loses delegated work.
     pub delegated_log: Arc<Mutex<Vec<String>>>,
@@ -212,7 +216,21 @@ pub struct ToolExecCtx {
 }
 
 pub async fn execute_tool(ctx: &ToolExecCtx, name: &str, args_json: &str) -> ToolOutcome {
-    let args: Value = serde_json::from_str(args_json).unwrap_or_else(|_| json!({}));
+    let trimmed_args = args_json.trim();
+    let args: Value = if trimmed_args.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_str::<Value>(trimmed_args) {
+            Ok(val) if val.is_object() => val,
+            Ok(_) | Err(_) => {
+                return ToolOutcome {
+                    output: "Error: malformed or incomplete JSON arguments for tool call."
+                        .to_string(),
+                    ..Default::default()
+                };
+            }
+        }
+    };
     match name {
         "list_project_files" => {
             let dir = args.get("dir").and_then(Value::as_str).map(str::to_string);
@@ -459,12 +477,24 @@ pub async fn execute_tool(ctx: &ToolExecCtx, name: &str, args_json: &str) -> Too
             }
         }
         "delegate_to_agent" => {
-            // Hard server-side permission gate — never trust the model alone.
+            // Hard server-side permission gate — never trust the model alone,
+            // and re-check live token revocation before committing inbox work.
             if !ctx.can_act {
                 return ToolOutcome {
                     output: "Permission denied: this invite link is discuss-only and cannot trigger chamber agent actions.".into(),
                     ..Default::default()
                 };
+            }
+            if let (Some(ref auth_ctx), Some(ref bearer)) = (&ctx.auth_ctx, &ctx.bearer) {
+                match auth_ctx.resolve(bearer) {
+                    Some(live_role) if live_role.can_act() => {}
+                    _ => {
+                        return ToolOutcome {
+                            output: "Permission denied: access token was revoked.".into(),
+                            ..Default::default()
+                        };
+                    }
+                }
             }
             let summary = args
                 .get("summary")

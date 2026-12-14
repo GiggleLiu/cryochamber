@@ -83,6 +83,20 @@ pub async fn get_chambers(
                             .map(|id| crate::hub::auth::scope_covers(&chambers, id))
                             .unwrap_or(false)
                     })
+                    .map(|mut c| {
+                        // Raw TOML parse diagnostics can echo offending source lines
+                        // (potentially containing provider API keys); never expose
+                        // raw config diagnostics to invite holders.
+                        if let Some(obj) = c.as_object_mut() {
+                            if obj.get("config_error").is_some_and(|v| !v.is_null()) {
+                                obj.insert(
+                                    "config_error".into(),
+                                    Value::String("Configuration error in chamber config".into()),
+                                );
+                            }
+                        }
+                        c
+                    })
                     .collect(),
             ),
             other => other,
@@ -94,7 +108,7 @@ pub async fn get_chambers(
 
 pub async fn post_refresh(State(app): State<Arc<AppState>>) -> Json<Value> {
     app.refresh();
-    let idx = app.chambers.read().unwrap();
+    let idx = app.chambers.read().unwrap_or_else(|e| e.into_inner());
     let list: Vec<&crate::hub::discovery::ChamberEntry> = idx.values().collect();
     Json(serde_json::to_value(&list).unwrap_or(Value::Array(vec![])))
 }
@@ -225,16 +239,21 @@ pub async fn post_new(
     };
 
     app.refresh();
-    let id = app
+    let canonical = target.canonicalize().unwrap_or_else(|_| target.clone());
+    let expected_id = crate::hub::discovery::encode_id(&canonical);
+    let Some(id) = app
         .chambers
         .read()
         .ok()
-        .and_then(|idx| {
-            idx.iter()
-                .find(|(_, c)| c.name == payload.name)
-                .map(|(id, _)| id.clone())
-        })
-        .unwrap_or_default();
+        .and_then(|idx| idx.get(&expected_id).map(|c| c.id.clone()))
+    else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": "chamber was created on disk but could not be discovered in the hub index"
+            })),
+        );
+    };
 
     (
         StatusCode::CREATED,

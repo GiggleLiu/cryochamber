@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use ignore::gitignore::GitignoreBuilder;
 use ignore::WalkBuilder;
 
 const MAX_HOT_BRIEF_CHARS: usize = 16_000;
@@ -69,11 +69,29 @@ pub struct ProjectRoot {
     pub root: PathBuf,
 }
 
+/// Top-level chamber runtime/private paths that non-owner guests must never
+/// read through attached `project_dirs` even if a `project_dir` overlaps the
+/// chamber directory itself.
+const PRIVATE_CHAMBER_TOP_LEVEL: &[&str] = &[
+    "plan.md",
+    "notes.md",
+    "todo.json",
+    "timer.json",
+    "cryo.log",
+    "cryo-agent.log",
+    "messages",
+    "calls",
+    "history",
+    ".cryo",
+];
+
 #[derive(Debug, Clone)]
 pub struct ProjectContext {
     pub chamber_dir: PathBuf,
+    pub canonical_chamber_dir: PathBuf,
     pub chamber_name: String,
     pub roots: Vec<ProjectRoot>,
+    pub include_private_chamber_docs: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -137,11 +155,28 @@ impl ProjectContext {
                 root: canonical,
             });
         }
+        let canonical_chamber_dir = chamber_dir
+            .canonicalize()
+            .unwrap_or_else(|_| chamber_dir.clone());
         Self {
             chamber_dir,
+            canonical_chamber_dir,
             chamber_name,
             roots,
+            include_private_chamber_docs: true,
         }
+    }
+
+    /// Restrict project-file tools according to caller role. Non-owners never
+    /// see owner-only chamber documents (`plan.md`, `NOTES.md`, `todo.json`,
+    /// etc.) even if an attached `project_dir` overlaps the chamber directory.
+    pub fn with_owner_access(mut self, is_owner: bool) -> Self {
+        self.include_private_chamber_docs = is_owner;
+        self
+    }
+
+    fn private_chamber_guard(&self) -> Option<&Path> {
+        (!self.include_private_chamber_docs).then_some(self.canonical_chamber_dir.as_path())
     }
 
     /// Build the Tier 1 Hot Project Brief loaded into the realtime model's
@@ -190,15 +225,24 @@ impl ProjectContext {
             for pr in &self.roots {
                 out.push_str(&format!("\n### Codebase: {}\n", pr.label));
                 for doc in ["README.md", "CLAUDE.md", "AGENTS.md"] {
-                    if let Ok(Some((_, resolved))) = check_contained_file(pr, Path::new(doc), false)
-                    {
+                    if let Ok(Some((_, resolved))) = check_contained_file(
+                        pr,
+                        Path::new(doc),
+                        false,
+                        self.private_chamber_guard(),
+                    ) {
                         if let Some(text) = read_trimmed_file(&resolved, per_root_doc / 2) {
                             out.push_str(&format!("#### {doc}\n{text}\n\n"));
                         }
                     }
                 }
-                let tree =
-                    walk_tree_entries(&pr.root, &pr.root, 3, MAX_TREE_ENTRIES / self.roots.len());
+                let tree = walk_tree_entries(
+                    &pr.root,
+                    &pr.root,
+                    3,
+                    MAX_TREE_ENTRIES / self.roots.len(),
+                    self.private_chamber_guard(),
+                );
                 if !tree.is_empty() {
                     out.push_str("#### File Map\n");
                     for entry in tree {
@@ -230,7 +274,8 @@ impl ProjectContext {
         push(&self.chamber_name);
         for pr in &self.roots {
             push(&pr.label);
-            for entry in walk_tree_entries(&pr.root, &pr.root, 2, 40) {
+            for entry in walk_tree_entries(&pr.root, &pr.root, 2, 40, self.private_chamber_guard())
+            {
                 if let Some(name) = Path::new(&entry).file_name().and_then(|s| s.to_str()) {
                     push(name);
                     if let Some(stem) = Path::new(name).file_stem().and_then(|s| s.to_str()) {
@@ -259,7 +304,13 @@ impl ProjectContext {
                 .unwrap_or(Path::new(""))
                 .display()
                 .to_string();
-            for rel in walk_tree_entries(&pr.root, &target, depth, MAX_LIST_ENTRIES) {
+            for rel in walk_tree_entries(
+                &pr.root,
+                &target,
+                depth,
+                MAX_LIST_ENTRIES,
+                self.private_chamber_guard(),
+            ) {
                 let inside = if target_rel.is_empty() {
                     rel
                 } else {
@@ -275,7 +326,13 @@ impl ProjectContext {
         } else {
             let per_root = (MAX_LIST_ENTRIES / self.roots.len()).max(20);
             for pr in &self.roots {
-                for rel in walk_tree_entries(&pr.root, &pr.root, depth, per_root) {
+                for rel in walk_tree_entries(
+                    &pr.root,
+                    &pr.root,
+                    depth,
+                    per_root,
+                    self.private_chamber_guard(),
+                ) {
                     if self.roots.len() > 1 {
                         lines.push(format!("{}/{rel}", pr.label));
                     } else {
@@ -321,11 +378,14 @@ impl ProjectContext {
                 let Ok(rel) = path.strip_prefix(&pr.root) else {
                     continue;
                 };
-                // Always validate canonical containment, secret policy, and
-                // .gitignore before reading so symlinks cannot escape the root.
-                let Ok(Some((display_path, resolved))) =
-                    check_contained_file(pr, rel, self.roots.len() > 1)
-                else {
+                // Always validate canonical containment, secret policy,
+                // private-chamber policy, and .gitignore before reading.
+                let Ok(Some((display_path, resolved))) = check_contained_file(
+                    pr,
+                    rel,
+                    self.roots.len() > 1,
+                    self.private_chamber_guard(),
+                ) else {
                     continue;
                 };
                 if let Some(ref flt) = filter_lower {
@@ -526,16 +586,17 @@ impl ProjectContext {
 
     fn resolve_dir(&self, req_dir: &str) -> Result<(&ProjectRoot, PathBuf)> {
         let cleaned = sanitize_relative_path(req_dir)?;
+        let private_guard = self.private_chamber_guard();
         for pr in &self.roots {
             if cleaned == Path::new(&pr.label) {
                 return Ok((pr, pr.root.clone()));
             }
             if let Some(stripped) = strip_root_label(&cleaned, &pr.label) {
-                if let Some(resolved) = check_contained_dir(pr, &stripped) {
+                if let Some(resolved) = check_contained_dir(pr, &stripped, private_guard) {
                     return Ok((pr, resolved));
                 }
             }
-            if let Some(resolved) = check_contained_dir(pr, &cleaned) {
+            if let Some(resolved) = check_contained_dir(pr, &cleaned, private_guard) {
                 return Ok((pr, resolved));
             }
         }
@@ -550,11 +611,14 @@ impl ProjectContext {
         if is_secret_path(&cleaned) {
             bail!("access denied: {req_path} is blocked by secret-file policy");
         }
+        let private_guard = self.private_chamber_guard();
 
         // First try explicit `<label>/...` prefix when multiple roots exist.
         for pr in &self.roots {
             if let Some(stripped) = strip_root_label(&cleaned, &pr.label) {
-                if let Some(found) = check_contained_file(pr, &stripped, self.roots.len() > 1)? {
+                if let Some(found) =
+                    check_contained_file(pr, &stripped, self.roots.len() > 1, private_guard)?
+                {
                     return Ok(found);
                 }
             }
@@ -562,7 +626,9 @@ impl ProjectContext {
 
         // Next try directly inside each root.
         for pr in &self.roots {
-            if let Some(found) = check_contained_file(pr, &cleaned, self.roots.len() > 1)? {
+            if let Some(found) =
+                check_contained_file(pr, &cleaned, self.roots.len() > 1, private_guard)?
+            {
                 return Ok(found);
             }
         }
@@ -571,13 +637,33 @@ impl ProjectContext {
     }
 }
 
-fn check_contained_dir(pr: &ProjectRoot, rel: &Path) -> Option<PathBuf> {
+fn is_private_chamber_path(resolved: &Path, private_chamber_root: Option<&Path>) -> bool {
+    let Some(chamber_root) = private_chamber_root else {
+        return false;
+    };
+    let Ok(rel) = resolved.strip_prefix(chamber_root) else {
+        return false;
+    };
+    let Some(first) = rel.components().next().and_then(|c| c.as_os_str().to_str()) else {
+        return false;
+    };
+    PRIVATE_CHAMBER_TOP_LEVEL.contains(&first.to_ascii_lowercase().as_str())
+}
+
+fn check_contained_dir(
+    pr: &ProjectRoot,
+    rel: &Path,
+    private_chamber_root: Option<&Path>,
+) -> Option<PathBuf> {
     if is_secret_path(rel) {
         return None;
     }
     let candidate = pr.root.join(rel);
     let resolved = candidate.canonicalize().ok()?;
     if !resolved.starts_with(&pr.root) || !resolved.is_dir() {
+        return None;
+    }
+    if is_private_chamber_path(&resolved, private_chamber_root) {
         return None;
     }
     let canonical_rel = resolved.strip_prefix(&pr.root).unwrap_or(rel);
@@ -594,6 +680,7 @@ fn check_contained_file(
     pr: &ProjectRoot,
     rel: &Path,
     prefix_label: bool,
+    private_chamber_root: Option<&Path>,
 ) -> Result<Option<(String, PathBuf)>> {
     if rel.as_os_str().is_empty() {
         return Ok(None);
@@ -607,6 +694,9 @@ fn check_contained_file(
     };
     if !resolved.starts_with(&pr.root) {
         bail!("access denied: path escapes project directory");
+    }
+    if is_private_chamber_path(&resolved, private_chamber_root) {
+        bail!("access denied: chamber document is owner-only");
     }
     let canonical_rel = resolved.strip_prefix(&pr.root).unwrap_or(rel);
     if is_secret_path(canonical_rel) {
@@ -626,8 +716,9 @@ fn check_contained_file(
     Ok(Some((display, resolved)))
 }
 
-/// Evaluate `.gitignore`, `.git/info/exclude`, and global gitignore rules
-/// matching [`make_walker`]'s policy for a direct file or directory access.
+/// Evaluate global gitignore, `.git/info/exclude`, and each ancestor directory's
+/// `.gitignore` rooted at its own containing directory (matching Git's exact
+/// hierarchical precedence without relying on `Gitignore::global()`'s CWD root).
 fn is_gitignored(root: &Path, path: &Path, is_dir: bool) -> bool {
     if !path.starts_with(root) || path == root {
         return false;
@@ -638,24 +729,14 @@ fn is_gitignored(root: &Path, path: &Path, is_dir: bool) -> bool {
         .map(Path::to_path_buf);
     let base = repo_root.as_deref().unwrap_or(root);
 
-    let mut builder = GitignoreBuilder::new(base);
-    if let Some(ref gr) = repo_root {
-        let exclude = gr.join(".git").join("info").join("exclude");
-        if let Ok(text) = std::fs::read_to_string(&exclude) {
-            for line in text.lines() {
-                let _ = builder.add_line(None, line);
-            }
-        }
-    }
-
-    // Collect directories from `base` down to `path.parent()` in outer-to-inner
-    // order so deeper `.gitignore` files take precedence over shallower ones.
+    // Build the chain of directories from `base` down to `path.parent()` (or
+    // `path` itself when `is_dir`), outer-to-inner.
     let target_dir = if is_dir {
         path
     } else {
         path.parent().unwrap_or(root)
     };
-    let mut dirs = Vec::new();
+    let mut dirs: Vec<&Path> = Vec::new();
     for anc in target_dir.ancestors() {
         dirs.push(anc);
         if anc == base {
@@ -663,25 +744,100 @@ fn is_gitignored(root: &Path, path: &Path, is_dir: bool) -> bool {
         }
     }
     dirs.reverse();
+
+    // Helper: check a matcher rooted at `matcher_root` for `target` (and any
+    // ancestor directory strictly between `matcher_root` and `target`).
+    // Returns `Some(true)` if an ancestor directory is ignored (cannot be
+    // re-included by deeper `.gitignore` files), `Some(false)` if explicitly
+    // whitelisted at the target level, or `None` if unmatched.
+    let eval_matcher = |gi: &ignore::gitignore::Gitignore,
+                        matcher_root: &Path,
+                        target: &Path,
+                        target_is_dir: bool|
+     -> (bool, Option<bool>) {
+        // Check strict ancestor directories under `matcher_root` first.
+        let mut anc_dirs: Vec<&Path> = Vec::new();
+        let mut cur = target.parent();
+        while let Some(d) = cur {
+            if d == matcher_root || !d.starts_with(matcher_root) {
+                break;
+            }
+            anc_dirs.push(d);
+            cur = d.parent();
+        }
+        anc_dirs.reverse();
+        for anc in anc_dirs {
+            if gi.matched(anc, true).is_ignore() {
+                return (true, Some(true));
+            }
+        }
+        match gi.matched(target, target_is_dir) {
+            ignore::Match::Ignore(_) => (false, Some(true)),
+            ignore::Match::Whitelist(_) => (false, Some(false)),
+            ignore::Match::None => (false, None),
+        }
+    };
+
+    let mut ignored = false;
+
+    // 1. Global git excludes (lowest precedence), rooted at `base` so
+    // `ignore`'s root-containment assertion never panics for paths outside CWD.
+    if let Some(global_path) = ignore::gitignore::gitconfig_excludes_path() {
+        if global_path.is_file() {
+            let mut gb = GitignoreBuilder::new(base);
+            let _ = gb.add(&global_path);
+            if let Ok(gi) = gb.build() {
+                let (dir_blocked, decision) = eval_matcher(&gi, base, path, is_dir);
+                if dir_blocked {
+                    return true;
+                }
+                if let Some(val) = decision {
+                    ignored = val;
+                }
+            }
+        }
+    }
+
+    // 2. Repository `.git/info/exclude` (rooted at `base`).
+    if let Some(ref gr) = repo_root {
+        let exclude = gr.join(".git").join("info").join("exclude");
+        if exclude.is_file() {
+            let mut eb = GitignoreBuilder::new(base);
+            let _ = eb.add(&exclude);
+            if let Ok(gi) = eb.build() {
+                let (dir_blocked, decision) = eval_matcher(&gi, base, path, is_dir);
+                if dir_blocked {
+                    return true;
+                }
+                if let Some(val) = decision {
+                    ignored = val;
+                }
+            }
+        }
+    }
+
+    // 3. Per-directory `.gitignore` files from outermost (`base`) to innermost,
+    // each rooted at its own containing directory so relative/anchored patterns
+    // apply at the exact directory level Git specifies.
     for dir in dirs {
         let gi_file = dir.join(".gitignore");
-        if gi_file.is_file() {
-            let _ = builder.add(gi_file);
+        if !gi_file.is_file() {
+            continue;
+        }
+        let mut db = GitignoreBuilder::new(dir);
+        let _ = db.add(&gi_file);
+        if let Ok(gi) = db.build() {
+            let (dir_blocked, decision) = eval_matcher(&gi, dir, path, is_dir);
+            if dir_blocked {
+                return true;
+            }
+            if let Some(val) = decision {
+                ignored = val;
+            }
         }
     }
 
-    if let Ok(gi) = builder.build() {
-        match gi.matched_path_or_any_parents(path, is_dir) {
-            ignore::Match::Ignore(_) => return true,
-            ignore::Match::Whitelist(_) => return false,
-            ignore::Match::None => {}
-        }
-    }
-
-    let (global_gi, _) = Gitignore::global();
-    global_gi
-        .matched_path_or_any_parents(path, is_dir)
-        .is_ignore()
+    ignored
 }
 
 fn sanitize_relative_path(raw: &str) -> Result<PathBuf> {
@@ -799,6 +955,7 @@ fn walk_tree_entries(
     start_dir: &Path,
     max_depth: usize,
     limit: usize,
+    private_chamber_root: Option<&Path>,
 ) -> Vec<String> {
     let mut out = Vec::new();
     for entry in make_walker(start_dir, Some(max_depth)).flatten() {
@@ -814,19 +971,22 @@ fn walk_tree_entries(
         if is_secret_path(rel) {
             continue;
         }
-        if entry.file_type().is_some_and(|ft| ft.is_symlink()) {
-            let Ok(resolved) = entry.path().canonicalize() else {
-                continue;
-            };
-            if !resolved.starts_with(boundary_root) {
-                continue;
-            }
-            let resolved_rel = resolved.strip_prefix(boundary_root).unwrap_or(rel);
-            if is_secret_path(resolved_rel)
-                || is_gitignored(boundary_root, &resolved, resolved.is_dir())
+        if let Ok(resolved) = entry.path().canonicalize() {
+            if !resolved.starts_with(boundary_root)
+                || is_private_chamber_path(&resolved, private_chamber_root)
             {
                 continue;
             }
+            if entry.file_type().is_some_and(|ft| ft.is_symlink()) {
+                let resolved_rel = resolved.strip_prefix(boundary_root).unwrap_or(rel);
+                if is_secret_path(resolved_rel)
+                    || is_gitignored(boundary_root, &resolved, resolved.is_dir())
+                {
+                    continue;
+                }
+            }
+        } else if entry.file_type().is_some_and(|ft| ft.is_symlink()) {
+            continue;
         }
         let mut s = rel.display().to_string();
         if entry.file_type().is_some_and(|ft| ft.is_dir()) {

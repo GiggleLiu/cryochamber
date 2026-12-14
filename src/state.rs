@@ -18,6 +18,13 @@ pub struct CryoState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<String>,
 
+    /// Stable identifier for the current chamber run, minted on each fresh
+    /// `cryo start` and preserved across daemon restarts/exits so external
+    /// deduplication (such as `cryo-zulip push`) never collides when a new run
+    /// resets `session_number` to 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+
     /// True while the daemon has an agent subprocess running a session.
     /// Set `true` before spawning and cleared after `run_one_session` returns
     /// (success or crash), and again on daemon startup. The hub reads this
@@ -62,6 +69,10 @@ pub fn new_instance_id() -> String {
         .unwrap_or_default()
         .as_nanos();
     format!("{:x}-{:x}", std::process::id(), nanos)
+}
+
+pub fn new_run_id() -> String {
+    uuid::Uuid::new_v4().to_string()
 }
 
 pub fn is_locked(state: &CryoState) -> bool {

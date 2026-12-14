@@ -6,10 +6,12 @@
 //! wrong-role access 403; missing/invalid token 401. On success the resolved
 //! `Role` is inserted into request extensions for handlers to consume.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 
+use anyhow::Context;
 use axum::{
     extract::Request,
     http::{Method, StatusCode},
@@ -19,7 +21,7 @@ use axum::{
 };
 
 use crate::hub::state::AppState;
-use crate::hub::tokens::{load_tokens, save_tokens, Role, TokenFile};
+use crate::hub::tokens::{save_tokens, tokens_lock_path, Role, TokenFile};
 
 /// Cheap fingerprint of the tokens file, used to notice writes made by another
 /// process. `None` means the file does not exist.
@@ -31,19 +33,44 @@ struct FileStamp {
     ino: u64,
 }
 
-fn stamp_of(path: &Path) -> Option<FileStamp> {
-    let meta = std::fs::metadata(path).ok()?;
+fn stamp_from_meta(meta: &std::fs::Metadata) -> FileStamp {
     #[cfg(unix)]
     let ino = {
         use std::os::unix::fs::MetadataExt;
         meta.ino()
     };
-    Some(FileStamp {
+    FileStamp {
         mtime: meta.modified().ok(),
         len: meta.len(),
         #[cfg(unix)]
         ino,
-    })
+    }
+}
+
+fn stamp_of(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(stamp_from_meta(&meta))
+}
+
+/// Read the token file and its filesystem stamp from the *same* open file
+/// descriptor so a concurrent atomic rename can never pair stale credentials
+/// with a newer file stamp.
+fn load_tokens_with_stamp(path: &Path) -> anyhow::Result<(TokenFile, Option<FileStamp>)> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((TokenFile::default(), None));
+        }
+        Err(e) => return Err(e).with_context(|| format!("read {path:?}")),
+    };
+    let meta = file.metadata().with_context(|| format!("stat {path:?}"))?;
+    let stamp = stamp_from_meta(&meta);
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)
+        .with_context(|| format!("read {path:?}"))?;
+    let tokens: TokenFile =
+        serde_json::from_str(&raw).with_context(|| format!("parse {path:?}"))?;
+    Ok((tokens, Some(stamp)))
 }
 
 /// The exact bearer token a request presented, inserted into request extensions
@@ -86,9 +113,10 @@ pub struct AuthCtx {
 
 impl AuthCtx {
     pub fn load(path: &Path) -> anyhow::Result<Arc<Self>> {
+        let (tokens, stamp) = load_tokens_with_stamp(path)?;
         Ok(Arc::new(Self {
-            store: RwLock::new(load_tokens(path)?),
-            stamp: Mutex::new(stamp_of(path)),
+            store: RwLock::new(tokens),
+            stamp: Mutex::new(stamp),
             path: path.to_path_buf(),
         }))
     }
@@ -96,26 +124,25 @@ impl AuthCtx {
     /// Pull in any out-of-band edit to the tokens file. Cheap in the common
     /// case: one `stat`, and the write lock is taken only when it changed.
     pub fn sync(&self) {
-        if *self.stamp.lock().expect("token stamp poisoned") == stamp_of(&self.path) {
+        if *self.stamp.lock().unwrap_or_else(|e| e.into_inner()) == stamp_of(&self.path) {
             return;
         }
-        let mut store = self.store.write().expect("token store poisoned");
+        let mut store = self.store.write().unwrap_or_else(|e| e.into_inner());
         self.sync_locked(&mut store);
     }
 
     /// `sync` for a caller that already holds the write lock.
     fn sync_locked(&self, store: &mut TokenFile) {
         let current = stamp_of(&self.path);
-        let mut stamp = self.stamp.lock().expect("token stamp poisoned");
+        let mut stamp = self.stamp.lock().unwrap_or_else(|e| e.into_inner());
         if *stamp == current {
             return;
         }
-        // A half-written or unreadable file is no reason to drop the
-        // credentials already in hand: keep the last good store and retry on
-        // the next request.
-        if let Ok(fresh) = load_tokens(&self.path) {
+        // Read content and metadata from one open FD so a concurrent atomic
+        // replacement can never pair old credentials with a new stamp.
+        if let Ok((fresh, fd_stamp)) = load_tokens_with_stamp(&self.path) {
             *store = fresh;
-            *stamp = current;
+            *stamp = fd_stamp;
         }
     }
 
@@ -124,30 +151,37 @@ impl AuthCtx {
         self.sync();
         self.store
             .read()
-            .expect("token store poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .resolve(bearer)
     }
 
     /// Read the live store.
     pub fn with_store<R>(&self, f: impl FnOnce(&TokenFile) -> R) -> R {
         self.sync();
-        f(&self.store.read().expect("token store poisoned"))
+        f(&self.store.read().unwrap_or_else(|e| e.into_inner()))
     }
 
-    /// Apply `f` as one transaction: mutate a copy of the live store, persist
-    /// it, then publish it in memory. The write lock is held throughout, so a
-    /// concurrent mutation cannot persist an older snapshot on top of this one.
+    /// Apply `f` as one cross-process transaction: acquire the OS file lock,
+    /// reload the latest on-disk store, mutate a copy, persist durably, then
+    /// publish both store and stamp in memory before releasing the lock.
     pub fn mutate<T>(
         &self,
         f: impl FnOnce(&mut TokenFile) -> anyhow::Result<T>,
     ) -> Result<T, MutateError> {
-        let mut store = self.store.write().expect("token store poisoned");
-        self.sync_locked(&mut store);
-        let mut draft = store.clone();
+        let mut store = self.store.write().unwrap_or_else(|e| e.into_inner());
+        let _file_lock =
+            crate::persistence::FileLock::lock_exclusive(&tokens_lock_path(&self.path))
+                .map_err(|e| MutateError::Persist(e.into()))?;
+        let (latest, _disk_stamp) =
+            load_tokens_with_stamp(&self.path).map_err(MutateError::Persist)?;
+        let mut draft = latest;
         let out = f(&mut draft).map_err(MutateError::Rejected)?;
         save_tokens(&self.path, &draft).map_err(MutateError::Persist)?;
+        // Stamp captured while holding the cross-process lock, so it strictly
+        // matches the exact file we just renamed into place.
+        let new_stamp = stamp_of(&self.path);
         *store = draft;
-        *self.stamp.lock().expect("token stamp poisoned") = stamp_of(&self.path);
+        *self.stamp.lock().unwrap_or_else(|e| e.into_inner()) = new_stamp;
         Ok(out)
     }
 }
@@ -185,9 +219,7 @@ pub fn classify(method: &Method, path: &str) -> Access {
         // else. `status` (log tail, plan, notes, settings, session summaries)
         // and `todos` are the chamber's working state and stay with the owner;
         // the console never asks for them on a guest's behalf.
-        ("GET", ["api", "chambers", id, "messages" | "threads"]) => {
-            Access::ChamberRead((*id).to_string())
-        }
+        ("GET", ["api", "chambers", id, "messages"]) => Access::ChamberRead((*id).to_string()),
         ("POST", ["api", "chambers", id, "voice", "ticket"]) => {
             Access::ChamberRead((*id).to_string())
         }

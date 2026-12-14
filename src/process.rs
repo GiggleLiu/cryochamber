@@ -86,7 +86,7 @@ pub fn spawn_daemon(dir: &Path, exe: &Path) -> Result<()> {
         .open(dir.join("cryo.log"))
         .context("Failed to open cryo.log")?;
     let err_file = log_file.try_clone().context("Failed to clone log handle")?;
-    std::process::Command::new(exe)
+    let mut child = std::process::Command::new(exe)
         .arg("daemon")
         .current_dir(dir)
         .stdin(std::process::Stdio::null())
@@ -94,6 +94,13 @@ pub fn spawn_daemon(dir: &Path, exe: &Path) -> Result<()> {
         .stderr(err_file)
         .spawn()
         .context("Failed to spawn daemon process")?;
+    // Reap exited children in long-lived callers (e.g. `cryohub` under
+    // `CRYO_NO_SERVICE`) so finished daemons do not linger as zombies.
+    let _ = std::thread::Builder::new()
+        .name("cryo-daemon-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
     Ok(())
 }
 

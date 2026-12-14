@@ -75,6 +75,7 @@ pub fn prepare_start(dir: &Path, options: StartOptions) -> Result<PreparedStart>
         agent_override: options.agent_override,
         max_session_duration_override: options.max_session_duration_override,
         instance_id: None,
+        run_id: Some(state::new_run_id()),
         session_active: false,
         previous_session_crashed: false,
     };
@@ -218,10 +219,25 @@ pub fn archive_logs(dir: &Path) -> Result<PathBuf> {
     Ok(archive)
 }
 
+/// Exclusive lock serializing chamber reset against post-call transcript and
+/// summary publication so a reset can never split a transcript from its summary.
+pub(crate) fn chamber_reset_lock(dir: &Path) -> Result<crate::persistence::FileLock> {
+    crate::persistence::FileLock::lock_exclusive(&dir.join(".cryo").join(".reset.lock"))
+        .context("failed to acquire chamber reset lock")
+}
+
+/// Opaque generation identifier rotated on every chamber reset.
+pub fn chamber_generation(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join(".cryo").join("generation"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
 /// Move resettable runtime state into `history/<timestamp>/`, returning the
 /// archive directory. Sync configuration files such as `zulip-sync.json`
 /// and `.cryo/zuliprc` stay in place.
 pub fn archive_runtime(dir: &Path) -> Result<PathBuf> {
+    let _reset_lock = chamber_reset_lock(dir)?;
     let archive = new_archive_dir(dir)?;
     for name in [
         "cryo.log",
@@ -234,6 +250,21 @@ pub fn archive_runtime(dir: &Path) -> Result<PathBuf> {
     ] {
         move_into_archive(dir, &archive, name)?;
     }
+    // Archive any pending reply-obligation journal alongside `messages/` so a
+    // reset chamber never aborts on next startup looking for moved inbox files.
+    let obligation = dir.join(".cryo").join("reply-obligation.json");
+    if obligation.exists() {
+        let dest = archive.join("reply-obligation.json");
+        std::fs::rename(&obligation, &dest).with_context(|| {
+            format!(
+                "Failed to archive {} -> {}",
+                obligation.display(),
+                dest.display()
+            )
+        })?;
+    }
+    let next_gen = uuid::Uuid::new_v4().to_string();
+    let _ = crate::persistence::write_durable(&dir.join(".cryo").join("generation"), next_gen);
     Ok(archive)
 }
 

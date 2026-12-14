@@ -56,6 +56,9 @@ pub fn stop_chamber(dir: &Path) -> Result<()> {
 
 /// Restart = stop + start. Preserves overrides and session number.
 pub fn restart_chamber(dir: &Path) -> Result<()> {
+    if crate::registry::is_archived(dir) {
+        anyhow::bail!("Unarchive the chamber before launching it");
+    }
     let exe = resolve_cryo_exe()?;
     crate::lifecycle::restart_chamber(dir, &exe)?;
     Ok(())

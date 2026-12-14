@@ -34,6 +34,7 @@ fn summarize_all_returns_configured_backends() {
         topic: None,
         last_message_id: None,
         last_pushed_session: Some(3),
+        last_pushed_run_id: None,
     };
     crate::zulip_sync::save_sync_state(&dir.path().join("zulip-sync.json"), &state).unwrap();
 

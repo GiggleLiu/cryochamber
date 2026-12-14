@@ -461,3 +461,125 @@ fn test_get_does_not_retry_http_status_errors() {
     assert!(!saw_retry, "HTTP status errors must not be retried");
     assert!(err.to_string().contains("GET"), "{err}");
 }
+
+#[test]
+fn test_zulip_fetch_messages_paginates_without_duplicating_boundaries_and_sets_include_anchor() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut seen_requests = Vec::new();
+        let responses = [
+            // Page 1: anchor=100, returns 100 and 101 with found_newest=false
+            r#"{"result":"success","msg":"","messages":[
+                {"id":100,"sender_email":"alice@example.com","sender_full_name":"Alice","content":"old","subject":"cryochamber","timestamp":1740700000,"type":"stream"},
+                {"id":101,"sender_email":"alice@example.com","sender_full_name":"Alice","content":"msg 101","subject":"cryochamber","timestamp":1740700060,"type":"stream"}
+            ],"found_newest":false,"found_oldest":false}"#,
+            // Page 2: anchor=101, simulates server echoing boundary 101 + new 102
+            r#"{"result":"success","msg":"","messages":[
+                {"id":101,"sender_email":"alice@example.com","sender_full_name":"Alice","content":"msg 101","subject":"cryochamber","timestamp":1740700060,"type":"stream"},
+                {"id":102,"sender_email":"alice@example.com","sender_full_name":"Alice","content":"msg 102","subject":"cryochamber","timestamp":1740700120,"type":"stream"}
+            ],"found_newest":true,"found_oldest":false}"#,
+        ];
+        for body in responses {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let mut buf = [0_u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            seen_requests.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+        seen_requests
+    });
+
+    let client = client_for_site(&format!("http://{addr}"));
+    let result = client
+        .fetch_messages_since(15, Some("cryochamber"), Some(100), Some("bot@example.com"))
+        .unwrap();
+    let requests = server.join().unwrap();
+
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[0].contains("include_anchor=false")
+            && requests[1].contains("include_anchor=false"),
+        "numeric anchors must request include_anchor=false: {requests:?}"
+    );
+    let bodies: Vec<&str> = result.messages.iter().map(|m| m.body.as_str()).collect();
+    assert_eq!(bodies, vec!["msg 101", "msg 102"]);
+    assert_eq!(result.newest_seen_id, Some(102));
+}
+
+#[test]
+fn test_zulip_fetch_messages_rejects_non_advancing_pagination_cursor() {
+    let site = serve_one_zulip_response(
+        r#"{"result":"success","msg":"","messages":[
+            {"id":100,"sender_email":"alice@example.com","sender_full_name":"Alice","content":"stuck","subject":"cryochamber","timestamp":1740700000,"type":"stream"}
+        ],"found_newest":false,"found_oldest":false}"#,
+    );
+    let client = client_for_site(&site);
+    let err = client
+        .fetch_messages_since(15, Some("cryochamber"), Some(100), None)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("did not advance"),
+        "expected non-advancing cursor error, got: {err}"
+    );
+}
+
+#[test]
+fn test_zulip_send_message_classifies_http_errors_accurately() {
+    use cryochamber::sync_common::{classify_sync_error, SyncErrorKind};
+
+    let serve_status = |status_line: &'static str, body: &'static str| -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0_u8; 4096];
+            let _ = stream.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+        format!("http://{addr}")
+    };
+
+    // 400 with BAD_REQUEST on POST /messages -> PermanentMessage
+    let site_bad_msg = serve_status(
+        "400 Bad Request",
+        r#"{"result":"error","code":"BAD_REQUEST","msg":"Message must not be empty"}"#,
+    );
+    let err = client_for_site(&site_bad_msg)
+        .send_message(15, "topic", "")
+        .unwrap_err();
+    assert_eq!(classify_sync_error(&err), SyncErrorKind::PermanentMessage);
+
+    // 400 with STREAM_DOES_NOT_EXIST -> AuthOrConfig (must halt, not quarantine!)
+    let site_missing_stream = serve_status(
+        "400 Bad Request",
+        r#"{"result":"error","code":"STREAM_DOES_NOT_EXIST","msg":"Stream does not exist"}"#,
+    );
+    let err = client_for_site(&site_missing_stream)
+        .send_message(15, "topic", "hi")
+        .unwrap_err();
+    assert_eq!(classify_sync_error(&err), SyncErrorKind::AuthOrConfig);
+
+    // 403 Forbidden -> AuthOrConfig
+    let site_forbidden = serve_status(
+        "403 Forbidden",
+        r#"{"result":"error","code":"UNAUTHORIZED","msg":"Not allowed to post"}"#,
+    );
+    let err = client_for_site(&site_forbidden)
+        .send_message(15, "topic", "hi")
+        .unwrap_err();
+    assert_eq!(classify_sync_error(&err), SyncErrorKind::AuthOrConfig);
+}

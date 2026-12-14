@@ -113,12 +113,9 @@ pub struct SendRequest {
     body: String,
     from: Option<String>,
     subject: Option<String>,
-    thread_id: Option<String>,
-    share_message_id: Option<String>,
 }
 
-/// Send a message into a chamber's inbox, or copy a thread reply to outbox
-/// when explicitly shared to the stream. Sharing creates no new inbox work.
+/// Send a message into a chamber's inbox.
 ///
 /// In public mode the sender identity is the server's to decide, never the
 /// browser's: an invite is attributed to its own name, and the owner to the
@@ -155,83 +152,38 @@ pub async fn post_send(
             .unwrap_or_else(|| "human".into()),
         None => req.from.unwrap_or_else(|| "human".into()),
     };
-    let store = MessageStore::new(path.clone());
-    if req.thread_id.is_some() && req.share_message_id.is_some() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "Choose a reply or a share"})),
-        )
-            .into_response();
-    }
-    let mut metadata = std::collections::BTreeMap::new();
-    let mut body = req.body;
-    let shared = req.share_message_id.is_some();
-    if let Some(id) = req.share_message_id {
-        let Ok(original) = store.get(&id) else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
-        let Some(root) = original.metadata.get("thread_id") else {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": "Only thread replies can be shared to the stream"})),
-            )
-                .into_response();
-        };
-        body = original.body;
-        metadata.insert("shared_from".into(), root.clone());
-    } else if let Some(root) = req.thread_id {
-        let Ok(parent) = store.get(&root) else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
-        if parent.metadata.contains_key("thread_id") {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": "Reply to the thread root"})),
-            )
-                .into_response();
-        }
-        let root = parent.metadata.get("shared_from").cloned().unwrap_or(root);
-        if store.get(&root).is_err() {
-            return StatusCode::NOT_FOUND.into_response();
-        }
-        metadata.insert("thread_id".into(), root);
-    }
-    if body.trim().is_empty() {
+    if req.body.trim().is_empty() {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "Add text or an attachment"})),
         )
             .into_response();
     }
+    let store = MessageStore::new(path.clone());
     let msg = crate::message::Message {
         from,
         subject: req.subject.unwrap_or_default(),
-        body,
+        body: req.body,
         timestamp: chrono::Local::now().naive_local(),
-        metadata,
+        metadata: std::collections::BTreeMap::new(),
         is_question: false,
     };
-    let mailbox = if shared { "outbox" } else { "inbox" };
-    match if shared {
-        store.send_out(&msg)
-    } else {
-        store.send_in(&msg)
-    } {
+    match store.send_in(&msg) {
         Ok(written) => {
-            let id = crate::chamber_status::message_id_for_path(mailbox, &written);
+            let id = crate::chamber_status::message_id_for_path("inbox", &written);
             let _ = app.tx.send(SseEvent::NewMessage {
                 id: id.clone(),
                 chamber_id: entry.id,
-                direction: mailbox.into(),
+                direction: "inbox".into(),
                 from: msg.from.clone(),
                 subject: msg.subject.clone(),
                 body: msg.body.clone(),
                 timestamp: msg.timestamp.format("%Y-%m-%dT%H:%M:%S").to_string(),
                 is_question: msg.is_question,
-                thread_id: msg.metadata.get("thread_id").cloned(),
-                shared_from: msg.metadata.get("shared_from").cloned(),
-                kind: msg.metadata.get("kind").map(|s| s.as_str().into()),
-                call_meta: crate::chamber_status::call_summary_meta(&msg).map(Box::new),
+                thread_id: None,
+                shared_from: None,
+                kind: None,
+                call_meta: None,
             });
             (StatusCode::OK, Json(json!({"ok": true, "id": id}))).into_response()
         }
@@ -291,15 +243,30 @@ pub async fn post_plan(
     if !content.is_empty() && !content.ends_with('\n') {
         content.push('\n');
     }
-    if let Err(error) = std::fs::write(path.join("plan.md"), &content) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("could not write plan.md: {error}") })),
-        )
-            .into_response();
+    let plan_path = path.join("plan.md");
+    let content_bytes = content.len();
+    let write_res =
+        tokio::task::spawn_blocking(move || crate::persistence::write_durable(&plan_path, content))
+            .await;
+    match write_res {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("could not write plan.md: {error}") })),
+            )
+                .into_response();
+        }
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("plan write task failed: {error}") })),
+            )
+                .into_response();
+        }
     }
     app.refresh();
-    (StatusCode::OK, Json(json!({ "bytes": content.len() }))).into_response()
+    (StatusCode::OK, Json(json!({ "bytes": content_bytes }))).into_response()
 }
 
 #[derive(Deserialize)]
@@ -348,42 +315,53 @@ pub async fn post_agent(
             .into_response();
     }
 
-    let config_path = crate::config::config_path(&path);
-    let mut config = match crate::config::load_config(&config_path) {
-        Ok(config) => config.unwrap_or_default(),
+    let agent_owned = agent.to_string();
+    let cfg_dir = path.clone();
+    let updated = tokio::task::spawn_blocking(move || -> anyhow::Result<(String, bool, bool)> {
+        let _lock = crate::persistence::FileLock::lock_exclusive(
+            &cfg_dir.join(".cryo").join(".config.lock"),
+        )?;
+        let config_path = crate::config::config_path(&cfg_dir);
+        let mut config = crate::config::load_config(&config_path)?.unwrap_or_default();
+        let state = crate::state::load_state(&crate::state::state_path(&cfg_dir))
+            .ok()
+            .flatten();
+        let restart_required = state.as_ref().is_some_and(crate::state::is_locked);
+        let override_active = state.as_ref().is_some_and(|st| st.agent_override.is_some());
+        if config.agent != agent_owned {
+            config.agent = agent_owned;
+            crate::config::save_config(&config_path, &config)?;
+        }
+        Ok((config.agent, restart_required, override_active))
+    })
+    .await;
+    let (saved_agent, restart_required, override_active) = match updated {
+        Ok(Ok(res)) => res,
+        Ok(Err(error)) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("could not update cryo.toml: {error:#}") })),
+            )
+                .into_response();
+        }
         Err(error) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("could not read cryo.toml: {error:#}") })),
+                Json(json!({ "error": format!("config update task failed: {error}") })),
             )
-                .into_response()
+                .into_response();
         }
     };
-    let state = crate::state::load_state(&crate::state::state_path(&path))
-        .ok()
-        .flatten();
-    let answer = |agent: &str| {
-        json!({
-            "agent": agent,
-            "restart_required": state.as_ref().is_some_and(crate::state::is_locked),
-            "override_active": state
-                .as_ref()
-                .is_some_and(|st| st.agent_override.is_some()),
-        })
-    };
-    if config.agent == agent {
-        return (StatusCode::OK, Json(answer(&config.agent))).into_response();
-    }
-    config.agent = agent.to_string();
-    if let Err(error) = crate::config::save_config(&config_path, &config) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("could not write cryo.toml: {error:#}") })),
-        )
-            .into_response();
-    }
     app.refresh();
-    (StatusCode::OK, Json(answer(&config.agent))).into_response()
+    (
+        StatusCode::OK,
+        Json(json!({
+            "agent": saved_agent,
+            "restart_required": restart_required,
+            "override_active": override_active,
+        })),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -430,24 +408,35 @@ pub async fn post_project_dirs(
             dirs.push(p);
         }
     }
-    let config_path = crate::config::config_path(&path);
-    let mut config = match crate::config::load_config(&config_path) {
-        Ok(config) => config.unwrap_or_default(),
+    let cfg_dir = path.clone();
+    let dirs_to_save = dirs.clone();
+    let saved = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let _lock = crate::persistence::FileLock::lock_exclusive(
+            &cfg_dir.join(".cryo").join(".config.lock"),
+        )?;
+        let config_path = crate::config::config_path(&cfg_dir);
+        let mut config = crate::config::load_config(&config_path)?.unwrap_or_default();
+        config.project_dirs = dirs_to_save;
+        crate::config::save_config(&config_path, &config)?;
+        Ok(())
+    })
+    .await;
+    match saved {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("could not update cryo.toml: {error:#}") })),
+            )
+                .into_response();
+        }
         Err(error) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("could not read cryo.toml: {error:#}") })),
+                Json(json!({ "error": format!("config update task failed: {error}") })),
             )
-                .into_response()
+                .into_response();
         }
-    };
-    config.project_dirs = dirs.clone();
-    if let Err(error) = crate::config::save_config(&config_path, &config) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("could not write cryo.toml: {error:#}") })),
-        )
-            .into_response();
     }
     app.refresh();
     let project_dirs: Vec<String> = dirs.iter().map(|p| p.display().to_string()).collect();
@@ -486,7 +475,13 @@ pub async fn post_restart(
     State(app): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, StatusCode> {
-    let (path, _entry) = app.resolve(&id).ok_or(StatusCode::NOT_FOUND)?;
+    let (path, entry) = app.resolve(&id).ok_or(StatusCode::NOT_FOUND)?;
+    if entry.archived {
+        return Ok(Json(json!({
+            "ok": false,
+            "message": "Unarchive the chamber before launching it",
+        })));
+    }
     let result = run_blocking_lifecycle(app, path, crate::hub::lifecycle::restart_chamber).await;
     Ok(Json(lifecycle_status_json(result, "Restarted")))
 }
@@ -496,11 +491,20 @@ pub async fn post_reset(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, StatusCode> {
     let (path, _entry) = app.resolve(&id).ok_or(StatusCode::NOT_FOUND)?;
-    // `archive_runtime` renames `messages/` away; the existing notify handle
-    // keeps watching the archived dir. Drop it so the refresh at the end of
-    // `run_blocking_lifecycle` re-creates the watcher on the fresh `messages/`.
+    // Drop before reset AND again immediately after `reset_chamber` completes,
+    // before `app.refresh()`, so a concurrent refresh during reset cannot leave
+    // the watcher tied to the archived `messages/` directory.
     app.watchers.drop_watcher(&path);
-    let result = run_blocking_lifecycle(app, path, crate::hub::lifecycle::reset_chamber).await;
+    let reset_path = path.clone();
+    let result =
+        tokio::task::spawn_blocking(move || crate::hub::lifecycle::reset_chamber(&reset_path))
+            .await;
+    app.watchers.drop_watcher(&path);
+    app.refresh();
+    let result = match result {
+        Ok(r) => r,
+        Err(e) => Err(anyhow::anyhow!("Lifecycle task failed: {e}")),
+    };
     match result {
         Ok(archive) => Ok(Json(json!({
             "ok": true,
@@ -556,60 +560,3 @@ where
 #[cfg(test)]
 #[path = "../../unit_tests/hub/routes/chamber.rs"]
 mod tests;
-
-#[derive(Deserialize)]
-pub struct ThreadQuery {
-    root: Option<String>,
-}
-
-pub async fn get_threads(
-    State(app): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
-    axum::extract::Query(query): axum::extract::Query<ThreadQuery>,
-) -> Result<Json<Value>, StatusCode> {
-    let (path, _) = app.resolve(&id).ok_or(StatusCode::NOT_FOUND)?;
-    tokio::task::spawn_blocking(move || {
-        // ponytail: derive summaries from mailbox files; index them if large histories need it.
-        let all = crate::chamber_status::messages(&path);
-        if let Some(root) = query.root {
-            if !all.iter().any(|m| m.id == root && m.thread_id.is_none()) {
-                return Err(StatusCode::NOT_FOUND);
-            }
-            let messages = all
-                .iter()
-                .filter(|message| message.id == root || message.thread_id.as_ref() == Some(&root))
-                .collect::<Vec<_>>();
-            return Ok(Json(json!(messages)));
-        }
-        let mut groups: std::collections::BTreeMap<
-            String,
-            Vec<&crate::chamber_status::ChamberMessage>,
-        > = Default::default();
-        for message in &all {
-            if let Some(root) = &message.thread_id {
-                groups.entry(root.clone()).or_default().push(message);
-            }
-        }
-        let roots: std::collections::BTreeMap<_, _> = all
-            .iter()
-            .map(|message| (message.id.as_str(), message))
-            .collect();
-        let summaries = groups
-            .into_iter()
-            .filter_map(|(id, replies)| {
-                let root = roots.get(id.as_str())?;
-                let latest = replies
-                    .last()
-                    .map(|message| format!("{} {}", message.timestamp, message.id));
-                Some(json!({
-                    "root": root,
-                    "count": replies.len(),
-                    "latest": latest,
-                }))
-            })
-            .collect::<Vec<_>>();
-        Ok(Json(json!(summaries)))
-    })
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-}

@@ -165,6 +165,7 @@ fn populate_reads_session_and_unread() {
         agent_override: None,
         max_session_duration_override: None,
         instance_id: None,
+        run_id: None,
         session_active: false,
         previous_session_crashed: false,
     };
@@ -205,6 +206,7 @@ fn populate_reports_configured_zulip_sync() {
         topic: None,
         last_message_id: None,
         last_pushed_session: None,
+        last_pushed_run_id: None,
     };
     crate::zulip_sync::save_sync_state(&alpha.join("zulip-sync.json"), &state).unwrap();
 
@@ -274,6 +276,7 @@ fn populate_runtime_reports_agent_running_when_session_active() {
         agent_override: None,
         max_session_duration_override: None,
         instance_id: None,
+        run_id: None,
         previous_session_crashed: false,
         session_active: true,
     };
@@ -302,6 +305,7 @@ fn populate_runtime_reports_agent_running_false_when_idle() {
         agent_override: None,
         max_session_duration_override: None,
         instance_id: None,
+        run_id: None,
         previous_session_crashed: false,
         session_active: false,
     };

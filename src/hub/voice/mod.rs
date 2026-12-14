@@ -92,6 +92,10 @@ pub fn max_active_sessions_for(role: &Role) -> usize {
     }
 }
 
+/// Global bound on concurrent voice tool tasks across all active calls on this
+/// hub so slow web searches / project walks cannot exhaust the blocking pool.
+pub const MAX_GLOBAL_VOICE_TOOLS: usize = 16;
+
 /// Shared voice gateway state held inside [`crate::hub::state::AppState`].
 pub struct VoiceHub {
     /// Optional explicit config path (defaults to `~/.config/cryo/cryohub-voice.toml`).
@@ -103,6 +107,8 @@ pub struct VoiceHub {
     tickets: Mutex<HashMap<String, VoiceTicket>>,
     /// Per-credential count of currently live voice sessions.
     active_sessions: Arc<Mutex<HashMap<String, usize>>>,
+    /// Global concurrency cap on executing voice tools across sessions.
+    tool_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl Default for VoiceHub {
@@ -119,6 +125,7 @@ impl VoiceHub {
             injected: None,
             tickets: Mutex::new(HashMap::new()),
             active_sessions: Arc::new(Mutex::new(HashMap::new())),
+            tool_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_VOICE_TOOLS)),
         }
     }
 
@@ -129,6 +136,7 @@ impl VoiceHub {
             injected: None,
             tickets: Mutex::new(HashMap::new()),
             active_sessions: Arc::new(Mutex::new(HashMap::new())),
+            tool_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_VOICE_TOOLS)),
         }
     }
 
@@ -139,7 +147,12 @@ impl VoiceHub {
             injected: Some((factory, config)),
             tickets: Mutex::new(HashMap::new()),
             active_sessions: Arc::new(Mutex::new(HashMap::new())),
+            tool_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_VOICE_TOOLS)),
         }
+    }
+
+    pub fn tool_semaphore(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::clone(&self.tool_semaphore)
     }
 
     /// True when a usable voice provider is configured.

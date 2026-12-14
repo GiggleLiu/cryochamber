@@ -1,9 +1,10 @@
 use anyhow::{Context, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::message::Message;
+use crate::sync_common::{ClassifiedSyncError, SyncErrorKind};
 
 /// Chamber-relative directory where pulled Zulip attachments are stored.
 /// Deliberately outside `messages/inbox/` so attachment writes never trigger
@@ -124,42 +125,84 @@ impl ZulipClient {
             let mut req = self
                 .agent
                 .get(&url)
-                .header("Authorization", &self.basic_auth());
+                .header("Authorization", &self.basic_auth())
+                .config()
+                .http_status_as_error(false)
+                .build();
             for &(key, value) in params {
                 req = req.query(key, value);
             }
             req.call()
         };
-        let resp_str = match call() {
-            Err(e) if !matches!(e, ureq::Error::StatusCode(_)) => call(),
-            other => other,
+        let mut resp = match call() {
+            Err(_) => call(),
+            Ok(resp) => Ok(resp),
         }
-        .with_context(|| format!("GET {endpoint} failed"))?
-        .body_mut()
-        .read_to_string()
-        .context("Failed to read response body")?;
-        let body: serde_json::Value =
-            serde_json::from_str(&resp_str).context("Failed to parse response JSON")?;
-        self.check_result(&body, endpoint)?;
-        Ok(body)
+        .with_context(|| format!("GET {endpoint} failed"))?;
+        self.parse_api_response("GET", endpoint, &mut resp)
     }
 
     /// Make an authenticated POST request with form data, return parsed JSON.
     fn post(&self, endpoint: &str, params: &[(&str, &str)]) -> Result<serde_json::Value> {
         let url = self.api_url(endpoint);
         let form: Vec<(&str, &str)> = params.to_vec();
-        let resp_str = self
+        let mut resp = self
             .agent
             .post(&url)
             .header("Authorization", &self.basic_auth())
+            .config()
+            .http_status_as_error(false)
+            .build()
             .send_form(form)
-            .with_context(|| format!("POST {endpoint} failed"))?
+            .with_context(|| format!("POST {endpoint} failed"))?;
+        self.parse_api_response("POST", endpoint, &mut resp)
+    }
+
+    fn parse_api_response(
+        &self,
+        method: &str,
+        endpoint: &str,
+        resp: &mut ureq::http::Response<ureq::Body>,
+    ) -> Result<serde_json::Value> {
+        let status = resp.status().as_u16();
+        let resp_str = resp
             .body_mut()
             .read_to_string()
-            .context("Failed to read response body")?;
+            .with_context(|| format!("Failed to read response body for {method} {endpoint}"))?;
+
+        if status >= 400 {
+            let parsed = serde_json::from_str::<serde_json::Value>(&resp_str).ok();
+            let code = parsed
+                .as_ref()
+                .and_then(|j| j["code"].as_str())
+                .map(str::to_string);
+            let msg = parsed
+                .as_ref()
+                .and_then(|j| j["msg"].as_str())
+                .map(str::to_string);
+            let kind = classify_zulip_http_error(
+                method,
+                endpoint,
+                status,
+                code.as_deref(),
+                msg.as_deref(),
+            );
+            let detail = match (code.as_deref(), msg.as_deref()) {
+                (Some(c), Some(m)) if !m.is_empty() => format!(" ({c}: {m})"),
+                (Some(c), _) => format!(" ({c})"),
+                (None, Some(m)) if !m.is_empty() => format!(" ({m})"),
+                _ => String::new(),
+            };
+            return Err(anyhow::Error::new(ClassifiedSyncError::new(
+                kind,
+                format!("http status: {status}{detail}"),
+            )))
+            .with_context(|| format!("{method} {endpoint} failed"));
+        }
+
         let body: serde_json::Value =
             serde_json::from_str(&resp_str).context("Failed to parse response JSON")?;
-        self.check_result(&body, endpoint)?;
+        self.check_result(method, &body, endpoint)?;
         Ok(body)
     }
 
@@ -168,10 +211,18 @@ impl ZulipClient {
         format!("Basic {}", base64_encode(credentials.as_bytes()))
     }
 
-    fn check_result(&self, json: &serde_json::Value, endpoint: &str) -> Result<()> {
+    fn check_result(&self, method: &str, json: &serde_json::Value, endpoint: &str) -> Result<()> {
         if json["result"].as_str() != Some("success") {
+            let code = json["code"].as_str();
             let msg = json["msg"].as_str().unwrap_or("unknown error");
-            anyhow::bail!("Zulip API error on {endpoint}: {msg}");
+            let kind = classify_zulip_api_error(method, endpoint, code, Some(msg));
+            return Err(anyhow::Error::new(ClassifiedSyncError::new(
+                kind,
+                match code {
+                    Some(c) => format!("Zulip API error on {endpoint} ({c}): {msg}"),
+                    None => format!("Zulip API error on {endpoint}: {msg}"),
+                },
+            )));
         }
         Ok(())
     }
@@ -223,16 +274,17 @@ impl ZulipClient {
         let narrow = serde_json::to_string(&narrow)?;
         let num_before_str = num_before.to_string();
         let num_after_str = num_after.to_string();
-        let json = self.get(
-            "/messages",
-            &[
-                ("narrow", &narrow),
-                ("anchor", anchor),
-                ("num_before", &num_before_str),
-                ("num_after", &num_after_str),
-                ("apply_markdown", "false"),
-            ],
-        )?;
+        let mut params = vec![
+            ("narrow", narrow.as_str()),
+            ("anchor", anchor),
+            ("num_before", num_before_str.as_str()),
+            ("num_after", num_after_str.as_str()),
+            ("apply_markdown", "false"),
+        ];
+        if num_before == 0 && anchor.parse::<u64>().is_ok() {
+            params.push(("include_anchor", "false"));
+        }
+        let json = self.get("/messages", &params)?;
         parse_get_messages_response(&json, skip_email, topic)
     }
 
@@ -345,7 +397,7 @@ impl ZulipClient {
             .context("Failed to read upload response body")?;
         let json: serde_json::Value =
             serde_json::from_str(&resp_str).context("Failed to parse upload response JSON")?;
-        self.check_result(&json, "/user_uploads")?;
+        self.check_result("POST", &json, "/user_uploads")?;
         parse_upload_response(&json)
     }
 
@@ -363,6 +415,11 @@ impl ZulipClient {
             Some(id) => id.to_string(),
             None => "oldest".to_string(),
         };
+        let mut current_anchor_id = last_message_id;
+        let mut seen_ids: HashSet<u64> = HashSet::new();
+        if let Some(id) = last_message_id {
+            seen_ids.insert(id);
+        }
         let mut newest_seen_id = None;
         let mut pulled = Vec::new();
 
@@ -373,9 +430,12 @@ impl ZulipClient {
             newest_seen_id = max_optional_id(newest_seen_id, raw_max_id);
 
             for msg in messages {
-                if message_zulip_id(&msg) == last_message_id {
-                    // Skip the anchor message itself when resuming.
-                    continue;
+                if let Some(id) = message_zulip_id(&msg) {
+                    if !seen_ids.insert(id) {
+                        // Skip the initial anchor and any boundary message
+                        // repeated across paginated responses.
+                        continue;
+                    }
                 }
                 pulled.push(msg);
             }
@@ -384,13 +444,23 @@ impl ZulipClient {
                 break;
             }
 
-            // Advance cursor using raw max ID (before filtering),
-            // so we don't get stuck when all messages are filtered out.
-            if let Some(max_id) = raw_max_id {
-                anchor = max_id.to_string();
-            } else {
-                // Empty raw page — no more messages
-                break;
+            // Advance cursor using raw max ID (before filtering), so we don't
+            // get stuck when all messages are filtered out — and refuse to loop
+            // forever if the server returns a non-advancing cursor.
+            match raw_max_id {
+                Some(max_id) if current_anchor_id.is_none_or(|prev| max_id > prev) => {
+                    current_anchor_id = Some(max_id);
+                    anchor = max_id.to_string();
+                }
+                Some(max_id) => {
+                    anyhow::bail!(
+                        "Zulip pagination cursor did not advance (anchor={anchor}, raw_max_id={max_id})"
+                    );
+                }
+                None => {
+                    // Empty raw page — no more messages
+                    break;
+                }
             }
         }
 
@@ -399,6 +469,62 @@ impl ZulipClient {
             newest_seen_id,
         })
     }
+}
+
+fn classify_zulip_http_error(
+    method: &str,
+    endpoint: &str,
+    status: u16,
+    code: Option<&str>,
+    msg: Option<&str>,
+) -> SyncErrorKind {
+    match status {
+        401 | 403 | 404 => SyncErrorKind::AuthOrConfig,
+        400 => classify_zulip_api_error(method, endpoint, code, msg),
+        413 | 422 => SyncErrorKind::PermanentMessage,
+        429 | 500..=599 => SyncErrorKind::Transient,
+        _ => SyncErrorKind::Transient,
+    }
+}
+
+fn classify_zulip_api_error(
+    method: &str,
+    endpoint: &str,
+    code: Option<&str>,
+    msg: Option<&str>,
+) -> SyncErrorKind {
+    let code_upper = code.unwrap_or("").to_ascii_uppercase();
+    let msg_lower = msg.unwrap_or("").to_ascii_lowercase();
+
+    if matches!(
+        code_upper.as_str(),
+        "UNAUTHORIZED"
+            | "UNAUTHORIZED_PRINCIPAL"
+            | "INVALID_API_KEY"
+            | "STREAM_DOES_NOT_EXIST"
+            | "STREAM_WILDCARD_MENTION_NOT_ALLOWED"
+            | "INVALID_STREAM"
+            | "BAD_NARROW"
+            | "USER_DEACTIVATED"
+            | "REALM_DEACTIVATED"
+    ) || msg_lower.contains("does not exist")
+        || msg_lower.contains("not authorized")
+        || msg_lower.contains("not subscribed")
+        || msg_lower.contains("invalid api key")
+        || msg_lower.contains("permission")
+    {
+        return SyncErrorKind::AuthOrConfig;
+    }
+
+    if code_upper == "RATE_LIMIT_HIT" {
+        return SyncErrorKind::Transient;
+    }
+
+    if method == "POST" && endpoint == "/messages" {
+        return SyncErrorKind::PermanentMessage;
+    }
+
+    SyncErrorKind::AuthOrConfig
 }
 
 fn message_zulip_id(msg: &Message) -> Option<u64> {

@@ -802,6 +802,7 @@ fn running_state(agent_override: Option<&str>) -> crate::state::CryoState {
         agent_override: agent_override.map(str::to_string),
         max_session_duration_override: None,
         instance_id: None,
+        run_id: None,
         session_active: false,
         previous_session_crashed: false,
     }
@@ -1071,4 +1072,20 @@ async fn post_plan_404s_for_a_chamber_the_hub_does_not_know() {
     let (status, _) = put_plan(app, "no-such-chamber", "# Brief\n").await;
 
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn post_restart_refuses_archived_chamber() {
+    let (_workspace, app, id) = one_chamber("pi");
+    app.chambers.write().unwrap().get_mut(&id).unwrap().archived = true;
+
+    let Json(body) = post_restart(State(app), AxumPath(id)).await.unwrap();
+    assert_eq!(body["ok"], false);
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Unarchive"),
+        "expected unarchive refusal, got: {body}"
+    );
 }

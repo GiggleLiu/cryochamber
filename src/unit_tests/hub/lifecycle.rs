@@ -39,6 +39,7 @@ fn wait_for_live_daemon_times_out_with_unlocked_state() {
         agent_override: None,
         max_session_duration_override: None,
         instance_id: None,
+        run_id: None,
         session_active: false,
         previous_session_crashed: false,
     };
@@ -230,6 +231,7 @@ fn archive_chamber_refuses_while_daemon_running() {
         agent_override: None,
         max_session_duration_override: None,
         instance_id: None,
+        run_id: None,
         session_active: false,
         previous_session_crashed: false,
     };

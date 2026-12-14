@@ -7,6 +7,7 @@ fn state(pid: Option<u32>, instance_id: Option<&str>) -> CryoState {
         agent_override: None,
         max_session_duration_override: None,
         instance_id: instance_id.map(str::to_string),
+        run_id: None,
         session_active: false,
         previous_session_crashed: false,
     }
@@ -53,6 +54,7 @@ fn stop_chamber_leaves_locked_but_unresponsive_pid_untouched() {
         agent_override: None,
         max_session_duration_override: None,
         instance_id: Some("stale".into()),
+        run_id: None,
         session_active: true,
         previous_session_crashed: false,
     };
