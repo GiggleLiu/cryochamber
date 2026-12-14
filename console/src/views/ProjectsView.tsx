@@ -125,8 +125,10 @@ export function ProjectsView() {
 
   function card(c: Chamber) {
     // `hubIdOf`, never `c.hubId`: a row hydrated from the cache carries its hub
-    // in its key alone.
-    const hub = showHubs ? hubs.find((h) => h.id === hubIdOf(c)) : undefined
+    // in its key alone. Resolve the hub in app mode regardless of whether
+    // multiple hubs are configured so single-hub mode still surfaces cert pin
+    // failures and suppresses Quick Call.
+    const hub = mode === 'app' ? hubs.find((h) => h.id === hubIdOf(c)) : undefined
     // Only a hub we have actually failed to reach is unreachable. "Connecting"
     // is a call still in flight, and saying it is down would be a verdict the
     // app has not got yet.
@@ -156,7 +158,7 @@ export function ProjectsView() {
             <span className="stream-name">{c.name}</span>
             {/* Which hub, and — when that hub is down — that everything on this
                 row is the last thing it said rather than the current state. */}
-            {hub && (
+            {hub && (showHubs || unreachable || pinFailed) && (
               <span className={`hub-chip${unreachable || pinFailed ? ' is-unreachable' : ''}`}>
                 {hub.label}
                 {pinFailed ? ' · cert changed' : unreachable ? ' · unreachable' : ''}

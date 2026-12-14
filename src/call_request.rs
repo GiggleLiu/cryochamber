@@ -49,6 +49,9 @@ impl CallUrgency {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CallRequestStatus {
+    /// Staged locally while the corresponding outbox card is being written;
+    /// invisible to ring watchers until activated to `Ringing`.
+    Creating,
     Ringing,
     Claimed,
     Completed,
@@ -59,6 +62,7 @@ pub enum CallRequestStatus {
 impl CallRequestStatus {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Creating => "creating",
             Self::Ringing => "ringing",
             Self::Claimed => "claimed",
             Self::Completed => "completed",
@@ -84,6 +88,25 @@ pub struct CallRequest {
     pub claimed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<String>,
+    /// Unique identifier for an in-flight claim/ticket reservation so only the
+    /// owning ticket or voice session can commit, release, or finish it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation_id: Option<String>,
+    /// Deadline by which a reserved voice ticket must upgrade to a live WS
+    /// session before the reservation expires and restores the call request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation_expires_at: Option<String>,
+    /// Status before the current claim/reservation so releasing an un-upgraded
+    /// reservation can restore `Ringing` (or a callback's prior status).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_status: Option<CallRequestStatus>,
+    /// Terminal unanswered reason waiting for inbox notification delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unanswered_reason: Option<UnansweredReason>,
+    /// True once the unanswered-call inbox wake has been durably written (or
+    /// verified already present on disk).
+    #[serde(default)]
+    pub unanswered_notified: bool,
 }
 
 impl CallRequest {
@@ -95,22 +118,53 @@ impl CallRequest {
         NaiveDateTime::parse_from_str(&self.expires_at, CALL_TIMESTAMP_FMT).ok()
     }
 
+    pub fn reservation_expires_datetime(&self) -> Option<NaiveDateTime> {
+        self.reservation_expires_at
+            .as_deref()
+            .and_then(|s| NaiveDateTime::parse_from_str(s, CALL_TIMESTAMP_FMT).ok())
+    }
+
     pub fn is_expired_at(&self, now: NaiveDateTime) -> bool {
         self.expires_datetime().is_some_and(|exp| now >= exp)
+    }
+
+    pub fn is_reservation_expired_at(&self, now: NaiveDateTime) -> bool {
+        self.status == CallRequestStatus::Claimed
+            && self
+                .reservation_expires_datetime()
+                .is_some_and(|exp| now >= exp)
+    }
+
+    /// Compute an unambiguous UTC epoch-millisecond deadline for clients
+    /// (Android `setTimeoutAfter` and browser/iOS ring timers).
+    pub fn expires_at_utc_ms(&self, now_local: NaiveDateTime) -> i64 {
+        let remaining_ms = self
+            .expires_datetime()
+            .map(|exp| (exp - now_local).num_milliseconds().max(0))
+            .unwrap_or(0);
+        chrono::Utc::now().timestamp_millis() + remaining_ms
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaimOutcome {
-    Claimed(CallRequest),
+    Claimed(Box<CallRequest>),
     AlreadyClaimed,
     Declined,
     NotFound,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReleaseOutcome {
+    RestoredRinging(CallRequest),
+    ExpiredToMissed(CallRequest),
+    RestoredOther(CallRequest),
+    NotMatching,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeclineOutcome {
-    Declined(CallRequest),
+    Declined(Box<CallRequest>),
     NotRinging,
     NotFound,
 }
@@ -119,8 +173,10 @@ pub fn requests_dir(chamber_dir: &Path) -> PathBuf {
     chamber_dir.join("calls").join("requests")
 }
 
+/// Keep the call-request advisory lock under `.cryo/` (outside `calls/`) so
+/// `cryo reset` archiving `calls/` never splits lock inodes across processes.
 fn lock_path(chamber_dir: &Path) -> PathBuf {
-    requests_dir(chamber_dir).join(".lock")
+    chamber_dir.join(".cryo").join(".call-requests.lock")
 }
 
 pub fn request_path(chamber_dir: &Path, id: &str) -> PathBuf {
@@ -136,22 +192,32 @@ pub fn is_valid_request_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// Strictly parse a local-time quiet hours window like `"23:00-08:00"` or
+/// `"13:00-14:00"`. Rejects malformed syntax and zero-length windows.
+pub fn validate_quiet_hours(window: &str) -> Result<(NaiveTime, NaiveTime)> {
+    let trimmed = window.trim();
+    let Some((start_raw, end_raw)) = trimmed.split_once('-') else {
+        bail!("invalid quiet_hours '{trimmed}' (expected HH:MM-HH:MM, e.g. 23:00-08:00)");
+    };
+    let start = NaiveTime::parse_from_str(start_raw.trim(), "%H:%M").with_context(|| {
+        format!("invalid quiet_hours start time in '{trimmed}' (expected HH:MM-HH:MM)")
+    })?;
+    let end = NaiveTime::parse_from_str(end_raw.trim(), "%H:%M").with_context(|| {
+        format!("invalid quiet_hours end time in '{trimmed}' (expected HH:MM-HH:MM)")
+    })?;
+    if start == end {
+        bail!("invalid quiet_hours '{trimmed}': start and end times cannot be identical");
+    }
+    Ok((start, end))
+}
+
 /// Check whether `now` falls within a local-time quiet hours window like
 /// `"23:00-08:00"` (crosses midnight) or `"13:00-14:00"` (same day).
 /// Invalid or empty window strings return `false`.
 pub fn is_in_quiet_hours(window: &str, now: NaiveTime) -> bool {
-    let Some((start_raw, end_raw)) = window.trim().split_once('-') else {
+    let Ok((start, end)) = validate_quiet_hours(window) else {
         return false;
     };
-    let Ok(start) = NaiveTime::parse_from_str(start_raw.trim(), "%H:%M") else {
-        return false;
-    };
-    let Ok(end) = NaiveTime::parse_from_str(end_raw.trim(), "%H:%M") else {
-        return false;
-    };
-    if start == end {
-        return false;
-    }
     if start < end {
         now >= start && now < end
     } else {
@@ -168,9 +234,12 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     trimmed.chars().take(max_chars).collect()
 }
 
-fn normalize_files(files: &[String]) -> Vec<String> {
+fn normalize_files(files: &[String]) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for raw in files {
+        if raw.contains(['\r', '\n', '\0']) {
+            bail!("call request refused: --file paths cannot contain newlines or NUL bytes.");
+        }
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.chars().count() > MAX_FILE_PATH_CHARS {
             continue;
@@ -182,7 +251,27 @@ fn normalize_files(files: &[String]) -> Vec<String> {
             break;
         }
     }
-    out
+    Ok(out)
+}
+
+fn load_request_from_path(path: &Path) -> Result<CallRequest> {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| anyhow::anyhow!("invalid call request filename {}", path.display()))?;
+    if !is_valid_request_id(stem) {
+        bail!("invalid call request filename stem '{stem}'");
+    }
+    let raw = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let req: CallRequest =
+        serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
+    if !is_valid_request_id(&req.id) || req.id != stem {
+        bail!(
+            "call request id '{}' does not match filename stem '{stem}'",
+            req.id
+        );
+    }
+    Ok(req)
 }
 
 fn load_all_unlocked(chamber_dir: &Path) -> Vec<CallRequest> {
@@ -196,9 +285,21 @@ fn load_all_unlocked(chamber_dir: &Path) -> Vec<CallRequest> {
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(req) = serde_json::from_str::<CallRequest>(&raw) {
-                out.push(req);
+        // Skip staging temp files created by atomic replace.
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('.'))
+        {
+            continue;
+        }
+        match load_request_from_path(&path) {
+            Ok(req) => out.push(req),
+            Err(err) => {
+                eprintln!(
+                    "Warning: ignoring malformed call request {}: {err:#}",
+                    path.display()
+                );
             }
         }
     }
@@ -211,6 +312,12 @@ fn load_all_unlocked(chamber_dir: &Path) -> Vec<CallRequest> {
 }
 
 fn save_unlocked(chamber_dir: &Path, req: &CallRequest) -> Result<()> {
+    if !is_valid_request_id(&req.id) {
+        bail!(
+            "refusing to persist call request with invalid id '{}'",
+            req.id
+        );
+    }
     let dir = requests_dir(chamber_dir);
     std::fs::create_dir_all(&dir)
         .with_context(|| format!("create call requests dir {}", dir.display()))?;
@@ -219,23 +326,50 @@ fn save_unlocked(chamber_dir: &Path, req: &CallRequest) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum UnansweredReason {
     Declined,
     Missed,
     HungUpEarly,
 }
 
+fn unanswered_notification_already_written(chamber_dir: &Path, request_id: &str) -> bool {
+    let store = crate::channel::store::MessageStore::new(chamber_dir.to_path_buf());
+    let matches_req = |msg: &crate::message::Message| {
+        msg.metadata.get("kind").map(String::as_str) == Some("call_unanswered")
+            && msg.metadata.get("call_request_id").map(String::as_str) == Some(request_id)
+    };
+    if let Ok(inbox) = store.read_inbox_readonly_named() {
+        if inbox.iter().any(|(_, m)| matches_req(m)) {
+            return true;
+        }
+    }
+    if let Ok(archive) = store.read_inbox_archive_named() {
+        if archive.iter().any(|(_, m)| matches_req(m)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Write a `from: cryochamber` inbox message informing the chamber agent that
 /// its outbound voice call was not completed (declined, missed, or hung up
 /// before speaking), and instructing it to post a concise text summary via
 /// `cryo-agent send` so the operator can read and reply when free.
+///
+/// Idempotent per `req.id`: checks both live inbox and inbox archive for an
+/// existing `call_unanswered` notification with the same `call_request_id`
+/// before writing. Returns `Ok(None)` if already delivered.
 pub fn notify_agent_call_unanswered(
     chamber_dir: &Path,
     req: &CallRequest,
     reason: UnansweredReason,
     now: NaiveDateTime,
-) -> Result<(PathBuf, crate::message::Message)> {
+) -> Result<Option<(PathBuf, crate::message::Message)>> {
+    if unanswered_notification_already_written(chamber_dir, &req.id) {
+        return Ok(None);
+    }
     let (subject, body) = match reason {
         UnansweredReason::Declined => (
             format!("Call declined: {}", req.subject),
@@ -268,44 +402,144 @@ pub fn notify_agent_call_unanswered(
             ),
         ),
     };
+    let mut metadata = std::collections::BTreeMap::new();
+    metadata.insert("kind".into(), "call_unanswered".into());
+    metadata.insert("call_request_id".into(), req.id.clone());
     let msg = crate::message::Message {
         from: "cryochamber".to_string(),
         subject,
         body,
         timestamp: now,
-        metadata: std::collections::BTreeMap::new(),
+        metadata,
         is_question: false,
     };
     let path = crate::channel::store::MessageStore::new(chamber_dir.to_path_buf()).send_in(&msg)?;
-    Ok((path, msg))
+    Ok(Some((path, msg)))
 }
 
-/// Expire any `Ringing` entries whose `expires_at <= now`, persisting `Missed`
-/// status on disk, notifying the chamber agent's inbox once per expired call,
-/// and returning those newly expired requests.
+fn try_deliver_pending_unanswered_unlocked(
+    chamber_dir: &Path,
+    req: &mut CallRequest,
+    now: NaiveDateTime,
+) -> Option<(PathBuf, crate::message::Message)> {
+    if req.unanswered_notified {
+        return None;
+    }
+    let reason = req.unanswered_reason?;
+    match notify_agent_call_unanswered(chamber_dir, req, reason, now) {
+        Ok(written) => {
+            req.unanswered_notified = true;
+            let _ = save_unlocked(chamber_dir, req);
+            written
+        }
+        Err(err) => {
+            eprintln!(
+                "Warning: failed to deliver unanswered-call inbox notice for {} (will retry): {err:#}",
+                req.id
+            );
+            None
+        }
+    }
+}
+
+/// Apply reservation expiry to a single request in memory (returns true if mutated).
+fn apply_reservation_expiry(req: &mut CallRequest, now: NaiveDateTime) -> bool {
+    if !req.is_reservation_expired_at(now) {
+        return false;
+    }
+    let prev = req
+        .prior_status
+        .take()
+        .unwrap_or(CallRequestStatus::Ringing);
+    req.reservation_id = None;
+    req.reservation_expires_at = None;
+    if prev == CallRequestStatus::Ringing {
+        if req.is_expired_at(now) {
+            req.status = CallRequestStatus::Missed;
+            req.ended_at = Some(req.expires_at.clone());
+            if !req.unanswered_notified {
+                req.unanswered_reason = Some(UnansweredReason::Missed);
+            }
+        } else {
+            req.status = CallRequestStatus::Ringing;
+            req.claimed_at = None;
+            req.ended_at = None;
+        }
+    } else {
+        req.status = prev;
+    }
+    true
+}
+
+/// Expire any `Ringing` entries whose `expires_at <= now` and any un-upgraded
+/// `Claimed` ticket reservations whose `reservation_expires_at <= now`,
+/// persisting `Missed` / restored status on disk, retrying any pending
+/// unanswered-call inbox notifications, and returning newly expired requests.
 fn expire_stale_unlocked(
     chamber_dir: &Path,
     all: &mut [CallRequest],
     now: NaiveDateTime,
 ) -> Vec<CallRequest> {
     let mut expired = Vec::new();
-    let now_str = now.format(CALL_TIMESTAMP_FMT).to_string();
     for req in all.iter_mut() {
-        if req.status == CallRequestStatus::Ringing && req.is_expired_at(now) {
-            req.status = CallRequestStatus::Missed;
-            req.ended_at = Some(now_str.clone());
-            if save_unlocked(chamber_dir, req).is_ok() {
-                let _ =
-                    notify_agent_call_unanswered(chamber_dir, req, UnansweredReason::Missed, now);
+        // Clean up abandoned `Creating` staging records older than 60s.
+        if req.status == CallRequestStatus::Creating {
+            if let Some(created) = req.created_datetime() {
+                if (now - created).num_seconds() >= 60 {
+                    let _ = std::fs::remove_file(request_path(chamber_dir, &req.id));
+                }
             }
-            expired.push(req.clone());
+            continue;
+        }
+
+        // Release any un-upgraded voice ticket reservations that expired before WS start.
+        if req.is_reservation_expired_at(now) {
+            let mut candidate = req.clone();
+            apply_reservation_expiry(&mut candidate, now);
+            if save_unlocked(chamber_dir, &candidate).is_ok() {
+                *req = candidate;
+                if req.status == CallRequestStatus::Missed {
+                    let _ = try_deliver_pending_unanswered_unlocked(chamber_dir, req, now);
+                    expired.push(req.clone());
+                }
+            }
+            continue;
+        }
+
+        if req.status == CallRequestStatus::Ringing && req.is_expired_at(now) {
+            let mut candidate = req.clone();
+            candidate.status = CallRequestStatus::Missed;
+            // Use the scheduled expiration timestamp (not sweep time) so the
+            // missed-call watermark is deterministic regardless of hub downtime.
+            candidate.ended_at = Some(candidate.expires_at.clone());
+            if !candidate.unanswered_notified {
+                candidate.unanswered_reason = Some(UnansweredReason::Missed);
+            }
+            if save_unlocked(chamber_dir, &candidate).is_ok() {
+                *req = candidate;
+                let _ = try_deliver_pending_unanswered_unlocked(chamber_dir, req, now);
+                expired.push(req.clone());
+            }
+            continue;
+        }
+
+        // Retry any previously persisted terminal unanswered notification that
+        // failed to reach the inbox on an earlier attempt.
+        if matches!(
+            req.status,
+            CallRequestStatus::Missed | CallRequestStatus::Declined
+        ) && !req.unanswered_notified
+            && req.unanswered_reason.is_some()
+        {
+            let _ = try_deliver_pending_unanswered_unlocked(chamber_dir, req, now);
         }
     }
     expired
 }
 
 /// True iff this chamber has an unhandled missed or declined agent call newer
-/// than both the latest human inbox reply and any completed/active call.
+/// than (or at the same second as) both the latest human inbox reply and any
+/// completed/active call.
 pub fn has_unhandled_missed_call(
     chamber_dir: &Path,
     last_human_reply: Option<NaiveDateTime>,
@@ -325,7 +559,7 @@ pub fn has_unhandled_missed_call(
             matches!(
                 r.status,
                 CallRequestStatus::Claimed | CallRequestStatus::Completed
-            )
+            ) && !r.is_reservation_expired_at(now)
         })
         .filter_map(|r| {
             r.claimed_at
@@ -345,7 +579,11 @@ pub fn has_unhandled_missed_call(
             r.status,
             CallRequestStatus::Missed | CallRequestStatus::Declined
         ) || (r.status == CallRequestStatus::Ringing
-            && r.is_expired_at(now));
+            && r.is_expired_at(now))
+            || (r.is_reservation_expired_at(now)
+                && r.prior_status.unwrap_or(CallRequestStatus::Ringing)
+                    == CallRequestStatus::Ringing
+                && r.is_expired_at(now));
         if !is_unhandled_state {
             return false;
         }
@@ -353,17 +591,22 @@ pub fn has_unhandled_missed_call(
             .ended_at
             .as_deref()
             .and_then(|s| NaiveDateTime::parse_from_str(s, CALL_TIMESTAMP_FMT).ok())
+            .or_else(|| r.expires_datetime())
             .or_else(|| r.created_datetime())
         else {
             return false;
         };
-        clear_watermark.is_none_or(|wm| ts > wm)
+        // Consistent with `has_unanswered_question`: timestamps have 1-second
+        // precision, so same-second equality does not prove the reply came after.
+        clear_watermark.is_none_or(|wm| ts >= wm)
     })
 }
 
-/// Create and persist a new outbound call request after checking guardrails
-/// (`enabled`, `quiet_hours`, no active ring, and `min_interval_secs` cooldown).
-pub fn create_call_request(
+/// Stage a new outbound call request in `Creating` status after checking all
+/// guardrails (`enabled`, `quiet_hours`, no active ring, and cooldown). Call
+/// [`activate_call_request`] once the companion outbox card is durably written,
+/// or [`abort_staged_call_request`] if outbox publication fails.
+pub fn stage_call_request(
     chamber_dir: &Path,
     subject: &str,
     brief: &str,
@@ -372,6 +615,9 @@ pub fn create_call_request(
     now: NaiveDateTime,
     cfg: &OutboundCallConfig,
 ) -> Result<CallRequest> {
+    if subject.contains(['\r', '\n', '\0']) {
+        bail!("call request refused: --subject must be a single line without newlines.");
+    }
     let subject = truncate_chars(subject, MAX_SUBJECT_CHARS);
     if subject.is_empty() {
         bail!("call request refused: --subject cannot be empty.");
@@ -380,21 +626,27 @@ pub fn create_call_request(
     if brief.is_empty() {
         bail!("call request refused: --brief cannot be empty.");
     }
+    let files = normalize_files(files)?;
 
     if !cfg.enabled {
         bail!(
             "call request refused: outbound calls are disabled in cryohub-voice.toml \
-             ([outbound_calls] enabled = false). Send a message with `cryo-agent send --question` instead."
+             ([outbound_calls] enabled = false). Send a text message with `cryo-agent send` instead."
         );
     }
 
     if let Some(ref window) = cfg.quiet_hours {
-        let bypass = urgency == CallUrgency::Urgent && cfg.urgent_bypasses_quiet_hours;
-        if !bypass && is_in_quiet_hours(window, now.time()) {
-            bail!(
-                "call request refused: inside quiet hours ({window}). \
-                 Send an async message with `cryo-agent send --question` instead."
-            );
+        let trimmed = window.trim();
+        if !trimmed.is_empty() {
+            // Fail closed on malformed quiet_hours syntax.
+            validate_quiet_hours(trimmed).context("call request refused: invalid quiet_hours")?;
+            let bypass = urgency == CallUrgency::Urgent && cfg.urgent_bypasses_quiet_hours;
+            if !bypass && is_in_quiet_hours(trimmed, now.time()) {
+                bail!(
+                    "call request refused: inside quiet hours ({trimmed}). \
+                     Send an async text message with `cryo-agent send` instead."
+                );
+            }
         }
     }
 
@@ -404,7 +656,12 @@ pub fn create_call_request(
     let mut all = load_all_unlocked(chamber_dir);
     let _ = expire_stale_unlocked(chamber_dir, &mut all, now);
 
-    if all.iter().any(|r| r.status == CallRequestStatus::Ringing) {
+    if all.iter().any(|r| {
+        matches!(
+            r.status,
+            CallRequestStatus::Ringing | CallRequestStatus::Creating
+        )
+    }) {
         bail!(
             "call request refused: a call request is already ringing for this chamber. \
              Wait for it to be answered or expire before placing another call."
@@ -412,13 +669,27 @@ pub fn create_call_request(
     }
 
     if cfg.min_interval_secs > 0 {
-        if let Some(latest) = all.iter().filter_map(|r| r.created_datetime()).max() {
+        if let Some(latest) = all
+            .iter()
+            .filter(|r| r.status != CallRequestStatus::Creating)
+            .filter_map(|r| r.created_datetime())
+            .max()
+        {
             let elapsed = (now - latest).num_seconds();
+            // Handle backward clock adjustments (DST / NTP) conservatively so a
+            // short clock rollback cannot silently disable cooldown.
+            if elapsed < 0 && (-elapsed) < 86_400 {
+                bail!(
+                    "call request refused: cooldown active (clock moved backward by {}s since last call). \
+                     Send a text message with `cryo-agent send` instead.",
+                    -elapsed
+                );
+            }
             if elapsed >= 0 && (elapsed as u64) < cfg.min_interval_secs {
                 let remaining = cfg.min_interval_secs - elapsed as u64;
                 bail!(
                     "call request refused: cooldown active ({remaining}s remaining before another \
-                     outbound call is allowed). Send a text message with `cryo-agent send --question` instead."
+                     outbound call is allowed). Send a text message with `cryo-agent send` instead."
                 );
             }
         }
@@ -430,34 +701,106 @@ pub fn create_call_request(
         id: uuid::Uuid::new_v4().to_string(),
         subject,
         brief,
-        files: normalize_files(files),
+        files,
         urgency,
-        status: CallRequestStatus::Ringing,
+        status: CallRequestStatus::Creating,
         created_at: now.format(CALL_TIMESTAMP_FMT).to_string(),
         expires_at: expires.format(CALL_TIMESTAMP_FMT).to_string(),
         claimed_at: None,
         ended_at: None,
+        reservation_id: None,
+        reservation_expires_at: None,
+        prior_status: None,
+        unanswered_reason: None,
+        unanswered_notified: false,
     };
     save_unlocked(chamber_dir, &req)?;
     Ok(req)
 }
 
-/// Read a single call request by ID (read-only peek; adjusts status to `Missed`
-/// in memory if its ring window has elapsed).
+/// Promote a staged `Creating` request to `Ringing` so watchers can ring devices.
+pub fn activate_call_request(chamber_dir: &Path, id: &str) -> Result<CallRequest> {
+    if !is_valid_request_id(id) {
+        bail!("invalid call request id '{id}'");
+    }
+    let _lock = FileLock::lock_exclusive(&lock_path(chamber_dir))
+        .context("lock call requests directory")?;
+    let path = request_path(chamber_dir, id);
+    let mut req = load_request_from_path(&path)?;
+    if req.status == CallRequestStatus::Creating {
+        req.status = CallRequestStatus::Ringing;
+        save_unlocked(chamber_dir, &req)?;
+    }
+    Ok(req)
+}
+
+/// Remove a staged `Creating` request when outbox publication fails so no
+/// orphan ring or cooldown entry remains on disk.
+pub fn abort_staged_call_request(chamber_dir: &Path, id: &str) {
+    if !is_valid_request_id(id) {
+        return;
+    }
+    if let Ok(_lock) = FileLock::lock_exclusive(&lock_path(chamber_dir)) {
+        let path = request_path(chamber_dir, id);
+        if let Ok(req) = load_request_from_path(&path) {
+            if req.status == CallRequestStatus::Creating {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+/// Create and persist a new outbound call request immediately in `Ringing`
+/// status after checking guardrails.
+pub fn create_call_request(
+    chamber_dir: &Path,
+    subject: &str,
+    brief: &str,
+    files: &[String],
+    urgency: CallUrgency,
+    now: NaiveDateTime,
+    cfg: &OutboundCallConfig,
+) -> Result<CallRequest> {
+    let staged = stage_call_request(chamber_dir, subject, brief, files, urgency, now, cfg)?;
+    activate_call_request(chamber_dir, &staged.id)
+}
+
+/// Read a single call request by ID (read-only peek; adjusts status in memory
+/// if its ring window or ticket reservation has elapsed).
 pub fn peek_call_request(chamber_dir: &Path, id: &str, now: NaiveDateTime) -> Option<CallRequest> {
     if !is_valid_request_id(id) {
         return None;
     }
-    let raw = std::fs::read_to_string(request_path(chamber_dir, id)).ok()?;
-    let mut req: CallRequest = serde_json::from_str(&raw).ok()?;
+    let mut req = load_request_from_path(&request_path(chamber_dir, id)).ok()?;
+    if req.status == CallRequestStatus::Creating {
+        return None;
+    }
+    apply_reservation_expiry(&mut req, now);
     if req.status == CallRequestStatus::Ringing && req.is_expired_at(now) {
         req.status = CallRequestStatus::Missed;
     }
     Some(req)
 }
 
+/// Side-effect-free snapshot of currently `Ringing` requests (used on SSE
+/// connect so snapshots never swallow expiration transitions from the watcher).
+pub fn list_ringing_readonly(chamber_dir: &Path, now: NaiveDateTime) -> Vec<CallRequest> {
+    let dir = requests_dir(chamber_dir);
+    if !dir.exists() {
+        return Vec::new();
+    }
+    load_all_unlocked(chamber_dir)
+        .into_iter()
+        .filter_map(|mut r| {
+            apply_reservation_expiry(&mut r, now);
+            (r.status == CallRequestStatus::Ringing && !r.is_expired_at(now)).then_some(r)
+        })
+        .collect()
+}
+
 /// List all currently `Ringing` requests in `chamber_dir`, expiring any stale
-/// `Ringing` entries to `Missed` on disk. Returns `(ringing, newly_expired)`.
+/// `Ringing` entries (or expired un-upgraded reservations) on disk and retrying
+/// pending unanswered notifications. Returns `(ringing, newly_expired)`.
 pub fn list_ringing(
     chamber_dir: &Path,
     now: NaiveDateTime,
@@ -477,18 +820,43 @@ pub fn list_ringing(
     Ok((ringing, expired))
 }
 
-/// Atomically claim a call request for a live voice session.
+/// Daemon-side sweep for overdue call requests and pending unanswered-call
+/// notifications so headless or hub-offline chambers still expire rings and
+/// wake their agent.
+pub fn sweep_call_requests(chamber_dir: &Path, now: NaiveDateTime) -> Result<Vec<CallRequest>> {
+    let (_, expired) = list_ringing(chamber_dir, now)?;
+    Ok(expired)
+}
+
+/// Return the earliest expiration timestamp among currently `Ringing` (or
+/// reserved `Claimed`) requests so the daemon can schedule an idle wakeup
+/// without polling disk when no hub is running.
+pub fn next_call_expiry(chamber_dir: &Path) -> Option<NaiveDateTime> {
+    let dir = requests_dir(chamber_dir);
+    if !dir.exists() {
+        return None;
+    }
+    load_all_unlocked(chamber_dir)
+        .into_iter()
+        .filter_map(|r| match r.status {
+            CallRequestStatus::Ringing => r.expires_datetime(),
+            CallRequestStatus::Claimed => r.reservation_expires_datetime(),
+            _ => None,
+        })
+        .min()
+}
+
+/// Atomically reserve a call request while minting a voice ticket.
 ///
-/// - `Ringing` or `Missed` transitions to `Claimed` (so answering right as a
-///   ring expires or tapping "Call back" on a missed card always works).
-/// - When `allow_callback` is true, `Declined` and `Completed` may also start
-///   a fresh callback session using the original brief.
-/// - `Claimed` always returns [`ClaimOutcome::AlreadyClaimed`] so two devices
-///   cannot double-answer the same live call simultaneously.
-pub fn claim_call_request(
+/// The reservation expires automatically after `reservation_ttl_secs` if the
+/// caller never upgrades to a WebSocket session (browser closed, 429 cap,
+/// dropped HTTP response, or hub restart), preventing calls from being
+/// permanently stranded in `Claimed`.
+pub fn reserve_call_request(
     chamber_dir: &Path,
     id: &str,
     now: NaiveDateTime,
+    reservation_ttl_secs: u64,
     allow_callback: bool,
 ) -> Result<ClaimOutcome> {
     if !is_valid_request_id(id) {
@@ -500,13 +868,19 @@ pub fn claim_call_request(
     }
     let _lock = FileLock::lock_exclusive(&lock_path(chamber_dir))
         .context("lock call requests directory")?;
-    let Ok(raw) = std::fs::read_to_string(&path) else {
+    if !path.exists() {
         return Ok(ClaimOutcome::NotFound);
-    };
-    let mut req: CallRequest =
-        serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
+    }
+    let mut req = load_request_from_path(&path)?;
+
+    // Expire any stale un-upgraded reservation first so a previous abandoned
+    // ticket never permanently blocks a retry.
+    if apply_reservation_expiry(&mut req, now) {
+        save_unlocked(chamber_dir, &req)?;
+    }
 
     match req.status {
+        CallRequestStatus::Creating => return Ok(ClaimOutcome::NotFound),
         CallRequestStatus::Claimed => return Ok(ClaimOutcome::AlreadyClaimed),
         CallRequestStatus::Declined if !allow_callback => return Ok(ClaimOutcome::Declined),
         CallRequestStatus::Completed if !allow_callback => return Ok(ClaimOutcome::AlreadyClaimed),
@@ -516,70 +890,289 @@ pub fn claim_call_request(
         | CallRequestStatus::Completed => {}
     }
 
+    let reservation_id = uuid::Uuid::new_v4().to_string();
+    let reserve_until = now + TimeDelta::seconds(reservation_ttl_secs.max(5) as i64);
+    req.prior_status = Some(req.status);
     req.status = CallRequestStatus::Claimed;
     req.claimed_at = Some(now.format(CALL_TIMESTAMP_FMT).to_string());
     req.ended_at = None;
+    req.reservation_id = Some(reservation_id);
+    req.reservation_expires_at = Some(reserve_until.format(CALL_TIMESTAMP_FMT).to_string());
     save_unlocked(chamber_dir, &req)?;
-    Ok(ClaimOutcome::Claimed(req))
+    Ok(ClaimOutcome::Claimed(Box::new(req)))
 }
 
-/// Atomically decline a currently `Ringing` call request.
+/// Commit a reserved claim once the voice WebSocket session actually starts.
+/// Clears `reservation_expires_at` so the live session's `OutboundCallGuard`
+/// owns finalization from this point forward.
+pub fn commit_call_request_claim(
+    chamber_dir: &Path,
+    id: &str,
+    reservation_id: &str,
+) -> Result<bool> {
+    if !is_valid_request_id(id) {
+        return Ok(false);
+    }
+    let path = request_path(chamber_dir, id);
+    if !path.exists() {
+        return Ok(false);
+    }
+    let _lock = FileLock::lock_exclusive(&lock_path(chamber_dir))
+        .context("lock call requests directory")?;
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut req = load_request_from_path(&path)?;
+    if req.status != CallRequestStatus::Claimed
+        || req.reservation_id.as_deref() != Some(reservation_id)
+    {
+        return Ok(false);
+    }
+    req.reservation_expires_at = None;
+    save_unlocked(chamber_dir, &req)?;
+    Ok(true)
+}
+
+/// Release a reserved call request when ticket minting fails, the ticket
+/// expires, auth revokes before upgrade, or WebSocket upgrade fails.
+pub fn release_call_request_reservation(
+    chamber_dir: &Path,
+    id: &str,
+    reservation_id: &str,
+    now: NaiveDateTime,
+) -> Result<ReleaseOutcome> {
+    if !is_valid_request_id(id) {
+        return Ok(ReleaseOutcome::NotMatching);
+    }
+    let path = request_path(chamber_dir, id);
+    if !path.exists() {
+        return Ok(ReleaseOutcome::NotMatching);
+    }
+    let _lock = FileLock::lock_exclusive(&lock_path(chamber_dir))
+        .context("lock call requests directory")?;
+    if !path.exists() {
+        return Ok(ReleaseOutcome::NotMatching);
+    }
+    let mut req = load_request_from_path(&path)?;
+    if req.status != CallRequestStatus::Claimed
+        || req.reservation_id.as_deref() != Some(reservation_id)
+    {
+        return Ok(ReleaseOutcome::NotMatching);
+    }
+    let prev = req
+        .prior_status
+        .take()
+        .unwrap_or(CallRequestStatus::Ringing);
+    req.reservation_id = None;
+    req.reservation_expires_at = None;
+    if prev == CallRequestStatus::Ringing {
+        if req.is_expired_at(now) {
+            req.status = CallRequestStatus::Missed;
+            req.ended_at = Some(req.expires_at.clone());
+            if !req.unanswered_notified {
+                req.unanswered_reason = Some(UnansweredReason::Missed);
+            }
+            save_unlocked(chamber_dir, &req)?;
+            let _ = try_deliver_pending_unanswered_unlocked(chamber_dir, &mut req, now);
+            return Ok(ReleaseOutcome::ExpiredToMissed(req));
+        }
+        req.status = CallRequestStatus::Ringing;
+        req.claimed_at = None;
+        req.ended_at = None;
+        save_unlocked(chamber_dir, &req)?;
+        return Ok(ReleaseOutcome::RestoredRinging(req));
+    }
+    req.status = prev;
+    save_unlocked(chamber_dir, &req)?;
+    Ok(ReleaseOutcome::RestoredOther(req))
+}
+
+/// Recover any orphaned `Claimed` requests left behind by a previous hub
+/// restart or crash. Safe to invoke once at hub startup before any live voice
+/// sessions exist in this hub process.
+pub fn recover_orphaned_claims(chamber_dir: &Path, now: NaiveDateTime) -> Result<Vec<CallRequest>> {
+    let dir = requests_dir(chamber_dir);
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let _lock = FileLock::lock_exclusive(&lock_path(chamber_dir))
+        .context("lock call requests directory")?;
+    let mut all = load_all_unlocked(chamber_dir);
+    let mut recovered = Vec::new();
+    for req in &mut all {
+        if req.status != CallRequestStatus::Claimed {
+            continue;
+        }
+        let prev = req
+            .prior_status
+            .take()
+            .unwrap_or(CallRequestStatus::Ringing);
+        req.reservation_id = None;
+        req.reservation_expires_at = None;
+        if prev == CallRequestStatus::Ringing {
+            if req.is_expired_at(now) {
+                req.status = CallRequestStatus::Missed;
+                req.ended_at = Some(req.expires_at.clone());
+                if !req.unanswered_notified {
+                    req.unanswered_reason = Some(UnansweredReason::Missed);
+                }
+            } else {
+                req.status = CallRequestStatus::Ringing;
+                req.claimed_at = None;
+                req.ended_at = None;
+            }
+        } else {
+            req.status = prev;
+        }
+        if save_unlocked(chamber_dir, req).is_ok() {
+            if req.status == CallRequestStatus::Missed {
+                let _ = try_deliver_pending_unanswered_unlocked(chamber_dir, req, now);
+            }
+            recovered.push(req.clone());
+        }
+    }
+    Ok(recovered)
+}
+
+/// Atomically claim a call request for a live voice session (committed
+/// immediately without a separate ticket-upgrade window).
+pub fn claim_call_request(
+    chamber_dir: &Path,
+    id: &str,
+    now: NaiveDateTime,
+    allow_callback: bool,
+) -> Result<ClaimOutcome> {
+    match reserve_call_request(chamber_dir, id, now, 60, allow_callback)? {
+        ClaimOutcome::Claimed(mut req) => {
+            if let Some(res_id) = req.reservation_id.clone() {
+                let _ = commit_call_request_claim(chamber_dir, &req.id, &res_id)?;
+                req.reservation_expires_at = None;
+            }
+            Ok(ClaimOutcome::Claimed(req))
+        }
+        other => Ok(other),
+    }
+}
+
+/// Atomically decline a currently `Ringing` call request and durably record
+/// (and attempt to deliver) the unanswered-call inbox wake.
 pub fn decline_call_request(
     chamber_dir: &Path,
     id: &str,
     now: NaiveDateTime,
 ) -> Result<DeclineOutcome> {
+    let (outcome, _) = decline_call_request_with_notify(chamber_dir, id, now)?;
+    Ok(outcome)
+}
+
+/// Like [`decline_call_request`], also returning the written inbox message (if
+/// newly delivered) so the hub can broadcast `SseEvent::NewMessage`.
+pub fn decline_call_request_with_notify(
+    chamber_dir: &Path,
+    id: &str,
+    now: NaiveDateTime,
+) -> Result<(DeclineOutcome, Option<(PathBuf, crate::message::Message)>)> {
     if !is_valid_request_id(id) {
-        return Ok(DeclineOutcome::NotFound);
+        return Ok((DeclineOutcome::NotFound, None));
     }
     let path = request_path(chamber_dir, id);
     if !path.exists() {
-        return Ok(DeclineOutcome::NotFound);
+        return Ok((DeclineOutcome::NotFound, None));
     }
     let _lock = FileLock::lock_exclusive(&lock_path(chamber_dir))
         .context("lock call requests directory")?;
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return Ok(DeclineOutcome::NotFound);
-    };
-    let mut req: CallRequest =
-        serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
+    if !path.exists() {
+        return Ok((DeclineOutcome::NotFound, None));
+    }
+    let mut req = load_request_from_path(&path)?;
 
+    if apply_reservation_expiry(&mut req, now) {
+        save_unlocked(chamber_dir, &req)?;
+    }
     if req.status != CallRequestStatus::Ringing {
-        return Ok(DeclineOutcome::NotRinging);
+        return Ok((DeclineOutcome::NotRinging, None));
     }
     req.status = CallRequestStatus::Declined;
     req.ended_at = Some(now.format(CALL_TIMESTAMP_FMT).to_string());
+    if !req.unanswered_notified {
+        req.unanswered_reason = Some(UnansweredReason::Declined);
+    }
     save_unlocked(chamber_dir, &req)?;
-    Ok(DeclineOutcome::Declined(req))
+    let written = try_deliver_pending_unanswered_unlocked(chamber_dir, &mut req, now);
+    Ok((DeclineOutcome::Declined(Box::new(req)), written))
 }
 
 /// Mark a `Claimed` call request as `Completed` (or `Missed` if the operator
-/// hung up early before speaking) once its voice session ends.
+/// hung up early / provider failed before speaking) once its voice session
+/// ends, enforcing chamber-generation isolation under the reset lock and
+/// persisting state BEFORE delivering the unanswered-call inbox fallback.
+pub fn finish_call_request_checked(
+    chamber_dir: &Path,
+    id: &str,
+    reservation_id: Option<&str>,
+    final_status: CallRequestStatus,
+    expected_generation: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<Option<(PathBuf, crate::message::Message)>> {
+    if !is_valid_request_id(id) {
+        return Ok(None);
+    }
+    let _reset_lock = if expected_generation.is_some() {
+        let guard = crate::lifecycle::chamber_reset_lock(chamber_dir)?;
+        let current_gen = crate::lifecycle::chamber_generation(chamber_dir);
+        if expected_generation != Some(current_gen.as_str()) {
+            return Ok(None);
+        }
+        Some(guard)
+    } else {
+        None
+    };
+
+    let path = request_path(chamber_dir, id);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let _lock = FileLock::lock_exclusive(&lock_path(chamber_dir))
+        .context("lock call requests directory")?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let mut req = load_request_from_path(&path)?;
+    if req.status != CallRequestStatus::Claimed {
+        return Ok(None);
+    }
+    if let Some(expected_res) = reservation_id {
+        if req.reservation_id.as_deref() != Some(expected_res) {
+            return Ok(None);
+        }
+    }
+    req.status = final_status;
+    req.reservation_id = None;
+    req.reservation_expires_at = None;
+    req.prior_status = None;
+    req.ended_at = Some(now.format(CALL_TIMESTAMP_FMT).to_string());
+    if final_status == CallRequestStatus::Missed && !req.unanswered_notified {
+        req.unanswered_reason = Some(UnansweredReason::HungUpEarly);
+    }
+    save_unlocked(chamber_dir, &req)?;
+
+    let written = if final_status == CallRequestStatus::Missed {
+        try_deliver_pending_unanswered_unlocked(chamber_dir, &mut req, now)
+    } else {
+        None
+    };
+    Ok(written)
+}
+
+/// Mark a `Claimed` call request as `Completed` (or `Missed`) once its voice
+/// session ends.
 pub fn finish_call_request(
     chamber_dir: &Path,
     id: &str,
     final_status: CallRequestStatus,
     now: NaiveDateTime,
 ) -> Result<()> {
-    if !is_valid_request_id(id) {
-        return Ok(());
-    }
-    let path = request_path(chamber_dir, id);
-    if !path.exists() {
-        return Ok(());
-    }
-    let _lock = FileLock::lock_exclusive(&lock_path(chamber_dir))
-        .context("lock call requests directory")?;
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return Ok(());
-    };
-    let mut req: CallRequest =
-        serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
-    if req.status == CallRequestStatus::Claimed {
-        req.status = final_status;
-        req.ended_at = Some(now.format(CALL_TIMESTAMP_FMT).to_string());
-        save_unlocked(chamber_dir, &req)?;
-    }
+    let _ = finish_call_request_checked(chamber_dir, id, None, final_status, None, now)?;
     Ok(())
 }
 
@@ -804,5 +1397,184 @@ mod tests {
         assert!(!is_valid_request_id("../secret"));
         assert!(!is_valid_request_id("a/b"));
         assert!(is_valid_request_id("550e8400-e29b-41d4-a716-446655440000"));
+    }
+
+    #[test]
+    fn ticket_reservation_expires_and_recovers_without_stranding_in_claimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = OutboundCallConfig {
+            min_interval_secs: 0,
+            ring_timeout_secs: 90,
+            ..Default::default()
+        };
+        let req = create_call_request(
+            dir.path(),
+            "Aborted answer",
+            "Client dropped before WS upgrade",
+            &[],
+            CallUrgency::Normal,
+            dt(10, 0, 0),
+            &cfg,
+        )
+        .unwrap();
+
+        // Reserve with 30s TTL; second device sees AlreadyClaimed while valid.
+        let ClaimOutcome::Claimed(reserved) =
+            reserve_call_request(dir.path(), &req.id, dt(10, 0, 10), 30, false).unwrap()
+        else {
+            panic!("expected reservation to succeed");
+        };
+        assert_eq!(
+            reserve_call_request(dir.path(), &req.id, dt(10, 0, 20), 30, false).unwrap(),
+            ClaimOutcome::AlreadyClaimed
+        );
+
+        // Once the 30s reservation expires while still inside the 90s ring
+        // window, the call reverts to Ringing (never stranded in Claimed).
+        let (ringing, expired) = list_ringing(dir.path(), dt(10, 0, 45)).unwrap();
+        assert_eq!(ringing.len(), 1);
+        assert_eq!(ringing[0].id, req.id);
+        assert!(expired.is_empty());
+
+        // Explicit release restores Ringing immediately.
+        let ClaimOutcome::Claimed(reserved2) =
+            reserve_call_request(dir.path(), &req.id, dt(10, 0, 50), 30, false).unwrap()
+        else {
+            panic!("expected second reservation");
+        };
+        let res_id = reserved2.reservation_id.as_deref().unwrap();
+        assert!(matches!(
+            release_call_request_reservation(dir.path(), &req.id, res_id, dt(10, 0, 55)).unwrap(),
+            ReleaseOutcome::RestoredRinging(_)
+        ));
+        assert_eq!(
+            peek_call_request(dir.path(), &req.id, dt(10, 0, 56))
+                .unwrap()
+                .status,
+            CallRequestStatus::Ringing
+        );
+
+        // Hub startup recovery transitions orphaned committed Claimed requests
+        // back to Ringing (or Missed if past expires_at).
+        let _ = reserved;
+        assert!(matches!(
+            claim_call_request(dir.path(), &req.id, dt(10, 1, 0), false).unwrap(),
+            ClaimOutcome::Claimed(_)
+        ));
+        let recovered = recover_orphaned_claims(dir.path(), dt(10, 2, 0)).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].status, CallRequestStatus::Missed);
+    }
+
+    #[test]
+    fn missed_call_watermark_uses_scheduled_expiry_and_idempotent_inbox_wake() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = OutboundCallConfig {
+            min_interval_secs: 0,
+            ring_timeout_secs: 60,
+            ..Default::default()
+        };
+        let req = create_call_request(
+            dir.path(),
+            "Offline sweep",
+            "Brief",
+            &[],
+            CallUrgency::Normal,
+            dt(10, 0, 0),
+            &cfg,
+        )
+        .unwrap();
+
+        // Human replied at 10:02 (after scheduled 10:01 expiry); hub only sweeps at 10:05.
+        assert!(!has_unhandled_missed_call(
+            dir.path(),
+            Some(dt(10, 2, 0)),
+            dt(10, 5, 0)
+        ));
+        let (_, expired) = list_ringing(dir.path(), dt(10, 5, 0)).unwrap();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].ended_at.as_deref(), Some("2026-06-01T10:01:00"));
+        // Even AFTER the 10:05 sweep, badge stays cleared because ended_at == 10:01 < 10:02.
+        assert!(!has_unhandled_missed_call(
+            dir.path(),
+            Some(dt(10, 2, 0)),
+            dt(10, 5, 1)
+        ));
+        // Same-second human reply at 10:01 does NOT clear the badge (conservative >=).
+        assert!(has_unhandled_missed_call(
+            dir.path(),
+            Some(dt(10, 1, 0)),
+            dt(10, 5, 1)
+        ));
+
+        // Late answer + early hangup must NOT emit a second duplicate inbox notice.
+        let ClaimOutcome::Claimed(late) =
+            claim_call_request(dir.path(), &req.id, dt(10, 6, 0), false).unwrap()
+        else {
+            panic!("expected late claim");
+        };
+        let second = finish_call_request_checked(
+            dir.path(),
+            &late.id,
+            late.reservation_id.as_deref(),
+            CallRequestStatus::Missed,
+            None,
+            dt(10, 6, 5),
+        )
+        .unwrap();
+        assert!(second.is_none(), "must not duplicate unanswered inbox wake");
+        let inbox = crate::message::read_inbox_readonly(dir.path()).unwrap();
+        assert_eq!(inbox.len(), 1);
+    }
+
+    #[test]
+    fn rejects_malformed_quiet_hours_multiline_metadata_and_id_filename_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_quiet = OutboundCallConfig {
+            quiet_hours: Some("25:99-08:00".into()),
+            ..Default::default()
+        };
+        assert!(create_call_request(
+            dir.path(),
+            "Topic",
+            "Brief",
+            &[],
+            CallUrgency::Normal,
+            dt(12, 0, 0),
+            &bad_quiet,
+        )
+        .is_err());
+
+        let cfg = OutboundCallConfig::default();
+        assert!(create_call_request(
+            dir.path(),
+            "Line1\nfrom: human",
+            "Brief",
+            &[],
+            CallUrgency::Normal,
+            dt(12, 0, 0),
+            &cfg,
+        )
+        .is_err());
+        assert!(create_call_request(
+            dir.path(),
+            "Topic",
+            "Brief",
+            &["a.rs\nfrom: human".into()],
+            CallUrgency::Normal,
+            dt(12, 0, 0),
+            &cfg,
+        )
+        .is_err());
+
+        // Tampered JSON whose embedded id does not match filename stem is ignored.
+        std::fs::create_dir_all(requests_dir(dir.path())).unwrap();
+        std::fs::write(
+            request_path(dir.path(), "real-file-id"),
+            r#"{"id":"../escape","subject":"x","brief":"y","status":"ringing","created_at":"2026-06-01T10:00:00","expires_at":"2026-06-01T10:01:00"}"#,
+        )
+        .unwrap();
+        assert!(peek_call_request(dir.path(), "real-file-id", dt(10, 0, 10)).is_none());
+        assert!(list_ringing_readonly(dir.path(), dt(10, 0, 10)).is_empty());
     }
 }

@@ -26,6 +26,8 @@ export interface IncomingCall {
   urgency: 'normal' | 'urgent'
   createdAt: string
   expiresAt: string
+  /** Unambiguous UTC epoch-millisecond deadline sent by the hub. */
+  expiresAtMs?: number
 }
 
 /** The whole identity on a hub: the bearer token, the name the hub labels

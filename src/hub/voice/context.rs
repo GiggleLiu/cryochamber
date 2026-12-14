@@ -45,6 +45,7 @@ const BLOCKED_EXACT_NAMES: &[&str] = &[
     "cryohub.toml",
     "cryohub-tokens.json",
     "cryohub-voice.toml",
+    "cryohub-push.json",
     "zuliprc",
     ".env",
     ".npmrc",
@@ -57,6 +58,15 @@ const BLOCKED_EXACT_NAMES: &[&str] = &[
     "credentials.json",
     "keystore.properties",
 ];
+
+/// Canonicalized host hub configuration directory (`~/.config/cryo`), excluded
+/// unconditionally from voice project reads even if an attached `project_dir`
+/// contains `$HOME` or `~/.config`.
+fn is_inside_hub_config_dir(resolved: &Path) -> bool {
+    let hub_dir = crate::hub::paths::hub_config_dir();
+    let canonical_hub = hub_dir.canonicalize().unwrap_or(hub_dir);
+    resolved.starts_with(&canonical_hub)
+}
 
 /// File extensions that commonly carry private keys or keystores.
 const BLOCKED_EXTENSIONS: &[&str] = &["pem", "key", "p12", "pfx", "jks", "keystore", "kdbx"];
@@ -562,7 +572,12 @@ impl ProjectContext {
     }
 
     fn format_recent_room(&self, limit: usize, max_chars: usize) -> String {
-        let msgs = crate::chamber_status::messages(&self.chamber_dir);
+        let mut msgs = crate::chamber_status::messages(&self.chamber_dir);
+        if !self.include_private_chamber_docs {
+            // Owner-only outbound call requests (and their private briefs) must
+            // never enter guest voice context or hot briefs.
+            msgs.retain(|m| m.kind.as_deref() != Some("call_request"));
+        }
         let slice = if msgs.len() > limit {
             &msgs[msgs.len() - limit..]
         } else {
@@ -663,7 +678,9 @@ fn check_contained_dir(
     if !resolved.starts_with(&pr.root) || !resolved.is_dir() {
         return None;
     }
-    if is_private_chamber_path(&resolved, private_chamber_root) {
+    if is_private_chamber_path(&resolved, private_chamber_root)
+        || is_inside_hub_config_dir(&resolved)
+    {
         return None;
     }
     let canonical_rel = resolved.strip_prefix(&pr.root).unwrap_or(rel);
@@ -697,6 +714,9 @@ fn check_contained_file(
     }
     if is_private_chamber_path(&resolved, private_chamber_root) {
         bail!("access denied: chamber document is owner-only");
+    }
+    if is_inside_hub_config_dir(&resolved) {
+        bail!("access denied: file is inside host hub configuration directory");
     }
     let canonical_rel = resolved.strip_prefix(&pr.root).unwrap_or(rel);
     if is_secret_path(canonical_rel) {
@@ -895,7 +915,12 @@ pub fn is_secret_path(rel: &Path) -> bool {
     if BLOCKED_EXACT_NAMES.contains(&lower.as_str()) {
         return true;
     }
-    if lower.starts_with(".env.") || lower.starts_with("id_rsa") || lower.starts_with("id_ed25519")
+    if lower.starts_with(".env.")
+        || lower.starts_with("id_rsa")
+        || lower.starts_with("id_ed25519")
+        || lower.contains("cryohub-tokens")
+        || lower.contains("cryohub-voice")
+        || lower.contains("cryohub-push")
     {
         return true;
     }
@@ -974,6 +999,7 @@ fn walk_tree_entries(
         if let Ok(resolved) = entry.path().canonicalize() {
             if !resolved.starts_with(boundary_root)
                 || is_private_chamber_path(&resolved, private_chamber_root)
+                || is_inside_hub_config_dir(&resolved)
             {
                 continue;
             }

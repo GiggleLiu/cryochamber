@@ -77,6 +77,7 @@ pub struct MessageQuery {
 pub async fn get_messages(
     State(app): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
+    role: Option<axum::Extension<crate::hub::tokens::Role>>,
     axum::extract::Query(query): axum::extract::Query<MessageQuery>,
 ) -> Result<Json<Value>, StatusCode> {
     let (path, _) = app.resolve(&id).ok_or(StatusCode::NOT_FOUND)?;
@@ -85,15 +86,32 @@ pub async fn get_messages(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let is_guest = matches!(
+        role,
+        Some(axum::Extension(crate::hub::tokens::Role::Invite { .. }))
+    );
     tokio::task::spawn_blocking(move || {
         if let Some(limit) = query.limit {
-            let page = crate::chamber_status::message_page(&path, query.before.as_deref(), limit)
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let mut page =
+                crate::chamber_status::message_page(&path, query.before.as_deref(), limit)
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if is_guest {
+                // Owner-only outbound call requests (and their private briefs /
+                // request IDs) must never be exposed to invited visitors.
+                page.messages
+                    .retain(|m| m.kind.as_deref() != Some("call_request"));
+            }
             serde_json::to_value(page)
                 .map(Json)
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
         } else {
-            Ok(Json(messages_json(&path)))
+            let mut msgs = crate::chamber_status::messages(&path);
+            if is_guest {
+                msgs.retain(|m| m.kind.as_deref() != Some("call_request"));
+            }
+            serde_json::to_value(msgs)
+                .map(Json)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
         }
     })
     .await

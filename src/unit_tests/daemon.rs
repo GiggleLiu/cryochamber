@@ -468,6 +468,11 @@ impl SessionEffects for FakeSessionEffects {
                 .to_string(),
             claimed_at: None,
             ended_at: None,
+            reservation_id: None,
+            reservation_expires_at: None,
+            prior_status: None,
+            unanswered_reason: None,
+            unanswered_notified: false,
         };
         self.call_requests.push(req.clone());
         Ok(req)
@@ -6157,4 +6162,54 @@ fn test_drive_active_session_call_request_satisfies_outbound_invariant() {
         "placing a call satisfies invariant 1; daemon must not write a missing-outbound fallback: {:?}",
         effects.replies
     );
+}
+
+#[test]
+fn test_drive_active_session_call_request_does_not_discharge_claimed_inbox_obligation() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = chrono::NaiveDate::from_ymd_opt(2026, 3, 1)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+    let clock = Arc::new(TestClock::new(now));
+    let daemon = Daemon::new_with_clock(dir.path().to_path_buf(), clock.clone());
+    let cryo_state = test_cryo_state();
+    let mut runtime = FakeSessionRuntime::new(
+        vec![
+            Ok(Some(crate::socket::Request::Receive)),
+            Ok(Some(crate::socket::Request::Call {
+                subject: "Confirm deploy".into(),
+                brief: "Calling to discuss your instruction.".into(),
+                files: vec![],
+                urgency: "normal".into(),
+            })),
+        ],
+        vec![
+            Ok(None),
+            Ok(None),
+            // Agent crashes without ever sending an explicit reply.
+            Ok(Some(ChildExitStatus { code: Some(1) })),
+        ],
+    );
+    let mut effects = FakeSessionEffects::new();
+    effects.push_inbox_message("msg-1.md", "Ship v0.4 when ready");
+
+    let _ = daemon
+        .drive_active_session(
+            &mut runtime,
+            &mut effects,
+            test_session_context_with_inbox(&cryo_state, vec![], 60, clock.monotonic_now()),
+            begin_test_logger(dir.path()),
+        )
+        .unwrap();
+
+    // Placing a call must NOT have discharged the claimed inbox batch: the
+    // daemon's Invariant 2 fallback reply must still be written on exit.
+    assert_eq!(
+        effects.replies.len(),
+        1,
+        "expected daemon Invariant 2 fallback after receive -> call -> crash: {:?}",
+        effects.replies
+    );
+    assert_eq!(effects.replies[0].0, ReplyAuthor::Daemon);
 }

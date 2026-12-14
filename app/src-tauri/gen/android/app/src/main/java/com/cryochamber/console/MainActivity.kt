@@ -1,25 +1,28 @@
 package com.cryochamber.console
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
-import org.json.JSONObject
 import java.lang.ref.WeakReference
 
 class MainActivity : TauriActivity() {
   private var activeWebView: WebView? = null
+  private var pendingNotifPermissionCallback: ((Boolean) -> Unit)? = null
 
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
     activeWebView = webView
     sharedWebView = WeakReference(webView)
-    flushPendingCallAction(webView)
   }
 
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -60,72 +63,114 @@ class MainActivity : TauriActivity() {
     handleCallIntent(intent)
   }
 
+  override fun onResume() {
+    super.onResume()
+    isForeground = true
+    notifyPendingCallActions()
+  }
+
   override fun onPause() {
+    isForeground = false
     super.onPause()
-    // Reset lock-screen bypass once the activity moves to the background.
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-      setShowWhenLocked(false)
-      setTurnScreenOn(false)
-    }
   }
 
   override fun onDestroy() {
+    isForeground = false
     if (sharedWebView?.get() === activeWebView) {
       sharedWebView = null
     }
     activeWebView = null
+    pendingNotifPermissionCallback?.invoke(false)
+    pendingNotifPermissionCallback = null
     super.onDestroy()
+  }
+
+  fun requestNotificationPermission(callback: (Boolean) -> Unit) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+      callback(true)
+      return
+    }
+    val granted = ContextCompat.checkSelfPermission(
+      this,
+      Manifest.permission.POST_NOTIFICATIONS
+    ) == PackageManager.PERMISSION_GRANTED
+    if (granted) {
+      callback(true)
+      return
+    }
+    pendingNotifPermissionCallback?.invoke(false)
+    pendingNotifPermissionCallback = callback
+    ActivityCompat.requestPermissions(
+      this,
+      arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+      REQ_POST_NOTIFICATIONS
+    )
+  }
+
+  override fun onRequestPermissionsResult(
+    requestCode: Int,
+    permissions: Array<out String>,
+    grantResults: IntArray
+  ) {
+    super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    if (requestCode == REQ_POST_NOTIFICATIONS) {
+      val granted = grantResults.isNotEmpty() &&
+        grantResults[0] == PackageManager.PERMISSION_GRANTED
+      val cb = pendingNotifPermissionCallback
+      pendingNotifPermissionCallback = null
+      cb?.invoke(granted)
+    }
   }
 
   private fun handleCallIntent(intent: Intent?) {
     if (intent == null) return
-    val isRing = intent.getBooleanExtra(CallNotifier.EXTRA_RING, false)
     val action = intent.getStringExtra(CallNotifier.EXTRA_ACTION) ?: return
+    val token = intent.getStringExtra(CallNotifier.EXTRA_INTERNAL_TOKEN)
+    intent.removeExtra(CallNotifier.EXTRA_ACTION)
+    intent.removeExtra(CallNotifier.EXTRA_INTERNAL_TOKEN)
+
+    // MainActivity is exported for launcher/deep-links; strictly reject any
+    // call action extra that does not carry our in-process provenance token.
+    if (token != CallNotifier.INTERNAL_INTENT_TOKEN) {
+      return
+    }
+
     val hubId = intent.getStringExtra(CallNotifier.EXTRA_HUB_ID).orEmpty()
     val chamberId = intent.getStringExtra(CallNotifier.EXTRA_CHAMBER_ID).orEmpty()
     val requestId = intent.getStringExtra(CallNotifier.EXTRA_REQUEST_ID).orEmpty()
-    intent.removeExtra(CallNotifier.EXTRA_ACTION)
-    intent.removeExtra(CallNotifier.EXTRA_RING)
 
-    if (isRing && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-      setShowWhenLocked(true)
-      setTurnScreenOn(true)
+    if (requestId.isNotEmpty() && requestId != "test-ring") {
+      CallNotifier.cancelIncomingCall(applicationContext, hubId, requestId)
+      CallActionQueue.enqueue(applicationContext, action, hubId, chamberId, requestId)
+      notifyPendingCallActions()
+    } else if (requestId == "test-ring") {
+      CallNotifier.cancelIncomingCall(applicationContext, "", requestId)
     }
-    if (requestId.isNotEmpty() && action != "open") {
-      CallNotifier.cancelIncomingCall(this, requestId)
-    }
-    dispatchCallAction(action, hubId, chamberId, requestId)
   }
 
   companion object {
+    private const val REQ_POST_NOTIFICATIONS = 1001
+
+    @Volatile
+    var isForeground: Boolean = false
+      private set
+
     @Volatile
     private var sharedWebView: WeakReference<WebView>? = null
 
-    @Volatile
-    private var pendingCallActionJson: String? = null
-
-    fun dispatchCallAction(action: String, hubId: String, chamberId: String, requestId: String) {
-      val json = JSONObject().apply {
-        put("action", action)
-        put("hubId", hubId)
-        put("chamberId", chamberId)
-        put("requestId", requestId)
-      }.toString()
-      val wv = sharedWebView?.get()
-      if (wv == null) {
-        pendingCallActionJson = json
-        return
+    /**
+     * Wake a mounted WebView to pull queued actions via `drain_pending_call_actions`.
+     * Safe if WebView is not yet ready: actions remain durably queued until React
+     * drains and explicitly acknowledges them after authenticated boot.
+     */
+    fun notifyPendingCallActions() {
+      val wv = sharedWebView?.get() ?: return
+      wv.post {
+        wv.evaluateJavascript(
+          "window.dispatchEvent(new CustomEvent('cryo:call-action-pending'));",
+          null
+        )
       }
-      val script = "window.dispatchEvent(new CustomEvent('cryo:call-action', { detail: $json }));"
-      wv.post { wv.evaluateJavascript(script, null) }
-    }
-
-    private fun flushPendingCallAction(wv: WebView) {
-      val json = pendingCallActionJson ?: return
-      pendingCallActionJson = null
-      val script = "window.dispatchEvent(new CustomEvent('cryo:call-action', { detail: $json }));"
-      // Brief delay gives React's root listener time to mount after cold launch.
-      wv.postDelayed({ wv.evaluateJavascript(script, null) }, 800)
     }
   }
 }

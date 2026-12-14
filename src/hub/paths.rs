@@ -18,20 +18,24 @@ pub fn hub_service_dir_for_state_home(state_home: &Path) -> PathBuf {
     state_home.join("cryo").join("hub")
 }
 
+pub fn hub_config_dir() -> PathBuf {
+    config_root().join("cryo")
+}
+
 pub fn hub_config_path() -> PathBuf {
-    config_root().join("cryo").join("cryohub.toml")
+    hub_config_dir().join("cryohub.toml")
 }
 
 pub fn hub_tokens_path() -> PathBuf {
-    config_root().join("cryo").join("cryohub-tokens.json")
+    hub_config_dir().join("cryohub-tokens.json")
 }
 
 pub fn hub_voice_config_path() -> PathBuf {
-    config_root().join("cryo").join("cryohub-voice.toml")
+    hub_config_dir().join("cryohub-voice.toml")
 }
 
 pub fn hub_push_store_path() -> PathBuf {
-    config_root().join("cryo").join("cryohub-push.json")
+    hub_config_dir().join("cryohub-push.json")
 }
 
 pub fn global_chambers_dir() -> PathBuf {

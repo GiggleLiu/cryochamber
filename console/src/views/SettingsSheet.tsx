@@ -10,6 +10,8 @@ import { applyTheme, readTheme, type Theme } from '../lib/theme'
 import { Sheet } from '../components/Sheet'
 import { AddHubView } from './AddHubView'
 import { appAccessLink } from '../lib/appBoot'
+import { isAndroidTauri } from '../lib/env'
+import { normalizeHubUrl } from '../lib/hubKeys'
 import {
   disableWebPush,
   enableWebPush,
@@ -17,7 +19,9 @@ import {
   getWebPushSupport,
 } from '../lib/webPush'
 import {
+  getAndroidBackgroundMonitorStatus,
   loadAndroidBgRingPref,
+  openAndroidNotificationSettings,
   saveAndroidBgRingPref,
   syncAndroidBackgroundMonitor,
   testAndroidRingNotification,
@@ -101,6 +105,7 @@ export function SettingsSheet() {
   const [bgRingEnabled, setBgRingEnabled] = useState(false)
   const [bgRingBusy, setBgRingBusy] = useState(false)
   const [bgRingNote, setBgRingNote] = useState<string | null>(null)
+  const [androidNeedsSettings, setAndroidNeedsSettings] = useState(false)
   const [addingHub, setAddingHub] = useState(false)
   const [repairHub, setRepairHub] = useState<{
     mode: 'repin' | 'token'
@@ -138,20 +143,51 @@ export function SettingsSheet() {
     }
   }, [ownerHub, isOwner, client])
 
+  const showCallsSection = !app || isAndroidTauri()
+
   useEffect(() => {
-    if (!isOwner) return
-    if (app) {
-      setBgRingEnabled(loadAndroidBgRingPref())
-      return
-    }
+    if (!isOwner || !showCallsSection) return
     let cancelled = false
+    if (app) {
+      const pref = loadAndroidBgRingPref()
+      if (!pref) {
+        setBgRingEnabled(false)
+        setAndroidNeedsSettings(false)
+        return
+      }
+      void getAndroidBackgroundMonitorStatus()
+        .then((status) => {
+          if (cancelled) return
+          setBgRingEnabled(status.active)
+          setAndroidNeedsSettings(
+            !status.notificationsEnabled ||
+              !status.callChannelEnabled ||
+              !status.fullScreenAllowed,
+          )
+          if (!status.notificationsEnabled) {
+            setBgRingNote('Notifications are disabled for Cryochamber in Android settings.')
+          } else if (!status.callChannelEnabled) {
+            setBgRingNote('The "Incoming agent calls" channel is disabled in Android settings.')
+          } else if (!status.fullScreenAllowed) {
+            setBgRingNote(
+              'Full-screen lock-screen alerts are disabled in Android settings; calls will ring as heads-up notifications.',
+            )
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setBgRingEnabled(false)
+        })
+      return () => {
+        cancelled = true
+      }
+    }
     void getActiveWebPushSubscription().then((sub) => {
       if (!cancelled) setBgRingEnabled(sub !== null)
     })
     return () => {
       cancelled = true
     }
-  }, [app, isOwner, ownerHubId])
+  }, [app, isOwner, ownerHubId, showCallsSection])
 
   // App mode's sign-in is its hub list, not a credential.
   if (!creds && !app) return null
@@ -267,14 +303,33 @@ export function SettingsSheet() {
     setBgRingNote(null)
     try {
       if (app) {
-        saveAndroidBgRingPref(next)
-        await syncAndroidBackgroundMonitor(next, hubs, roleByHub)
-        setBgRingEnabled(next)
-        setBgRingNote(
-          next
-            ? 'Background ring active — your phone will ring even when the app is minimized.'
-            : 'Background ring disabled.',
+        if (!isAndroidTauri()) {
+          setBgRingNote('Background call ringing is only supported on Android.')
+          return
+        }
+        const result = await syncAndroidBackgroundMonitor(next, hubs, roleByHub, {
+          requestPermission: next,
+          authFailedHubs,
+          pinFailedHubs,
+        })
+        const active = next && result.active
+        saveAndroidBgRingPref(active)
+        setBgRingEnabled(active)
+        setAndroidNeedsSettings(
+          next &&
+            (!result.notificationsEnabled ||
+              !result.callChannelEnabled ||
+              !result.fullScreenAllowed),
         )
+        if (result.warning) {
+          setBgRingNote(result.warning)
+        } else {
+          setBgRingNote(
+            active
+              ? 'Background ring active — your phone will ring while Cryochamber is minimized.'
+              : 'Background ring disabled.',
+          )
+        }
       } else {
         if (!ownerHub) return
         if (next) {
@@ -288,7 +343,8 @@ export function SettingsSheet() {
         }
       }
     } catch (err) {
-      if (app) saveAndroidBgRingPref(!next)
+      if (app) saveAndroidBgRingPref(false)
+      setBgRingEnabled(false)
       setBgRingNote(err instanceof Error ? err.message : 'Could not update background call ring.')
     } finally {
       setBgRingBusy(false)
@@ -481,41 +537,56 @@ export function SettingsSheet() {
             </p>
           )}
 
-          <p className="group-label">Calls</p>
-          <div className="group">
-            <label className="row">
-              Background call ring
-              <input
-                type="checkbox"
-                className="switch"
-                checked={bgRingEnabled}
-                disabled={bgRingBusy || (!app && webPushSupport === 'unsupported')}
-                onChange={(e) => void toggleBackgroundRing(e.target.checked)}
-              />
-            </label>
-            {bgRingEnabled && (
-              <button className="row" onClick={() => void sendTestRing()} disabled={bgRingBusy}>
-                Send test ring
-                <span className="row-value" aria-hidden="true">
-                  Test
-                </span>
-              </button>
-            )}
-          </div>
-          {!app && webPushSupport === 'ios-needs-pwa' && !bgRingNote && (
-            <p className="group-hint">
-              On iPhone, add Cryochamber to your Home Screen (Share → Add to Home Screen) to enable background call notifications.
-            </p>
-          )}
-          {!app && webPushSupport === 'denied' && !bgRingNote && (
-            <p className="group-hint" role="alert">
-              Notifications are blocked in your browser settings. Allow notifications for this site to enable background calls.
-            </p>
-          )}
-          {bgRingNote && (
-            <p className="group-hint" role="status">
-              {bgRingNote}
-            </p>
+          {showCallsSection && (
+            <>
+              <p className="group-label">Calls</p>
+              <div className="group">
+                <label className="row">
+                  Background call ring
+                  <input
+                    type="checkbox"
+                    className="switch"
+                    checked={bgRingEnabled}
+                    disabled={bgRingBusy || (!app && webPushSupport === 'unsupported')}
+                    onChange={(e) => void toggleBackgroundRing(e.target.checked)}
+                  />
+                </label>
+                {bgRingEnabled && (
+                  <button className="row" onClick={() => void sendTestRing()} disabled={bgRingBusy}>
+                    Send test ring
+                    <span className="row-value" aria-hidden="true">
+                      Test
+                    </span>
+                  </button>
+                )}
+                {app && androidNeedsSettings && (
+                  <button
+                    className="row"
+                    onClick={() => void openAndroidNotificationSettings().catch(() => {})}
+                  >
+                    Open Android notification settings
+                    <span className="row-value" aria-hidden="true">
+                      System
+                    </span>
+                  </button>
+                )}
+              </div>
+              {!app && webPushSupport === 'ios-needs-pwa' && !bgRingNote && (
+                <p className="group-hint">
+                  On iPhone, add Cryochamber to your Home Screen (Share → Add to Home Screen) to enable background call notifications.
+                </p>
+              )}
+              {!app && webPushSupport === 'denied' && !bgRingNote && (
+                <p className="group-hint" role="alert">
+                  Notifications are blocked in your browser settings. Allow notifications for this site to enable background calls.
+                </p>
+              )}
+              {bgRingNote && (
+                <p className="group-hint" role="status">
+                  {bgRingNote}
+                </p>
+              )}
+            </>
           )}
 
           <details className="group group-spaced settings-disclosure">
@@ -609,17 +680,21 @@ export function SettingsSheet() {
           <AddHubView
             key={`${repairHub.mode}:${repairHub.hub.id}`}
             compact
+            repairMode={repairHub.mode}
             initialUrl={repairHub.hub.url}
             initialToken={repairHub.mode === 'repin' ? repairHub.hub.token : ''}
             initialLabel={repairHub.hub.label}
-            onAdded={() => {
+            onAdded={(added) => {
               const previous = repairHub.hub
+              const repairKind = repairHub.mode
               setRepairHub(null)
               // When rotating to a new token on the same hub, remove the stale
-              // revoked account entry once the replacement succeeded.
+              // revoked account ONLY when the confirmed replacement has the exact
+              // same normalized origin and a distinct account ID.
               if (
-                repairHub.mode === 'token' &&
-                useAppStore.getState().hubs.some((h) => h.url === previous.url && h.id !== previous.id)
+                repairKind === 'token' &&
+                added.id !== previous.id &&
+                normalizeHubUrl(added.url) === normalizeHubUrl(previous.url)
               ) {
                 void removeHub(previous.id)
               }

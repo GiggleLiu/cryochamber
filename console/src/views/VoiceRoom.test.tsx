@@ -7,12 +7,14 @@ import { IncomingCallOverlay } from './IncomingCallOverlay'
 import { ProjectsView } from './ProjectsView'
 import { SettingsTab } from './controls/SettingsTab'
 import {
+  AudioActivationRequiredError,
   buildVoiceWsUrl,
   discardPrewarmedVoiceAudio,
   microphoneUnavailableReason,
   prewarmVoiceAudio,
   VoiceSession,
 } from '../lib/voiceSession'
+import { enableWebPush, getActiveWebPushSubscription } from '../lib/webPush'
 import { makeHubAccount, MemoryHubsBackend } from '../store/hubs'
 import { HubClient, type ChamberStatus } from '../api/hubClient'
 import { useAppStore, resetAppStore } from '../store/appStore'
@@ -390,11 +392,13 @@ describe('voiceSession helpers and lifecycle', () => {
   })
 
   test('prewarmVoiceAudio unlocks AudioContext synchronously and VoiceSession reuses it', async () => {
-    const resume = vi.fn(async () => {})
     const close = vi.fn(async () => {})
-    const instances: unknown[] = []
+    const instances: Array<{ state: string; resume: ReturnType<typeof vi.fn> }> = []
     const origAudioCtx = window.AudioContext
     const origMediaDevices = navigator.mediaDevices
+    const resume = vi.fn(async function (this: { state: string }) {
+      this.state = 'running'
+    })
     ;(window as unknown as { AudioContext: unknown }).AudioContext = class {
       state = 'suspended'
       resume = resume
@@ -602,5 +606,289 @@ describe('Agent-initiated calls UI', () => {
     render(<ProjectsView />)
     expect(screen.getByText('Missed call')).toBeInTheDocument()
     expect(screen.queryByText('?')).not.toBeInTheDocument()
+  })
+
+  test('suspended AudioContext rejects with AudioActivationRequiredError and CallOverlay offers Tap to connect', async () => {
+    const origAudioCtx = window.AudioContext
+    const origMediaDevices = navigator.mediaDevices
+    ;(window as unknown as { AudioContext: unknown }).AudioContext = class {
+      state = 'suspended'
+      resume = vi.fn(() => new Promise<void>(() => {}))
+      close = vi.fn(async () => {})
+      audioWorklet = { addModule: vi.fn(async () => {}) }
+    }
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn(async () => ({ getTracks: () => [{ stop: vi.fn() }] })),
+      },
+    })
+    try {
+      const session = new VoiceSession({
+        onPhase: () => {},
+        onReady: () => {},
+        onCaption: () => {},
+        onCard: () => {},
+        onLevel: () => {},
+        onWarning: () => {},
+        onError: () => {},
+        onSummaryReady: () => {},
+        onClosed: () => {},
+      })
+      await expect(session.start('wss://hub.example/voice')).rejects.toBeInstanceOf(
+        AudioActivationRequiredError,
+      )
+
+      const client = fakeClient({
+        createVoiceTicket: vi.fn(async () => ({ ws_path: '/api/chambers/cham-a/voice?ticket=t' })),
+      })
+      useAppStore.setState({
+        creds: ownerCreds,
+        selfName: ownerCreds.name,
+        hubRole: 'owner',
+        hubAccess: 'owner',
+        voiceEnabled: true,
+        client,
+        chambers: [makeChamber()],
+      })
+      render(<CallOverlay chamberId="cham-a" />)
+      expect(await screen.findByRole('button', { name: 'Tap to connect' })).toBeInTheDocument()
+      // Ticket is never minted before audio activation succeeds.
+      expect(client.createVoiceTicket).not.toHaveBeenCalled()
+    } finally {
+      discardPrewarmedVoiceAudio()
+      ;(window as unknown as { AudioContext: unknown }).AudioContext = origAudioCtx
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        value: origMediaDevices,
+      })
+    }
+  })
+
+  test('simultaneous incoming calls queue cleanly, terminal IDs cannot resurrect, and CallRequestCard updates live', async () => {
+    const msg: ChamberMessage = {
+      id: 'outbox/call-req-live.md',
+      chamberId: 'cham-a',
+      direction: 'outbox',
+      sender: 'agent',
+      subject: 'Call request: Check rollout',
+      body: 'Ready to discuss.',
+      timestamp: '2026-06-01T10:00:00',
+      session: 1,
+      isQuestion: false,
+      kind: 'call_request',
+      callRequest: {
+        request_id: 'req-1',
+        subject: 'Check rollout',
+        urgency: 'normal',
+        status: 'ringing',
+      },
+    }
+    const client = fakeClient({
+      getMessages: vi.fn(async () => [msg]),
+      getMessagePage: vi.fn(async () => ({ messages: [msg], next: null })),
+    })
+    useAppStore.setState({
+      creds: ownerCreds,
+      selfName: ownerCreds.name,
+      hubRole: 'owner',
+      hubAccess: 'owner',
+      voiceEnabled: true,
+      client,
+      chambers: [makeChamber()],
+      messagesByChamber: { 'cham-a': [msg] },
+      loadedChambers: ['cham-a'],
+    })
+
+    const call1 = {
+      chamberId: 'cham-a',
+      chamberName: 'Alpha',
+      requestId: 'req-1',
+      subject: 'First call',
+      brief: 'Brief 1',
+      files: [],
+      urgency: 'normal' as const,
+      createdAt: '2026-06-01T10:00:00',
+      expiresAt: '2026-06-01T10:02:00',
+    }
+    const call2 = {
+      chamberId: 'cham-b',
+      chamberName: 'Beta',
+      requestId: 'req-2',
+      subject: 'Second call',
+      brief: 'Brief 2',
+      files: [],
+      urgency: 'urgent' as const,
+      createdAt: '2026-06-01T10:00:05',
+      expiresAt: '2026-06-01T10:02:05',
+    }
+
+    const st = useAppStore.getState()
+    st.setIncomingCall(call1)
+    st.setIncomingCall(call2)
+    // Both calls are queued (urgent jumps ahead without overwriting normal call1).
+    expect(useAppStore.getState().incomingCall?.requestId).toBe('req-2')
+    expect(useAppStore.getState().incomingCalls.map((c) => c.requestId)).toEqual(['req-2', 'req-1'])
+
+    render(<ConversationView chamberId="cham-a" />)
+    expect(await screen.findByRole('button', { name: 'Answer' })).toBeEnabled()
+
+    // Claiming req-1 leaves req-2 queued and updates CallRequestCard live to disabled "In call".
+    useAppStore.getState().clearIncomingCall('req-1', { chamberId: 'cham-a', reason: 'claimed' })
+    expect(useAppStore.getState().incomingCall?.requestId).toBe('req-2')
+    expect(
+      useAppStore.getState().messagesByChamber['cham-a'][0].callRequest?.status,
+    ).toBe('claimed')
+
+    // Replaying a late SSE CallRing for terminal req-1 must NOT resurrect it.
+    useAppStore.getState().setIncomingCall(call1)
+    expect(useAppStore.getState().incomingCalls.map((c) => c.requestId)).toEqual(['req-2'])
+
+    const inCallBtn = await screen.findByRole('button', { name: 'In call' })
+    expect(inCallBtn).toBeDisabled()
+  })
+
+  test('startCall increments activeCallSessionId so CallOverlay remounts cleanly per session', () => {
+    const s = useAppStore.getState()
+    const before = s.activeCallSessionId
+    s.startCall('cham-a', { callRequestId: 'req-1' })
+    const first = useAppStore.getState().activeCallSessionId
+    expect(first).toBeGreaterThan(before)
+    useAppStore.getState().endCall()
+    useAppStore.getState().startCall('cham-a', { callRequestId: 'req-2' })
+    expect(useAppStore.getState().activeCallSessionId).toBeGreaterThan(first)
+  })
+
+  test('enableWebPush rolls back and stays disabled when hub subscribePush fails, and logout unsubscribes', async () => {
+    const origSw = navigator.serviceWorker
+    const origPushManager = (window as unknown as { PushManager?: unknown }).PushManager
+    const origNotif = window.Notification
+
+    // Valid 65-byte uncompressed P-256 base64url key (0x04 + 64 zero bytes).
+    const keyBytes = new Uint8Array(65)
+    keyBytes[0] = 4
+    const vapidB64 = btoa(String.fromCharCode(...keyBytes))
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/, '')
+
+    let activeSub: {
+      endpoint: string
+      options: { applicationServerKey: ArrayBuffer }
+      toJSON: () => { endpoint: string; keys: { p256dh: string; auth: string } }
+      unsubscribe: ReturnType<typeof vi.fn>
+    } | null = null
+
+    const unsubscribe = vi.fn(async () => {
+      activeSub = null
+      return true
+    })
+    const subscribe = vi.fn(async () => {
+      activeSub = {
+        endpoint: 'https://push.example/sub/1',
+        options: { applicationServerKey: keyBytes.buffer },
+        toJSON: () => ({
+          endpoint: 'https://push.example/sub/1',
+          keys: { p256dh: 'p256dh-key', auth: 'auth-key' },
+        }),
+        unsubscribe,
+      }
+      return activeSub
+    })
+    const controllerPost = vi.fn()
+    Object.defineProperty(navigator, 'serviceWorker', {
+      configurable: true,
+      value: {
+        ready: Promise.resolve({
+          pushManager: {
+            getSubscription: vi.fn(async () => activeSub),
+            subscribe,
+          },
+        }),
+        controller: { postMessage: controllerPost },
+      },
+    })
+    ;(window as unknown as { PushManager?: unknown }).PushManager = function PushManager() {}
+    ;(window as unknown as { Notification: unknown }).Notification = {
+      permission: 'granted',
+      requestPermission: vi.fn(async () => 'granted'),
+    }
+
+    try {
+      // 1) Hub subscribe failure rolls back the fresh browser subscription and leaves it disabled.
+      const failingClient = fakeClient({
+        getVapidKey: vi.fn(async () => ({ public_key: vapidB64 })),
+        subscribePush: vi.fn(async () => {
+          throw new Error('hub rejected push')
+        }),
+      })
+      await expect(enableWebPush(failingClient)).rejects.toThrow('hub rejected push')
+      expect(unsubscribe).toHaveBeenCalledTimes(1)
+      expect(await getActiveWebPushSubscription()).toBeNull()
+
+      // 2) Hub subscribe success persists ack, and logout() unsubscribes + closes SW notifications.
+      const okClient = new HubClient({ token: ownerCreds.token })
+      vi.spyOn(okClient, 'getVapidKey').mockResolvedValue({
+        public_key: vapidB64,
+        subscription_count: 0,
+      })
+      vi.spyOn(okClient, 'subscribePush').mockResolvedValue({ subscription_count: 1 })
+      const unsubscribePush = vi
+        .spyOn(okClient, 'unsubscribePush')
+        .mockResolvedValue({ subscription_count: 0 })
+      await enableWebPush(okClient)
+      expect(await getActiveWebPushSubscription()).not.toBeNull()
+
+      useAppStore.setState({ creds: ownerCreds, client: okClient, activeCallChamberId: 'cham-a' })
+      useAppStore.getState().logout()
+      await waitFor(() => expect(unsubscribePush).toHaveBeenCalledWith('https://push.example/sub/1'))
+      expect(controllerPost).toHaveBeenCalledWith({
+        type: 'CRYO_CLOSE_CALL_NOTIFICATIONS',
+        requestId: '',
+      })
+      expect(useAppStore.getState().activeCallChamberId).toBeNull()
+      expect(await getActiveWebPushSubscription()).toBeNull()
+    } finally {
+      Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: origSw })
+      ;(window as unknown as { PushManager?: unknown }).PushManager = origPushManager
+      ;(window as unknown as { Notification: unknown }).Notification = origNotif
+    }
+  })
+
+  test('setMessages drops non-overlapping older history on reconnect and reports preservedOlder=false', () => {
+    const mk = (id: string, sec: number): ChamberMessage => ({
+      id,
+      chamberId: 'cham-a',
+      direction: 'outbox',
+      sender: 'agent',
+      subject: id,
+      body: id,
+      timestamp: `2026-06-01T10:00:${String(sec).padStart(2, '0')}`,
+      session: 1,
+      isQuestion: false,
+      kind: 'message',
+    })
+    const store = useAppStore.getState()
+    store.setMessages('cham-a', [mk('m1', 1), mk('m2', 2), mk('m3', 3)])
+
+    // Overlapping latest page preserves older m1 cleanly.
+    expect(
+      store.setMessages('cham-a', [mk('m2', 2), mk('m3', 3), mk('m4', 4)], { preserveOlder: true }),
+    ).toBe(true)
+    expect(useAppStore.getState().messagesByChamber['cham-a'].map((m) => m.id)).toEqual([
+      'm1',
+      'm2',
+      'm3',
+      'm4',
+    ])
+
+    // Disjoint snapshot after a long offline gap drops older messages so no silent hole forms.
+    expect(
+      store.setMessages('cham-a', [mk('m10', 10), mk('m11', 11)], { preserveOlder: true }),
+    ).toBe(false)
+    expect(useAppStore.getState().messagesByChamber['cham-a'].map((m) => m.id)).toEqual([
+      'm10',
+      'm11',
+    ])
   })
 })

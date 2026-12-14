@@ -429,16 +429,24 @@ pub async fn get_chamber_file(
         if !resolved.starts_with(&root) {
             return None;
         }
-        let top = resolved
-            .strip_prefix(&root)
-            .ok()?
-            .components()
-            .next()?
-            .as_os_str()
-            .to_str()?
-            .to_string();
-        if !SHAREABLE_DIRS.contains(&top.as_str()) {
+        let rel_canonical = resolved.strip_prefix(&root).ok()?;
+        let comps: Vec<_> = rel_canonical.components().collect();
+        let top = comps.first()?.as_os_str().to_str()?;
+        if !SHAREABLE_DIRS.contains(&top) {
             return None;
+        }
+        // Within `calls/`, only top-level call transcript markdown files
+        // (`calls/<ts>_<caller>_<id>.md`) are shareable; internal owner-only
+        // request records under `calls/requests/` must never be exposed.
+        if top == "calls" {
+            let is_top_level_md = comps.len() == 2
+                && resolved
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("md"));
+            if !is_top_level_md {
+                return None;
+            }
         }
         // Only regular files. Note: a *hard link* inside a shareable dir to a
         // file elsewhere in the chamber is indistinguishable by path and would

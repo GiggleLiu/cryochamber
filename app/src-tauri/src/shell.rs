@@ -188,33 +188,69 @@ pub struct CallNotificationPayload {
     pub subject: String,
     pub brief: String,
     pub urgency: String,
+    pub timeout_ms: u64,
 }
 
-/// Start or stop the native Android foreground call-monitor service.
-/// No-op on non-Android platforms.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct AndroidMonitorStatus {
+    pub fgs_running: bool,
+    pub notifications_enabled: bool,
+    pub call_channel_enabled: bool,
+    pub full_screen_allowed: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingCallAction {
+    pub id: String,
+    pub action: String,
+    pub hub_id: String,
+    pub chamber_id: String,
+    pub request_id: String,
+    pub created_at_ms: i64,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct PendingNativeDecline {
+    pub hub_id: String,
+    pub chamber_id: String,
+    pub request_id: String,
+}
+
+/// Start or stop the native Android foreground call-monitor service, returning
+/// the truthful permission and service state. Unsupported on non-Android.
+#[cfg(target_os = "android")]
 pub fn set_android_background_monitor(
-    _app: &tauri::AppHandle,
-    _enabled: bool,
-) -> Result<(), String> {
-    #[cfg(target_os = "android")]
-    {
-        _app.state::<ShellBridge>()
-            .0
-            .run_mobile_plugin::<serde_json::Value>(
-                "setBackgroundMonitor",
-                serde_json::json!({ "enabled": _enabled }),
-            )
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        Ok(())
-    }
+    app: &tauri::AppHandle,
+    enabled: bool,
+    request_permission: bool,
+) -> Result<AndroidMonitorStatus, String> {
+    app.state::<ShellBridge>()
+        .0
+        .run_mobile_plugin::<AndroidMonitorStatus>(
+            "setBackgroundMonitor",
+            serde_json::json!({
+                "enabled": enabled,
+                "request_permission": request_permission,
+            }),
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "android")]
+pub fn get_android_background_monitor_status(
+    app: &tauri::AppHandle,
+) -> Result<AndroidMonitorStatus, String> {
+    app.state::<ShellBridge>()
+        .0
+        .run_mobile_plugin::<AndroidMonitorStatus>("getBackgroundMonitorStatus", ())
+        .map_err(|e| e.to_string())
 }
 
 /// Post a native Android high-priority incoming-call notification with ringtone
-/// and lock-screen full-screen intent. No-op on non-Android platforms.
+/// and lock-screen full-screen intent. Returns an error on non-Android platforms.
 pub fn show_android_call_notification(
     _app: &tauri::AppHandle,
     _payload: &CallNotificationPayload,
@@ -229,7 +265,7 @@ pub fn show_android_call_notification(
     }
     #[cfg(not(target_os = "android"))]
     {
-        Ok(())
+        Err("Native incoming-call notifications are only supported on Android.".to_string())
     }
 }
 
@@ -237,6 +273,7 @@ pub fn show_android_call_notification(
 /// ringtone immediately. No-op on non-Android platforms.
 pub fn cancel_android_call_notification(
     _app: &tauri::AppHandle,
+    _hub_id: &str,
     _request_id: &str,
 ) -> Result<(), String> {
     #[cfg(target_os = "android")]
@@ -245,7 +282,7 @@ pub fn cancel_android_call_notification(
             .0
             .run_mobile_plugin::<serde_json::Value>(
                 "cancelCallNotification",
-                serde_json::json!({ "request_id": _request_id }),
+                serde_json::json!({ "hub_id": _hub_id, "request_id": _request_id }),
             )
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -253,6 +290,108 @@ pub fn cancel_android_call_notification(
     #[cfg(not(target_os = "android"))]
     {
         Ok(())
+    }
+}
+
+#[cfg(target_os = "android")]
+pub fn take_android_pending_declines(
+    app: &tauri::AppHandle,
+) -> Result<Vec<PendingNativeDecline>, String> {
+    #[derive(serde::Deserialize)]
+    struct Wrapper {
+        #[serde(default)]
+        declines: Vec<PendingNativeDecline>,
+    }
+    app.state::<ShellBridge>()
+        .0
+        .run_mobile_plugin::<Wrapper>("takePendingNativeDeclines", ())
+        .map(|w| w.declines)
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "android")]
+pub fn ack_android_call_action_by_request(
+    app: &tauri::AppHandle,
+    hub_id: &str,
+    request_id: &str,
+    action: &str,
+) -> Result<(), String> {
+    app.state::<ShellBridge>()
+        .0
+        .run_mobile_plugin::<serde_json::Value>(
+            "ackCallAction",
+            serde_json::json!({
+                "id": "",
+                "hub_id": hub_id,
+                "request_id": request_id,
+                "action": action,
+            }),
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn drain_pending_call_actions(
+    _app: tauri::AppHandle,
+) -> Result<Vec<PendingCallAction>, String> {
+    #[cfg(target_os = "android")]
+    {
+        #[derive(serde::Deserialize)]
+        struct Wrapper {
+            #[serde(default)]
+            actions: Vec<PendingCallAction>,
+        }
+        _app.state::<ShellBridge>()
+            .0
+            .run_mobile_plugin::<Wrapper>("drainPendingCallActions", ())
+            .map(|w| w.actions)
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+#[tauri::command]
+pub async fn ack_call_action(_app: tauri::AppHandle, id: String) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        _app.state::<ShellBridge>()
+            .0
+            .run_mobile_plugin::<serde_json::Value>(
+                "ackCallAction",
+                serde_json::json!({
+                    "id": id,
+                    "hub_id": "",
+                    "request_id": "",
+                    "action": "",
+                }),
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = id;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn open_notification_settings(_app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        _app.state::<ShellBridge>()
+            .0
+            .run_mobile_plugin::<serde_json::Value>("openNotificationSettings", ())
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Err("Notification settings shortcut is only available on Android.".to_string())
     }
 }
 

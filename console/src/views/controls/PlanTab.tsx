@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { ChamberStatus } from '../../api/hubClient'
 import { useAppStore } from '../../store/appStore'
 import { isUnauthorized } from '../../api/types'
@@ -21,30 +21,70 @@ export function PlanTab({
   status,
   chamberId,
   onSaved,
+  onDirtyChange,
+  closeAttempt = 0,
+  onDiscardAndClose,
 }: {
   status: ChamberStatus
   chamberId: string
   /** Refetch the status so the rendered plan catches up with the source. */
   onSaved: () => void
+  onDirtyChange?: (dirty: boolean) => void
+  /** Incremented by the enclosing sheet when the user tries to close while dirty. */
+  closeAttempt?: number
+  onDiscardAndClose?: () => void
 }) {
   const client = useAppStore((s) => s.client)
   const [draft, setDraft] = useState<string | null>(null)
+  const [editingChamberId, setEditingChamberId] = useState<string | null>(null)
   const [confirmDiscard, setConfirmDiscard] = useState(false)
+  const [closeAfterDiscard, setCloseAfterDiscard] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const lastCloseAttemptRef = useRef(closeAttempt)
 
   const dirty = draft !== null && draft !== status.plan_content
 
+  useEffect(() => {
+    onDirtyChange?.(dirty)
+    return () => onDirtyChange?.(false)
+  }, [dirty, onDirtyChange])
+
+  // If chamberId ever changes without an unmount, immediately drop the stale
+  // draft so chamber A's text can never be written into chamber B.
+  useEffect(() => {
+    if (editingChamberId !== null && editingChamberId !== chamberId) {
+      setDraft(null)
+      setEditingChamberId(null)
+      setConfirmDiscard(false)
+      setCloseAfterDiscard(false)
+    }
+  }, [chamberId, editingChamberId])
+
+  useEffect(() => {
+    if (closeAttempt !== lastCloseAttemptRef.current) {
+      lastCloseAttemptRef.current = closeAttempt
+      if (dirty) {
+        setCloseAfterDiscard(true)
+        setConfirmDiscard(true)
+      }
+    }
+  }, [closeAttempt, dirty])
+
   async function save() {
     if (!client || busy || draft === null) return
+    const targetChamberId = editingChamberId ?? chamberId
+    if (targetChamberId !== chamberId) return
     setBusy(true)
     setError(null)
     setConfirmDiscard(false)
+    setCloseAfterDiscard(false)
     const stale = () => useAppStore.getState().client !== client
     try {
-      await client.setChamberPlan(chamberId, draft)
+      await client.setChamberPlan(targetChamberId, draft)
       if (stale()) return
       setDraft(null)
+      setEditingChamberId(null)
       onSaved()
     } catch (e) {
       if (stale()) return
@@ -57,10 +97,12 @@ export function PlanTab({
 
   function handleCancel() {
     if (dirty) {
+      setCloseAfterDiscard(false)
       setConfirmDiscard(true)
       return
     }
     setDraft(null)
+    setEditingChamberId(null)
   }
 
   if (draft === null) {
@@ -72,6 +114,8 @@ export function PlanTab({
               className="row"
               onClick={() => {
                 setConfirmDiscard(false)
+                setCloseAfterDiscard(false)
+                setEditingChamberId(chamberId)
                 setDraft(status.plan_content)
               }}
             >
@@ -116,8 +160,12 @@ export function PlanTab({
             <button
               className="row-action row-action-danger"
               onClick={() => {
+                const shouldClose = closeAfterDiscard
                 setConfirmDiscard(false)
+                setCloseAfterDiscard(false)
                 setDraft(null)
+                setEditingChamberId(null)
+                if (shouldClose) onDiscardAndClose?.()
               }}
             >
               Discard

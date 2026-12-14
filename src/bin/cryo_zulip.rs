@@ -428,6 +428,23 @@ fn pull_zulip_messages_into_inbox(
     )?;
     let store = MessageStore::new(dir.to_path_buf());
     let mut receipt = cryochamber::zulip_sync::ZulipImportReceipt::load_or_seed(dir)?;
+    // Also check live inbox + archive for already-imported Zulip message IDs to
+    // close the crash window between `send_in` and `receipt.save`.
+    let mut existing_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    for rows in [
+        store.read_inbox_readonly_named().unwrap_or_default(),
+        store.read_inbox_archive_named().unwrap_or_default(),
+    ] {
+        for (_, m) in rows {
+            if let Some(id) = m
+                .metadata
+                .get("zulip_message_id")
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                existing_ids.insert(id);
+            }
+        }
+    }
 
     for msg in &result.messages {
         let parsed_id = msg
@@ -436,6 +453,11 @@ fn pull_zulip_messages_into_inbox(
             .and_then(|s| s.parse::<u64>().ok());
         if let Some(id) = parsed_id {
             if receipt.contains(id) {
+                continue;
+            }
+            if existing_ids.contains(&id) {
+                receipt.record(id);
+                let _ = receipt.save(dir);
                 continue;
             }
         }

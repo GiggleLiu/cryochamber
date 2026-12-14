@@ -25,6 +25,83 @@ import { accountKey } from '../lib/account'
 import { resetChamberEvents } from './chamberEvents'
 import { writeViewHash } from '../lib/hashRoute'
 import { discardPrewarmedVoiceAudio, prewarmVoiceAudio } from '../lib/voiceSession'
+import { cleanupWebPushOnLogout, closeSwCallNotifications } from '../lib/webPush'
+import { cancelAndroidCallNotification } from '../lib/androidBgRing'
+
+const RESOLVED_CALL_TTL_MS = 15 * 60 * 1000
+
+function callHubId(call: Pick<IncomingCall, 'chamberId'>): string {
+  return splitChamberKey(call.chamberId).hubId
+}
+
+function scopedCallKey(hubId: string, requestId: string): string {
+  return `${hubId}::${requestId}`
+}
+
+function sortIncomingCalls(list: IncomingCall[]): IncomingCall[] {
+  return [...list].sort((a, b) => {
+    if (a.urgency !== b.urgency) return a.urgency === 'urgent' ? -1 : 1
+    return (a.createdAt || '').localeCompare(b.createdAt || '') || a.requestId.localeCompare(b.requestId)
+  })
+}
+
+function pruneResolvedCallIds(map: Record<string, number>, now = Date.now()): Record<string, number> {
+  const next: Record<string, number> = {}
+  for (const [k, ts] of Object.entries(map)) {
+    if (now - ts < RESOLVED_CALL_TTL_MS) next[k] = ts
+  }
+  return next
+}
+
+function statusFromClaimReason(
+  reason?: string,
+): 'claimed' | 'completed' | 'declined' | 'missed' | null {
+  switch (reason) {
+    case 'answered':
+    case 'claimed':
+      return 'claimed'
+    case 'completed':
+      return 'completed'
+    case 'declined':
+      return 'declined'
+    case 'expired':
+    case 'missed':
+      return 'missed'
+    default:
+      return null
+  }
+}
+
+function patchCallRequestStatus(
+  messagesByChamber: Record<string, ChamberMessage[]>,
+  requestId: string,
+  status: 'ringing' | 'claimed' | 'completed' | 'declined' | 'missed',
+  chamberId?: string,
+): Record<string, ChamberMessage[]> {
+  if (!requestId) return messagesByChamber
+  const targets = chamberId
+    ? messagesByChamber[chamberId]
+      ? [chamberId]
+      : []
+    : Object.keys(messagesByChamber)
+  let updated: Record<string, ChamberMessage[]> | null = null
+  for (const cid of targets) {
+    const list = messagesByChamber[cid]
+    if (!list) continue
+    let changed = false
+    const nextList = list.map((m) => {
+      if (m.callRequest?.request_id !== requestId) return m
+      if (m.callRequest.status === status) return m
+      changed = true
+      return { ...m, callRequest: { ...m.callRequest, status } }
+    })
+    if (changed) {
+      if (!updated) updated = { ...messagesByChamber }
+      updated[cid] = nextList
+    }
+  }
+  return updated ?? messagesByChamber
+}
 
 /** Per account: whether the projects list shows the completed and archived
  * folds. A name is reusable and a token is not, so the preference is keyed on
@@ -227,8 +304,15 @@ export interface AppState {
   activeCallRequestId: string | null
   /** Whether the active voice call is an explicit callback on a past request. */
   activeCallCallback: boolean
-  /** Currently ringing agent-initiated incoming call, if any. */
+  /** Monotonic per-call session identity so CallOverlay always mounts fresh
+   * (zero stale mute/captions/cards across call switches). */
+  activeCallSessionId: number
+  /** Currently ringing agent-initiated incoming call, if any (head of queue). */
   incomingCall: IncomingCall | null
+  incomingCalls: IncomingCall[]
+  /** Terminal request keys remembered for 15m so delayed SSE/bg events cannot
+   * resurrect an already answered, declined, or expired call. */
+  resolvedCallIds: Record<string, number>
   /** Version of the hub serving this console; null until whoami answers. */
   hubVersion: string | null
   showCompletedArchived: boolean
@@ -280,7 +364,8 @@ export interface AppState {
   startCall(chamberId: string, opts?: { callRequestId?: string; callback?: boolean }): void
   endCall(): void
   setIncomingCall(call: IncomingCall | null): void
-  clearIncomingCall(requestId?: string): void
+  clearIncomingCall(requestId?: string, opts?: { hubId?: string; chamberId?: string; reason?: string }): void
+  reconcileHubCalls(hubId: string, liveCalls: IncomingCall[]): void
   markHubAuthFailed(hubId: string): void
   markHubPinFailed(hubId: string): void
   navigate(v: View, options?: { replace?: boolean }): void
@@ -289,7 +374,8 @@ export interface AppState {
   setChambers(list: Chamber[]): void
   /** Merge fresh liveness into the chambers already on screen. */
   updateChamberStatus(list: Chamber[]): void
-  setMessages(chamberId: string, msgs: ChamberMessage[], options?: { preserveOlder?: boolean }): void
+  /** Returns `true` when older loaded pages overlapped and were preserved. */
+  setMessages(chamberId: string, msgs: ChamberMessage[], options?: { preserveOlder?: boolean }): boolean
   applyMessage(m: ChamberMessage): void
   markRead(chamberId: string): void
   /** Forget a chamber we no longer have access to: it leaves the list, its
@@ -344,7 +430,10 @@ const initialData = {
   activeCallChamberId: null as string | null,
   activeCallRequestId: null as string | null,
   activeCallCallback: false,
+  activeCallSessionId: 0,
   incomingCall: null as IncomingCall | null,
+  incomingCalls: [] as IncomingCall[],
+  resolvedCallIds: {} as Record<string, number>,
   hubVersion: null as string | null,
   showCompletedArchived: false,
   connection: 'connecting' as Connection,
@@ -463,6 +552,12 @@ export const useAppStore = create<AppState>()((set, get) => {
         chambersLoaded: false,
         loginReason: null,
         accessNotice: null,
+        activeCallChamberId: null,
+        activeCallRequestId: null,
+        activeCallCallback: false,
+        incomingCall: null,
+        incomingCalls: [],
+        resolvedCallIds: {},
         showCompletedArchived: loadShowCompleted(c),
         ...(cached
           ? {
@@ -475,11 +570,15 @@ export const useAppStore = create<AppState>()((set, get) => {
     },
 
     logout: (reason) => {
-      const creds = get().creds
+      const state = get()
+      const creds = state.creds
+      const browserClient = state.client instanceof HubClient ? state.client : null
       // Order matters: a pending write would otherwise land after the clear.
       cancelPendingCachedState()
+      discardPrewarmedVoiceAudio()
       if (creds) clearCachedState(creds)
       clearCredentials()
+      void cleanupWebPushOnLogout(browserClient)
       set({ ...initialData, loginReason: reason ?? null })
     },
 
@@ -607,6 +706,10 @@ export const useAppStore = create<AppState>()((set, get) => {
         state.activeCallChamberId && onThisHub(state.activeCallChamberId)
           ? null
           : state.activeCallChamberId
+      const activeCallRequestId =
+        activeCallChamberId === null ? null : state.activeCallRequestId
+      const survivingIncoming = state.incomingCalls.filter((c) => !onThisHub(c.chamberId))
+      cancelAndroidCallNotification('', hubId)
       set({
         hubs,
         client: routerOver(hubs),
@@ -625,6 +728,9 @@ export const useAppStore = create<AppState>()((set, get) => {
         authFailedHubs: state.authFailedHubs.filter((id) => id !== hubId),
         pinFailedHubs: state.pinFailedHubs.filter((id) => id !== hubId),
         activeCallChamberId,
+        activeCallRequestId,
+        incomingCalls: survivingIncoming,
+        incomingCall: survivingIncoming[0] ?? null,
         // A conversation on a forgotten hub has nowhere left to talk to.
         view: leavingConversation ? { name: 'projects' } : state.view,
       })
@@ -660,15 +766,37 @@ export const useAppStore = create<AppState>()((set, get) => {
       // Unlock AudioContext synchronously while still inside the tap gesture
       // (required on iOS Safari before React mounts CallOverlay).
       prewarmVoiceAudio()
-      set((state) => ({
-        activeCallChamberId: chamberId,
-        activeCallRequestId: opts?.callRequestId ?? null,
-        activeCallCallback: opts?.callback === true,
-        incomingCall:
-          opts?.callRequestId && state.incomingCall?.requestId === opts.callRequestId
-            ? null
-            : state.incomingCall,
-      }))
+      set((state) => {
+        const reqId = opts?.callRequestId ?? null
+        const hubId = splitChamberKey(chamberId).hubId
+        const nextIncoming = reqId
+          ? state.incomingCalls.filter(
+              (c) => !(c.requestId === reqId && callHubId(c) === hubId),
+            )
+          : state.incomingCalls
+        const resolved = reqId
+          ? {
+              ...pruneResolvedCallIds(state.resolvedCallIds),
+              [scopedCallKey(hubId, reqId)]: Date.now(),
+            }
+          : state.resolvedCallIds
+        if (reqId) {
+          cancelAndroidCallNotification(reqId, hubId)
+          closeSwCallNotifications(reqId)
+        }
+        return {
+          activeCallChamberId: chamberId,
+          activeCallRequestId: reqId,
+          activeCallCallback: opts?.callback === true,
+          activeCallSessionId: state.activeCallSessionId + 1,
+          incomingCalls: nextIncoming,
+          incomingCall: nextIncoming[0] ?? null,
+          resolvedCallIds: resolved,
+          messagesByChamber: reqId
+            ? patchCallRequestStatus(state.messagesByChamber, reqId, 'claimed', chamberId)
+            : state.messagesByChamber,
+        }
+      })
     },
     endCall: () => {
       discardPrewarmedVoiceAudio()
@@ -680,16 +808,112 @@ export const useAppStore = create<AppState>()((set, get) => {
     },
     setIncomingCall: (call) =>
       set((state) => {
-        if (!call) return { incomingCall: null }
-        // Don't ring again for a call we are already answering.
-        if (state.activeCallRequestId === call.requestId) return state
-        return { incomingCall: call }
+        if (!call) return { incomingCall: null, incomingCalls: [] }
+        const hubId = callHubId(call)
+        const key = scopedCallKey(hubId, call.requestId)
+        const resolved = pruneResolvedCallIds(state.resolvedCallIds)
+        // Never resurrect a call that was already answered, declined, or expired.
+        if (resolved[key]) return state
+        if (
+          state.activeCallRequestId === call.requestId &&
+          state.activeCallChamberId &&
+          splitChamberKey(state.activeCallChamberId).hubId === hubId
+        ) {
+          return state
+        }
+        // Ignore already-expired calls when an unambiguous UTC deadline is present.
+        if (typeof call.expiresAtMs === 'number' && call.expiresAtMs <= Date.now()) {
+          return state
+        }
+        const filtered = state.incomingCalls.filter(
+          (c) => scopedCallKey(callHubId(c), c.requestId) !== key,
+        )
+        const nextCalls = sortIncomingCalls([...filtered, call])
+        return {
+          incomingCalls: nextCalls,
+          incomingCall: nextCalls[0] ?? null,
+          resolvedCallIds: resolved,
+        }
       }),
-    clearIncomingCall: (requestId) =>
+    clearIncomingCall: (requestId, opts) =>
       set((state) => {
-        if (!state.incomingCall) return state
-        if (requestId && state.incomingCall.requestId !== requestId) return state
-        return { incomingCall: null }
+        const now = Date.now()
+        const resolved = pruneResolvedCallIds(state.resolvedCallIds, now)
+        if (!requestId) {
+          return {
+            incomingCalls: [],
+            incomingCall: null,
+            resolvedCallIds: resolved,
+          }
+        }
+        const targetHub =
+          opts?.hubId !== undefined
+            ? opts.hubId
+            : opts?.chamberId
+              ? splitChamberKey(opts.chamberId).hubId
+              : undefined
+        const matching = state.incomingCalls.filter(
+          (c) =>
+            c.requestId === requestId &&
+            (targetHub === undefined || callHubId(c) === targetHub),
+        )
+        const remaining = state.incomingCalls.filter(
+          (c) =>
+            !(
+              c.requestId === requestId &&
+              (targetHub === undefined || callHubId(c) === targetHub)
+            ),
+        )
+        if (targetHub !== undefined) {
+          resolved[scopedCallKey(targetHub, requestId)] = now
+          cancelAndroidCallNotification(requestId, targetHub)
+        } else {
+          for (const m of matching) {
+            resolved[scopedCallKey(callHubId(m), m.requestId)] = now
+            cancelAndroidCallNotification(m.requestId, callHubId(m))
+          }
+          resolved[scopedCallKey('', requestId)] = now
+          cancelAndroidCallNotification(requestId)
+        }
+        closeSwCallNotifications(requestId)
+        const nextStatus = statusFromClaimReason(opts?.reason)
+        const messagesByChamber = nextStatus
+          ? patchCallRequestStatus(state.messagesByChamber, requestId, nextStatus, opts?.chamberId)
+          : state.messagesByChamber
+        return {
+          incomingCalls: remaining,
+          incomingCall: remaining[0] ?? null,
+          resolvedCallIds: resolved,
+          messagesByChamber,
+        }
+      }),
+    reconcileHubCalls: (hubId, liveCalls) =>
+      set((state) => {
+        const now = Date.now()
+        const resolved = pruneResolvedCallIds(state.resolvedCallIds, now)
+        const liveKeys = new Set(liveCalls.map((c) => scopedCallKey(callHubId(c), c.requestId)))
+        const keptOtherHubs = state.incomingCalls.filter((c) => callHubId(c) !== hubId)
+        for (const existing of state.incomingCalls) {
+          if (callHubId(existing) !== hubId) continue
+          const k = scopedCallKey(hubId, existing.requestId)
+          if (!liveKeys.has(k)) {
+            resolved[k] = now
+            cancelAndroidCallNotification(existing.requestId, hubId)
+            closeSwCallNotifications(existing.requestId)
+          }
+        }
+        const liveValid = liveCalls.filter((c) => {
+          const k = scopedCallKey(callHubId(c), c.requestId)
+          if (resolved[k]) return false
+          if (typeof c.expiresAtMs === 'number' && c.expiresAtMs <= now) return false
+          return true
+        })
+        const nextCalls = sortIncomingCalls([...keptOtherHubs, ...liveValid])
+        return {
+          incomingCalls: nextCalls,
+          incomingCall: nextCalls[0] ?? null,
+          resolvedCallIds: resolved,
+        }
       }),
 
     markHubAuthFailed: (hubId) =>
@@ -768,15 +992,23 @@ export const useAppStore = create<AppState>()((set, get) => {
      * when `preserveOlder` is set for a reconnect refresh of page 1 — older
      * pages the user already scrolled back into. */
     setMessages: (chamberId, msgs, options) => {
+      let preservedOlder = false
       set((state) => {
         const existing = state.messagesByChamber[chamberId] ?? []
         const oldest = msgs.length ? messageKey(msgs[0]) : ''
         const newest = msgs.length ? messageKey(msgs[msgs.length - 1]) : ''
         const raced = existing.filter((m) => messageKey(m) > newest)
+        // Preserve already-paginated older history ONLY when the refreshed page
+        // actually overlaps previously loaded messages. If >1 full page arrived
+        // while disconnected, preserving non-overlapping older messages would
+        // permanently hide the intervening block behind the stale cursor.
+        const existingIds = new Set(existing.map((m) => m.id))
+        const overlaps = msgs.some((m) => existingIds.has(m.id))
         const older =
-          options?.preserveOlder && msgs.length > 0
+          options?.preserveOlder && msgs.length > 0 && overlaps
             ? existing.filter((m) => messageKey(m) < oldest)
             : []
+        preservedOlder = older.length > 0
         return {
           messagesByChamber: {
             ...state.messagesByChamber,
@@ -788,6 +1020,7 @@ export const useAppStore = create<AppState>()((set, get) => {
         }
       })
       persist()
+      return preservedOlder
     },
 
     applyMessage: (m) => {

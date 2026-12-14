@@ -155,6 +155,23 @@ impl AuthCtx {
             .resolve(bearer)
     }
 
+    /// Stable non-secret fingerprint (SHA-256 hex) of the currently active owner
+    /// token. Used to bind Web Push subscriptions to the owner credential so
+    /// rotating or replacing the owner token immediately invalidates old
+    /// subscriptions without storing the raw secret in `cryohub-push.json`.
+    pub fn owner_generation(&self) -> Option<String> {
+        self.sync();
+        let store = self.store.read().unwrap_or_else(|e| e.into_inner());
+        store.owner.as_deref().map(|tok| {
+            let digest = ring::digest::digest(&ring::digest::SHA256, tok.as_bytes());
+            digest
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        })
+    }
+
     /// Read the live store.
     pub fn with_store<R>(&self, f: impl FnOnce(&TokenFile) -> R) -> R {
         self.sync();

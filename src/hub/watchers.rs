@@ -276,13 +276,15 @@ fn spawn_watcher(
                     last_state = content;
                 }
             }
-            if let Ok((ringing, expired)) = crate::call_request::list_ringing(
-                &calls_dir_root,
-                chrono::Local::now().naive_local(),
-            ) {
+            let now_calls = chrono::Local::now().naive_local();
+            if let Ok((ringing, expired)) =
+                crate::call_request::list_ringing(&calls_dir_root, now_calls)
+            {
                 let active_ids: HashSet<String> = ringing.iter().map(|r| r.id.clone()).collect();
+                let mut expired_ids: HashSet<String> = HashSet::new();
                 for req in ringing {
                     if known_ringing.insert(req.id.clone()) {
+                        let expires_at_ms = req.expires_at_utc_ms(now_calls);
                         let _ = tx_calls.send(SseEvent::CallRing {
                             chamber_id: id_calls.clone(),
                             chamber_name: chamber_name.clone(),
@@ -293,10 +295,12 @@ fn spawn_watcher(
                             urgency: req.urgency.as_str().to_string(),
                             created_at: req.created_at,
                             expires_at: req.expires_at,
+                            expires_at_ms,
                         });
                     }
                 }
                 for req in expired {
+                    expired_ids.insert(req.id.clone());
                     known_ringing.remove(&req.id);
                     let _ = tx_calls.send(SseEvent::CallClaimed {
                         chamber_id: id_calls.clone(),
@@ -307,7 +311,34 @@ fn spawn_watcher(
                         chamber_id: id_calls.clone(),
                     });
                 }
-                known_ringing.retain(|id| active_ids.contains(id));
+                // Reconcile any previously known ringing ID that disappeared
+                // out-of-band (e.g. expired by daemon sweep or archived on reset)
+                // so connected devices never miss a dismissal.
+                let disappeared: Vec<String> = known_ringing
+                    .iter()
+                    .filter(|id| !active_ids.contains(*id) && !expired_ids.contains(*id))
+                    .cloned()
+                    .collect();
+                for id in disappeared {
+                    known_ringing.remove(&id);
+                    let reason =
+                        crate::call_request::peek_call_request(&calls_dir_root, &id, now_calls)
+                            .map(|r| match r.status {
+                                crate::call_request::CallRequestStatus::Declined => "declined",
+                                crate::call_request::CallRequestStatus::Claimed => "answered",
+                                crate::call_request::CallRequestStatus::Completed => "completed",
+                                _ => "expired",
+                            })
+                            .unwrap_or("expired");
+                    let _ = tx_calls.send(SseEvent::CallClaimed {
+                        chamber_id: id_calls.clone(),
+                        request_id: id,
+                        reason: reason.to_string(),
+                    });
+                    let _ = tx_calls.send(SseEvent::StatusChange {
+                        chamber_id: id_calls.clone(),
+                    });
+                }
             }
         }
     });

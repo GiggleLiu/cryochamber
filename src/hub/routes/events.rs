@@ -75,6 +75,12 @@ impl StreamScope {
         let is_owner_only = matches!(
             event,
             SseEvent::LogLine { .. } | SseEvent::CallRing { .. } | SseEvent::CallClaimed { .. }
+        ) || matches!(
+            event,
+            SseEvent::NewMessage {
+                kind: Some(ref k),
+                ..
+            } if k.as_ref() == "call_request"
         );
         let guest_scope: Option<Vec<String>> = match self {
             Self::Unfiltered => return true,
@@ -155,6 +161,9 @@ pub async fn get_events(
     let reauth = IntervalStream::new(interval).map(|_| Tick::Reauth);
     let scope_for_end = std::sync::Arc::new(scope);
     let scope = scope_for_end.clone();
+    // Deduplicate active CallRing IDs per SSE connection so an initial snapshot
+    // ring followed closely by the watcher's first broadcast never rings twice.
+    let mut active_ring_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     // `take_while` ends the response the first time the credential no longer
     // resolves — on the next event, or on the next re-auth tick if idle. The
     // client sees EOF, reconnects, and is told 401.
@@ -166,11 +175,23 @@ pub async fn get_events(
                 Tick::Event(event) => *event,
                 Tick::Reauth => return None,
                 Tick::Resync => {
+                    active_ring_ids.clear();
                     return Some(Ok(Event::default().event("resync").data("{}")));
                 }
             };
             if !scope.admits(&event) {
                 return None;
+            }
+            match &event {
+                SseEvent::CallRing { request_id, .. } => {
+                    if !active_ring_ids.insert(request_id.clone()) {
+                        return None;
+                    }
+                }
+                SseEvent::CallClaimed { request_id, .. } => {
+                    active_ring_ids.remove(request_id);
+                }
+                _ => {}
             }
             let ev = match event {
                 SseEvent::NewMessage {
@@ -215,6 +236,7 @@ pub async fn get_events(
                     urgency,
                     created_at,
                     expires_at,
+                    expires_at_ms,
                 } => Event::default()
                     .event("call_ring")
                     .json_data(json!({
@@ -227,6 +249,7 @@ pub async fn get_events(
                         "urgency": urgency,
                         "created_at": created_at,
                         "expires_at": expires_at,
+                        "expires_at_ms": expires_at_ms,
                     }))
                     .unwrap(),
                 SseEvent::CallClaimed {
@@ -256,9 +279,9 @@ pub async fn get_events(
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
-/// Snapshot any currently ringing outbound call requests across active chambers
-/// so an owner who connects or resumes from background mid-ring immediately
-/// receives the `call_ring` event without a separate REST roundtrip.
+/// Read-only snapshot of currently ringing outbound call requests across active
+/// chambers so an owner who connects mid-ring immediately receives `call_ring`
+/// without mutating disk or swallowing expiration broadcasts from the watcher.
 fn collect_initial_ringing_calls(app: &AppState) -> Vec<SseEvent> {
     let entries: Vec<_> = {
         let idx = app.chambers.read().unwrap_or_else(|e| e.into_inner());
@@ -270,20 +293,20 @@ fn collect_initial_ringing_calls(app: &AppState) -> Vec<SseEvent> {
     let now = chrono::Local::now().naive_local();
     let mut out = Vec::new();
     for (chamber_id, chamber_name, path) in entries {
-        if let Ok((ringing, _expired)) = crate::call_request::list_ringing(&path, now) {
-            for req in ringing {
-                out.push(SseEvent::CallRing {
-                    chamber_id: chamber_id.clone(),
-                    chamber_name: chamber_name.clone(),
-                    request_id: req.id,
-                    subject: req.subject,
-                    brief: req.brief,
-                    files: req.files,
-                    urgency: req.urgency.as_str().to_string(),
-                    created_at: req.created_at,
-                    expires_at: req.expires_at,
-                });
-            }
+        for req in crate::call_request::list_ringing_readonly(&path, now) {
+            let expires_at_ms = req.expires_at_utc_ms(now);
+            out.push(SseEvent::CallRing {
+                chamber_id: chamber_id.clone(),
+                chamber_name: chamber_name.clone(),
+                request_id: req.id,
+                subject: req.subject,
+                brief: req.brief,
+                files: req.files,
+                urgency: req.urgency.as_str().to_string(),
+                created_at: req.created_at,
+                expires_at: req.expires_at,
+                expires_at_ms,
+            });
         }
     }
     out

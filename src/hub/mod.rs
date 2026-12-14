@@ -241,6 +241,7 @@ pub fn build_router_public_with_config(
     ctx: Arc<crate::hub::auth::AuthCtx>,
     config: crate::hub::config::HubConfig,
 ) -> Router {
+    app.set_auth_ctx(ctx.clone());
     let router = build_router_with_config(app.clone(), config).layer(axum::Extension(ctx.clone()));
     crate::hub::auth::apply_auth(router, app, ctx)
 }
@@ -337,7 +338,11 @@ pub async fn serve(host: &str, port: u16, public: bool) -> anyhow::Result<()> {
     };
 
     let app = Arc::new(WebAppState::global());
+    if let Some(ref ctx) = ctx {
+        app.set_auth_ctx(ctx.clone());
+    }
     app.refresh();
+    app.recover_orphaned_call_claims();
     app.spawn_registry_watch();
     crate::hub::voice::push::spawn_call_ring_dispatcher(app.clone());
     let router = match ctx {

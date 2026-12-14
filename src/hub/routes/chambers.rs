@@ -94,6 +94,9 @@ pub async fn get_chambers(
                                     Value::String("Configuration error in chamber config".into()),
                                 );
                             }
+                            // Missed-call status is owner-only (guests cannot
+                            // receive or answer agent-initiated calls).
+                            obj.insert("has_missed_call".into(), Value::Bool(false));
                         }
                         c
                     })

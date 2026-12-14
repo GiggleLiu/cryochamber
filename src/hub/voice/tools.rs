@@ -197,6 +197,9 @@ pub fn tool_status_label(name: &str, args_json: &str) -> String {
 
 pub struct ToolExecCtx {
     pub chamber_id: String,
+    /// Chamber reset generation observed when the call started. Verified under
+    /// `chamber_reset_lock` before delegating into the chamber inbox.
+    pub chamber_generation: String,
     pub caller_name: String,
     pub call_id: String,
     pub is_owner: bool,
@@ -522,6 +525,23 @@ pub async fn execute_tool(ctx: &ToolExecCtx, name: &str, args_json: &str) -> Too
             {
                 return ToolOutcome {
                     output: "Rate limit reached: too many messages or delegated tasks were sent recently. Wait a moment before delegating another task.".into(),
+                    ..Default::default()
+                };
+            }
+            let _reset_lock = match crate::lifecycle::chamber_reset_lock(&ctx.project.chamber_dir) {
+                Ok(lock) => lock,
+                Err(err) => {
+                    return ToolOutcome {
+                        output: format!("Error locking chamber for task delegation: {err}"),
+                        ..Default::default()
+                    };
+                }
+            };
+            if crate::lifecycle::chamber_generation(&ctx.project.chamber_dir)
+                != ctx.chamber_generation
+            {
+                return ToolOutcome {
+                    output: "Chamber was reset during this call; refusing to queue stale task into the new chamber generation.".into(),
                     ..Default::default()
                 };
             }

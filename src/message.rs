@@ -86,20 +86,33 @@ fn unique_suffix() -> String {
 }
 
 /// Read all unread messages from inbox/, sorted by filename (timestamp order).
-/// Malformed `.md` files are quarantined into `messages/inbox/malformed/` with
-/// an operator-visible diagnostic so they cannot accumulate or wedge recovery.
-/// Brand-new empty files (< 2s old) are skipped rather than quarantined so a
-/// concurrent non-atomic writer cannot have its file moved mid-write.
+/// Confirmed malformed `.md` files are quarantined into `messages/inbox/malformed/`
+/// with an operator-visible diagnostic so they cannot accumulate or wedge recovery.
+/// Transient filesystem read errors are never quarantined, and brand-new empty or
+/// partially written frontmatter files (< 2s old) are skipped so a concurrent
+/// non-atomic writer cannot have its file moved mid-write.
 /// Returns (filename, Message) pairs.
 pub fn read_inbox(dir: &Path) -> Result<Vec<(String, Message)>> {
     let inbox_dir = message_box_dir(dir, "inbox");
     let mut messages = Vec::new();
     let mut malformed = Vec::new();
     for file in list_message_files(&inbox_dir)? {
-        match parse_message_file(&file.path) {
+        let content = match std::fs::read_to_string(&file.path) {
+            Ok(c) => c,
+            Err(e) => {
+                // Separate transient I/O errors from confirmed syntax errors:
+                // never quarantine a file we couldn't even read.
+                eprintln!(
+                    "Warning: transient error reading inbox message {} (skipping without quarantine): {e}",
+                    file.path.display()
+                );
+                continue;
+            }
+        };
+        match parse_message_with_fallback(&content, file_mtime_fallback(&file.path)) {
             Ok(message) => messages.push((file.filename, message)),
             Err(e) => {
-                if is_fresh_empty_file(&file.path) {
+                if is_fresh_incomplete_file(&file.path, &content) {
                     continue;
                 }
                 eprintln!(
@@ -121,13 +134,24 @@ pub fn read_inbox(dir: &Path) -> Result<Vec<(String, Message)>> {
     Ok(messages)
 }
 
-fn is_fresh_empty_file(path: &Path) -> bool {
+/// Side-effect-free read of unread inbox messages. Never quarantines or moves
+/// files on disk — intended for status/overview/API readers.
+pub fn read_inbox_readonly(dir: &Path) -> Result<Vec<(String, Message)>> {
+    read_message_dir(&message_box_dir(dir, "inbox"), "inbox message")
+}
+
+fn is_fresh_incomplete_file(path: &Path, content: &str) -> bool {
+    let trimmed = content.trim();
+    // Treat empty files and files that started writing YAML frontmatter (`---`)
+    // without finishing the closing delimiter yet as potentially in-flight when
+    // modified within the last 2 seconds.
+    let looks_in_progress = trimmed.is_empty() || trimmed.starts_with("---");
+    if !looks_in_progress {
+        return false;
+    }
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if meta.len() > 0 {
-        return false;
-    }
     meta.modified()
         .ok()
         .and_then(|m| m.elapsed().ok())
@@ -138,12 +162,25 @@ fn is_fresh_empty_file(path: &Path) -> bool {
 /// disk, so polling loops (e.g. the 100ms linger tick) cannot race with a
 /// concurrent non-atomic writer, while still sharing `read_inbox`'s exact
 /// validity rule so malformed files never wedge `cryo-agent hibernate`.
+/// Files experiencing transient I/O errors are retained so the daemon retries
+/// instead of treating unreadable mail as absent.
 pub fn list_valid_inbox(dir: &Path) -> Result<Vec<String>> {
     let inbox_dir = message_box_dir(dir, "inbox");
     let mut valid = Vec::new();
     for file in list_message_files(&inbox_dir)? {
-        if parse_message_file(&file.path).is_ok() {
-            valid.push(file.filename);
+        match std::fs::read_to_string(&file.path) {
+            Ok(content) => {
+                if parse_message_with_fallback(&content, file_mtime_fallback(&file.path)).is_ok()
+                    || is_fresh_incomplete_file(&file.path, &content)
+                {
+                    valid.push(file.filename);
+                }
+            }
+            Err(_) => {
+                // Transient I/O failure: fail conservative so the daemon does
+                // not mistake unreadable mail for an empty inbox.
+                valid.push(file.filename);
+            }
         }
     }
     Ok(valid)
@@ -340,7 +377,11 @@ pub fn message_to_markdown(msg: &Message) -> String {
         lines.push("question: true".to_string());
     }
     for (key, value) in &msg.metadata {
-        lines.push(format!("{key}: {value}"));
+        let clean_key = sanitize_header(key).replace(':', "");
+        if clean_key.is_empty() {
+            continue;
+        }
+        lines.push(format!("{clean_key}: {}", sanitize_header(value)));
     }
     lines.push("---".to_string());
     lines.push(String::new());

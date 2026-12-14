@@ -416,3 +416,53 @@ test('in a browser the shell is never asked to probe', async () => {
   expect(invoke).not.toHaveBeenCalled()
   expect(useAppStore.getState().hubs).toEqual([])
 })
+
+test('repairMode="repin" locks origin and requires fingerprint confirmation even when https_valid is true', async () => {
+  const fetchMock = whoamiMock({ role: 'owner', name: 'Jin' })
+  await bootPinned()
+  // Even if the replacement cert passes system trust, re-pinning MUST confirm
+  // the replacement fingerprint before sending the existing bearer token.
+  invoke.mockImplementation(async (cmd: string) => {
+    if (cmd === 'probe_hub') return { https_valid: true, fingerprint: FINGERPRINT }
+    if (cmd === 'pinned_fetch') return pinnedAnswer({ role: 'owner', name: 'Jin' })
+    throw new Error(`unexpected command: ${cmd}`)
+  })
+
+  render(
+    <AddHubView
+      repairMode="repin"
+      initialUrl="https://hub.example"
+      initialToken={TOKEN}
+      initialLabel="Lab"
+    />,
+  )
+  const addressInput = screen.getByLabelText(/hub address/i)
+  expect(addressInput).toHaveAttribute('readonly')
+  expect(screen.queryByLabelText(/access token/i)).toBeNull()
+
+  await userEvent.click(screen.getByRole('button', { name: /add chamber/i }))
+  const sheet = await screen.findByRole('dialog', { name: /certificate/i })
+  expect(sheet).toHaveTextContent('7E:3D:12:74:FB:15:F9:BC')
+  expect(fetchMock).not.toHaveBeenCalled()
+  expect(pinnedRequests()).toEqual([])
+
+  await userEvent.click(screen.getByRole('button', { name: /add chamber anyway/i }))
+  await waitFor(() => expect(useAppStore.getState().hubs).toHaveLength(1))
+  expect(useAppStore.getState().hubs[0].trust).toEqual({ kind: 'pinned', sha256: FINGERPRINT })
+})
+
+test('repairMode="token" locks origin and rejects invite links for another host', async () => {
+  await boot(whoamiMock({ role: 'owner', name: 'Jin' }))
+  render(
+    <AddHubView
+      repairMode="token"
+      initialUrl="https://hub.example"
+      initialLabel="Lab"
+    />,
+  )
+  expect(screen.getByLabelText(/hub address/i)).toHaveAttribute('readonly')
+  const wrongHostLink = 'https://evil.example/#invite=' + 'b'.repeat(32)
+  await userEvent.type(screen.getByLabelText(/invite link/i), wrongHostLink)
+  expect(await screen.findByRole('alert')).toHaveTextContent(/locked to https:\/\/hub\.example/i)
+  expect(screen.getByLabelText(/hub address/i)).toHaveValue('https://hub.example')
+})

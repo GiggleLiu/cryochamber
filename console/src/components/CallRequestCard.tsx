@@ -36,6 +36,7 @@ export function CallRequestCard({
   const meta = message.callRequest
   const status = statusLabel(meta?.status)
   const isRinging = meta?.status === 'ringing'
+  const isClaimed = meta?.status === 'claimed'
 
   return (
     <article className="call-request-card" title={exactTimestamp(message)}>
@@ -54,9 +55,10 @@ export function CallRequestCard({
           <button
             type="button"
             className="call-request-action-btn"
+            disabled={isClaimed}
             onClick={() => onCallBack(meta.request_id, !isRinging)}
           >
-            {isRinging ? 'Answer' : 'Call back'}
+            {isClaimed ? 'In call' : isRinging ? 'Answer' : 'Call back'}
           </button>
         )}
       </header>

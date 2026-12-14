@@ -95,8 +95,16 @@ fn clear(dir: &Path) -> Result<()> {
 
 pub(super) fn claim(dir: &Path) -> Result<Vec<(String, crate::message::Message)>> {
     // Dialog can claim more mail while an earlier batch awaits a reply.
-    // Only startup recovers; an active session extends the same obligation.
-    let existing = load(dir)?;
+    // Only startup recovers; an active session extends the same obligation —
+    // EXCEPT when an earlier claim failed mid-delivery (`delivered == false`).
+    // Extending an undelivered obligation would mark the unseen batch delivered
+    // while returning only the new batch; reconcile it into a durable
+    // interruption notice first.
+    let mut existing = load(dir)?;
+    if existing.as_ref().is_some_and(|pending| !pending.delivered) {
+        recover(dir)?;
+        existing = load(dir)?;
+    }
     let store = MessageStore::new(dir.to_path_buf());
     let mut messages = store.read_inbox_named()?;
     let mut thread = if let Some(pending) = &existing {
@@ -690,5 +698,44 @@ mod recovery_tests {
         let remaining = load(dir.path()).unwrap().expect("obligation kept");
         assert_eq!(remaining.id, "partial-1");
         assert!(!remaining.delivered);
+    }
+
+    #[test]
+    fn subsequent_claim_reconciles_undelivered_obligation_instead_of_extending_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MessageStore::new(dir.path().into());
+        store.ensure_dirs().unwrap();
+        std::fs::create_dir_all(dir.path().join(".cryo")).unwrap();
+
+        // Simulate message A archived with an undelivered obligation (`delivered: false`).
+        let a_path = store.send_in(&threaded_message("message A", None)).unwrap();
+        let a_name = a_path.file_name().unwrap().to_string_lossy().to_string();
+        store.archive_inbox(std::slice::from_ref(&a_name)).unwrap();
+        let pending = Obligation {
+            id: "undelivered-a".into(),
+            filenames: vec![a_name],
+            delivered: false,
+        };
+        crate::persistence::write_durable(
+            &journal_path(dir.path()),
+            serde_json::to_vec(&pending).unwrap(),
+        )
+        .unwrap();
+
+        // Message B arrives and the next `claim` runs.
+        store.send_in(&threaded_message("message B", None)).unwrap();
+        let claimed = claim(dir.path()).unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].1.body, "message B");
+
+        // Message A must have received a durable interruption notice rather
+        // than being merged into B's obligation and silently discharged!
+        let outbox = store.read_outbox_named().unwrap();
+        assert_eq!(outbox.len(), 1);
+        assert_eq!(outbox[0].1.subject, "Interrupted conversation");
+        assert_eq!(
+            outbox[0].1.metadata.get(RECEIPT).map(String::as_str),
+            Some("undelivered-a")
+        );
     }
 }
