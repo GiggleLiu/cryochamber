@@ -148,6 +148,25 @@ fn try_send_provider(cmd_tx: &mpsc::Sender<ProviderCommand>, cmd: ProviderComman
     let _ = cmd_tx.try_send(cmd);
 }
 
+/// RAII guard ensuring a claimed outbound call request is transitioned from
+/// `Claimed` to `Completed` on every exit path (normal hangup, provider
+/// connection failure, client disconnect, or panic) so it never gets wedged in
+/// `Claimed`.
+struct OutboundCallGuard {
+    chamber_path: PathBuf,
+    request_id: String,
+}
+
+impl Drop for OutboundCallGuard {
+    fn drop(&mut self) {
+        let _ = crate::call_request::complete_call_request(
+            &self.chamber_path,
+            &self.request_id,
+            Local::now().naive_local(),
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_voice_session(
     socket: WebSocket,
@@ -159,6 +178,10 @@ pub async fn run_voice_session(
     auth_ctx: Option<Arc<AuthCtx>>,
     permit: VoiceSessionPermit,
 ) {
+    let _outbound_guard = ticket.call_request.as_ref().map(|req| OutboundCallGuard {
+        chamber_path: chamber_path.clone(),
+        request_id: req.id.clone(),
+    });
     let (raw_client_tx, mut client_rx) = socket.split();
     let client_out = OutboundClient::spawn(raw_client_tx);
 
@@ -190,33 +213,52 @@ pub async fn run_voice_session(
     // enforcing caller-role file policy even if `project_dirs` overlaps the chamber.
     let path_for_ctx = chamber_path.clone();
     let name_for_ctx = chamber_name.clone();
-    let (project, hot_brief, hotwords) = match tokio::task::spawn_blocking(move || {
-        let project = ProjectContext::load(path_for_ctx, name_for_ctx).with_owner_access(is_owner);
-        let brief = project.build_hot_brief(is_owner);
-        let hotwords = project.extract_hotwords(32);
-        (Arc::new(project), brief, hotwords)
-    })
-    .await
-    {
-        Ok(res) => res,
-        Err(err) => {
-            client_out
-                .send_json_and_close(Some(&json!({
-                    "type": "error",
-                    "message": format!("Failed to load project context: {err}")
-                })))
-                .await;
-            return;
-        }
-    };
+    let call_req_for_ctx = ticket.call_request.clone();
+    let (project, hot_brief, hotwords, outbound_brief) =
+        match tokio::task::spawn_blocking(move || {
+            let project =
+                ProjectContext::load(path_for_ctx, name_for_ctx).with_owner_access(is_owner);
+            let brief = project.build_hot_brief(is_owner);
+            let hotwords = project.extract_hotwords(32);
+            let outbound_brief = call_req_for_ctx
+                .as_ref()
+                .map(|req| build_outbound_call_brief(&project, req));
+            (Arc::new(project), brief, hotwords, outbound_brief)
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                client_out
+                    .send_json_and_close(Some(&json!({
+                        "type": "error",
+                        "message": format!("Failed to load project context: {err}")
+                    })))
+                    .await;
+                return;
+            }
+        };
 
-    let instructions =
-        build_voice_instructions(&chamber_name, &ticket.caller_name, can_act, &hot_brief);
+    let instructions = build_voice_instructions(
+        &chamber_name,
+        &ticket.caller_name,
+        can_act,
+        &hot_brief,
+        outbound_brief.as_deref(),
+    );
     let tools = tool_definitions(is_owner, can_act);
-    let greeting = Some(format!(
-        "你好，我是 {} 项目的语音助手，想了解哪部分技术细节可以直接问我。",
-        chamber_name
-    ));
+    let greeting = Some(match ticket.call_request.as_ref() {
+        Some(req) => format!(
+            "你好，我是 {} 项目的语音助手，这次主动致电是想和你同步一下「{}」：{}",
+            chamber_name,
+            req.subject,
+            truncate_chars(&req.brief, 180)
+        ),
+        None => format!(
+            "你好，我是 {} 项目的语音助手，想了解哪部分技术细节可以直接问我。",
+            chamber_name
+        ),
+    });
 
     // Bound provider handshake by a hard deadline and cancel immediately if the
     // caller disconnects before the provider finishes connecting, so a stalled
@@ -317,6 +359,8 @@ pub async fn run_voice_session(
         cited_files: Vec::new(),
         cited_urls: Vec::new(),
         delegated_tasks: Vec::new(),
+        call_request_id: ticket.call_request.as_ref().map(|r| r.id.clone()),
+        call_request_subject: ticket.call_request.as_ref().map(|r| r.subject.clone()),
     };
 
     let short_id = &call_id[..call_id.len().min(8)];
@@ -457,6 +501,26 @@ pub async fn run_voice_session(
                             "max_secs": max_secs,
                         }));
                         let _ = client_out.send_json(&json!({ "type": "state", "state": "listening" }));
+                        if let Some(ref req) = ticket.call_request {
+                            let mut card_body = req.brief.clone();
+                            if !req.files.is_empty() {
+                                card_body.push_str("\n\n**Referenced files:** ");
+                                card_body.push_str(
+                                    &req.files
+                                        .iter()
+                                        .map(|f| format!("`{f}`"))
+                                        .collect::<Vec<_>>()
+                                        .join(", "),
+                                );
+                            }
+                            let _ = client_out.send_json(&json!({
+                                "type": "card",
+                                "id": uuid::Uuid::new_v4().to_string(),
+                                "kind": "markdown",
+                                "title": format!("Call brief: {}", req.subject),
+                                "body": truncate_chars(&card_body, 3_000),
+                            }));
+                        }
                     }
                     ProviderEvent::SpeakingStarted => {
                         pending_agent_text.clear();
@@ -755,16 +819,61 @@ pub async fn run_voice_session(
     }
 }
 
+fn build_outbound_call_brief(
+    project: &ProjectContext,
+    req: &crate::call_request::CallRequest,
+) -> String {
+    let mut out = format!(
+        "Subject: {}\nUrgency: {}\nAgent Brief:\n{}\n",
+        req.subject,
+        req.urgency.as_str(),
+        req.brief
+    );
+    let mut remaining_chars = 4_000usize;
+    let mut excerpts = Vec::new();
+    for path in req.files.iter().take(6) {
+        if remaining_chars < 200 {
+            break;
+        }
+        if let Ok(slice) = project.read_file(path, Some(1), Some(80)) {
+            let chunk = truncate_chars(&slice.content, remaining_chars.min(1_200));
+            remaining_chars = remaining_chars.saturating_sub(chunk.chars().count());
+            excerpts.push(format!(
+                "### {} (L{}-L{})\n```\n{}\n```",
+                slice.display_path, slice.start_line, slice.end_line, chunk
+            ));
+        }
+    }
+    if !excerpts.is_empty() {
+        out.push_str("\nPreloaded Referenced Files:\n");
+        out.push_str(&excerpts.join("\n\n"));
+        out.push('\n');
+    }
+    out
+}
+
 fn build_voice_instructions(
     chamber_name: &str,
     caller_name: &str,
     can_act: bool,
     hot_brief: &str,
+    outbound_brief: Option<&str>,
 ) -> String {
     let action_rule = if can_act {
         "- You have `delegate_to_agent`: when the caller asks you to run commands, modify code, run tests, or schedule follow-up work, call `delegate_to_agent` and tell them it is running asynchronously in this room."
     } else {
         "- This caller is on a read-only discuss link: explain the project, inspect files, and search the web, but do NOT claim you edited code or ran commands."
+    };
+
+    let outbound_section = match outbound_brief {
+        Some(brief) => format!(
+            "\n\n--- OUTBOUND CALL BRIEF (AGENT-INITIATED CALL) ---\n\
+             You initiated this call on behalf of the \"{chamber_name}\" chamber agent. \
+             Open crisply with the core issue or decision needed from {caller_name}, confirm their \
+             preference, and use `delegate_to_agent` if they approve follow-up action.\n\
+             {brief}"
+        ),
+        None => String::new(),
     };
 
     format!(
@@ -776,7 +885,7 @@ fn build_voice_instructions(
          - When asked about external libraries, benchmarks, recent releases, or anything outside the project, call `web_search`.\n\
          - When explaining a non-trivial code flow, file excerpt, or comparison, use `show_card` so the caller can see the exact snippet or diagram on their phone screen while you talk.\n\
          {action_rule}\n\
-         - Never read long code blocks verbatim aloud; summarize the key logic verbally and put the snippet on screen with `show_card` or `read_project_file`.\n\n\
+         - Never read long code blocks verbatim aloud; summarize the key logic verbally and put the snippet on screen with `show_card` or `read_project_file`.{outbound_section}\n\n\
          --- PROJECT BRIEF ---\n\
          {hot_brief}"
     )

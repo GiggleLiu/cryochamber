@@ -628,3 +628,40 @@ test('coming back to the foreground cuts the reconnect wait short', async () => 
     vi.useRealTimers()
   }
 })
+
+test('call_ring sets incomingCall and call_claimed clears it', async () => {
+  let push!: (chunk: string) => void
+  const stream = new ReadableStream({
+    start(controller) {
+      push = (chunk) => controller.enqueue(new TextEncoder().encode(chunk))
+    },
+  })
+  const fetchMock = vi.fn(async (url: string) =>
+    String(url).includes('/api/events')
+      ? new Response(stream, { status: 200 })
+      : new Response(JSON.stringify([{ id: 'cham-a', name: 'alpha' }]), { status: 200 }),
+  )
+  vi.stubGlobal('fetch', fetchMock)
+  useAppStore.setState({ client: new HubClient({ token: creds.token }) })
+  const { unmount } = renderHook(() => useEventLoop())
+  await waitFor(() => expect(useAppStore.getState().connection).toBe('live'))
+
+  const ringPayload = JSON.stringify({
+    chamber_id: 'cham-a',
+    chamber_name: 'alpha',
+    request_id: 'req-sse-1',
+    subject: 'Decision needed',
+    brief: 'Quick sync on schema',
+    files: ['src/db.rs'],
+    urgency: 'urgent',
+    created_at: '2026-06-01T10:00:00',
+    expires_at: '2026-06-01T10:01:30',
+  })
+  push(`event: call_ring\ndata: ${ringPayload}\n\n`)
+  await waitFor(() => expect(useAppStore.getState().incomingCall?.requestId).toBe('req-sse-1'))
+  expect(useAppStore.getState().incomingCall?.subject).toBe('Decision needed')
+
+  push(`event: call_claimed\ndata: ${JSON.stringify({ chamber_id: 'cham-a', request_id: 'req-sse-1', reason: 'answered' })}\n\n`)
+  await waitFor(() => expect(useAppStore.getState().incomingCall).toBeNull())
+  unmount()
+})

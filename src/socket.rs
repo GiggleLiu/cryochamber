@@ -60,6 +60,14 @@ pub enum Request {
         #[serde(default)]
         question: bool,
     },
+    Call {
+        subject: String,
+        brief: String,
+        #[serde(default)]
+        files: Vec<String>,
+        #[serde(default)]
+        urgency: String,
+    },
     Receive,
     Dialog {
         filter: DialogFilter,

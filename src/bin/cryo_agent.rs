@@ -48,6 +48,24 @@ enum Commands {
         #[arg(long)]
         question: bool,
     },
+    /// Request a live voice call with the human operator
+    Call {
+        /// Short subject shown on the incoming-call screen
+        #[arg(long)]
+        subject: String,
+        /// Context brief passed to the voice assistant so it opens the call informed
+        #[arg(long, required_unless_present = "stdin", conflicts_with = "stdin")]
+        brief: Option<String>,
+        /// Read the call brief from stdin
+        #[arg(long)]
+        stdin: bool,
+        /// Relevant project-relative file paths for the voice assistant to preload
+        #[arg(long = "file", value_delimiter = ',')]
+        files: Vec<String>,
+        /// Urgency level: normal (default) or urgent
+        #[arg(long, default_value = "normal")]
+        urgency: String,
+    },
     /// Read inbox messages from human
     Receive,
     /// Read the conversation transcript and claim any pending inbox batch
@@ -151,6 +169,31 @@ fn main() -> Result<()> {
         } => {
             let text = resolve_send_text(text, stdin)?;
             send(&dir, &Request::Send { text, question })
+        }
+        Commands::Call {
+            subject,
+            brief,
+            stdin,
+            files,
+            urgency,
+        } => {
+            let subject = subject.trim().to_string();
+            if subject.is_empty() {
+                anyhow::bail!("--subject cannot be empty");
+            }
+            let brief = resolve_send_text(brief, stdin)?;
+            let urgency = cryochamber::call_request::CallUrgency::parse(&urgency)?
+                .as_str()
+                .to_string();
+            send(
+                &dir,
+                &Request::Call {
+                    subject,
+                    brief,
+                    files,
+                    urgency,
+                },
+            )
         }
         Commands::Receive => send(&dir, &Request::Receive),
         Commands::Dialog(args) => {

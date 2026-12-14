@@ -27,6 +27,25 @@ pub enum SseEvent {
         shared_from: Option<String>,
         kind: Option<Box<str>>,
         call_meta: Option<Box<crate::chamber_status::CallSummaryMeta>>,
+        call_request: Option<Box<crate::chamber_status::CallRequestMeta>>,
+    },
+    /// Owner-only incoming call ring broadcast when an agent invokes `cryo-agent call`.
+    CallRing {
+        chamber_id: String,
+        chamber_name: String,
+        request_id: String,
+        subject: String,
+        brief: String,
+        files: Vec<String>,
+        urgency: String,
+        created_at: String,
+        expires_at: String,
+    },
+    /// Owner-only notification that a ringing call request was answered, declined, or expired.
+    CallClaimed {
+        chamber_id: String,
+        request_id: String,
+        reason: String,
     },
     StatusChange {
         chamber_id: String,
@@ -52,13 +71,13 @@ pub struct AppState {
     pub voice: Arc<crate::hub::voice::VoiceHub>,
 }
 
-fn watcher_targets(idx: &ChamberIndex) -> (BTreeSet<PathBuf>, Vec<(String, PathBuf)>) {
-    let entries: Vec<(String, PathBuf)> = idx
+fn watcher_targets(idx: &ChamberIndex) -> (BTreeSet<PathBuf>, Vec<(String, String, PathBuf)>) {
+    let entries: Vec<(String, String, PathBuf)> = idx
         .values()
         .filter(|entry| !entry.archived)
-        .map(|entry| (entry.id.clone(), entry.path.clone()))
+        .map(|entry| (entry.id.clone(), entry.name.clone(), entry.path.clone()))
         .collect();
-    let paths = entries.iter().map(|(_, path)| path.clone()).collect();
+    let paths = entries.iter().map(|(_, _, path)| path.clone()).collect();
     (paths, entries)
 }
 
@@ -208,12 +227,13 @@ impl AppState {
     /// Tests that populate the index directly should call this after writing.
     #[cfg(not(test))]
     pub fn wire_watchers(&self) {
-        let (paths, entries): (BTreeSet<PathBuf>, Vec<(String, PathBuf)>) = {
+        let (paths, entries): (BTreeSet<PathBuf>, Vec<(String, String, PathBuf)>) = {
             let idx = self.chambers.read().unwrap_or_else(|e| e.into_inner());
             watcher_targets(&idx)
         };
-        for (id, path) in entries {
-            self.watchers.ensure_watching(id, &path, self.tx.clone());
+        for (id, name, path) in entries {
+            self.watchers
+                .ensure_watching_named(id, name, &path, self.tx.clone());
         }
         self.watchers.retain(&paths);
     }

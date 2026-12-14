@@ -56,6 +56,7 @@ struct MockVoiceFactory {
 enum MockScenario {
     VisitorToolAndDeniedDelegate,
     CollaboratorDelegateAndLiveUpdate,
+    ReadyOnly,
 }
 
 impl VoiceProviderFactory for MockVoiceFactory {
@@ -187,6 +188,13 @@ impl VoiceProviderFactory for MockVoiceFactory {
                                 }
                                 ProviderCommand::Close => break,
                                 _ => {}
+                            }
+                        }
+                    }
+                    MockScenario::ReadyOnly => {
+                        while let Some(cmd) = cmd_rx.recv().await {
+                            if matches!(cmd, ProviderCommand::Close) {
+                                break;
                             }
                         }
                     }
@@ -400,6 +408,8 @@ fn fallback_summary_neutralizes_local_markdown_links_but_keeps_https() {
         cited_files: vec![],
         cited_urls: vec![("Rust".into(), "https://rust-lang.org".into())],
         delegated_tasks: vec![],
+        call_request_id: None,
+        call_request_subject: None,
     };
 
     let summary = cryochamber::hub::voice::summary::fallback_summary(&rec);
@@ -884,6 +894,7 @@ async fn collaborator_voice_call_delegates_to_inbox_and_receives_live_outbox_rep
                     shared_from: None,
                     kind: None,
                     call_meta: None,
+                    call_request: None,
                 });
             } else if v["type"] == "card"
                 && v["kind"] == "markdown"
@@ -1247,6 +1258,8 @@ async fn chamber_reset_prevents_stale_voice_summary_publication() {
         cited_files: vec![],
         cited_urls: vec![],
         delegated_tasks: vec![],
+        call_request_id: None,
+        call_request_subject: None,
     };
 
     let (tx, _rx) = tokio::sync::broadcast::channel(8);
@@ -1256,4 +1269,217 @@ async fn chamber_reset_prevents_stale_voice_summary_publication() {
         .unwrap()
         .is_empty());
     assert!(!chamber.join("calls").exists());
+}
+
+#[tokio::test]
+async fn outbound_agent_call_ring_claim_brief_greeting_and_decline() {
+    use cryochamber::call_request::{
+        create_call_request, peek_call_request, CallRequestStatus, CallUrgency,
+    };
+    use cryochamber::hub::voice::config::OutboundCallConfig;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(
+        repo.join("src/router.rs"),
+        "pub fn route_call() -> &'static str { \"ok\" }\n",
+    )
+    .unwrap();
+
+    let alpha = make_chamber(tmp.path(), "alpha", vec![repo.clone()]);
+    let chamber_dir = tmp.path().join("alpha");
+
+    // Seed an outbound call request on disk (as the daemon does for `cryo-agent call`).
+    let now = chrono::Local::now().naive_local();
+    let cfg = OutboundCallConfig {
+        min_interval_secs: 0,
+        ring_timeout_secs: 120,
+        ..Default::default()
+    };
+    let req = create_call_request(
+        &chamber_dir,
+        "Routing API trade-off",
+        "Need your decision on sync vs async router.",
+        &["src/router.rs".into()],
+        CallUrgency::Urgent,
+        now,
+        &cfg,
+    )
+    .unwrap();
+
+    let recorded = Arc::new(MockRecorded::default());
+    let voice = Arc::new(VoiceHub::with_factory(
+        Arc::new(MockVoiceFactory {
+            recorded: recorded.clone(),
+            scenario: MockScenario::ReadyOnly,
+        }),
+        VoiceConfig::default(),
+    ));
+    let app = Arc::new(AppState::local_only(tmp.path().to_path_buf()).with_voice(voice));
+    app.refresh();
+
+    let mut tf = TokenFile::default();
+    tf.ensure_owner().unwrap();
+    let owner = tf.owner.clone().unwrap();
+    let guest = tf
+        .create_invite_with_access("bob", vec![alpha.clone()], InviteAccess::Collaborator)
+        .unwrap()
+        .token;
+    let tok_path = tmp.path().join("tokens.json");
+    save_tokens(&tok_path, &tf).unwrap();
+    let ctx = AuthCtx::load(&tok_path).unwrap();
+    let router =
+        cryochamber::hub::build_router_public_with_config(app.clone(), ctx, HubConfig::default());
+
+    // 1. GET /api/calls/ringing is owner-only.
+    let (status, _) = http_req(&router, "GET", "/api/calls/ringing", Some(&guest), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, body) = http_req(&router, "GET", "/api/calls/ringing", Some(&owner), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let calls = body["calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["request_id"], req.id);
+    assert_eq!(calls[0]["subject"], "Routing API trade-off");
+    assert_eq!(calls[0]["urgency"], "urgent");
+
+    // 2. Guest cannot claim an owner outbound call request.
+    let ticket_url = format!("/api/chambers/{alpha}/voice/ticket");
+    let (status, _) = http_req(
+        &router,
+        "POST",
+        &ticket_url,
+        Some(&guest),
+        Some(json!({ "call_request_id": req.id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 3. Owner answers via ticket -> claims atomically & broadcasts CallClaimed;
+    //    second device answering gets 409 Conflict.
+    let mut sse_rx = app.tx.subscribe();
+    let (status, ticket_body) = http_req(
+        &router,
+        "POST",
+        &ticket_url,
+        Some(&owner),
+        Some(json!({ "call_request_id": req.id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "owner answer failed: {ticket_body}");
+    let ws_path = ticket_body["ws_path"].as_str().unwrap().to_string();
+
+    let claimed_ev = sse_rx.try_recv().unwrap();
+    assert!(matches!(
+        claimed_ev,
+        SseEvent::CallClaimed { ref request_id, ref reason, .. }
+        if request_id == &req.id && reason == "answered"
+    ));
+
+    let (status, conflict) = http_req(
+        &router,
+        "POST",
+        &ticket_url,
+        Some(&owner),
+        Some(json!({ "call_request_id": req.id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "expected 409: {conflict}");
+
+    // 4. Connect WS -> verify outbound brief, preloaded file excerpt, greeting,
+    //    initial brief card, and Completed status after hangup.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let ws_url = format!("ws://{addr}{ws_path}");
+    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let mut saw_brief_card = false;
+    while let Some(Ok(msg)) = ws.next().await {
+        if let WsMsg::Text(t) = msg {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v["type"] == "card"
+                && v["title"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("Routing API trade-off"))
+            {
+                saw_brief_card = true;
+                ws.send(WsMsg::Text(json!({"type": "hangup"}).to_string().into()))
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_brief_card,
+        "outbound call should push initial brief card"
+    );
+    // Drain close so session teardown completes cleanly.
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(Ok(_)) = ws.next().await {}
+    })
+    .await;
+
+    {
+        let params = recorded.params.lock().unwrap();
+        assert_eq!(params.len(), 1);
+        assert!(
+            params[0].instructions.contains("OUTBOUND CALL BRIEF"),
+            "missing outbound brief in instructions"
+        );
+        assert!(
+            params[0].instructions.contains("route_call"),
+            "missing preloaded file excerpt in instructions"
+        );
+        assert!(
+            params[0]
+                .greeting
+                .as_deref()
+                .is_some_and(|g| g.contains("Routing API trade-off")),
+            "greeting should speak the outbound call subject first"
+        );
+    }
+
+    assert!(common::wait_until(Duration::from_secs(2), || {
+        peek_call_request(&chamber_dir, &req.id, chrono::Local::now().naive_local())
+            .is_some_and(|r| r.status == CallRequestStatus::Completed)
+    }));
+
+    // 5. Decline path writes an inbox notice and broadcasts CallClaimed(declined).
+    let req2 = create_call_request(
+        &chamber_dir,
+        "Second check-in",
+        "Low priority sync",
+        &[],
+        CallUrgency::Normal,
+        chrono::Local::now().naive_local(),
+        &cfg,
+    )
+    .unwrap();
+    let router2 = cryochamber::hub::build_router_public_with_config(
+        app.clone(),
+        AuthCtx::load(&tok_path).unwrap(),
+        HubConfig::default(),
+    );
+    let decline_url = format!("/api/chambers/{alpha}/calls/requests/{}/decline", req2.id);
+    let (status, _) = http_req(&router2, "POST", &decline_url, Some(&guest), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = http_req(&router2, "POST", &decline_url, Some(&owner), None).await;
+    assert_eq!(status, StatusCode::OK, "decline failed: {body}");
+    let after =
+        peek_call_request(&chamber_dir, &req2.id, chrono::Local::now().naive_local()).unwrap();
+    assert_eq!(after.status, CallRequestStatus::Declined);
+    let inbox = cryochamber::message::read_inbox(&chamber_dir).unwrap();
+    assert!(
+        inbox
+            .iter()
+            .any(|(_, m)| m.subject.contains("Call declined: Second check-in")),
+        "declining a call should leave a chamber inbox note"
+    );
+
+    server.abort();
 }

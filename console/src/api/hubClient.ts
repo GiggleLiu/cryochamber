@@ -2,9 +2,11 @@ import { ApiError, isUnauthorized, messageKey } from './types'
 import { readSse } from './sse'
 import type {
   AccessLevel,
+  CallRequestMeta,
   CallSummaryMeta,
   Chamber,
   ChamberMessage,
+  IncomingCall,
   InviteAccess,
 } from './types'
 
@@ -40,12 +42,56 @@ function parseCallMeta(raw: unknown): CallSummaryMeta | undefined {
   }
 }
 
+function parseCallRequestMeta(raw: unknown): CallRequestMeta | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const m = raw as Record<string, unknown>
+  if (typeof m.request_id !== 'string' || m.request_id === '') return undefined
+  const urgency = m.urgency === 'urgent' ? 'urgent' : 'normal'
+  const status =
+    m.status === 'ringing' ||
+    m.status === 'claimed' ||
+    m.status === 'completed' ||
+    m.status === 'declined' ||
+    m.status === 'missed'
+      ? m.status
+      : undefined
+  const files = Array.isArray(m.files)
+    ? m.files.filter((f): f is string => typeof f === 'string')
+    : undefined
+  return {
+    request_id: m.request_id,
+    subject: typeof m.subject === 'string' ? m.subject : '',
+    urgency,
+    ...(files && files.length > 0 ? { files } : {}),
+    ...(status ? { status } : {}),
+  }
+}
+
+export function toIncomingCall(raw: unknown): IncomingCall | null {
+  if (!raw || typeof raw !== 'object') return null
+  const m = raw as Record<string, unknown>
+  if (typeof m.chamber_id !== 'string' || !m.chamber_id) return null
+  if (typeof m.request_id !== 'string' || !m.request_id) return null
+  return {
+    chamberId: m.chamber_id,
+    chamberName: typeof m.chamber_name === 'string' && m.chamber_name ? m.chamber_name : m.chamber_id,
+    requestId: m.request_id,
+    subject: typeof m.subject === 'string' ? m.subject : 'Incoming call',
+    brief: typeof m.brief === 'string' ? m.brief : '',
+    files: Array.isArray(m.files) ? m.files.filter((f): f is string => typeof f === 'string') : [],
+    urgency: m.urgency === 'urgent' ? 'urgent' : 'normal',
+    createdAt: typeof m.created_at === 'string' ? m.created_at : '',
+    expiresAt: typeof m.expires_at === 'string' ? m.expires_at : '',
+  }
+}
+
 /** Raw mailbox message (REST or SSE payload) → `ChamberMessage`. */
 export function toChamberMessage(
   raw: Record<string, unknown>,
   chamberId: string,
 ): ChamberMessage {
   const callMeta = parseCallMeta(raw.call_meta)
+  const callRequest = parseCallRequestMeta(raw.call_request)
   return {
     id: String(raw.id ?? ''),
     chamberId,
@@ -58,6 +104,7 @@ export function toChamberMessage(
     isQuestion: raw.is_question === true,
     ...(typeof raw.kind === 'string' ? { kind: raw.kind } : {}),
     ...(callMeta ? { callMeta } : {}),
+    ...(callRequest ? { callRequest } : {}),
   }
 }
 
@@ -78,6 +125,11 @@ export interface Invite {
   access?: InviteAccess
   created_at: string
   revoked_at: string | null
+}
+
+export interface VoiceTicketOptions {
+  callRequestId?: string
+  callback?: boolean
 }
 
 export interface VoiceTicketResponse {
@@ -334,9 +386,37 @@ export class HubClient {
     return Array.isArray(body.project_dirs) ? body.project_dirs : projectDirs
   }
 
-  async createVoiceTicket(chamberId: string): Promise<VoiceTicketResponse> {
+  async createVoiceTicket(
+    chamberId: string,
+    opts?: VoiceTicketOptions,
+  ): Promise<VoiceTicketResponse> {
+    const hasBody = Boolean(opts?.callRequestId)
     return this.request<VoiceTicketResponse>(
       `/api/chambers/${encodeURIComponent(chamberId)}/voice/ticket`,
+      hasBody
+        ? {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              call_request_id: opts!.callRequestId,
+              callback: opts?.callback === true,
+            }),
+          }
+        : { method: 'POST' },
+    )
+  }
+
+  /** Owner-only list of currently ringing agent-initiated call requests. */
+  async listRingingCalls(): Promise<IncomingCall[]> {
+    const body = await this.request<{ calls?: unknown[] }>('/api/calls/ringing')
+    if (!Array.isArray(body.calls)) return []
+    return body.calls.map(toIncomingCall).filter((c): c is IncomingCall => c !== null)
+  }
+
+  /** Owner-only decline of a ringing agent-initiated call request. */
+  async declineCallRequest(chamberId: string, requestId: string): Promise<void> {
+    await this.request(
+      `/api/chambers/${encodeURIComponent(chamberId)}/calls/requests/${encodeURIComponent(requestId)}/decline`,
       { method: 'POST' },
     )
   }

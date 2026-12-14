@@ -16,6 +16,8 @@ pub const DEFAULT_VISITOR_CALL_SECS: u64 = 900;
 pub const DEFAULT_COLLABORATOR_CALL_SECS: u64 = 3600;
 pub const DEFAULT_SEARCH_TIMEOUT_SECS: u64 = 8;
 pub const DEFAULT_SUMMARIZER_TIMEOUT_SECS: u64 = 15;
+pub const DEFAULT_OUTBOUND_RING_TIMEOUT_SECS: u64 = 90;
+pub const DEFAULT_OUTBOUND_MIN_INTERVAL_SECS: u64 = 300;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoiceConfig {
@@ -33,6 +35,8 @@ pub struct VoiceConfig {
     pub search: SearchConfig,
     #[serde(default)]
     pub summarizer: Option<SummarizerConfig>,
+    #[serde(default)]
+    pub outbound_calls: OutboundCallConfig,
 }
 
 impl Default for VoiceConfig {
@@ -44,6 +48,7 @@ impl Default for VoiceConfig {
             doubao: None,
             search: SearchConfig::default(),
             summarizer: None,
+            outbound_calls: OutboundCallConfig::default(),
         }
     }
 }
@@ -131,6 +136,38 @@ pub struct SummarizerConfig {
     pub timeout_secs: u64,
 }
 
+/// Guardrails for agent-initiated outbound calls (`cryo-agent call`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutboundCallConfig {
+    /// Master switch for agent-initiated calls (default: `true`).
+    #[serde(default = "default_outbound_enabled")]
+    pub enabled: bool,
+    /// Seconds an unanswered call request rings before expiring to `missed` (default: 90).
+    #[serde(default = "default_outbound_ring_timeout_secs")]
+    pub ring_timeout_secs: u64,
+    /// Minimum cooldown in seconds between agent-initiated calls in a chamber (default: 300).
+    #[serde(default = "default_outbound_min_interval_secs")]
+    pub min_interval_secs: u64,
+    /// Optional local-time quiet hours window, e.g. `"23:00-08:00"`.
+    #[serde(default)]
+    pub quiet_hours: Option<String>,
+    /// Allow `--urgency urgent` calls to ring during `quiet_hours` (default: `false`).
+    #[serde(default)]
+    pub urgent_bypasses_quiet_hours: bool,
+}
+
+impl Default for OutboundCallConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_outbound_enabled(),
+            ring_timeout_secs: default_outbound_ring_timeout_secs(),
+            min_interval_secs: default_outbound_min_interval_secs(),
+            quiet_hours: None,
+            urgent_bypasses_quiet_hours: false,
+        }
+    }
+}
+
 fn default_provider() -> String {
     "doubao".to_string()
 }
@@ -165,6 +202,18 @@ fn default_search_timeout_secs() -> u64 {
 
 fn default_summarizer_timeout_secs() -> u64 {
     DEFAULT_SUMMARIZER_TIMEOUT_SECS
+}
+
+fn default_outbound_enabled() -> bool {
+    true
+}
+
+fn default_outbound_ring_timeout_secs() -> u64 {
+    DEFAULT_OUTBOUND_RING_TIMEOUT_SECS
+}
+
+fn default_outbound_min_interval_secs() -> u64 {
+    DEFAULT_OUTBOUND_MIN_INTERVAL_SECS
 }
 
 /// Load `cryohub-voice.toml` from the default host config path.

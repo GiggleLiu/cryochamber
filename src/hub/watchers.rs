@@ -2,7 +2,7 @@
 //! thread per chamber path; `ensure_watching` is idempotent so the discovery
 //! pass can just call it for every known chamber on every refresh.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -113,11 +113,26 @@ impl WatcherRegistry {
         dir: &Path,
         tx: tokio::sync::broadcast::Sender<SseEvent>,
     ) {
+        let chamber_name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| chamber_id.clone());
+        self.ensure_watching_named(chamber_id, chamber_name, dir, tx);
+    }
+
+    /// Start a watcher for `dir` with an explicit display name.
+    pub fn ensure_watching_named(
+        &self,
+        chamber_id: String,
+        chamber_name: String,
+        dir: &Path,
+        tx: tokio::sync::broadcast::Sender<SseEvent>,
+    ) {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if map.contains_key(dir) {
             return;
         }
-        if let Some(handle) = spawn_watcher(chamber_id, dir, tx) {
+        if let Some(handle) = spawn_watcher(chamber_id, chamber_name, dir, tx) {
             map.insert(dir.to_path_buf(), handle);
         }
     }
@@ -148,6 +163,7 @@ impl WatcherRegistry {
 
 fn spawn_watcher(
     chamber_id: String,
+    chamber_name: String,
     dir: &Path,
     tx: tokio::sync::broadcast::Sender<SseEvent>,
 ) -> Option<Handle> {
@@ -160,6 +176,7 @@ fn spawn_watcher(
     // return a symlink (e.g. /var/folders/… → /private/var/folders/…).
     let inbox_for_cb = inbox.canonicalize().unwrap_or_else(|_| inbox.clone());
     let outbox_for_cb = outbox.canonicalize().unwrap_or_else(|_| outbox.clone());
+    let dir_for_cb = dir.to_path_buf();
     let id_for_cb = chamber_id.clone();
     let mut watcher = recommended_watcher(move |res: Result<NotifyEvent, _>| {
         if let Ok(event) = res {
@@ -171,6 +188,9 @@ fn spawn_watcher(
                     // is also the mailbox source the messages list uses.
                     let source = message_path.direction.as_str();
                     let call_meta = crate::chamber_status::call_summary_meta(&msg).map(Box::new);
+                    let call_request =
+                        crate::chamber_status::call_request_meta(&msg, Some(&dir_for_cb))
+                            .map(Box::new);
                     let kind = msg.metadata.get("kind").map(|s| s.as_str().into());
                     let _ = tx_msg.send(SseEvent::NewMessage {
                         id: crate::chamber_status::message_id_for_path(source, &message_path.path),
@@ -185,6 +205,7 @@ fn spawn_watcher(
                         shared_from: msg.metadata.get("shared_from").cloned(),
                         kind,
                         call_meta,
+                        call_request,
                     });
                 }
             }
@@ -197,18 +218,22 @@ fn spawn_watcher(
     watcher.watch(&inbox, RecursiveMode::NonRecursive).ok()?;
     watcher.watch(&outbox, RecursiveMode::NonRecursive).ok()?;
 
-    // Background poll: log tail + timer.json change.
+    // Background poll: log tail + timer.json change + outbound call requests.
     let stop = Arc::new(AtomicBool::new(false));
     let stop_clone = stop.clone();
     let tx_log = tx.clone();
-    let tx_state = tx;
+    let tx_state = tx.clone();
+    let tx_calls = tx;
     let log_path = crate::log::log_path(dir);
     let state_path = crate::state::state_path(dir);
+    let calls_dir_root = dir.to_path_buf();
     let id_log = chamber_id.clone();
-    let id_state = chamber_id;
+    let id_state = chamber_id.clone();
+    let id_calls = chamber_id;
     std::thread::spawn(move || {
         let mut last_size = log_path.metadata().map(|m| m.len()).unwrap_or(0);
         let mut last_state = std::fs::read_to_string(&state_path).unwrap_or_default();
+        let mut known_ringing: HashSet<String> = HashSet::new();
         loop {
             if stop_clone.load(Ordering::Relaxed) {
                 return;
@@ -250,6 +275,36 @@ fn spawn_watcher(
                     });
                     last_state = content;
                 }
+            }
+            if let Ok((ringing, expired)) = crate::call_request::list_ringing(
+                &calls_dir_root,
+                chrono::Local::now().naive_local(),
+            ) {
+                let active_ids: HashSet<String> = ringing.iter().map(|r| r.id.clone()).collect();
+                for req in ringing {
+                    if known_ringing.insert(req.id.clone()) {
+                        let _ = tx_calls.send(SseEvent::CallRing {
+                            chamber_id: id_calls.clone(),
+                            chamber_name: chamber_name.clone(),
+                            request_id: req.id,
+                            subject: req.subject,
+                            brief: req.brief,
+                            files: req.files,
+                            urgency: req.urgency.as_str().to_string(),
+                            created_at: req.created_at,
+                            expires_at: req.expires_at,
+                        });
+                    }
+                }
+                for req in expired {
+                    known_ringing.remove(&req.id);
+                    let _ = tx_calls.send(SseEvent::CallClaimed {
+                        chamber_id: id_calls.clone(),
+                        request_id: req.id,
+                        reason: "expired".to_string(),
+                    });
+                }
+                known_ringing.retain(|id| active_ids.contains(id));
             }
         }
     });

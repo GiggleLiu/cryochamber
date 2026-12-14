@@ -1,7 +1,7 @@
 import { useEffect } from 'react'
 import { isUnauthorized, type Chamber, type ChamberMessage } from '../api/types'
 import { isSseStall } from '../api/sse'
-import { HubClient } from '../api/hubClient'
+import { HubClient, toIncomingCall } from '../api/hubClient'
 import { HubRouter, type ConsoleClient } from '../api/hubRouter'
 import { chamberKey } from '../lib/hubKeys'
 import { isCertPinMismatch } from '../lib/pinnedFetch'
@@ -200,6 +200,29 @@ export function useEventLoop(): void {
                   }
                 } catch {
                   /* malformed payload: skip the line, keep the stream */
+                }
+                return
+              }
+              if (event === 'call_ring') {
+                try {
+                  const call = toIncomingCall(JSON.parse(payload))
+                  if (call) {
+                    store.getState().setIncomingCall({
+                      ...call,
+                      chamberId: chamberKey(hubId, call.chamberId),
+                    })
+                  }
+                } catch {
+                  /* malformed payload */
+                }
+                return
+              }
+              if (event === 'call_claimed') {
+                try {
+                  const { request_id } = JSON.parse(payload) as { request_id?: string }
+                  store.getState().clearIncomingCall(request_id)
+                } catch {
+                  /* malformed payload */
                 }
                 return
               }

@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { vi } from 'vitest'
 import { ConversationView } from './ConversationView'
 import { CallOverlay } from './CallOverlay'
+import { IncomingCallOverlay } from './IncomingCallOverlay'
 import { ProjectsView } from './ProjectsView'
 import { SettingsTab } from './controls/SettingsTab'
 import {
@@ -462,5 +463,128 @@ describe('voiceSession helpers and lifecycle', () => {
     // jsdom has no navigator.mediaDevices, so CallOverlay shows the error banner with Try again.
     expect(await screen.findByRole('alert')).toHaveTextContent(/microphone/i)
     expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument()
+  })
+})
+
+describe('Agent-initiated calls UI', () => {
+  afterEach(() => {
+    resetAppStore()
+  })
+
+  test('IncomingCallOverlay displays brief and Answer binds callRequestId synchronously', async () => {
+    const declineCallRequest = vi.fn(async () => {})
+    const client = fakeClient({ declineCallRequest })
+    useAppStore.setState({
+      creds: ownerCreds,
+      selfName: ownerCreds.name,
+      hubRole: 'owner',
+      hubAccess: 'owner',
+      voiceEnabled: true,
+      client,
+      chambers: [makeChamber()],
+    })
+    const call = {
+      chamberId: 'cham-a',
+      chamberName: 'Alpha',
+      requestId: 'req-42',
+      subject: 'Pick sync vs async router',
+      brief: 'Blocked on choosing the transport architecture.',
+      files: ['src/router.rs'],
+      urgency: 'urgent' as const,
+      createdAt: '2026-06-01T10:00:00',
+      expiresAt: '2026-06-01T10:01:30',
+    }
+    useAppStore.getState().setIncomingCall(call)
+
+    render(<IncomingCallOverlay call={call} />)
+    expect(screen.getByText('Urgent call')).toBeInTheDocument()
+    expect(screen.getByText('Alpha')).toBeInTheDocument()
+    expect(screen.getByText('Pick sync vs async router')).toBeInTheDocument()
+    expect(screen.getByText('src/router.rs')).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Answer' }))
+    const st = useAppStore.getState()
+    expect(st.activeCallChamberId).toBe('cham-a')
+    expect(st.activeCallRequestId).toBe('req-42')
+    expect(st.activeCallCallback).toBe(false)
+    expect(st.incomingCall).toBeNull()
+    expect(st.view).toEqual({ name: 'conversation', chamberId: 'cham-a' })
+  })
+
+  test('IncomingCallOverlay Decline calls API and dismisses incoming call', async () => {
+    const declineCallRequest = vi.fn(async () => {})
+    const client = fakeClient({ declineCallRequest })
+    useAppStore.setState({
+      creds: ownerCreds,
+      selfName: ownerCreds.name,
+      hubRole: 'owner',
+      hubAccess: 'owner',
+      voiceEnabled: true,
+      client,
+      chambers: [makeChamber()],
+    })
+    const call = {
+      chamberId: 'cham-a',
+      chamberName: 'Alpha',
+      requestId: 'req-99',
+      subject: 'Quick check-in',
+      brief: 'Need 2 minutes.',
+      files: [],
+      urgency: 'normal' as const,
+      createdAt: '2026-06-01T10:00:00',
+      expiresAt: '2026-06-01T10:01:30',
+    }
+    useAppStore.getState().setIncomingCall(call)
+
+    render(<IncomingCallOverlay call={call} />)
+    await userEvent.click(screen.getByRole('button', { name: 'Decline' }))
+    expect(declineCallRequest).toHaveBeenCalledWith('cham-a', 'req-99')
+    expect(useAppStore.getState().incomingCall).toBeNull()
+  })
+
+  test('ConversationView renders CallRequestCard with Call back button for owner', async () => {
+    const msg: ChamberMessage = {
+      id: 'outbox/call-req-1.md',
+      chamberId: 'cham-a',
+      direction: 'outbox',
+      sender: 'agent',
+      subject: 'Call request: Need design review',
+      body: 'Let us walk through the benchmark numbers.',
+      timestamp: '2026-06-01T10:00:00',
+      session: 1,
+      isQuestion: false,
+      kind: 'call_request',
+      callRequest: {
+        request_id: 'req-missed-1',
+        subject: 'Need design review',
+        urgency: 'urgent',
+        status: 'missed',
+      },
+    }
+    const client = fakeClient({
+      getMessages: vi.fn(async () => [msg]),
+      getMessagePage: vi.fn(async () => ({ messages: [msg], next: null })),
+    })
+    useAppStore.setState({
+      creds: ownerCreds,
+      selfName: ownerCreds.name,
+      hubRole: 'owner',
+      hubAccess: 'owner',
+      voiceEnabled: true,
+      client,
+      chambers: [makeChamber()],
+      messagesByChamber: { 'cham-a': [msg] },
+      loadedChambers: ['cham-a'],
+    })
+
+    render(<ConversationView chamberId="cham-a" />)
+    expect(await screen.findByText('Need design review')).toBeInTheDocument()
+    expect(screen.getByText('Missed')).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Call back' }))
+
+    const st = useAppStore.getState()
+    expect(st.activeCallChamberId).toBe('cham-a')
+    expect(st.activeCallRequestId).toBe('req-missed-1')
+    expect(st.activeCallCallback).toBe(true)
   })
 })

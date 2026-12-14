@@ -42,7 +42,10 @@ fn watcher_targets_skip_archived_chambers() {
         paths,
         std::collections::BTreeSet::from([active_path.clone()])
     );
-    assert_eq!(entries, vec![("active".to_string(), active_path)]);
+    assert_eq!(
+        entries,
+        vec![("active".to_string(), "active".to_string(), active_path)]
+    );
 }
 
 #[test]

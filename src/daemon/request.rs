@@ -23,6 +23,12 @@ pub(super) enum DaemonRequest {
         text: String,
         question: bool,
     },
+    Call {
+        subject: String,
+        brief: String,
+        files: Vec<String>,
+        urgency: String,
+    },
     Hibernate {
         complete: bool,
         exit_code: u8,
@@ -40,6 +46,17 @@ impl From<crate::socket::Request> for DaemonRequest {
             crate::socket::Request::Hello { protocol_version } => Self::Hello { protocol_version },
             crate::socket::Request::Dialog { filter } => Self::Dialog { filter },
             crate::socket::Request::Send { text, question } => Self::Send { text, question },
+            crate::socket::Request::Call {
+                subject,
+                brief,
+                files,
+                urgency,
+            } => Self::Call {
+                subject,
+                brief,
+                files,
+                urgency,
+            },
             crate::socket::Request::Hibernate {
                 complete,
                 exit_code,

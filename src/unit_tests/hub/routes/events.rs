@@ -20,6 +20,7 @@ fn new_message(chamber_id: &str, body: &str) -> SseEvent {
         shared_from: None,
         kind: None,
         call_meta: None,
+        call_request: None,
     }
 }
 
@@ -341,4 +342,101 @@ async fn a_live_owner_stream_still_receives_log_lines() {
 
     let text = drain(response, 1).await;
     assert!(text.contains("OWNER-LOG"), "owner lost log lines: {text}");
+}
+
+#[tokio::test]
+async fn call_ring_and_claimed_events_are_owner_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Arc::new(AppState::local_only(dir.path().to_path_buf()));
+    let (ctx, owner) = owner_live(dir.path());
+    let guest_response = get_events(
+        State(app.clone()),
+        Some(axum::Extension(crate::hub::tokens::Role::Invite {
+            name: "guest".into(),
+            chambers: vec!["mine".into()],
+            access: crate::hub::tokens::InviteAccess::Collaborator,
+        })),
+        None,
+        None,
+    )
+    .await
+    .into_response();
+    let owner_response = get_events(
+        State(app.clone()),
+        Some(axum::Extension(crate::hub::tokens::Role::Owner)),
+        Some(axum::Extension(ctx)),
+        Some(axum::Extension(crate::hub::auth::BearerToken(owner))),
+    )
+    .await
+    .into_response();
+
+    app.tx
+        .send(SseEvent::CallRing {
+            chamber_id: "mine".into(),
+            chamber_name: "mine".into(),
+            request_id: "req-1".into(),
+            subject: "Owner secret topic".into(),
+            brief: "Private brief".into(),
+            files: vec![],
+            urgency: "urgent".into(),
+            created_at: "2026-06-01T10:00:00".into(),
+            expires_at: "2026-06-01T10:01:30".into(),
+        })
+        .unwrap();
+    app.tx
+        .send(SseEvent::CallClaimed {
+            chamber_id: "mine".into(),
+            request_id: "req-1".into(),
+            reason: "answered".into(),
+        })
+        .unwrap();
+    app.tx.send(new_message("mine", "PUBLIC-MSG")).unwrap();
+
+    let guest_text = drain(guest_response, 1).await;
+    assert!(guest_text.contains("PUBLIC-MSG"));
+    assert!(!guest_text.contains("call_ring"));
+    assert!(!guest_text.contains("call_claimed"));
+    assert!(!guest_text.contains("Owner secret topic"));
+
+    let owner_text = drain(owner_response, 2).await;
+    assert!(owner_text.contains("event: call_ring"));
+    assert!(owner_text.contains("Owner secret topic"));
+    assert!(owner_text.contains("event: call_claimed"));
+}
+
+#[tokio::test]
+async fn owner_sse_connect_immediately_receives_already_ringing_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let chamber_dir = dir.path().join("alpha");
+    std::fs::create_dir_all(&chamber_dir).unwrap();
+    std::fs::write(chamber_dir.join("plan.md"), "# alpha\n").unwrap();
+    std::fs::write(chamber_dir.join("cryo.toml"), "").unwrap();
+    let req = crate::call_request::create_call_request(
+        &chamber_dir,
+        "Mid-ring reconnect",
+        "Still waiting for your call.",
+        &[],
+        crate::call_request::CallUrgency::Normal,
+        chrono::Local::now().naive_local(),
+        &crate::hub::voice::config::OutboundCallConfig::default(),
+    )
+    .unwrap();
+
+    let app = Arc::new(AppState::local_only(dir.path().to_path_buf()));
+    app.refresh();
+    let (ctx, owner) = owner_live(dir.path());
+    let response = get_events(
+        State(app),
+        Some(axum::Extension(crate::hub::tokens::Role::Owner)),
+        Some(axum::Extension(ctx)),
+        Some(axum::Extension(crate::hub::auth::BearerToken(owner))),
+    )
+    .await
+    .into_response();
+
+    let text = drain(response, 1).await;
+    assert!(
+        text.contains("event: call_ring") && text.contains(&req.id),
+        "owner SSE connect should snapshot active ring: {text}"
+    );
 }

@@ -120,6 +120,14 @@ pub fn build_router_with_config(
             get(crate::hub::routes::voice::get_voice_ws),
         )
         .route(
+            "/api/calls/ringing",
+            get(crate::hub::routes::voice::get_ringing_calls),
+        )
+        .route(
+            "/api/chambers/{id}/calls/requests/{req_id}/decline",
+            post(crate::hub::routes::voice::post_decline_call_request),
+        )
+        .route(
             "/api/chambers/{id}/start",
             post(crate::hub::routes::chamber::post_start),
         )

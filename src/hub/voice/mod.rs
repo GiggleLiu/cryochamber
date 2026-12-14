@@ -45,6 +45,9 @@ pub struct VoiceTicket {
     pub bearer: Option<String>,
     pub cred_key: String,
     pub expires_at: Instant,
+    /// Optional agent-initiated outbound call request claimed when this ticket
+    /// was minted.
+    pub call_request: Option<crate::call_request::CallRequest>,
 }
 
 #[derive(Debug)]
@@ -220,6 +223,20 @@ impl VoiceHub {
         caller_name: String,
         bearer: Option<String>,
     ) -> std::result::Result<String, MintTicketError> {
+        self.mint_ticket_with_request(chamber_id, role, auth_role, caller_name, bearer, None)
+    }
+
+    /// Mint a single-use WebSocket ticket, optionally bound to a claimed
+    /// agent-initiated [`crate::call_request::CallRequest`].
+    pub fn mint_ticket_with_request(
+        &self,
+        chamber_id: String,
+        role: Role,
+        auth_role: Option<Role>,
+        caller_name: String,
+        bearer: Option<String>,
+        call_request: Option<crate::call_request::CallRequest>,
+    ) -> std::result::Result<String, MintTicketError> {
         let cred_key = credential_key(auth_role.as_ref());
         let max_active = max_active_sessions_for(&role);
         {
@@ -249,6 +266,7 @@ impl VoiceHub {
             bearer,
             cred_key,
             expires_at: now + VOICE_TICKET_TTL,
+            call_request,
         };
         guard.insert(token.clone(), ticket);
         Ok(token)

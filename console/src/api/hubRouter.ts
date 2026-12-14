@@ -7,9 +7,10 @@ import type {
   TodoItem,
   LifecycleAction,
   ActionResult,
+  VoiceTicketOptions,
   VoiceTicketResponse,
 } from './hubClient'
-import type { Chamber, ChamberMessage } from './types'
+import type { Chamber, ChamberMessage, IncomingCall } from './types'
 
 export interface ConsoleClient {
   getMessagePage?(chamberKey: string, before?: string): Promise<{ messages: ChamberMessage[]; next: string | null }>
@@ -20,7 +21,8 @@ export interface ConsoleClient {
   setChamberAgent(chamberKey: string, agent: string): Promise<ChamberAgentUpdate>
   setChamberPlan(chamberKey: string, content: string): Promise<void>
   setProjectDirs?(chamberKey: string, projectDirs: string[]): Promise<string[]>
-  createVoiceTicket?(chamberKey: string): Promise<VoiceTicketResponse>
+  createVoiceTicket?(chamberKey: string, opts?: VoiceTicketOptions): Promise<VoiceTicketResponse>
+  declineCallRequest?(chamberKey: string, requestId: string): Promise<void>
   chamberTodos(chamberKey: string): Promise<TodoItem[]>
   lifecycle(chamberKey: string, action: LifecycleAction): Promise<ActionResult>
   fetchBlobFor(chamberKey: string, url: string): Promise<Blob>
@@ -121,9 +123,24 @@ export class HubRouter implements ConsoleClient {
     return client.setProjectDirs(chamberId, projectDirs)
   }
 
-  async createVoiceTicket(key: string): Promise<VoiceTicketResponse> {
+  async createVoiceTicket(
+    key: string,
+    opts?: VoiceTicketOptions,
+  ): Promise<VoiceTicketResponse> {
     const { client, chamberId } = this.resolve(key)
-    return client.createVoiceTicket(chamberId)
+    return client.createVoiceTicket(chamberId, opts)
+  }
+
+  async declineCallRequest(key: string, requestId: string): Promise<void> {
+    const { client, chamberId } = this.resolve(key)
+    return client.declineCallRequest(chamberId, requestId)
+  }
+
+  async listRingingCallsFor(hubId: string): Promise<IncomingCall[]> {
+    const entry = this.byId.get(hubId)
+    if (!entry) return []
+    const list = await entry.client.listRingingCalls()
+    return list.map((c) => ({ ...c, chamberId: chamberKey(hubId, c.chamberId) }))
   }
 
   hubForChamber(key: string): HubAccount | undefined {
