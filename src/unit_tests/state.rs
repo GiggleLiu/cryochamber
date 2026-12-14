@@ -85,6 +85,7 @@ fn test_is_locked_stale_pid() {
         agent_override: None,
         max_session_duration_override: None,
         instance_id: None,
+        run_id: None,
         session_active: false,
         previous_session_crashed: false,
     };
@@ -100,6 +101,7 @@ fn test_is_locked_no_pid() {
         agent_override: None,
         max_session_duration_override: None,
         instance_id: None,
+        run_id: None,
         session_active: false,
         previous_session_crashed: false,
     };
@@ -115,6 +117,7 @@ fn test_is_locked_own_pid() {
         agent_override: None,
         max_session_duration_override: None,
         instance_id: None,
+        run_id: None,
         session_active: false,
         previous_session_crashed: false,
     };
@@ -143,6 +146,7 @@ fn test_session_active_round_trip() {
         agent_override: None,
         max_session_duration_override: None,
         instance_id: None,
+        run_id: None,
         previous_session_crashed: false,
         session_active: true,
     };

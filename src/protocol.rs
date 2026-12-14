@@ -74,10 +74,12 @@ pub fn write_template_plan(dir: &Path) -> Result<bool> {
 }
 
 /// Write cryo.toml config file if none exists. Returns true if written.
-/// Substitutes `{{agent}}` with the given agent command.
+/// Substitutes `{{agent}}` with a properly TOML-encoded string literal so
+/// commands containing quotes or backslashes always produce valid TOML.
 pub fn write_config_file(dir: &Path, agent_cmd: &str) -> Result<bool> {
     let path = dir.join("cryo.toml");
-    let content = CONFIG_TEMPLATE.replace("{{agent}}", agent_cmd);
+    let encoded = toml::Value::String(agent_cmd.to_string()).to_string();
+    let content = CONFIG_TEMPLATE.replace("\"{{agent}}\"", &encoded);
     write_file_if_missing(&path, &content)
 }
 

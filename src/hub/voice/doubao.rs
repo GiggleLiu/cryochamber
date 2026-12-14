@@ -28,7 +28,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::hub::voice::config::DoubaoVoiceConfig;
 use crate::hub::voice::provider::{
-    BoxFuture, ProviderCommand, ProviderEvent, ProviderHandle, ProviderToolCall,
+    BoxFuture, ProviderCommand, ProviderEvent, ProviderHandle, ProviderShutdown, ProviderToolCall,
     VoiceProviderFactory, VoiceSessionParams,
 };
 
@@ -104,28 +104,35 @@ async fn connect_doubao(
     let (event_tx, event_rx) = mpsc::channel::<ProviderEvent>(256);
     let (pong_tx, mut pong_rx) = mpsc::channel::<tokio_tungstenite::tungstenite::Bytes>(8);
     let (ready_tx, mut ready_rx) = watch::channel(false);
+    let (cancel_tx, mut cancel_rx_writer) = watch::channel(false);
+    let mut cancel_rx_reader = cancel_tx.subscribe();
+    let (done_tx, done_rx) = watch::channel(false);
 
     let greeting = params.greeting.clone();
     let event_tx_writer = event_tx.clone();
 
     // Writer + 20ms audio pacer task
-    tokio::spawn(async move {
+    let writer_handle = tokio::spawn(async move {
         let mut pcm_queue: VecDeque<u8> = VecDeque::with_capacity(FRAME_BYTES * 8);
         let mut muted = false;
         let mut tick = tokio::time::interval(Duration::from_millis(20));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        // Wait for the latched `session.created` signal before pacing audio or
-        // sending the opening greeting. Using `watch` avoids lost notifications
-        // when `session.created` arrives before this task is scheduled, and an
-        // explicit timeout closes the session cleanly instead of leaving a
-        // silent call.
+        // Wait for `session.created` while still honoring cancellation so a
+        // hangup during handshake exits immediately instead of hanging for 15s.
         let ready_status = tokio::time::timeout(Duration::from_secs(15), async {
-            ready_rx.wait_for(|ready| *ready).await.map(|_| ())
+            tokio::select! {
+                res = wait_flag(&mut ready_rx) => res.then_some(true).ok_or(()),
+                _ = wait_flag(&mut cancel_rx_writer) => Ok(false),
+            }
         })
         .await;
         match ready_status {
-            Ok(Ok(())) => {}
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => {
+                let _ = ws_sink.close().await;
+                return;
+            }
             Ok(Err(_)) => {
                 // Reader exited before `session.created` (it already reported closure/error).
                 return;
@@ -165,6 +172,18 @@ async fn connect_doubao(
 
         loop {
             tokio::select! {
+                _ = wait_flag(&mut cancel_rx_writer) => {
+                    let close_frame = json!({
+                        "type": "session.close",
+                        "event_id": next_event_id(),
+                    });
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        ws_sink.send(WsMessage::Text(close_frame.to_string().into())),
+                    ).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(1), ws_sink.close()).await;
+                    return;
+                }
                 cmd = cmd_rx.recv() => {
                     let Some(cmd) = cmd else {
                         let close_frame = json!({
@@ -317,9 +336,16 @@ async fn connect_doubao(
     });
 
     // Reader task
-    tokio::spawn(async move {
+    let reader_handle = tokio::spawn(async move {
         let mut tracker = CallTracker::default();
-        while let Some(msg) = ws_source.next().await {
+        loop {
+            let msg = tokio::select! {
+                _ = wait_flag(&mut cancel_rx_reader) => break,
+                next = ws_source.next() => match next {
+                    Some(m) => m,
+                    None => break,
+                },
+            };
             let text = match msg {
                 Ok(WsMessage::Text(t)) => t.to_string(),
                 Ok(WsMessage::Binary(b)) => String::from_utf8_lossy(&b).into_owned(),
@@ -490,7 +516,16 @@ async fn connect_doubao(
         }
     });
 
-    Ok(ProviderHandle { cmd_tx, event_rx })
+    tokio::spawn(async move {
+        let _ = tokio::join!(writer_handle, reader_handle);
+        let _ = done_tx.send(true);
+    });
+
+    Ok(ProviderHandle {
+        cmd_tx,
+        event_rx,
+        shutdown: Some(ProviderShutdown::new(cancel_tx, done_rx)),
+    })
 }
 
 pub fn build_session_create(cfg: &DoubaoVoiceConfig, params: &VoiceSessionParams) -> Value {
@@ -574,6 +609,10 @@ pub fn build_session_create(cfg: &DoubaoVoiceConfig, params: &VoiceSessionParams
         }
     }
     root
+}
+
+async fn wait_flag(rx: &mut tokio::sync::watch::Receiver<bool>) -> bool {
+    rx.wait_for(|v| *v).await.is_ok()
 }
 
 fn next_event_id() -> String {
@@ -673,9 +712,11 @@ impl CallTracker {
                 .unwrap_or("")
                 .to_string();
             if arguments.trim().is_empty() {
-                if let Some(buf) = self.deltas.get(&call_id) {
-                    arguments = buf.clone();
+                if let Some(buf) = self.deltas.remove(&call_id) {
+                    arguments = buf;
                 }
+            } else {
+                self.deltas.remove(&call_id);
             }
             if name.is_empty() {
                 continue;
@@ -689,7 +730,37 @@ impl CallTracker {
                 arguments,
             });
         }
-        self.deltas.clear();
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn call_tracker_preserves_interleaved_argument_deltas() {
+        let mut tracker = CallTracker::default();
+        tracker.push_delta(&json!({ "call_id": "c1", "delta": "{\"path\":" }));
+        tracker.push_delta(&json!({ "call_id": "c2", "delta": "{\"query\":" }));
+        tracker.push_delta(&json!({ "call_id": "c1", "delta": "\"README.md\"}" }));
+        tracker.push_delta(&json!({ "call_id": "c2", "delta": "\"tokens\"}" }));
+
+        let first = tracker.extract_done(&json!({
+            "call_id": "c1",
+            "name": "read_file"
+        }));
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].call_id, "c1");
+        assert_eq!(first[0].arguments, "{\"path\":\"README.md\"}");
+
+        // Completing c1 must NOT erase c2's buffered deltas.
+        let second = tracker.extract_done(&json!({
+            "call_id": "c2",
+            "name": "search_files"
+        }));
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].call_id, "c2");
+        assert_eq!(second[0].arguments, "{\"query\":\"tokens\"}");
     }
 }

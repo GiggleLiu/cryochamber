@@ -242,7 +242,11 @@ impl VoiceProviderFactory for MockVoiceFactory {
                 }
             });
 
-            Ok(ProviderHandle { cmd_tx, event_rx })
+            Ok(ProviderHandle {
+                cmd_tx,
+                event_rx,
+                shutdown: None,
+            })
         })
     }
 }
@@ -433,6 +437,7 @@ fn fallback_summary_neutralizes_local_markdown_links_but_keeps_https() {
         chamber_id: "c1".into(),
         chamber_dir: tmp.path().to_path_buf(),
         chamber_name: "demo".into(),
+        chamber_generation: String::new(),
         caller: "Visitor".into(),
         started_at: chrono::Local::now().naive_local(),
         duration_secs: 15,
@@ -1195,4 +1200,109 @@ async fn collaborator_voice_delegation_respects_shared_write_limiter() {
         before_count, after_count,
         "rate-limited delegation must not write to inbox"
     );
+}
+
+#[test]
+fn overlapping_project_dir_blocks_private_chamber_docs_for_non_owners() {
+    let tmp = tempfile::tempdir().unwrap();
+    let chamber = tmp.path().join("chamber");
+    std::fs::create_dir_all(&chamber).unwrap();
+    std::fs::write(chamber.join("plan.md"), "TOP SECRET OWNER PLAN").unwrap();
+    std::fs::write(chamber.join("NOTES.md"), "TOP SECRET NOTES").unwrap();
+    std::fs::write(chamber.join("README.md"), "Public overview").unwrap();
+    std::fs::write(chamber.join("cryo.toml"), "agent = \"claude\"\n").unwrap();
+
+    // Project dir overlaps the chamber directory itself.
+    let guest_ctx =
+        ProjectContext::with_project_dirs(chamber.clone(), "overlap".into(), vec![chamber.clone()])
+            .with_owner_access(false);
+
+    assert!(guest_ctx.read_file("README.md", None, None).is_ok());
+    assert!(guest_ctx.read_file("plan.md", None, None).is_err());
+    assert!(guest_ctx.read_file("NOTES.md", None, None).is_err());
+    assert!(guest_ctx.read_file("cryo.toml", None, None).is_err());
+    assert!(guest_ctx
+        .search_files("TOP SECRET OWNER PLAN", None)
+        .unwrap()
+        .is_empty());
+    assert!(guest_ctx
+        .search_files("TOP SECRET NOTES", None)
+        .unwrap()
+        .is_empty());
+
+    // Owners can still read plan.md and NOTES.md, while cryo.toml stays blocked.
+    let owner_ctx =
+        ProjectContext::with_project_dirs(chamber.clone(), "overlap".into(), vec![chamber])
+            .with_owner_access(true);
+    assert!(owner_ctx
+        .read_file("plan.md", None, None)
+        .unwrap()
+        .content
+        .contains("TOP SECRET OWNER PLAN"));
+    assert!(owner_ctx.read_file("cryo.toml", None, None).is_err());
+}
+
+#[test]
+fn nested_gitignore_rules_apply_relative_to_their_containing_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let chamber = tmp.path().join("chamber");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&chamber).unwrap();
+    std::fs::create_dir_all(repo.join("sub/deep")).unwrap();
+    // Anchored rule `/secret.txt` inside `sub/.gitignore` must match ONLY
+    // `sub/secret.txt`, NOT `secret.txt` at repo root and NOT `sub/deep/secret.txt`.
+    std::fs::write(repo.join("sub/.gitignore"), "/secret.txt\n").unwrap();
+    std::fs::write(repo.join("secret.txt"), "root ok\n").unwrap();
+    std::fs::write(repo.join("sub/secret.txt"), "sub ignored\n").unwrap();
+    std::fs::write(repo.join("sub/deep/secret.txt"), "deep ok\n").unwrap();
+
+    let ctx = ProjectContext::with_project_dirs(chamber, "nested".into(), vec![repo]);
+    assert!(ctx.read_file("secret.txt", None, None).is_ok());
+    assert!(ctx.read_file("sub/secret.txt", None, None).is_err());
+    assert!(ctx.read_file("sub/deep/secret.txt", None, None).is_ok());
+}
+
+#[tokio::test]
+async fn chamber_reset_prevents_stale_voice_summary_publication() {
+    use cryochamber::hub::voice::summary::{finalize_call, CallRecord, TranscriptTurn};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let chamber = tmp.path().join("alpha");
+    std::fs::create_dir_all(&chamber).unwrap();
+    std::fs::write(chamber.join("cryo.toml"), "agent = \"claude\"\n").unwrap();
+
+    let gen_before = cryochamber::lifecycle::chamber_generation(&chamber);
+
+    // Reset the chamber while a call is finalizing.
+    cryochamber::lifecycle::archive_runtime(&chamber).unwrap();
+    let gen_after = cryochamber::lifecycle::chamber_generation(&chamber);
+    assert_ne!(gen_before, gen_after);
+
+    let now = chrono::Local::now().naive_local();
+    let record = CallRecord {
+        call_id: "call_stale_gen".into(),
+        chamber_id: "alpha".into(),
+        chamber_dir: chamber.clone(),
+        chamber_name: "alpha".into(),
+        chamber_generation: gen_before,
+        caller: "Alice".into(),
+        started_at: now,
+        duration_secs: 42,
+        turns: vec![TranscriptTurn {
+            speaker: "Alice".into(),
+            text: "Hello before reset".into(),
+            timestamp: now,
+        }],
+        cited_files: vec![],
+        cited_urls: vec![],
+        delegated_tasks: vec![],
+    };
+
+    let (tx, _rx) = tokio::sync::broadcast::channel(8);
+    let finalized = finalize_call(record, None, tx).await.unwrap();
+    assert!(finalized.is_none());
+    assert!(cryochamber::message::read_outbox(&chamber)
+        .unwrap()
+        .is_empty());
+    assert!(!chamber.join("calls").exists());
 }

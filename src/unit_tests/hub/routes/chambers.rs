@@ -49,6 +49,7 @@ async fn get_chambers_refreshes_runtime_fields_from_disk() {
             agent_override: None,
             max_session_duration_override: None,
             instance_id: None,
+            run_id: None,
             session_active: false,
             previous_session_crashed: false,
         },
@@ -728,4 +729,41 @@ mod path_under {
             Path::new("/tmp/workspace/../escape")
         ));
     }
+}
+
+#[tokio::test]
+async fn invite_redacts_config_error_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha");
+    std::fs::create_dir_all(&alpha).unwrap();
+    // Invalid TOML containing a secret-looking value.
+    std::fs::write(
+        alpha.join("cryo.toml"),
+        "agent = \"claude\"\n[provider.env]\nAPI_KEY = \"sk-super-secret-value\" bad syntax\n",
+    )
+    .unwrap();
+
+    let app = Arc::new(AppState::local_only(dir.path().to_path_buf()));
+    app.refresh();
+    let alpha_id = crate::hub::discovery::encode_id(&alpha.canonicalize().unwrap());
+
+    // Owner sees full diagnostic.
+    let Json(owner_val) = get_chambers(State(app.clone()), None).await;
+    let owner_err = owner_val.as_array().unwrap()[0]["config_error"]
+        .as_str()
+        .unwrap();
+    assert!(owner_err.contains("bad syntax") || owner_err.contains("TOML"));
+
+    // Invite sees generic redacted error with no raw TOML contents.
+    let invite_role = crate::hub::tokens::Role::Invite {
+        name: "Guest".into(),
+        chambers: vec![alpha_id],
+        access: crate::hub::tokens::InviteAccess::Visitor,
+    };
+    let Json(invite_val) = get_chambers(State(app), Some(axum::Extension(invite_role))).await;
+    let invite_err = invite_val.as_array().unwrap()[0]["config_error"]
+        .as_str()
+        .unwrap();
+    assert_eq!(invite_err, "Configuration error in chamber config");
+    assert!(!invite_err.contains("sk-super-secret-value"));
 }

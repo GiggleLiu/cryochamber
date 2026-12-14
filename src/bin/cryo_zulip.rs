@@ -122,8 +122,14 @@ fn cmd_init(
         topic: topic.map(|t| t.to_string()),
         last_message_id,
         last_pushed_session: None,
+        last_pushed_run_id: None,
     };
-    cryochamber::zulip_sync::save_sync_state(&zulip_sync_path(&dir), &sync_state)?;
+    {
+        let _lock = cryochamber::persistence::FileLock::lock_exclusive(
+            &cryochamber::zulip_sync::sync_lock_path(&dir),
+        )?;
+        cryochamber::zulip_sync::save_sync_state(&zulip_sync_path(&dir), &sync_state)?;
+    }
 
     copy_zuliprc_to_project(Path::new(config_path), &dir)?;
     ensure_cryo_gitignored(&dir)?;
@@ -218,9 +224,7 @@ fn cmd_pull() -> Result<()> {
     let (client, mut sync_state) = load_client_from_project(&dir)?;
 
     println!("Pulling messages from stream '{}'...", sync_state.stream);
-    if pull_zulip_messages_into_inbox(&dir, &client, &mut sync_state)? {
-        cryochamber::zulip_sync::save_sync_state(&zulip_sync_path(&dir), &sync_state)?;
-    }
+    pull_zulip_messages_into_inbox(&dir, &client, &mut sync_state)?;
 
     let inbox = MessageStore::new(dir).read_inbox_named()?;
     println!("Inbox: {} message(s)", inbox.len());
@@ -229,7 +233,7 @@ fn cmd_pull() -> Result<()> {
 
 fn cmd_push() -> Result<()> {
     let dir = cryochamber::work_dir()?;
-    let (client, mut sync_state) = load_client_from_project(&dir)?;
+    let (client, sync_state) = load_client_from_project(&dir)?;
 
     let log = cryochamber::log::log_path(&dir);
     let latest = cryochamber::log::read_latest_session(&log)?;
@@ -240,11 +244,15 @@ fn cmd_push() -> Result<()> {
     };
 
     let state_file = cryochamber::state::state_path(&dir);
-    let session_num = cryochamber::state::load_state(&state_file)?
-        .map(|s| s.session_number)
-        .unwrap_or(0);
+    let timer_state = cryochamber::state::load_state(&state_file)?;
+    let session_num = timer_state.as_ref().map(|s| s.session_number).unwrap_or(0);
+    let run_id = timer_state.as_ref().and_then(|s| s.run_id.clone());
 
-    if sync_state.last_pushed_session == Some(session_num) {
+    if cryochamber::zulip_sync::is_session_already_pushed(
+        &sync_state,
+        session_num,
+        run_id.as_deref(),
+    ) {
         println!("Session {session_num} already pushed. Skipping.");
         return Ok(());
     }
@@ -258,8 +266,10 @@ fn cmd_push() -> Result<()> {
     );
     client.send_message(sync_state.stream_id, topic, &comment)?;
 
-    sync_state.last_pushed_session = Some(session_num);
-    cryochamber::zulip_sync::save_sync_state(&zulip_sync_path(&dir), &sync_state)?;
+    cryochamber::zulip_sync::update_sync_state(&dir, |state| {
+        state.last_pushed_session = Some(session_num);
+        state.last_pushed_run_id = run_id.clone();
+    })?;
 
     println!("Push complete.");
     Ok(())
@@ -321,7 +331,6 @@ fn cmd_unsync() -> Result<()> {
 
 struct ZulipSyncLoopBackend {
     dir: PathBuf,
-    sync_path: PathBuf,
     sync_state: Option<(ZulipClient, cryochamber::zulip_sync::ZulipSyncState)>,
     pull_errors: cryochamber::sync_common::TransientErrorLog,
     push_errors: cryochamber::sync_common::TransientErrorLog,
@@ -343,18 +352,11 @@ impl SyncLoopBackend for ZulipSyncLoopBackend {
             }
         };
 
-        // Pull: Zulip -> inbox
+        // Pull: Zulip -> inbox (persists receipt + merged cursor atomically under lock)
         match pull_zulip_messages_into_inbox(&self.dir, &client, &mut sync_state) {
-            Ok(cursor_changed) => {
+            Ok(_) => {
                 if let Some(line) = self.pull_errors.recovered() {
                     eprintln!("Zulip sync: {line}");
-                }
-                if cursor_changed {
-                    if let Err(e) =
-                        cryochamber::zulip_sync::save_sync_state(&self.sync_path, &sync_state)
-                    {
-                        eprintln!("Zulip sync: failed to save state: {e}");
-                    }
                 }
             }
             Err(e) => match cryochamber::sync_common::classify_sync_error(&e) {
@@ -363,7 +365,8 @@ impl SyncLoopBackend for ZulipSyncLoopBackend {
                         reason: format!("zulip sync pull auth/config error: {e:#}"),
                     });
                 }
-                cryochamber::sync_common::SyncErrorKind::Transient => {
+                cryochamber::sync_common::SyncErrorKind::PermanentMessage
+                | cryochamber::sync_common::SyncErrorKind::Transient => {
                     if let Some(line) = self.pull_errors.failed(&e) {
                         eprintln!("Zulip sync: {line}");
                     }
@@ -393,7 +396,8 @@ impl SyncLoopBackend for ZulipSyncLoopBackend {
                         reason: format!("zulip sync push auth/config error: {e:#}"),
                     });
                 }
-                cryochamber::sync_common::SyncErrorKind::Transient => {
+                cryochamber::sync_common::SyncErrorKind::PermanentMessage
+                | cryochamber::sync_common::SyncErrorKind::Transient => {
                     if let Some(line) = self.push_errors.failed(&e) {
                         eprintln!("Zulip sync: {line}");
                     }
@@ -410,7 +414,6 @@ fn pull_zulip_messages_into_inbox(
     client: &ZulipClient,
     sync_state: &mut cryochamber::zulip_sync::ZulipSyncState,
 ) -> Result<bool> {
-    let store = MessageStore::new(dir.to_path_buf());
     let result = client.fetch_messages_since(
         sync_state.stream_id,
         Some(sync_state.topic_name()),
@@ -418,7 +421,24 @@ fn pull_zulip_messages_into_inbox(
         Some(&sync_state.self_email),
     )?;
 
+    // Serialize local ingestion, receipt persistence, and cursor merging across
+    // concurrent `cryo-zulip pull`, `cryo-zulip push`, and `sync-daemon`.
+    let _lock = cryochamber::persistence::FileLock::lock_exclusive(
+        &cryochamber::zulip_sync::sync_lock_path(dir),
+    )?;
+    let store = MessageStore::new(dir.to_path_buf());
+    let mut receipt = cryochamber::zulip_sync::ZulipImportReceipt::load_or_seed(dir)?;
+
     for msg in &result.messages {
+        let parsed_id = msg
+            .metadata
+            .get("zulip_message_id")
+            .and_then(|s| s.parse::<u64>().ok());
+        if let Some(id) = parsed_id {
+            if receipt.contains(id) {
+                continue;
+            }
+        }
         let msg_id = msg
             .metadata
             .get("zulip_message_id")
@@ -437,25 +457,31 @@ fn pull_zulip_messages_into_inbox(
         let mut msg = msg.clone();
         msg.body = body;
         store.send_in(&msg)?;
-    }
-
-    let new_last_id = cryochamber::zulip_sync::remember_seen_message_id(
-        sync_state.last_message_id,
-        result.newest_seen_id,
-    );
-    if let Some(id) = new_last_id {
-        if sync_state.last_message_id != Some(id) {
-            sync_state.last_message_id = Some(id);
-            return Ok(true);
+        if let Some(id) = parsed_id {
+            receipt.record(id);
+            receipt.save(dir)?;
         }
     }
-    Ok(false)
+
+    let mut changed = false;
+    if let Some(updated) = cryochamber::zulip_sync::update_sync_state_locked(dir, |state| {
+        let merged = cryochamber::zulip_sync::remember_seen_message_id(
+            state.last_message_id,
+            result.newest_seen_id,
+        );
+        if merged != state.last_message_id {
+            state.last_message_id = merged;
+            changed = true;
+        }
+    })? {
+        *sync_state = updated;
+    }
+    Ok(changed)
 }
 
 fn cmd_sync_daemon(interval_override: Option<u64>) -> Result<()> {
     let interval = resolve_interval(interval_override)?;
     let dir = cryochamber::work_dir()?;
-    let sync_path = zulip_sync_path(&dir);
 
     eprintln!("Zulip sync daemon started (PID {})", std::process::id());
     let pid_path = cryochamber::zulip_sync::sync_pid_path(&dir);
@@ -476,7 +502,6 @@ fn cmd_sync_daemon(interval_override: Option<u64>) -> Result<()> {
     let interval_dur = std::time::Duration::from_secs(interval);
     let mut backend = ZulipSyncLoopBackend {
         dir: dir.clone(),
-        sync_path,
         sync_state: None,
         pull_errors: cryochamber::sync_common::TransientErrorLog::new("pull"),
         push_errors: cryochamber::sync_common::TransientErrorLog::new("push"),
@@ -493,6 +518,12 @@ fn cmd_sync_daemon(interval_override: Option<u64>) -> Result<()> {
     Ok(())
 }
 
+fn should_externalize_local_links(msg: &cryochamber::message::Message) -> bool {
+    msg.from == "agent"
+        && msg.metadata.get("kind").map(String::as_str) != Some("call_summary")
+        && !msg.metadata.contains_key("shared_from")
+}
+
 fn push_outbox(
     dir: &Path,
     client: &ZulipClient,
@@ -503,14 +534,10 @@ fn push_outbox(
         dir,
         |filename| format!("Zulip sync: posted outbox/{filename}"),
         |msg, body| {
-            // Voice call summaries carry untrusted caller transcripts/notes
-            // (including from read-only invite links), so never interpret
-            // markdown links in them as local chamber attachment uploads.
-            let body_to_send = if msg.metadata.get("kind").map(String::as_str)
-                == Some("call_summary")
-            {
-                body.to_string()
-            } else {
+            // Only expand chamber-local markdown links into Zulip uploads for
+            // direct agent-authored replies — never for voice call summaries or
+            // shared/participant-authored messages.
+            let body_to_send = if should_externalize_local_links(msg) {
                 // Upload any chamber-local files the message links to, and fix up
                 // image syntax Zulip would otherwise render as literal text.
                 let (rewritten, warnings) = cryochamber::channel::zulip::externalize_local_links(
@@ -523,6 +550,8 @@ fn push_outbox(
                     eprintln!("Zulip sync: {warning}");
                 }
                 rewritten
+            } else {
+                body.to_string()
             };
             client
                 .send_message(sync_state.stream_id, topic, &body_to_send)

@@ -176,6 +176,32 @@ pub fn overlay_config(
     config
 }
 
+/// True when `host` names a loopback address (`localhost`, `127.0.0.0/8`, `::1`).
+pub fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if unbracketed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    unbracketed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Enforce that open (unauthenticated) mode may only bind loopback hosts.
+pub fn validate_bind_policy(host: &str, public: bool) -> Result<()> {
+    if !public && !is_loopback_host(host) {
+        anyhow::bail!(
+            "Refusing to run open (unauthenticated) mode on non-loopback host '{host}'. \
+             Bind to 127.0.0.1 / ::1 / localhost, or enable bearer authentication with --public."
+        );
+    }
+    Ok(())
+}
+
 /// Load the hub config, apply any CLI overrides, and persist them. This is the
 /// `cryohub start` path — the one place flags become configuration. The
 /// service unit's `cryohub daemon` uses [`overlay_config`] without saving.
@@ -187,6 +213,7 @@ pub fn effective_config(
 ) -> Result<HubConfig> {
     let base = load_or_create_config()?;
     let config = overlay_config(base.clone(), host, port, public, default_agent);
+    validate_bind_policy(&config.host, config.public)?;
     if config != base {
         save_config(&config)?;
     }

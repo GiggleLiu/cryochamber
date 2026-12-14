@@ -12,6 +12,7 @@ fn state_with_instance(instance_id: Option<&str>) -> CryoState {
         agent_override: None,
         max_session_duration_override: None,
         instance_id: instance_id.map(str::to_string),
+        run_id: None,
         session_active: false,
         previous_session_crashed: false,
     }

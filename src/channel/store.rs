@@ -43,6 +43,10 @@ impl MessageStore {
         message::read_outbox_archive(&self.dir)
     }
 
+    pub fn read_outbox_failed_named(&self) -> Result<Vec<(String, Message)>> {
+        message::read_outbox_failed(&self.dir)
+    }
+
     pub fn read_and_archive_inbox(&self) -> Result<Vec<(String, Message)>> {
         let messages = self.read_inbox_named()?;
         if messages.is_empty() {
@@ -62,6 +66,10 @@ impl MessageStore {
         message::archive_outbox_messages(&self.dir, filenames)
     }
 
+    pub fn fail_outbox(&self, filenames: &[String]) -> Result<()> {
+        message::fail_outbox_messages(&self.dir, filenames)
+    }
+
     /// Resolve an archive-stable mailbox id without allowing path traversal.
     pub fn get(&self, id: &str) -> Result<Message> {
         let (mailbox, name) = id
@@ -74,7 +82,11 @@ impl MessageStore {
                 && name.ends_with(".md"),
             "Invalid message id"
         );
-        for folder in [mailbox.to_string(), format!("{mailbox}/archive")] {
+        for folder in [
+            mailbox.to_string(),
+            format!("{mailbox}/archive"),
+            format!("{mailbox}/failed"),
+        ] {
             let path = self.dir.join("messages").join(folder).join(name);
             if path.exists() {
                 let root = self.dir.join("messages").canonicalize()?;
@@ -95,6 +107,7 @@ impl MessageStore {
             ("inbox", self.read_inbox_archive_named()?),
             ("outbox", self.read_outbox_named()?),
             ("outbox", self.read_outbox_archive_named()?),
+            ("outbox", self.read_outbox_failed_named()?),
         ] {
             all.extend(
                 rows.into_iter()
@@ -180,7 +193,13 @@ impl MessageStore {
         limit: usize,
     ) -> Result<(Vec<PageRow>, Option<String>)> {
         let mut files = std::collections::BTreeMap::new();
-        for source in ["inbox", "inbox/archive", "outbox", "outbox/archive"] {
+        for source in [
+            "inbox",
+            "inbox/archive",
+            "outbox",
+            "outbox/archive",
+            "outbox/failed",
+        ] {
             let top = source.split('/').next().unwrap();
             for file in message::list_message_files(&self.dir.join("messages").join(source))? {
                 let cursor = format!("{}|{top}", file.filename);
@@ -193,18 +212,14 @@ impl MessageStore {
         let mut next = None;
         let mut files = files.into_iter().rev().peekable();
         while let Some((cursor, (source, file))) = files.next() {
-            // A watcher/bridge may archive between listing and opening.
+            // A watcher/bridge may archive or quarantine between listing and opening.
             let parsed = message::parse_message_file(&file.path).or_else(|error| {
-                if source.ends_with("/archive") {
+                if source.contains('/') {
                     return Err(error);
                 }
-                message::parse_message_file(
-                    &self
-                        .dir
-                        .join("messages")
-                        .join(&source)
-                        .join("archive")
-                        .join(&file.filename),
+                let base = self.dir.join("messages").join(&source);
+                message::parse_message_file(&base.join("archive").join(&file.filename)).or_else(
+                    |_| message::parse_message_file(&base.join("failed").join(&file.filename)),
                 )
             });
             match parsed {

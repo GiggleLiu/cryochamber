@@ -139,22 +139,59 @@ impl TransientErrorLog {
     }
 }
 
-/// Classification of a sync backend error. Used to decide whether a failure
-/// is worth halting the loop over (`AuthOrConfig` — misconfiguration that
-/// won't self-heal) or whether the loop should keep going (`Transient` —
-/// network blip, rate limit, 5xx).
+/// Classification of a sync backend error:
+/// - `AuthOrConfig`: account-wide auth, permission, or target misconfiguration
+///   that will not self-heal. Queued messages MUST remain queued and the sync
+///   loop should halt with a clear diagnostic.
+/// - `PermanentMessage`: rejection specific to a single message payload (e.g.,
+///   HTTP 400 validation error, 413 Payload Too Large, 422 Unprocessable). Move
+///   that message to `outbox/failed/` so it stays inspectable without wedging
+///   later messages.
+/// - `Transient`: network blip, rate limit (429), or 5xx. Leave queued and retry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncErrorKind {
     AuthOrConfig,
+    PermanentMessage,
     Transient,
 }
 
-/// Heuristic classification of anyhow errors from Zulip pull/push calls.
-/// We don't own the channel layer's error types (stringified API errors),
-/// so we match on well-known substrings in the full error chain. Anything
+/// Optional structured error a sync backend can return to declare its exact
+/// [`SyncErrorKind`] without relying solely on string heuristics.
+#[derive(Debug)]
+pub struct ClassifiedSyncError {
+    pub kind: SyncErrorKind,
+    pub message: String,
+}
+
+impl ClassifiedSyncError {
+    pub fn new(kind: SyncErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ClassifiedSyncError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ClassifiedSyncError {}
+
+/// Classify anyhow errors from sync pull/push calls.
+/// Prefers an embedded [`ClassifiedSyncError`] anywhere in the error chain, and
+/// falls back to well-known substrings for unstructured errors. Anything
 /// unrecognized is `Transient` by default — we'd rather keep running on an
-/// unclassified hiccup than halt on one.
+/// unclassified hiccup than halt or discard messages on one.
 pub fn classify_sync_error(err: &anyhow::Error) -> SyncErrorKind {
+    for cause in err.chain() {
+        if let Some(classified) = cause.downcast_ref::<ClassifiedSyncError>() {
+            return classified.kind;
+        }
+    }
+
     let text: String = err.chain().map(|c| format!("{c}\n")).collect();
     let lower = text.to_ascii_lowercase();
     const AUTH_MARKERS: &[&str] = &[
@@ -173,10 +210,33 @@ pub fn classify_sync_error(err: &anyhow::Error) -> SyncErrorKind {
         "not authenticated",
         "must authenticate",
         "resource not accessible",
+        "stream_does_not_exist",
+        "stream does not exist",
+        "channel does not exist",
     ];
     if AUTH_MARKERS.iter().any(|m| lower.contains(m)) {
         return SyncErrorKind::AuthOrConfig;
     }
+
+    const PERMANENT_MESSAGE_MARKERS: &[&str] = &[
+        "http status: 400",
+        "http status: 413",
+        "http status: 422",
+        "http 400",
+        "http 413",
+        "http 422",
+        "400 bad request",
+        "413 payload too large",
+        "413 content too large",
+        "422 unprocessable",
+        "message must not be empty",
+        "message too long",
+        "content too long",
+    ];
+    if PERMANENT_MESSAGE_MARKERS.iter().any(|m| lower.contains(m)) {
+        return SyncErrorKind::PermanentMessage;
+    }
+
     SyncErrorKind::Transient
 }
 
@@ -249,20 +309,15 @@ pub fn watch_outbox(dir: &Path, tx: Sender<()>) -> Result<notify::RecommendedWat
 
 /// Push queued outbox messages to the backend in filename (timestamp) order.
 ///
-/// Failure handling is per-message so one bad message can't jam the queue:
-/// - A **transient** failure (5xx, network blip, timeout — `Transient`) stops
-///   the cycle and returns the error, leaving this and every later message in
-///   the outbox so ordering is preserved and they retry next cycle.
-/// - A **permanent** failure (`AuthOrConfig`) does not wedge the outbox: we log
-///   loudly and archive the offending message anyway, so a body the backend
-///   will always reject (too long, invalid chars) can't starve every message
-///   queued behind it, then continue with the rest.
-///
-/// A genuine credential failure normally halts the loop earlier on the pull
-/// side, before send runs, so in practice this permanent-skip path handles
-/// message-specific rejections rather than account-wide auth. This also assumes
-/// a single sync daemon owns the outbox: running GitHub and Zulip sync against
-/// the same outbox concurrently is unsupported (GitHub sync is deprecated).
+/// Failure handling separates queue-preserving errors from message-specific rejections:
+/// - **Transient** failures (5xx, network blip, timeout, 429) stop the cycle and
+///   return the error, leaving this and every later message queued for retry.
+/// - **AuthOrConfig** failures (401/403, missing stream, bad credentials) ALSO
+///   leave every queued message untouched and propagate the error so the outer
+///   sync loop can halt cleanly without draining the outbox.
+/// - **PermanentMessage** failures (confirmed 400/413/422 payload rejections)
+///   move only the offending message to `messages/outbox/failed/` and continue
+///   delivering later messages so one bad body cannot wedge the queue.
 pub fn push_outbox_messages(
     dir: &Path,
     success_message: impl Fn(&str) -> String,
@@ -293,19 +348,20 @@ pub fn push_outbox_messages_with_meta(
                 store.archive_outbox(std::slice::from_ref(&filename))?;
             }
             Err(e) => match classify_sync_error(&e) {
-                SyncErrorKind::Transient => {
-                    // Retriable: stop now and preserve ordering. This message and
-                    // everything after it stay queued for the next cycle.
+                SyncErrorKind::Transient | SyncErrorKind::AuthOrConfig => {
+                    // Retriable or account/config failure: keep this message and
+                    // everything behind it queued, and propagate to the caller so
+                    // AuthOrConfig halts the sync loop cleanly.
                     return Err(e).with_context(|| format!("Failed to post outbox/{filename}"));
                 }
-                SyncErrorKind::AuthOrConfig => {
-                    // Permanent rejection for this specific message. Archiving it
-                    // lets the queue advance instead of re-posting the same doomed
-                    // body every cycle and starving every message behind it.
+                SyncErrorKind::PermanentMessage => {
+                    // Confirmed message-specific rejection. Move it to
+                    // messages/outbox/failed/ so operators can inspect it and
+                    // later messages in the outbox can still be delivered.
                     eprintln!(
-                        "Sync: permanently rejected outbox/{filename} ({e:#}); archiving to unblock the queue"
+                        "Sync: permanently rejected outbox/{filename} ({e:#}); moving to messages/outbox/failed/"
                     );
-                    store.archive_outbox(std::slice::from_ref(&filename))?;
+                    store.fail_outbox(std::slice::from_ref(&filename))?;
                 }
             },
         }

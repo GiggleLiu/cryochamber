@@ -306,7 +306,7 @@ async fn matrix_chamber_routes() {
 
     // Conversation history is chamber-scoped; `status`/`todos` are working
     // state and belong to the owner-only matrix below.
-    for verb in ["messages", "threads"] {
+    for verb in ["messages"] {
         let alpha = format!("/api/chambers/{}/{verb}", m.alpha);
         let beta = format!("/api/chambers/{}/{verb}", m.beta);
 

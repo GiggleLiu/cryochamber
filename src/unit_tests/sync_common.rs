@@ -265,12 +265,13 @@ fn push_outbox_messages_stops_on_transient_error_and_leaves_message_unarchived()
 }
 
 #[test]
-fn push_outbox_messages_skips_permanently_rejected_message_and_delivers_later_ones() {
+fn push_outbox_messages_quarantines_permanently_rejected_message_and_delivers_later_ones() {
     let dir = tempfile::tempdir().unwrap();
     let store = crate::channel::store::MessageStore::new(dir.path().to_path_buf());
 
     // Poison message queued first (earlier timestamp), good message second.
-    // A body the backend will always reject must not wedge the whole outbox.
+    // A body the backend will always reject (HTTP 400 / 413 / 422) must move
+    // to messages/outbox/failed/ instead of wedging the whole outbox.
     let mut poison = message("agent", "Reply", "POISON");
     poison.timestamp = "2020-01-01T00:00:00".parse().unwrap();
     let mut good = message("agent", "Reply", "good");
@@ -284,8 +285,7 @@ fn push_outbox_messages_skips_permanently_rejected_message_and_delivers_later_on
         |_| "posted".to_string(),
         |body| {
             if body == "POISON" {
-                // Permanent (auth/config-classified) rejection.
-                anyhow::bail!("http status: 403 forbidden");
+                anyhow::bail!("http status: 400 (Message must not be empty)");
             }
             delivered.push(body.to_string());
             Ok(())
@@ -295,9 +295,40 @@ fn push_outbox_messages_skips_permanently_rejected_message_and_delivers_later_on
 
     // The good message still went out even though the poison one was ahead of it.
     assert_eq!(delivered, vec!["good".to_string()]);
-    // Both left the outbox: poison archived to unblock, good archived on success.
+    // Both left the active outbox: poison quarantined in outbox/failed, good in outbox/archive.
     assert!(store.read_outbox_named().unwrap().is_empty());
-    assert_eq!(store.read_outbox_archive_named().unwrap().len(), 2);
+    assert_eq!(store.read_outbox_archive_named().unwrap().len(), 1);
+    let failed = store.read_outbox_failed_named().unwrap();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].1.body, "POISON");
+}
+
+#[test]
+fn push_outbox_messages_preserves_queue_on_auth_or_config_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::channel::store::MessageStore::new(dir.path().to_path_buf());
+
+    let mut first = message("agent", "Reply", "first");
+    first.timestamp = "2020-01-01T00:00:00".parse().unwrap();
+    let mut second = message("agent", "Reply", "second");
+    second.timestamp = "2020-01-01T00:00:01".parse().unwrap();
+    store.send_out(&first).unwrap();
+    store.send_out(&second).unwrap();
+
+    // An HTTP 401/403 authorization error MUST NOT silently archive or fail
+    // queued messages — it must leave the outbox untouched and propagate the
+    // error so the sync loop halts cleanly.
+    let err = push_outbox_messages(
+        dir.path(),
+        |_| "posted".to_string(),
+        |_| anyhow::bail!("http status: 403 forbidden"),
+    )
+    .unwrap_err();
+
+    assert_eq!(classify_sync_error(&err), SyncErrorKind::AuthOrConfig);
+    assert_eq!(store.read_outbox_named().unwrap().len(), 2);
+    assert!(store.read_outbox_archive_named().unwrap().is_empty());
+    assert!(store.read_outbox_failed_named().unwrap().is_empty());
 }
 
 #[test]
@@ -379,6 +410,33 @@ fn classify_sync_error_treats_unknown_as_transient() {
             "expected Transient for {msg:?}"
         );
     }
+}
+
+#[test]
+fn classify_sync_error_detects_permanent_message_and_structured_errors() {
+    for msg in [
+        "POST /messages failed: http status: 400 (BAD_REQUEST: Message must not be empty)",
+        "http status: 413",
+        "HTTP 422: unprocessable entity",
+    ] {
+        let err = anyhow::anyhow!(msg.to_string());
+        assert_eq!(
+            classify_sync_error(&err),
+            SyncErrorKind::PermanentMessage,
+            "expected PermanentMessage for {msg:?}"
+        );
+    }
+
+    // Structured ClassifiedSyncError overrides string heuristics.
+    let structured = anyhow::Error::new(ClassifiedSyncError::new(
+        SyncErrorKind::AuthOrConfig,
+        "http status: 400 (STREAM_DOES_NOT_EXIST: stream deleted)",
+    ))
+    .context("POST /messages failed");
+    assert_eq!(
+        classify_sync_error(&structured),
+        SyncErrorKind::AuthOrConfig
+    );
 }
 
 #[test]

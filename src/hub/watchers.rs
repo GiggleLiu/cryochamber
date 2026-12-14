@@ -113,7 +113,7 @@ impl WatcherRegistry {
         dir: &Path,
         tx: tokio::sync::broadcast::Sender<SseEvent>,
     ) {
-        let mut map = self.inner.lock().unwrap();
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if map.contains_key(dir) {
             return;
         }
@@ -124,7 +124,7 @@ impl WatcherRegistry {
 
     /// Drop watchers for any chamber whose path is not in `keep`.
     pub fn retain(&self, keep: &std::collections::BTreeSet<PathBuf>) {
-        let mut map = self.inner.lock().unwrap();
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         // Signal poll threads to stop before dropping their handles.
         for (p, handle) in map.iter() {
             if !keep.contains(p) {
@@ -139,7 +139,7 @@ impl WatcherRegistry {
     /// out from under the notify handle, leaving it tied to the archived dir
     /// instead of the freshly re-created one.
     pub fn drop_watcher(&self, dir: &Path) {
-        let mut map = self.inner.lock().unwrap();
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(handle) = map.remove(dir) {
             handle._stop.store(true, Ordering::Relaxed);
         }

@@ -1,5 +1,5 @@
 //! Chamber attachments over HTTP: uploads land in
-//! `<chamber>/messages/attachments/` (where chat-bridge also materializes
+//! `<chamber>/messages/attachments/` (where uploads and Zulip sync materialize
 //! platform attachments) and are served back with a containment check that
 //! never lets a request name escape that directory.
 
@@ -132,17 +132,31 @@ fn attachments_bytes(dir: &Path) -> u64 {
 /// truncated file when the same content-addressed upload is retried. Existing
 /// entries still have to be regular contained files before replacement.
 fn store_attachment(chamber: &Path, stored: &str, bytes: &[u8]) -> Result<(), StatusCode> {
+    let _lock = crate::persistence::FileLock::lock_exclusive(
+        &chamber.join(".cryo").join(".attachments.lock"),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let dir = attachments_dir(chamber);
     std::fs::create_dir_all(&dir).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let root = contained_attachments_dir(chamber).ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
     let path = root.join(stored);
-    match std::fs::symlink_metadata(&path) {
+    let existing_len = match std::fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.file_type().is_file() => {
             contained_file(&root, stored).ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+            metadata.len()
         }
         Ok(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
         Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    // Enforce exact projected quota under the per-chamber lock so neither a
+    // single upload nor concurrent uploads can push the directory over the cap.
+    let used = attachments_bytes(&root);
+    let projected = used
+        .saturating_sub(existing_len)
+        .saturating_add(bytes.len() as u64);
+    if projected > MAX_ATTACHMENTS_DIR_BYTES {
+        return Err(StatusCode::INSUFFICIENT_STORAGE);
     }
     crate::persistence::write_durable(&path, bytes).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }

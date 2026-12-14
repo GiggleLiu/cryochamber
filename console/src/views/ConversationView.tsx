@@ -1,6 +1,3 @@
-import { ThreadReplies } from '../components/ThreadReplies'
-import type { ChamberMessage, ThreadSummary } from '../api/types'
-import { accountKey } from '../lib/account'
 import {
   Fragment,
   useCallback,
@@ -148,98 +145,11 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
   const historyLoaded = loadedChambers.includes(chamberId)
   const messageCount = messages?.length ?? 0
 
-  const [threadState, setThreadState] = useState<{
-    chamberId: string
-    summaries: ThreadSummary[]
-    available: boolean
-  }>({ chamberId, summaries: [], available: false })
-  const [threadError, setThreadError] = useState('')
-  const [threadRetry, setThreadRetry] = useState(0)
-  const [threadView, setThreadView] = useState<{
-    chamberId: string
-    root: ChamberMessage
-  } | null>(null)
-  const openThread = threadView?.chamberId === chamberId ? threadView.root : null
-  const [readRevision, setReadRevision] = useState(0)
-  const creds = useAppStore((s) => s.creds)
-  const threadReadPrefix = `agent-console.thread-read.${creds ? accountKey(creds) : 'app'}.${chamberId}.`
-  const summaries = threadState.chamberId === chamberId ? threadState.summaries : []
-  const threadsAvailable = threadState.chamberId === chamberId && threadState.available
-
-  useEffect(() => {
-    setThreadView(null)
-    setThreadError('')
-  }, [chamberId])
-
-  useEffect(() => {
-    if (!client?.getThreads) return
-    let active = true
-    const timer = setTimeout(() => {
-      void client.getThreads!(chamberId).then(
-        (nextSummaries) => {
-          if (active) {
-            setThreadState({ chamberId, summaries: nextSummaries, available: true })
-            setThreadError('')
-          }
-        },
-        (e: unknown) => {
-          if (active && !isUnauthorized(e) && !(e instanceof ApiError && e.status === 404)) {
-            setThreadError('Could not refresh thread activity.')
-          }
-        },
-      )
-    }, 200)
-    return () => {
-      active = false
-      clearTimeout(timer)
-    }
-  }, [client, chamberId, messages, threadRetry, historyLoaded])
-
-  // Top-level room stream: keep call summaries and stream messages, keep thread
-  // replies inside their thread sheet (so shared copies never duplicate them),
-  // and ensure roots referenced by thread summaries remain openable.
-  const streamMessages = useMemo(() => {
-    const rows = new Map((messages ?? []).filter((m) => !m.threadId).map((m) => [m.id, m]))
-    for (const summary of threadState.chamberId === chamberId ? threadState.summaries : []) {
-      if (!rows.has(summary.root.id)) rows.set(summary.root.id, summary.root)
-    }
-    return sortByKey([...rows.values()])
-  }, [messages, threadState, chamberId])
+  // Flat room stream: sort messages chronologically; legacy thread replies (if
+  // any exist in older mailboxes) still appear inline in time order.
+  const streamMessages = useMemo(() => sortByKey([...(messages ?? [])]), [messages])
   const firstVisible = Math.max(0, streamMessages.length - visibleCount)
   const visibleMessages = streamMessages.slice(firstVisible)
-  const unreadThreads = useMemo(
-    () =>
-      summaries.filter(
-        (s) => s.latest > (localStorage.getItem(threadReadPrefix + s.root.id) ?? ''),
-      ),
-    [summaries, threadReadPrefix, readRevision],
-  )
-  const markThreadRead = useCallback(
-    (latest: string) => {
-      if (!openThread) return
-      const key = threadReadPrefix + openThread.id
-      if (latest > (localStorage.getItem(key) ?? '')) {
-        localStorage.setItem(key, latest)
-        setReadRevision((n) => n + 1)
-      }
-    },
-    [openThread, threadReadPrefix],
-  )
-  function revealThread(id: string) {
-    const root = streamMessages.find((m) => m.id === id)
-    if (root) setThreadView({ chamberId, root })
-  }
-  function closeThread() {
-    setThreadView(null)
-    requestAnimationFrame(() => {
-      if (document.activeElement === document.body) {
-        scrollRef.current
-          ?.closest('.conversation')
-          ?.querySelector<HTMLTextAreaElement>('.composer textarea')
-          ?.focus({ preventScroll: true })
-      }
-    })
-  }
 
   const scrollToLatest = useCallback((behavior: ScrollBehavior = 'smooth') => {
     const el = scrollRef.current
@@ -520,23 +430,6 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
             </button>
           )}
 
-          {threadError && (
-            <p className="alert" role="alert">
-              {threadError}{' '}
-              <button onClick={() => setThreadRetry((n) => n + 1)}>Retry</button>
-            </p>
-          )}
-          {unreadThreads.length > 0 && (
-            <nav className="thread-activity" aria-label="New thread replies">
-              <span>New replies</span>
-              {unreadThreads.map((s) => (
-                <button key={s.root.id} onClick={() => revealThread(s.root.id)}>
-                  {s.root.subject || s.root.body.slice(0, 60)} · {s.count}
-                </button>
-              ))}
-            </nav>
-          )}
-
           {visibleMessages.map((m, i) => {
             const prev = visibleMessages[i - 1]
             const seconds = messageSeconds(m)
@@ -620,32 +513,8 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
                             {copiedMessageId === m.id ? 'Copied' : 'Copy'}
                           </button>
                         )}
-                        {m.sharedFrom && (
-                          <button
-                            className="message-action shared-origin"
-                            onClick={() => revealThread(m.sharedFrom!)}
-                          >
-                            Shared from thread ↗
-                          </button>
-                        )}
                         <MessageBody source={m.body} fetchBlob={fetchBlob} chamberId={hubChamberId} />
                       </div>
-                      {threadsAvailable &&
-                        !m.sharedFrom &&
-                        (canAct || summaries.some((s) => s.root.id === m.id)) && (
-                          <button
-                            type="button"
-                            className="message-action thread-toggle"
-                            aria-haspopup="dialog"
-                            onClick={() => revealThread(m.id)}
-                          >
-                            {summaries.some((s) => s.root.id === m.id)
-                              ? `${summaries.find((s) => s.root.id === m.id)!.count} replies${
-                                  unreadThreads.some((s) => s.root.id === m.id) ? ' · new' : ''
-                                }`
-                              : 'Reply in thread'}
-                          </button>
-                        )}
                     </div>
                   </div>
                 )}
@@ -653,9 +522,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
             )
           })}
 
-          {(outbox ?? [])
-            .filter((o) => !o.threadId)
-            .map((o) => (
+          {(outbox ?? []).map((o) => (
             <div className="msg-row msg-self msg-pending" key={o.clientId}>
               <div className="msg-col">
                 <div className="bubble">
@@ -724,18 +591,6 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
             </p>
           )}
         </div>
-      )}
-
-      {openThread && (
-        <ThreadReplies
-          key={`${chamberId}:${openThread.id}`}
-          chamberId={chamberId}
-          hubChamberId={hubChamberId}
-          root={openThread}
-          revision={`${summaries.find((s) => s.root.id === openThread.id)?.count ?? 0}:${summaries.find((s) => s.root.id === openThread.id)?.latest ?? ''}`}
-          onRead={markThreadRead}
-          onClose={closeThread}
-        />
       )}
 
       {transcriptSheet && (

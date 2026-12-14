@@ -184,61 +184,6 @@ describe('Call summary card and transcript drawer', () => {
     await new Promise((r) => setTimeout(r, 20))
     expect(screen.queryByRole('dialog', { name: 'Call transcript' })).toBeNull()
   })
-
-  test('keeps thread replies out of the top-level stream without duplicating shared copies', async () => {
-    const root: ChamberMessage = {
-      id: 'root-1',
-      chamberId: 'cham-a',
-      direction: 'outbox',
-      sender: 'agent',
-      subject: '',
-      body: 'Top-level root',
-      timestamp: '2026-12-13T10:00:00',
-      session: null,
-      isQuestion: false,
-    }
-    const reply: ChamberMessage = {
-      id: 'reply-1',
-      chamberId: 'cham-a',
-      direction: 'inbox',
-      sender: 'Owner',
-      subject: '',
-      body: 'Unique threaded reply',
-      timestamp: '2026-12-13T10:05:00',
-      session: null,
-      isQuestion: false,
-      threadId: 'root-1',
-    }
-    const shared: ChamberMessage = {
-      id: 'shared-1',
-      chamberId: 'cham-a',
-      direction: 'outbox',
-      sender: 'Owner',
-      subject: '',
-      body: 'Unique threaded reply',
-      timestamp: '2026-12-13T10:06:00',
-      session: null,
-      isQuestion: false,
-      sharedFrom: 'root-1',
-    }
-    const client = fakeClient({
-      getMessages: vi.fn(async () => [root, reply, shared]),
-    })
-    useAppStore.setState({
-      creds: ownerCreds,
-      selfName: ownerCreds.name,
-      hubRole: 'owner',
-      hubAccess: 'owner',
-      voiceEnabled: true,
-      client,
-      chambers: [makeChamber({ agentRunning: true })],
-    })
-    render(<ConversationView chamberId="cham-a" />)
-    await screen.findByText('Top-level root')
-
-    // Only the shared copy should appear in the main stream, never a duplicate from `reply`.
-    expect(screen.getAllByText('Unique threaded reply')).toHaveLength(1)
-  })
 })
 
 describe('ProjectsView quick call button', () => {

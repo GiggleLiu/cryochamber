@@ -380,26 +380,6 @@ test('ready attachments survive a remount and send with the restored text', asyn
   ))
 })
 
-test('thread drafts and outbox sends keep their thread id', async () => {
-  const client = fakeClient()
-  useAppStore.setState({ client })
-  const { unmount } = render(<Composer chamberId="cham-a" threadId="outbox/7.md" />)
-  await userEvent.type(screen.getByRole('textbox', { name: 'Thread reply' }), 'reply later')
-  await waitFor(() => expect(localStorage.getItem(
-    'agent-console.draft.hub|ee0c38ea156277d1.cham-a.thread.outbox/7.md',
-  )).toBe('reply later'))
-  unmount()
-  render(<Composer chamberId="cham-a" threadId="outbox/7.md" />)
-  expect(screen.getByRole('textbox', { name: 'Thread reply' })).toHaveValue('reply later')
-  await userEvent.click(screen.getByRole('button', { name: 'Send reply' }))
-  await waitFor(() => expect(client.sendMessage).toHaveBeenCalledWith(
-    'cham-a', 'reply later', 'outbox/7.md',
-  ))
-  expect(useAppStore.getState().outboxByChamber['cham-a']).toMatchObject([
-    { body: 'reply later', threadId: 'outbox/7.md' },
-  ])
-})
-
 test('upload posts to this chamber so hub uploads reach the right mailbox', async () => {
   const client = fakeClient({ uploadFile: vi.fn(async () => '/api/chambers/c1/files/a_a.txt') })
   useAppStore.setState({ client })

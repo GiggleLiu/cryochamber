@@ -117,6 +117,14 @@ pub fn read_outbox_archive(dir: &Path) -> Result<Vec<(String, Message)>> {
     )
 }
 
+/// Read all permanently failed outbox messages from outbox/failed/, sorted by filename.
+pub fn read_outbox_failed(dir: &Path) -> Result<Vec<(String, Message)>> {
+    read_message_dir(
+        &message_box_dir(dir, "outbox").join("failed"),
+        "failed message",
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MessageFile {
     pub(crate) filename: String,
@@ -205,6 +213,17 @@ pub fn archive_outbox_messages(dir: &Path, filenames: &[String]) -> Result<()> {
         &message_box_dir(dir, "outbox").join("archive"),
         filenames,
         "archive",
+    )
+}
+
+/// Move permanently rejected outbox messages from outbox/ to outbox/failed/
+/// so they remain visible for inspection without blocking later deliveries.
+pub fn fail_outbox_messages(dir: &Path, filenames: &[String]) -> Result<()> {
+    move_messages(
+        &message_box_dir(dir, "outbox"),
+        &message_box_dir(dir, "outbox").join("failed"),
+        filenames,
+        "quarantine failed",
     )
 }
 

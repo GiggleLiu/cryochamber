@@ -1,10 +1,11 @@
 //! Active 1-on-1 voice call session orchestrator.
 //!
 //! Bridges a caller's WebSocket (`/api/chambers/{id}/voice`) to the active
-//! [`crate::hub::voice::provider::VoiceProviderFactory`], executes local
+//! [`crate::hub::voice::provider::VoiceProviderFactory`], executes bounded
 //! project/web/delegation tools, pushes visual companion cards, listens for
-//! live chamber-agent outbox replies, enforces call caps and token revocation,
-//! and guarantees post-call transcript + summary finalization.
+//! live chamber-agent outbox replies, enforces call caps and token revocation
+//! independently of WebSocket backpressure, and guarantees generation-checked
+//! post-call transcript + summary finalization.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -15,26 +16,137 @@ use chrono::Local;
 use futures_util::future::join_all;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use tokio::sync::{mpsc, Semaphore};
+use tokio::task::JoinSet;
 
 use crate::hub::auth::AuthCtx;
 use crate::hub::state::{AppState, SseEvent};
 use crate::hub::tokens::Role;
 use crate::hub::voice::context::{truncate_chars, ProjectContext};
 use crate::hub::voice::provider::{
-    ProviderCommand, ProviderEvent, ProviderToolResult, VoiceSessionParams,
+    ProviderCommand, ProviderEvent, ProviderToolCall, ProviderToolResult, VoiceSessionParams,
 };
 use crate::hub::voice::summary::{finalize_call, CallRecord, TranscriptTurn};
-use crate::hub::voice::tools::{execute_tool, tool_definitions, tool_status_label, ToolExecCtx};
+use crate::hub::voice::tools::{
+    execute_tool, tool_definitions, tool_status_label, ToolExecCtx, ToolOutcome,
+};
 use crate::hub::voice::{VoiceSessionPermit, VoiceTicket};
 
 const REAUTH_POLL_SECS: u64 = 15;
 const CAP_WARNING_LEAD_SECS: u64 = 60;
+const PROVIDER_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const PROVIDER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CLIENT_CTRL_QUEUE: usize = 64;
+const MAX_CLIENT_AUDIO_QUEUE: usize = 24;
+const MAX_CALL_CONCURRENT_TOOLS: usize = 4;
 const MAX_CLIENT_AUDIO_BYTES: usize = 32 * 1024;
 const MAX_NOTE_CHARS: usize = 1_000;
 const MAX_NOTES_PER_CALL: usize = 60;
 const MAX_TRANSCRIPT_TURNS: usize = 250;
 const MAX_TRANSCRIPT_CHARS: usize = 64_000;
 const MAX_PENDING_AGENT_BYTES: usize = 16_000;
+
+/// Bounded, non-blocking outbound writer for the client WebSocket.
+///
+/// Running socket writes in a dedicated task with a per-frame deadline ensures
+/// a slow or stalled mobile client never blocks the session loop from firing
+/// revocation checks, duration caps, or provider shutdown.
+struct OutboundClient {
+    ctrl_tx: mpsc::Sender<AxumWsMessage>,
+    audio_tx: mpsc::Sender<Vec<u8>>,
+    writer_task: tokio::task::JoinHandle<()>,
+}
+
+impl OutboundClient {
+    fn spawn(mut sink: futures_util::stream::SplitSink<WebSocket, AxumWsMessage>) -> Self {
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<AxumWsMessage>(MAX_CLIENT_CTRL_QUEUE);
+        let (audio_tx, mut audio_rx) = mpsc::channel::<Vec<u8>>(MAX_CLIENT_AUDIO_QUEUE);
+        let writer_task = tokio::spawn(async move {
+            loop {
+                let next_msg = tokio::select! {
+                    biased;
+                    ctrl = ctrl_rx.recv() => match ctrl {
+                        Some(msg) => msg,
+                        None => break,
+                    },
+                    audio = audio_rx.recv() => match audio {
+                        Some(pcm) => AxumWsMessage::Binary(pcm.into()),
+                        None => break,
+                    },
+                };
+                let is_close = matches!(next_msg, AxumWsMessage::Close(_));
+                if tokio::time::timeout(CLIENT_WRITE_TIMEOUT, sink.send(next_msg))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .is_none()
+                {
+                    break;
+                }
+                if is_close {
+                    break;
+                }
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(1), sink.close()).await;
+        });
+        Self {
+            ctrl_tx,
+            audio_tx,
+            writer_task,
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        !self.ctrl_tx.is_closed()
+    }
+
+    fn send_json(&self, val: &Value) -> bool {
+        self.ctrl_tx
+            .try_send(AxumWsMessage::Text(val.to_string().into()))
+            .is_ok()
+    }
+
+    fn send_pong(&self, payload: axum::body::Bytes) -> bool {
+        self.ctrl_tx.try_send(AxumWsMessage::Pong(payload)).is_ok()
+    }
+
+    /// Best-effort audio send: drops stale frames rather than stalling control
+    /// traffic when the mobile link falls behind. Returns `false` only if the
+    /// writer task itself has terminated.
+    fn send_audio(&self, pcm: Vec<u8>) -> bool {
+        match self.audio_tx.try_send(pcm) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => true,
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
+    async fn send_json_and_close(self, val: Option<&Value>) {
+        if let Some(v) = val {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                self.ctrl_tx.send(AxumWsMessage::Text(v.to_string().into())),
+            )
+            .await;
+        }
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            self.ctrl_tx.send(AxumWsMessage::Close(None)),
+        )
+        .await;
+        drop(self.ctrl_tx);
+        drop(self.audio_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.writer_task).await;
+    }
+
+    async fn close(self) {
+        self.send_json_and_close(None).await;
+    }
+}
+
+fn try_send_provider(cmd_tx: &mpsc::Sender<ProviderCommand>, cmd: ProviderCommand) {
+    let _ = cmd_tx.try_send(cmd);
+}
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_voice_session(
@@ -47,17 +159,17 @@ pub async fn run_voice_session(
     auth_ctx: Option<Arc<AuthCtx>>,
     permit: VoiceSessionPermit,
 ) {
-    let (mut client_tx, mut client_rx) = socket.split();
+    let (raw_client_tx, mut client_rx) = socket.split();
+    let client_out = OutboundClient::spawn(raw_client_tx);
 
     let (factory, voice_cfg) = match app.voice.resolve_factory() {
         Ok(pair) => pair,
         Err(err) => {
-            let _ = send_json(
-                &mut client_tx,
-                &json!({ "type": "error", "message": format!("Voice unavailable: {err}") }),
-            )
-            .await;
-            let _ = client_tx.close().await;
+            client_out
+                .send_json_and_close(Some(
+                    &json!({ "type": "error", "message": format!("Voice unavailable: {err}") }),
+                ))
+                .await;
             return;
         }
     };
@@ -68,18 +180,18 @@ pub async fn run_voice_session(
     let max_secs = voice_cfg.max_call_secs_for_role(&ticket.role);
     let started_at = Local::now().naive_local();
     let start_instant = Instant::now();
+    let chamber_generation = crate::lifecycle::chamber_generation(&chamber_path);
 
-    let _ = send_json(
-        &mut client_tx,
+    client_out.send_json(
         &json!({ "type": "state", "state": "connecting", "detail": "Loading project context…" }),
-    )
-    .await;
+    );
 
-    // Build Tier 1 Hot Project Brief + ASR hotwords off the async executor.
+    // Build Tier 1 Hot Project Brief + ASR hotwords off the async executor,
+    // enforcing caller-role file policy even if `project_dirs` overlaps the chamber.
     let path_for_ctx = chamber_path.clone();
     let name_for_ctx = chamber_name.clone();
     let (project, hot_brief, hotwords) = match tokio::task::spawn_blocking(move || {
-        let project = ProjectContext::load(path_for_ctx, name_for_ctx);
+        let project = ProjectContext::load(path_for_ctx, name_for_ctx).with_owner_access(is_owner);
         let brief = project.build_hot_brief(is_owner);
         let hotwords = project.extract_hotwords(32);
         (Arc::new(project), brief, hotwords)
@@ -88,12 +200,12 @@ pub async fn run_voice_session(
     {
         Ok(res) => res,
         Err(err) => {
-            let _ = send_json(
-                &mut client_tx,
-                &json!({ "type": "error", "message": format!("Failed to load project context: {err}") }),
-            )
-            .await;
-            let _ = client_tx.close().await;
+            client_out
+                .send_json_and_close(Some(&json!({
+                    "type": "error",
+                    "message": format!("Failed to load project context: {err}")
+                })))
+                .await;
             return;
         }
     };
@@ -106,49 +218,98 @@ pub async fn run_voice_session(
         chamber_name
     ));
 
-    let provider_handle = match factory
-        .connect(VoiceSessionParams {
-            instructions,
-            tools,
-            hotwords,
-            greeting,
-        })
-        .await
-    {
-        Ok(handle) => handle,
-        Err(err) => {
-            let _ = send_json(
-                &mut client_tx,
-                &json!({ "type": "error", "message": format!("Failed to connect to voice provider: {err:#}") }),
-            )
-            .await;
-            let _ = client_tx.close().await;
-            return;
+    // Bound provider handshake by a hard deadline and cancel immediately if the
+    // caller disconnects before the provider finishes connecting, so a stalled
+    // handshake can never pin the credential's session permit indefinitely.
+    let connect_params = VoiceSessionParams {
+        instructions,
+        tools,
+        hotwords,
+        greeting,
+    };
+    let connect_fut =
+        tokio::time::timeout(PROVIDER_CONNECT_TIMEOUT, factory.connect(connect_params));
+    tokio::pin!(connect_fut);
+    let provider_handle = loop {
+        tokio::select! {
+            res = &mut connect_fut => {
+                match res {
+                    Ok(Ok(handle)) => break handle,
+                    Ok(Err(err)) => {
+                        client_out
+                            .send_json_and_close(Some(&json!({
+                                "type": "error",
+                                "message": format!("Failed to connect to voice provider: {err:#}")
+                            })))
+                            .await;
+                        return;
+                    }
+                    Err(_) => {
+                        client_out
+                            .send_json_and_close(Some(&json!({
+                                "type": "error",
+                                "message": "Timed out connecting to voice provider."
+                            })))
+                            .await;
+                        return;
+                    }
+                }
+            }
+            incoming = client_rx.next() => {
+                match incoming {
+                    Some(Ok(AxumWsMessage::Ping(payload))) => {
+                        let _ = client_out.send_pong(payload);
+                    }
+                    Some(Ok(AxumWsMessage::Text(text))) => {
+                        if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                            match val.get("type").and_then(Value::as_str).unwrap_or("") {
+                                "ping" => {
+                                    let _ = client_out.send_json(&json!({ "type": "pong" }));
+                                }
+                                "hangup" => {
+                                    client_out.close().await;
+                                    return;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some(Ok(AxumWsMessage::Binary(_))) | Some(Ok(AxumWsMessage::Pong(_))) => {}
+                    Some(Ok(AxumWsMessage::Close(_))) | Some(Err(_)) | None => {
+                        client_out.close().await;
+                        return;
+                    }
+                }
+            }
         }
     };
 
     let provider_cmd = provider_handle.cmd_tx;
     let mut provider_events = provider_handle.event_rx;
+    let provider_shutdown = provider_handle.shutdown;
 
     let delegated_log = Arc::new(Mutex::new(Vec::new()));
-    let tool_ctx = ToolExecCtx {
+    let tool_ctx = Arc::new(ToolExecCtx {
         chamber_id: chamber_id.clone(),
         caller_name: ticket.caller_name.clone(),
         call_id: call_id.clone(),
         is_owner,
         can_act,
         auth_role: ticket.auth_role.clone(),
+        auth_ctx: auth_ctx.clone(),
+        bearer: ticket.bearer.clone(),
         delegated_log: Arc::clone(&delegated_log),
         project: project.clone(),
         search: voice_cfg.search.clone(),
         app: app.clone(),
-    };
+    });
 
     let mut record = CallRecord {
         call_id: call_id.clone(),
         chamber_id: chamber_id.clone(),
         chamber_dir: chamber_path.clone(),
         chamber_name: chamber_name.clone(),
+        chamber_generation,
         caller: ticket.caller_name.clone(),
         started_at,
         duration_secs: 0,
@@ -169,13 +330,12 @@ pub async fn run_voice_session(
     let mut watchdog = tokio::time::interval(Duration::from_secs(REAUTH_POLL_SECS));
     watchdog.reset();
 
-    // Execute voice tool calls on a background task so web_search / file reads
-    // never stall client WebSocket reads, pings, barge-in, or hang-up.
-    let (tool_done_tx, mut tool_done_rx) = tokio::sync::mpsc::channel::<(
-        Vec<crate::hub::voice::provider::ProviderToolCall>,
-        Vec<crate::hub::voice::tools::ToolOutcome>,
-    )>(8);
-    let tool_ctx = Arc::new(tool_ctx);
+    // Own tool batches in a JoinSet bounded by per-call + global semaphores so
+    // teardown cancels and drains all pending tool work before snapshotting
+    // `delegated_log` and finalizing the call summary.
+    let mut tool_tasks: JoinSet<(Vec<ProviderToolCall>, Vec<ToolOutcome>)> = JoinSet::new();
+    let call_tool_sem = Arc::new(Semaphore::new(MAX_CALL_CONCURRENT_TOOLS));
+    let global_tool_sem = app.voice.tool_semaphore();
 
     let mut pending_agent_text = String::new();
     let mut retained_transcript_chars = 0usize;
@@ -184,6 +344,10 @@ pub async fn run_voice_session(
     let mut client_alive = true;
 
     let exit_reason: &'static str = loop {
+        if !client_out.is_alive() {
+            client_alive = false;
+            break "client writer stalled";
+        }
         tokio::select! {
             // 1. Messages from the caller's phone / browser
             incoming = client_rx.next() => {
@@ -195,23 +359,23 @@ pub async fn run_voice_session(
                             } else {
                                 pcm.to_vec()
                             };
-                            let _ = provider_cmd.try_send(ProviderCommand::SendAudioPcm16k(bounded));
+                            try_send_provider(&provider_cmd, ProviderCommand::SendAudioPcm16k(bounded));
                         }
                     }
                     Some(Ok(AxumWsMessage::Text(text))) => {
                         if let Ok(val) = serde_json::from_str::<Value>(&text) {
                             match val.get("type").and_then(Value::as_str).unwrap_or("") {
                                 "ping" => {
-                                    let _ = send_json(&mut client_tx, &json!({ "type": "pong" })).await;
+                                    let _ = client_out.send_json(&json!({ "type": "pong" }));
                                 }
                                 "mute" => {
-                                    let _ = provider_cmd.send(ProviderCommand::Mute).await;
+                                    try_send_provider(&provider_cmd, ProviderCommand::Mute);
                                 }
                                 "unmute" => {
-                                    let _ = provider_cmd.send(ProviderCommand::Unmute).await;
+                                    try_send_provider(&provider_cmd, ProviderCommand::Unmute);
                                 }
                                 "interrupt" => {
-                                    let _ = provider_cmd.send(ProviderCommand::CancelResponse).await;
+                                    try_send_provider(&provider_cmd, ProviderCommand::CancelResponse);
                                 }
                                 "note" => {
                                     let raw_note = val
@@ -221,14 +385,10 @@ pub async fn run_voice_session(
                                         .trim();
                                     if !raw_note.is_empty() {
                                         if notes_sent >= MAX_NOTES_PER_CALL {
-                                            let _ = send_json(
-                                                &mut client_tx,
-                                                &json!({
-                                                    "type": "warning",
-                                                    "message": "Note limit reached for this call."
-                                                }),
-                                            )
-                                            .await;
+                                            let _ = client_out.send_json(&json!({
+                                                "type": "warning",
+                                                "message": "Note limit reached for this call."
+                                            }));
                                         } else {
                                             notes_sent += 1;
                                             let note = truncate_chars(raw_note, MAX_NOTE_CHARS);
@@ -238,21 +398,18 @@ pub async fn run_voice_session(
                                                 format!("{} (note)", ticket.caller_name),
                                                 &note,
                                             );
-                                            let _ = provider_cmd
-                                                .send(ProviderCommand::InjectContext(format!(
+                                            try_send_provider(
+                                                &provider_cmd,
+                                                ProviderCommand::InjectContext(format!(
                                                     "[Caller pasted note]: {note}"
-                                                )))
-                                                .await;
-                                            let _ = send_json(
-                                                &mut client_tx,
-                                                &json!({
-                                                    "type": "caption",
-                                                    "speaker": "user",
-                                                    "text": note,
-                                                    "final": true,
-                                                }),
-                                            )
-                                            .await;
+                                                )),
+                                            );
+                                            let _ = client_out.send_json(&json!({
+                                                "type": "caption",
+                                                "speaker": "user",
+                                                "text": note,
+                                                "final": true,
+                                            }));
                                         }
                                     }
                                 }
@@ -264,7 +421,7 @@ pub async fn run_voice_session(
                         }
                     }
                     Some(Ok(AxumWsMessage::Ping(payload))) => {
-                        let _ = client_tx.send(AxumWsMessage::Pong(payload)).await;
+                        let _ = client_out.send_pong(payload);
                     }
                     Some(Ok(AxumWsMessage::Pong(_))) => {}
                     Some(Ok(AxumWsMessage::Close(frame))) => {
@@ -291,31 +448,19 @@ pub async fn run_voice_session(
                 };
                 match ev {
                     ProviderEvent::Ready { .. } => {
-                        let _ = send_json(
-                            &mut client_tx,
-                            &json!({
-                                "type": "ready",
-                                "call_id": call_id,
-                                "provider": factory.name(),
-                                "access": ticket.role.access_label(),
-                                "can_act": can_act,
-                                "max_secs": max_secs,
-                            }),
-                        )
-                        .await;
-                        let _ = send_json(
-                            &mut client_tx,
-                            &json!({ "type": "state", "state": "listening" }),
-                        )
-                        .await;
+                        let _ = client_out.send_json(&json!({
+                            "type": "ready",
+                            "call_id": call_id,
+                            "provider": factory.name(),
+                            "access": ticket.role.access_label(),
+                            "can_act": can_act,
+                            "max_secs": max_secs,
+                        }));
+                        let _ = client_out.send_json(&json!({ "type": "state", "state": "listening" }));
                     }
                     ProviderEvent::SpeakingStarted => {
                         pending_agent_text.clear();
-                        let _ = send_json(
-                            &mut client_tx,
-                            &json!({ "type": "state", "state": "speaking" }),
-                        )
-                        .await;
+                        let _ = client_out.send_json(&json!({ "type": "state", "state": "speaking" }));
                     }
                     ProviderEvent::SpeakingCanceled => {
                         if !pending_agent_text.trim().is_empty() {
@@ -329,12 +474,8 @@ pub async fn run_voice_session(
                             );
                             pending_agent_text.clear();
                         }
-                        let _ = send_json(&mut client_tx, &json!({ "type": "barge_in" })).await;
-                        let _ = send_json(
-                            &mut client_tx,
-                            &json!({ "type": "state", "state": "listening" }),
-                        )
-                        .await;
+                        let _ = client_out.send_json(&json!({ "type": "barge_in" }));
+                        let _ = client_out.send_json(&json!({ "type": "state", "state": "listening" }));
                     }
                     ProviderEvent::SpeakingDone => {
                         if !pending_agent_text.trim().is_empty() {
@@ -346,11 +487,7 @@ pub async fn run_voice_session(
                             );
                             pending_agent_text.clear();
                         }
-                        let _ = send_json(
-                            &mut client_tx,
-                            &json!({ "type": "state", "state": "listening" }),
-                        )
-                        .await;
+                        let _ = client_out.send_json(&json!({ "type": "state", "state": "listening" }));
                     }
                     ProviderEvent::UserTranscript { text, is_final } => {
                         if is_final && !text.trim().is_empty() {
@@ -361,16 +498,12 @@ pub async fn run_voice_session(
                                 &text,
                             );
                         }
-                        let _ = send_json(
-                            &mut client_tx,
-                            &json!({
-                                "type": "caption",
-                                "speaker": "user",
-                                "text": text,
-                                "final": is_final,
-                            }),
-                        )
-                        .await;
+                        let _ = client_out.send_json(&json!({
+                            "type": "caption",
+                            "speaker": "user",
+                            "text": text,
+                            "final": is_final,
+                        }));
                     }
                     ProviderEvent::AgentTranscript { text, is_final } => {
                         if is_final {
@@ -380,20 +513,16 @@ pub async fn run_voice_session(
                         } else if pending_agent_text.len() < MAX_PENDING_AGENT_BYTES {
                             pending_agent_text.push_str(&text);
                         }
-                        let _ = send_json(
-                            &mut client_tx,
-                            &json!({
-                                "type": "caption",
-                                "speaker": "agent",
-                                "text": text,
-                                "final": is_final,
-                            }),
-                        )
-                        .await;
+                        let _ = client_out.send_json(&json!({
+                            "type": "caption",
+                            "speaker": "agent",
+                            "text": text,
+                            "final": is_final,
+                        }));
                     }
                     ProviderEvent::AudioOutPcm24k(pcm) => {
-                        if let Err(err) = client_tx.send(AxumWsMessage::Binary(pcm.into())).await {
-                            eprintln!("[voice:{short_id}] client audio send failed: {err}");
+                        if !client_out.send_audio(pcm) {
+                            eprintln!("[voice:{short_id}] client audio writer closed");
                             client_alive = false;
                             break "client audio send error";
                         }
@@ -401,33 +530,62 @@ pub async fn run_voice_session(
                     ProviderEvent::ToolCalls(calls) => {
                         if let Some(first) = calls.first() {
                             let label = tool_status_label(&first.name, &first.arguments);
-                            let _ = send_json(
-                                &mut client_tx,
-                                &json!({
-                                    "type": "state",
-                                    "state": "thinking",
-                                    "detail": label,
-                                }),
-                            )
-                            .await;
+                            let _ = client_out.send_json(&json!({
+                                "type": "state",
+                                "state": "thinking",
+                                "detail": label,
+                            }));
+                        }
+                        // Bound total in-flight tool batches per call to prevent
+                        // unbounded detached task accumulation.
+                        if tool_tasks.len() >= MAX_CALL_CONCURRENT_TOOLS {
+                            let busy_results: Vec<ProviderToolResult> = calls
+                                .into_iter()
+                                .map(|c| ProviderToolResult {
+                                    call_id: c.call_id,
+                                    output: "Error: too many concurrent tool calls in flight; try again shortly.".into(),
+                                })
+                                .collect();
+                            try_send_provider(&provider_cmd, ProviderCommand::SendToolResults(busy_results));
+                            continue;
                         }
                         let ctx = Arc::clone(&tool_ctx);
-                        let done_tx = tool_done_tx.clone();
-                        tokio::spawn(async move {
-                            let outcomes = join_all(
-                                calls.iter().map(|c| execute_tool(&ctx, &c.name, &c.arguments)),
-                            )
+                        let call_sem = Arc::clone(&call_tool_sem);
+                        let global_sem = Arc::clone(&global_tool_sem);
+                        tool_tasks.spawn(async move {
+                            let outcomes = join_all(calls.iter().map(|c| {
+                                let ctx = Arc::clone(&ctx);
+                                let call_sem = Arc::clone(&call_sem);
+                                let global_sem = Arc::clone(&global_sem);
+                                async move {
+                                    let _call_permit = match call_sem.acquire_owned().await {
+                                        Ok(p) => p,
+                                        Err(_) => {
+                                            return ToolOutcome {
+                                                output: "Error: call closed.".into(),
+                                                ..Default::default()
+                                            };
+                                        }
+                                    };
+                                    let _global_permit = match global_sem.acquire_owned().await {
+                                        Ok(p) => p,
+                                        Err(_) => {
+                                            return ToolOutcome {
+                                                output: "Error: voice hub shutting down.".into(),
+                                                ..Default::default()
+                                            };
+                                        }
+                                    };
+                                    execute_tool(&ctx, &c.name, &c.arguments).await
+                                }
+                            }))
                             .await;
-                            let _ = done_tx.send((calls, outcomes)).await;
+                            (calls, outcomes)
                         });
                     }
                     ProviderEvent::Error(msg) => {
                         eprintln!("[voice:{short_id}] provider error: {msg}");
-                        let _ = send_json(
-                            &mut client_tx,
-                            &json!({ "type": "error", "message": msg }),
-                        )
-                        .await;
+                        let _ = client_out.send_json(&json!({ "type": "error", "message": msg }));
                     }
                     ProviderEvent::Closed => {
                         break "provider closed";
@@ -436,42 +594,37 @@ pub async fn run_voice_session(
             }
 
             // 2b. Completed background tool batches
-            Some((calls, outcomes)) = tool_done_rx.recv() => {
-                let mut results = Vec::with_capacity(calls.len());
-                for (call, outcome) in calls.into_iter().zip(outcomes.into_iter()) {
-                    for f in outcome.cited_files {
-                        if !record.cited_files.contains(&f) {
-                            record.cited_files.push(f);
+            Some(joined) = tool_tasks.join_next(), if !tool_tasks.is_empty() => {
+                if let Ok((calls, outcomes)) = joined {
+                    let mut results = Vec::with_capacity(calls.len());
+                    for (call, outcome) in calls.into_iter().zip(outcomes.into_iter()) {
+                        for f in outcome.cited_files {
+                            if !record.cited_files.contains(&f) {
+                                record.cited_files.push(f);
+                            }
                         }
-                    }
-                    for (title, url) in outcome.cited_urls {
-                        if !record.cited_urls.iter().any(|(_, u)| u == &url) {
-                            record.cited_urls.push((title, url));
+                        for (title, url) in outcome.cited_urls {
+                            if !record.cited_urls.iter().any(|(_, u)| u == &url) {
+                                record.cited_urls.push((title, url));
+                            }
                         }
-                    }
-                    // Delegated tasks are recorded directly in `delegated_log`
-                    // as soon as `delegate_to_agent` writes to the inbox, and
-                    // merged into `record.delegated_tasks` before finalization.
-                    for card in outcome.cards {
-                        let _ = send_json(
-                            &mut client_tx,
-                            &json!({
+                        for card in outcome.cards {
+                            let _ = client_out.send_json(&json!({
                                 "type": "card",
                                 "id": card.id,
                                 "kind": card.kind,
                                 "title": card.title,
                                 "body": card.body,
                                 "source": card.source,
-                            }),
-                        )
-                        .await;
+                            }));
+                        }
+                        results.push(ProviderToolResult {
+                            call_id: call.call_id,
+                            output: outcome.output,
+                        });
                     }
-                    results.push(ProviderToolResult {
-                        call_id: call.call_id,
-                        output: outcome.output,
-                    });
+                    try_send_provider(&provider_cmd, ProviderCommand::SendToolResults(results));
                 }
-                let _ = provider_cmd.send(ProviderCommand::SendToolResults(results)).await;
             }
 
             // 3. Live outbox updates from the background Cryochamber agent
@@ -495,64 +648,64 @@ pub async fn run_voice_session(
                         } else {
                             format!("{from}: {subject}")
                         };
-                        let _ = send_json(
-                            &mut client_tx,
-                            &json!({
-                                "type": "card",
-                                "id": uuid::Uuid::new_v4().to_string(),
-                                "kind": "markdown",
-                                "title": title,
-                                "body": truncate_chars(&body, 3_000),
-                            }),
-                        )
-                        .await;
-                        let _ = provider_cmd
-                            .send(ProviderCommand::InjectContext(format!(
+                        let _ = client_out.send_json(&json!({
+                            "type": "card",
+                            "id": uuid::Uuid::new_v4().to_string(),
+                            "kind": "markdown",
+                            "title": title,
+                            "body": truncate_chars(&body, 3_000),
+                        }));
+                        try_send_provider(
+                            &provider_cmd,
+                            ProviderCommand::InjectContext(format!(
                                 "[Background chamber agent update from {from}]: {}",
                                 truncate_chars(&body, 1_200)
-                            )))
-                            .await;
+                            )),
+                        );
                     }
                 }
             }
 
-            // 4. Token revocation + call duration cap watchdog
+            // 4. Token revocation + call duration cap watchdog (never stalled by client backpressure)
             _ = watchdog.tick() => {
                 if let (Some(ref ctx), Some(ref bearer)) = (&auth_ctx, &ticket.bearer) {
                     if ctx.resolve(bearer).is_none() {
-                        let _ = send_json(
-                            &mut client_tx,
-                            &json!({ "type": "error", "message": "Access token revoked; ending call." }),
-                        )
-                        .await;
+                        let _ = client_out.send_json(&json!({
+                            "type": "error",
+                            "message": "Access token revoked; ending call."
+                        }));
                         break "token revoked";
                     }
                 }
                 if let Some(limit) = max_secs {
                     let elapsed = start_instant.elapsed().as_secs();
                     if elapsed >= limit {
-                        let _ = send_json(
-                            &mut client_tx,
-                            &json!({ "type": "warning", "message": "Call duration limit reached; wrapping up." }),
-                        )
-                        .await;
+                        let _ = client_out.send_json(&json!({
+                            "type": "warning",
+                            "message": "Call duration limit reached; wrapping up."
+                        }));
                         break "duration limit reached";
                     }
                     if !warned_cap && limit > CAP_WARNING_LEAD_SECS && elapsed >= limit - CAP_WARNING_LEAD_SECS {
                         warned_cap = true;
-                        let _ = send_json(
-                            &mut client_tx,
-                            &json!({ "type": "warning", "message": "1 minute remaining on this call." }),
-                        )
-                        .await;
+                        let _ = client_out.send_json(&json!({
+                            "type": "warning",
+                            "message": "1 minute remaining on this call."
+                        }));
                     }
                 }
             }
         }
     };
 
+    // Cancel and drain all in-flight tool tasks BEFORE snapshotting
+    // `delegated_log` so no detached task can write to the inbox after teardown
+    // or miss the finalized summary record.
+    tool_tasks.abort_all();
+    while tool_tasks.join_next().await.is_some() {}
+
     // Flush any partial agent turn still buffered at disconnect and reconcile
-    // any delegated tasks that succeeded even if a sibling tool was still running.
+    // every delegated task that committed before teardown.
     if !pending_agent_text.trim().is_empty() {
         push_turn(
             &mut record,
@@ -566,9 +719,14 @@ pub async fn run_voice_session(
         .unwrap_or_else(|p| p.into_inner())
         .clone();
 
-    let _ = provider_cmd.send(ProviderCommand::Close).await;
-    // Release the active-session concurrency permit now that the billable
-    // provider session is closed, before running post-call summarization.
+    // Shut down the provider transport cleanly and await bounded exit BEFORE
+    // releasing the concurrency permit so a replacement call never overlaps a
+    // still-live upstream provider socket.
+    try_send_provider(&provider_cmd, ProviderCommand::Close);
+    drop(provider_cmd);
+    if let Some(shutdown) = provider_shutdown {
+        shutdown.shutdown_and_wait(PROVIDER_SHUTDOWN_TIMEOUT).await;
+    }
     drop(permit);
 
     record.duration_secs = start_instant.elapsed().as_secs();
@@ -578,24 +736,22 @@ pub async fn run_voice_session(
         record.turns.len()
     );
 
-    match finalize_call(record, voice_cfg.summarizer.clone(), app.tx.clone()).await {
-        Ok(Some(message_id)) => {
-            if client_alive {
-                let _ = send_json(
-                    &mut client_tx,
-                    &json!({ "type": "summary_ready", "message_id": message_id, "reason": exit_reason }),
-                )
-                .await;
+    let summary_event =
+        match finalize_call(record, voice_cfg.summarizer.clone(), app.tx.clone()).await {
+            Ok(Some(message_id)) if client_alive => Some(
+                json!({ "type": "summary_ready", "message_id": message_id, "reason": exit_reason }),
+            ),
+            Ok(_) => None,
+            Err(err) => {
+                eprintln!("[voice:{short_id}] failed to finalize voice call summary: {err:#}");
+                None
             }
-        }
-        Ok(None) => {}
-        Err(err) => {
-            eprintln!("[voice:{short_id}] failed to finalize voice call summary: {err:#}");
-        }
-    }
+        };
 
     if client_alive {
-        let _ = client_tx.close().await;
+        client_out.send_json_and_close(summary_event.as_ref()).await;
+    } else {
+        client_out.close().await;
     }
 }
 
@@ -647,11 +803,4 @@ fn push_turn(record: &mut CallRecord, retained_chars: &mut usize, speaker: Strin
         text: bounded,
         timestamp: Local::now().naive_local(),
     });
-}
-
-async fn send_json(
-    tx: &mut futures_util::stream::SplitSink<WebSocket, AxumWsMessage>,
-    val: &Value,
-) -> Result<(), axum::Error> {
-    tx.send(AxumWsMessage::Text(val.to_string().into())).await
 }

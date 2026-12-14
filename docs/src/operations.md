@@ -5,7 +5,7 @@
 Back up a stopped system so mailbox moves and config updates cannot race the
 copy. Schedule a maintenance window, stop incoming chat bridges and stop the
 hub with `cryohub stop`. In each chamber run `cryo cancel`; if native Zulip sync
-is enabled, run `cryo-zulip unsync`. For the Python bridge, run `chat-bridge unsync --chamber <path>`. Check that no chamber or bridge process remains.
+is enabled, run `cryo-zulip unsync`. Check that no chamber or sync process remains.
 
 Copy the entire chamber directory, including `plan.md`, `NOTES.md`, `cryo.toml`,
 `todo.json`, `timer.json`, logs, messages, attachments and `.cryo`. Include the

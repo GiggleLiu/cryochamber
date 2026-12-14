@@ -836,6 +836,9 @@ impl Daemon {
     fn prepare_startup_state(&self, cryo_state: &mut CryoState) {
         cryo_state.pid = Some(std::process::id());
         cryo_state.instance_id = Some(state::new_instance_id());
+        if cryo_state.run_id.is_none() {
+            cryo_state.run_id = Some(state::new_run_id());
+        }
         // Clear any stale `session_active` left over from a SIGKILL mid-session
         // in a previous run — the hub reads this flag to animate the sidebar
         // dot and should never see "in-session" for a daemon that isn't.

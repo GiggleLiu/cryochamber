@@ -13,6 +13,7 @@ fn test_state() -> cryochamber::state::CryoState {
         agent_override: Some("codex".to_string()),
         max_session_duration_override: Some(120),
         instance_id: Some("instance-1".to_string()),
+        run_id: None,
         session_active: false,
         previous_session_crashed: true,
     }
@@ -58,6 +59,7 @@ fn prepare_start_rejects_locked_state() {
         agent_override: None,
         max_session_duration_override: None,
         instance_id: None,
+        run_id: None,
         session_active: false,
         previous_session_crashed: false,
     };

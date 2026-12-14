@@ -6,9 +6,10 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::time::Duration;
 
 use anyhow::Result;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::hub::voice::tools::ToolDef;
 
@@ -75,9 +76,29 @@ pub enum ProviderEvent {
     Closed,
 }
 
+/// Coordinated teardown handle for a live provider transport. Calling
+/// [`Self::shutdown_and_wait`] cancels both transport tasks (even mid-handshake)
+/// and waits up to `timeout` for them to exit before the session permit drops.
+pub struct ProviderShutdown {
+    cancel_tx: watch::Sender<bool>,
+    done_rx: watch::Receiver<bool>,
+}
+
+impl ProviderShutdown {
+    pub fn new(cancel_tx: watch::Sender<bool>, done_rx: watch::Receiver<bool>) -> Self {
+        Self { cancel_tx, done_rx }
+    }
+
+    pub async fn shutdown_and_wait(mut self, timeout: Duration) {
+        let _ = self.cancel_tx.send(true);
+        let _ = tokio::time::timeout(timeout, self.done_rx.wait_for(|done| *done)).await;
+    }
+}
+
 pub struct ProviderHandle {
     pub cmd_tx: mpsc::Sender<ProviderCommand>,
     pub event_rx: mpsc::Receiver<ProviderEvent>,
+    pub shutdown: Option<ProviderShutdown>,
 }
 
 pub trait VoiceProviderFactory: Send + Sync {

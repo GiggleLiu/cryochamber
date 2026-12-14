@@ -372,6 +372,7 @@ pub fn messages(dir: &Path) -> Vec<ChamberMessage> {
     collect_messages(&store, &sessions, "inbox", "inbox", &mut all);
     collect_messages(&store, &sessions, "outbox", "outbox", &mut all);
     collect_messages(&store, &sessions, "outbox/archive", "outbox", &mut all);
+    collect_messages(&store, &sessions, "outbox/failed", "outbox", &mut all);
     all.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
     all
 }
@@ -586,6 +587,7 @@ fn collect_messages(
         "inbox" => store.read_inbox_named(),
         "outbox" => store.read_outbox_named(),
         "outbox/archive" => store.read_outbox_archive_named(),
+        "outbox/failed" => store.read_outbox_failed_named(),
         _ => return,
     };
     if let Ok(messages) = messages {

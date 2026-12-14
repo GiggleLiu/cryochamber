@@ -31,6 +31,7 @@ async fn get_sync_reports_configured_zulip_backend() {
         topic: None,
         last_message_id: None,
         last_pushed_session: None,
+        last_pushed_run_id: None,
     };
     crate::zulip_sync::save_sync_state(&alpha.join("zulip-sync.json"), &state).unwrap();
 

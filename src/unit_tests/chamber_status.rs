@@ -7,6 +7,7 @@ fn test_state(session_number: u32) -> crate::state::CryoState {
         agent_override: None,
         max_session_duration_override: None,
         instance_id: None,
+        run_id: None,
         session_active: false,
         previous_session_crashed: false,
     }

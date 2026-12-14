@@ -56,6 +56,7 @@ fn test_state_roundtrip() {
         agent_override: Some("opencode".to_string()),
         max_session_duration_override: Some(1800),
         instance_id: None,
+        run_id: None,
         session_active: false,
         previous_session_crashed: false,
     };

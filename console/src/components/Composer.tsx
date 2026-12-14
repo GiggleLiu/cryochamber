@@ -24,21 +24,18 @@ function hasHardwareKeyboard(): boolean {
 /** The key remounts drafts and upload state when switching conversations. */
 export function Composer({
   chamberId,
-  threadId,
   onCall,
 }: {
   chamberId: string
-  threadId?: string
   onCall?: () => void
 }) {
   const creds = useAppStore(s => s.creds)
   const account = creds ? accountKey(creds) : 'app'
-  const key = draftKey(account, threadId ? `${chamberId}.thread.${threadId}` : chamberId)
+  const key = draftKey(account, chamberId)
   return (
     <DraftComposer
       key={key}
       chamberId={chamberId}
-      threadId={threadId}
       storageKey={key}
       onCall={onCall}
     />
@@ -47,12 +44,10 @@ export function Composer({
 
 function DraftComposer({
   chamberId,
-  threadId,
   storageKey,
   onCall,
 }: {
   chamberId: string
-  threadId?: string
   storageKey: string
   onCall?: () => void
 }) {
@@ -135,7 +130,7 @@ function DraftComposer({
   function send() {
     if (!client || pending || (!text.trim() && !files.length)) return
     const body = [text.trim(), ...files.map(f => attachmentMarkdown(f.name, f.url!, f.size))].filter(Boolean).join('\n\n')
-    sendViaOutbox(chamberId, body, threadId)
+    sendViaOutbox(chamberId, body)
     setText('')
     setFiles([])
     previews.current.forEach(url => URL.revokeObjectURL(url))
@@ -161,11 +156,11 @@ function DraftComposer({
     <div className="composer">
       <button type="button" className="icon-btn" aria-label="Attach file" onClick={() => input.current?.click()}><Paperclip size={21} /></button>
       <input ref={input} type="file" aria-label="Attach file" hidden multiple onChange={e => { addFiles(Array.from(e.target.files ?? [])); e.target.value = '' }} />
-      <textarea ref={ta} rows={1} value={text} aria-label={threadId ? 'Thread reply' : 'Message'} placeholder={threadId ? 'Reply in thread…' : 'Message the agent…'}
+      <textarea ref={ta} rows={1} value={text} aria-label="Message" placeholder="Message the agent…"
         onChange={e => setText(e.target.value)}
         onPaste={e => { const pasted = Array.from(e.clipboardData.files); if (pasted.length) { e.preventDefault(); addFiles(pasted) } }}
         onKeyDown={e => { if (!e.nativeEvent.isComposing && e.key === 'Enter' && !e.shiftKey && hasHardwareKeyboard()) { e.preventDefault(); send() } }} />
-      <button type="button" className="send-btn" aria-label={threadId ? 'Send reply' : 'Send'} onClick={send} disabled={pending || (!text.trim() && !files.length)}><ArrowUp size={21} /></button>
+      <button type="button" className="send-btn" aria-label="Send" onClick={send} disabled={pending || (!text.trim() && !files.length)}><ArrowUp size={21} /></button>
       {onCall && (
         <button
           type="button"

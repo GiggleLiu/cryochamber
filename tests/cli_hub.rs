@@ -417,9 +417,19 @@ fn a_rejected_config_fails_before_installing_a_service() {
 #[test]
 fn public_mode_is_the_default_and_only_an_explicit_flag_clears_it() {
     let home = tempfile::tempdir().unwrap();
+    // Hold an ephemeral loopback port so `--host 127.0.0.1 --port <busy>` is a
+    // valid loopback address (accepted by open mode) that fails cleanly at bind.
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy_port = occupied.local_addr().unwrap().port().to_string();
+    let start_busy = |extra: &[&str]| {
+        let mut args = vec!["start", "--foreground", "--host", "127.0.0.1", "--port"];
+        args.push(&busy_port);
+        args.extend_from_slice(extra);
+        cryohub_in(home.path(), &args)
+    };
 
     // A plain first start is public, and says so on disk and in `status`.
-    start_unbindable(home.path(), &[]).failure();
+    start_busy(&[]).failure();
     assert!(
         hub_config_text(home.path()).contains("public = true"),
         "a plain start must save public mode: {}",
@@ -430,7 +440,7 @@ fn public_mode_is_the_default_and_only_an_explicit_flag_clears_it() {
         .stdout(contains("Mode: public (bearer auth)"));
 
     // Disabling is explicit...
-    start_unbindable(home.path(), &["--no-public"]).failure();
+    start_busy(&["--no-public"]).failure();
     assert!(
         hub_config_text(home.path()).contains("public = false"),
         "--no-public must be saved: {}",
@@ -442,15 +452,31 @@ fn public_mode_is_the_default_and_only_an_explicit_flag_clears_it() {
 
     // ...and so is undoing it: a plain start must not silently re-enable auth
     // and lock out a hub the operator deliberately left open.
-    start_unbindable(home.path(), &[]).failure();
+    start_busy(&[]).failure();
     assert!(hub_config_text(home.path()).contains("public = false"));
 
-    start_unbindable(home.path(), &["--public"]).failure();
+    start_busy(&["--public"]).failure();
     assert!(hub_config_text(home.path()).contains("public = true"));
-    start_unbindable(home.path(), &[]).failure();
+    start_busy(&[]).failure();
     assert!(
         hub_config_text(home.path()).contains("public = true"),
         "a plain start must not drop public mode"
+    );
+}
+
+#[test]
+fn open_mode_rejects_non_loopback_host_without_persisting() {
+    let home = tempfile::tempdir().unwrap();
+    cryohub_in(
+        home.path(),
+        &["start", "--no-public", "--host", "0.0.0.0", "--foreground"],
+    )
+    .failure()
+    .stderr(contains("non-loopback"));
+    let cfg = hub_config_text(home.path());
+    assert!(
+        !cfg.contains("0.0.0.0"),
+        "rejected non-loopback open-mode host must not be saved: {cfg}"
     );
 }
 
