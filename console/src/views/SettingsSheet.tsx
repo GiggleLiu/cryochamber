@@ -22,6 +22,23 @@ const THEMES: Array<{ value: Theme; label: string }> = [
  * reader below treats as "unknown" rather than as a version. */
 const CONSOLE_VERSION = import.meta.env.VITE_CONSOLE_VERSION
 
+const FEEDBACK_ISSUES_URL = 'https://github.com/GiggleLiu/cryochamber/issues/new'
+
+/** Build a GitHub new-issue URL prefilled with safe surface/version context.
+ * Never includes hub origins, tokens, user identities, or chamber names. */
+export function feedbackUrl(opts: {
+  app: boolean
+  consoleVersion?: string
+  hubVersion?: string | null
+}): string {
+  const surface = opts.app
+    ? `Cryochamber app${opts.consoleVersion ? ` v${opts.consoleVersion}` : ''}`
+    : `cryohub web${opts.hubVersion ? ` v${opts.hubVersion}` : ''}`
+  const body = ['<!-- Describe your bug report or suggestion below -->', '', '', '---', `Surface: ${surface}`].join('\n')
+  const params = new URLSearchParams({ body })
+  return `${FEEDBACK_ISSUES_URL}?${params.toString()}`
+}
+
 /** Where this session is signed in. The console is served by the hub it talks
  * to, so the origin is both the truth and what an operator can actually read. */
 export function hubLabel(): string {
@@ -358,6 +375,20 @@ export function SettingsSheet() {
           )}
         </>
       )}
+
+      <div className="group group-spaced">
+        <a
+          className="row row-link"
+          href={feedbackUrl({ app, consoleVersion: CONSOLE_VERSION, hubVersion })}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          Send feedback
+          <span className="row-value" aria-hidden="true">
+            GitHub ↗
+          </span>
+        </a>
+      </div>
 
       {creds && (
         <div className="group group-spaced">
