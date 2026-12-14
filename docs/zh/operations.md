@@ -30,8 +30,9 @@
 
 面向用户的 macOS 版本必须使用 Developer ID 签名并完成 notarization。维护者需配置
 `APPLE_CERTIFICATE`、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_SIGNING_IDENTITY`、
-`APPLE_API_ISSUER`、`APPLE_API_KEY` 和 `APPLE_API_KEY_CONTENT`。缺少凭据时发布失败，
-不会降级为 ad-hoc 签名。本地开发构建仍可使用 ad-hoc 签名。
+`APPLE_API_ISSUER`、`APPLE_API_KEY` 和 `APPLE_API_KEY_CONTENT`。未配置任何 Apple
+凭据时发布流程会跳过 macOS 安装包（不会降级为 ad-hoc 签名），仅配置部分凭据则会直接报错。
+本地开发构建仍可使用 ad-hoc 签名。
 
 `main` 要求 PR 和必需检查通过，禁止强制推送和删除。依赖检查在 PR、发布和定时任务中运行；
 网络失败不能视为通过。原生 Linux 的 GTK3/GLib 上游维护问题需在支持 Linux 安装包前解决。

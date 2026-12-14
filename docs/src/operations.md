@@ -87,7 +87,10 @@ Customer macOS releases require these GitHub secrets:
 - `APPLE_API_ISSUER`, `APPLE_API_KEY`, and `APPLE_API_KEY_CONTENT`, the App Store Connect private key contents.
 
 The pipeline verifies the signature, notarization ticket and Gatekeeper
-assessment. Local ad-hoc builds remain available for development. Follow the
+assessment. When none of these Apple secrets are configured, the release
+workflow skips the macOS app job (never falling back to ad-hoc signing) so
+crate and Android releases can still ship; a partial set fails fast. Local
+ad-hoc builds remain available for development. Follow the
 [Tauri signing guide](https://v2.tauri.app/distribute/sign/macos/) when provisioning
 credentials. Android uses the existing release keystore secrets.
 
