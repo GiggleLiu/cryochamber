@@ -184,6 +184,42 @@ pub fn unregister(dir: &Path) {
     let _ = write_entry_in(&reg, dir, &entry);
 }
 
+/// Remove a chamber from the user registry permanently so Cryohub stops
+/// surfacing it. Removes both direct hash matches and any alias entries whose
+/// stored path resolves to the same directory.
+pub fn forget_chamber(dir: &Path) -> Result<()> {
+    let reg = registry_dir()?;
+    let _lock = registry_lock(&reg)?;
+    let target = canonical_dir(dir);
+    let raw = dir.to_path_buf();
+
+    let direct = reg.join(entry_filename(&target));
+    let _ = std::fs::remove_file(&direct);
+    if raw != target {
+        let _ = std::fs::remove_file(reg.join(entry_filename(&raw)));
+    }
+
+    if let Ok(rd) = std::fs::read_dir(&reg) {
+        for file in rd.flatten() {
+            let file_path = file.path();
+            if file_path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let Ok(content) = std::fs::read_to_string(&file_path) else {
+                continue;
+            };
+            let Ok(entry) = serde_json::from_str::<DaemonEntry>(&content) else {
+                continue;
+            };
+            let entry_path = PathBuf::from(&entry.dir);
+            if entry_path == raw || entry_path == target || canonical_dir(&entry_path) == target {
+                let _ = std::fs::remove_file(&file_path);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// List all remembered chambers. Missing chamber directories are pruned;
 /// dead PIDs are cleared so the entry remains visible as stopped.
 pub fn list() -> Result<Vec<DaemonEntry>> {

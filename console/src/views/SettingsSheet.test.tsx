@@ -371,10 +371,10 @@ describe('app mode', () => {
     confirm.mockRestore()
   })
 
-  test('Add chamber opens the access-link form on top of the settings sheet', async () => {
+  test('Add hub opens the access-link form on top of the settings sheet', async () => {
     enterAppMode([alpha, beta])
     render(<SettingsSheet />)
-    await userEvent.click(screen.getByRole('button', { name: 'Add chamber' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Add hub' }))
     expect(await screen.findByRole('heading', { name: 'Add a chamber' })).toBeInTheDocument()
   })
 
@@ -422,7 +422,7 @@ describe('app mode', () => {
     render(<SettingsSheet />)
     expect(screen.queryByText('Chambers')).toBeNull()
     // Hub management is not an owner control: a guest still manages their app.
-    expect(screen.getByText('Chamber access')).toBeInTheDocument()
+    expect(screen.getByText('Hubs')).toBeInTheDocument()
   })
 })
 

@@ -33,28 +33,42 @@ function ownerHub() {
   return client
 }
 
-test('scalar rows show key and value, with a monospace value', () => {
+test('custom config rows show inside Config details while internal plumbing keys stay hidden', () => {
   const { container } = renderTab({
     has_config: true,
     settings_rows: [
       { key: 'agent', value: '"opencode"', kind: 'scalar' },
       { key: 'watch_dirs', value: '["messages/inbox"]', kind: 'scalar' },
+      { key: 'zulip_poll_interval', value: '5', kind: 'scalar' },
+      { key: 'max_session_duration', value: '1800', kind: 'scalar' },
       { key: 'provider', value: 'anthropic · env: ANTHROPIC_API_KEY', kind: 'section' },
     ],
   })
   expect(screen.getByText('anthropic · env: ANTHROPIC_API_KEY')).not.toHaveClass('is-mono')
-  expect(screen.getByText('["messages/inbox"]')).toHaveClass('is-mono')
-  // `agent` is shown once — as the dropdown — and filtered out of the
-  // read-only rows, so the sheet never states it twice.
+  expect(screen.getByText('1800')).toHaveClass('is-mono')
+  expect(screen.getByText('1800')).toHaveClass('is-wrap')
+  // `agent`, `watch_dirs`, and `zulip_poll_interval` are hidden from read-only rows.
   expect(screen.queryByText('agent')).toBeNull()
   expect(screen.queryByText('"opencode"')).toBeNull()
-  // Grouped rows, the same vocabulary as every other list in the app: the
-  // dropdown plus the two surviving read-only rows (tucked inside the
-  // collapsible Config details disclosure).
+  expect(screen.queryByText('watch_dirs')).toBeNull()
+  expect(screen.queryByText('["messages/inbox"]')).toBeNull()
+  expect(screen.queryByText('zulip_poll_interval')).toBeNull()
+  // Grouped rows: the dropdown plus the two surviving custom config rows.
   expect(container.querySelectorAll('.group .row:not(summary)')).toHaveLength(3)
   expect(screen.getByText('Config details').closest('details')).not.toHaveAttribute('open')
-  // The value is the thing being read here, so it wraps rather than clipping.
-  expect(screen.getByText('["messages/inbox"]')).toHaveClass('is-wrap')
+})
+
+test('Config details is omitted completely when cryo.toml only has standard defaults', () => {
+  renderTab({
+    has_config: true,
+    settings_rows: [
+      { key: 'agent', value: '"opencode"', kind: 'scalar' },
+      { key: 'watch_dirs', value: '["messages/inbox"]', kind: 'scalar' },
+      { key: 'zulip_poll_interval', value: '5', kind: 'scalar' },
+      { key: 'max_session_duration', value: '3600', kind: 'scalar' },
+    ],
+  })
+  expect(screen.queryByText('Config details')).toBeNull()
 })
 
 test('no cryo.toml at all says so, and offers nothing to change', () => {

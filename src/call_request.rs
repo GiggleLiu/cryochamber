@@ -107,6 +107,15 @@ pub struct CallRequest {
     /// verified already present on disk).
     #[serde(default)]
     pub unanswered_notified: bool,
+    /// True once the owner explicitly dismissed this missed/declined call
+    /// notification (hides the Missed call badge & hotline strip without
+    /// altering historical timeline status).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dismissed: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 impl CallRequest {
@@ -585,6 +594,9 @@ pub fn latest_unhandled_missed_call(
 
     all.into_iter()
         .filter_map(|r| {
+            if r.dismissed {
+                return None;
+            }
             let is_unhandled_state = matches!(
                 r.status,
                 CallRequestStatus::Missed | CallRequestStatus::Declined
@@ -745,6 +757,7 @@ pub fn stage_call_request(
         prior_status: None,
         unanswered_reason: None,
         unanswered_notified: false,
+        dismissed: false,
     };
     save_unlocked(chamber_dir, &req)?;
     Ok(req)
@@ -942,6 +955,22 @@ pub fn commit_call_request_claim(
     id: &str,
     reservation_id: &str,
 ) -> Result<bool> {
+    commit_call_request_claim_at(
+        chamber_dir,
+        id,
+        reservation_id,
+        chrono::Local::now().naive_local(),
+    )
+}
+
+/// Like [`commit_call_request_claim`], using an explicit timestamp `now` for
+/// deterministic expiry checks.
+pub fn commit_call_request_claim_at(
+    chamber_dir: &Path,
+    id: &str,
+    reservation_id: &str,
+    now: NaiveDateTime,
+) -> Result<bool> {
     if !is_valid_request_id(id) {
         return Ok(false);
     }
@@ -958,6 +987,10 @@ pub fn commit_call_request_claim(
     if req.status != CallRequestStatus::Claimed
         || req.reservation_id.as_deref() != Some(reservation_id)
     {
+        return Ok(false);
+    }
+    if apply_reservation_expiry(&mut req, now) {
+        save_unlocked(chamber_dir, &req)?;
         return Ok(false);
     }
     req.reservation_expires_at = None;
@@ -1077,7 +1110,7 @@ pub fn claim_call_request(
     match reserve_call_request(chamber_dir, id, now, 60, allow_callback)? {
         ClaimOutcome::Claimed(mut req) => {
             if let Some(res_id) = req.reservation_id.clone() {
-                let _ = commit_call_request_claim(chamber_dir, &req.id, &res_id)?;
+                let _ = commit_call_request_claim_at(chamber_dir, &req.id, &res_id, now)?;
                 req.reservation_expires_at = None;
             }
             Ok(ClaimOutcome::Claimed(req))
@@ -1132,6 +1165,72 @@ pub fn decline_call_request_with_notify(
     save_unlocked(chamber_dir, &req)?;
     let written = try_deliver_pending_unanswered_unlocked(chamber_dir, &mut req, now);
     Ok((DeclineOutcome::Declined(Box::new(req)), written))
+}
+
+/// Dismiss a missed or declined call notification (and any older unhandled
+/// missed/declined notifications in the same chamber so one dismiss clears the
+/// room's missed-call alert). Returns `Ok(true)` if `id` existed.
+pub fn dismiss_call_request(chamber_dir: &Path, id: &str, now: NaiveDateTime) -> Result<bool> {
+    if !is_valid_request_id(id) {
+        return Ok(false);
+    }
+    let path = request_path(chamber_dir, id);
+    if !path.exists() {
+        return Ok(false);
+    }
+    let _lock = FileLock::lock_exclusive(&lock_path(chamber_dir))
+        .context("lock call requests directory")?;
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut target = load_request_from_path(&path)?;
+    let _ = apply_reservation_expiry(&mut target, now);
+    if target.status == CallRequestStatus::Ringing && target.is_expired_at(now) {
+        target.status = CallRequestStatus::Missed;
+        target.ended_at = Some(target.expires_at.clone());
+    }
+    let target_ts = target
+        .ended_at
+        .as_deref()
+        .and_then(|s| NaiveDateTime::parse_from_str(s, CALL_TIMESTAMP_FMT).ok())
+        .or_else(|| target.expires_datetime())
+        .or_else(|| target.created_datetime())
+        .unwrap_or(now);
+
+    if !target.dismissed {
+        target.dismissed = true;
+        save_unlocked(chamber_dir, &target)?;
+    }
+
+    // Also dismiss any older unhandled missed/declined notifications so the
+    // owner does not have to dismiss stale historical rings one by one.
+    for mut other in load_all_unlocked(chamber_dir) {
+        if other.id == target.id || other.dismissed {
+            continue;
+        }
+        let _ = apply_reservation_expiry(&mut other, now);
+        if other.status == CallRequestStatus::Ringing && other.is_expired_at(now) {
+            other.status = CallRequestStatus::Missed;
+            other.ended_at = Some(other.expires_at.clone());
+        }
+        if !matches!(
+            other.status,
+            CallRequestStatus::Missed | CallRequestStatus::Declined
+        ) {
+            continue;
+        }
+        let other_ts = other
+            .ended_at
+            .as_deref()
+            .and_then(|s| NaiveDateTime::parse_from_str(s, CALL_TIMESTAMP_FMT).ok())
+            .or_else(|| other.expires_datetime())
+            .or_else(|| other.created_datetime());
+        if other_ts.is_none_or(|ts| ts <= target_ts) {
+            other.dismissed = true;
+            let _ = save_unlocked(chamber_dir, &other);
+        }
+    }
+    Ok(true)
 }
 
 /// Mark a `Claimed` call request as `Completed` (or `Missed` if the operator

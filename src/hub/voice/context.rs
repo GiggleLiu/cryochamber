@@ -10,6 +10,7 @@
 
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use anyhow::{bail, Context, Result};
 use ignore::gitignore::GitignoreBuilder;
@@ -199,6 +200,13 @@ impl ProjectContext {
         out.push_str(&format!("# Project Room: {}\n\n", self.chamber_name));
 
         if include_private_chamber_docs {
+            let live_status = self.format_live_chamber_status();
+            if !live_status.is_empty() {
+                out.push_str("## Live Chamber Status\n");
+                out.push_str(&live_status);
+                out.push_str("\n\n");
+            }
+
             if let Some(plan) = read_trimmed_file(&self.chamber_dir.join("plan.md"), 3_000) {
                 out.push_str("## Chamber Plan (plan.md)\n");
                 out.push_str(&plan);
@@ -234,6 +242,18 @@ impl ProjectContext {
             let per_root_doc = (4_500 / self.roots.len()).max(1_000);
             for pr in &self.roots {
                 out.push_str(&format!("\n### Codebase: {}\n", pr.label));
+                let allow_git = include_private_chamber_docs
+                    && !is_inside_hub_config_dir(&pr.root)
+                    && !self.private_chamber_guard().is_some_and(|chamber| {
+                        pr.root == chamber
+                            || chamber.starts_with(&pr.root)
+                            || pr.root.starts_with(chamber)
+                    });
+                if allow_git {
+                    if let Some(git_summary) = read_git_snapshot(&pr.root) {
+                        out.push_str(&format!("#### Git Snapshot\n{git_summary}\n\n"));
+                    }
+                }
                 for doc in ["README.md", "CLAUDE.md", "AGENTS.md"] {
                     if let Ok(Some((_, resolved))) = check_contained_file(
                         pr,
@@ -569,6 +589,46 @@ impl ProjectContext {
                 "unknown chamber context '{other}'; expected one of: plan, notes, todos, recent_messages"
             ),
         }
+    }
+
+    fn format_live_chamber_status(&self) -> String {
+        let now = chrono::Local::now().format("%Y-%m-%dT%H:%M");
+        let ov = crate::chamber_status::overview(&self.chamber_dir);
+        let session_suffix = ov
+            .session
+            .map(|n| format!(", session #{n}"))
+            .unwrap_or_default();
+        let state_label = if ov.running && ov.agent_running {
+            format!("running (background engineer actively working{session_suffix})")
+        } else if ov.running {
+            format!("running (idle{session_suffix})")
+        } else {
+            "stopped".to_string()
+        };
+        let mut out = format!("- Current local time: {now}\n- Chamber daemon: {state_label}\n");
+        if let Some(ref wake) = ov.next_wake {
+            out.push_str(&format!("- Next scheduled wake: {wake}\n"));
+        }
+        let open_todos: Vec<_> = crate::chamber_status::todos(&self.chamber_dir)
+            .into_iter()
+            .filter(|t| !t.done)
+            .take(10)
+            .collect();
+        if open_todos.is_empty() {
+            out.push_str("- Pending TODOs: none\n");
+        } else {
+            out.push_str("- Pending TODOs:\n");
+            for item in open_todos {
+                let mark = if item.claimed { "[~]" } else { "[ ]" };
+                out.push_str(&format!(
+                    "  - {mark} #{} ({}) {}\n",
+                    item.id,
+                    item.at,
+                    truncate_chars(item.text.trim(), 140)
+                ));
+            }
+        }
+        out.trim_end().to_string()
     }
 
     fn format_recent_room(&self, limit: usize, max_chars: usize) -> String {
@@ -1044,5 +1104,262 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
         format!("{taken}\n... [truncated]")
     } else {
         taken
+    }
+}
+
+/// Build a compact read-only Git snapshot (sanitized origin remote, active
+/// branch/commit, recent HEAD commits, and comparison with `main`/`master` if
+/// checked out on another branch) for an attached project root.
+///
+/// Only runs when `root/.git` exists directly so we never climb outside the
+/// attached directory, and uses `GIT_OPTIONAL_LOCKS=0` so read-only queries
+/// never contend with active chamber agents or builds.
+fn read_git_snapshot(root: &Path) -> Option<String> {
+    if !root.join(".git").exists() {
+        return None;
+    }
+
+    let branch = run_git_readonly(root, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    let head_sha = run_git_readonly(root, &["rev-parse", "--short", "HEAD"])?;
+
+    let mut lines = Vec::new();
+    if let Some(raw_remote) = run_git_readonly(root, &["remote", "get-url", "origin"]) {
+        if let Some(clean_remote) = sanitize_git_remote(&raw_remote) {
+            lines.push(format!("- Remote: {clean_remote}"));
+        }
+    }
+    lines.push(format!("- Checked out: `{branch}` (`{head_sha}`)"));
+
+    let default_ref = ["main", "master", "origin/main", "origin/master"]
+        .into_iter()
+        .find(|candidate| {
+            run_git_readonly(root, &["rev-parse", "--verify", "--quiet", candidate]).is_some()
+        });
+    let default_differs = default_ref.and_then(|ref_name| {
+        if ref_name == branch {
+            return None;
+        }
+        let ref_sha = run_git_readonly(root, &["rev-parse", "--short", ref_name])?;
+        if ref_sha == head_sha {
+            return None;
+        }
+        Some((ref_name, ref_sha))
+    });
+
+    if let Some((ref_name, ref_sha)) = &default_differs {
+        if let Some(counts) = run_git_readonly(
+            root,
+            &[
+                "rev-list",
+                "--left-right",
+                "--count",
+                &format!("HEAD...{ref_name}"),
+            ],
+        ) {
+            let mut parts = counts.split_whitespace();
+            if let (Some(ahead), Some(behind)) = (parts.next(), parts.next()) {
+                lines.push(format!(
+                    "- Compared to `{ref_name}` (`{ref_sha}`): {ahead} ahead, {behind} behind"
+                ));
+            }
+        }
+    }
+
+    if let Some(head_log) = run_git_readonly(root, &["log", "-n", "5", "--format=%h %cs %s"]) {
+        lines.push("- Recent commits on `HEAD`:".to_string());
+        for entry in head_log.lines().take(5) {
+            let trimmed = entry.trim();
+            if !trimmed.is_empty() {
+                lines.push(format!("  - {}", truncate_chars(trimmed, 140)));
+            }
+        }
+    }
+
+    if let Some((ref_name, _)) = default_differs {
+        if let Some(main_log) =
+            run_git_readonly(root, &["log", "-n", "5", "--format=%h %cs %s", ref_name])
+        {
+            lines.push(format!("- Recent commits on `{ref_name}`:"));
+            for entry in main_log.lines().take(5) {
+                let trimmed = entry.trim();
+                if !trimmed.is_empty() {
+                    lines.push(format!("  - {}", truncate_chars(trimmed, 140)));
+                }
+            }
+        }
+    }
+
+    if lines.is_empty() {
+        None
+    } else {
+        Some(truncate_chars(&lines.join("\n"), 1_400))
+    }
+}
+
+fn run_git_readonly(root: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .arg("-c")
+        .arg("core.fsmonitor=false")
+        .arg("-c")
+        .arg("core.hooksPath=/dev/null")
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// Strip embedded credentials from a remote URL and omit local/file remotes.
+fn sanitize_git_remote(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    for scheme in ["https://", "http://", "ssh://"] {
+        if let Some(rest) = trimmed.strip_prefix(scheme) {
+            let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            let authority = &rest[..authority_end];
+            let path_raw = &rest[authority_end..];
+            let path = path_raw.split(['?', '#']).next().unwrap_or("");
+            let host = match authority.rfind('@') {
+                Some(idx) => &authority[idx + 1..],
+                None => authority,
+            };
+            if host.is_empty() {
+                return None;
+            }
+            return Some(format!("{scheme}{host}{path}"));
+        }
+    }
+    // SCP-style SSH remote like `git@github.com:owner/repo.git` (no password).
+    // Reject any other `scheme://...` URL (e.g. `file://`) or `ext::...`.
+    if !trimmed.contains("://") && !trimmed.contains("::") {
+        if let Some((user_host, repo_path)) = trimmed.split_once(':') {
+            if !user_host.contains('/')
+                && !user_host.contains(' ')
+                && !repo_path.is_empty()
+                && !repo_path.starts_with('/')
+            {
+                let host = match user_host.rfind('@') {
+                    Some(idx) => &user_host[idx + 1..],
+                    None => user_host,
+                };
+                if !host.is_empty() && host.contains('.') {
+                    return Some(format!("{host}/{repo_path}"));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(root: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .status()
+            .expect("git command should execute");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    #[test]
+    fn sanitize_git_remote_strips_credentials_and_blocks_local_paths() {
+        assert_eq!(
+            sanitize_git_remote("https://ghp_secret@github.com/GiggleLiu/fugu.git?token=abc"),
+            Some("https://github.com/GiggleLiu/fugu.git".into())
+        );
+        assert_eq!(
+            sanitize_git_remote("https://user:pass@github.com:443/GiggleLiu/fugu"),
+            Some("https://github.com:443/GiggleLiu/fugu".into())
+        );
+        assert_eq!(
+            sanitize_git_remote("git@github.com:GiggleLiu/fugu.git"),
+            Some("github.com/GiggleLiu/fugu.git".into())
+        );
+        assert_eq!(sanitize_git_remote("/home/user/private.git"), None);
+        assert_eq!(sanitize_git_remote("file:///tmp/repo"), None);
+    }
+
+    #[test]
+    fn hot_brief_includes_git_snapshot_and_main_comparison() {
+        let tmp = tempfile::tempdir().unwrap();
+        let chamber = tmp.path().join("chamber");
+        let repo = tmp.path().join("fugu");
+        std::fs::create_dir_all(&chamber).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+
+        git(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), "# fugu\nAtomic physics library.\n").unwrap();
+        git(&repo, &["add", "README.md"]);
+        git(&repo, &["commit", "-m", "initial main commit"]);
+        git(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://secret-token@github.com/GiggleLiu/fugu.git",
+            ],
+        );
+
+        // Diverge a feature branch from main so both HEAD and main logs appear.
+        git(&repo, &["checkout", "-b", "work/fugu-next"]);
+        std::fs::write(repo.join("wip.txt"), "wip\n").unwrap();
+        git(&repo, &["add", "wip.txt"]);
+        git(&repo, &["commit", "-m", "WIP feature branch"]);
+
+        git(&repo, &["checkout", "main"]);
+        std::fs::write(repo.join("main.txt"), "newer\n").unwrap();
+        git(&repo, &["add", "main.txt"]);
+        git(&repo, &["commit", "-m", "PR #37 newer main work"]);
+        git(&repo, &["checkout", "work/fugu-next"]);
+
+        let ctx = ProjectContext::with_project_dirs(chamber, "fugu".into(), vec![repo]);
+        let brief = ctx.build_hot_brief(true);
+        assert!(brief.contains("#### Git Snapshot"), "brief: {brief}");
+        assert!(brief.contains("https://github.com/GiggleLiu/fugu.git"));
+        assert!(!brief.contains("secret-token"));
+        assert!(brief.contains("Checked out: `work/fugu-next`"));
+        assert!(brief.contains("1 ahead, 1 behind"));
+        assert!(brief.contains("WIP feature branch"));
+        assert!(brief.contains("PR #37 newer main work"));
+    }
+
+    #[test]
+    fn guest_hot_brief_skips_git_snapshot_when_project_overlaps_chamber() {
+        let tmp = tempfile::tempdir().unwrap();
+        let chamber = tmp.path().join("chamber");
+        std::fs::create_dir_all(&chamber).unwrap();
+        git(&chamber, &["init", "-b", "main"]);
+        std::fs::write(chamber.join("plan.md"), "Secret owner plan\n").unwrap();
+        git(&chamber, &["add", "plan.md"]);
+        git(&chamber, &["commit", "-m", "secret chamber commit"]);
+
+        let ctx = ProjectContext::with_project_dirs(chamber.clone(), "fugu".into(), vec![chamber])
+            .with_owner_access(false);
+        let guest_brief = ctx.build_hot_brief(false);
+        assert!(!guest_brief.contains("Git Snapshot"));
+        assert!(!guest_brief.contains("secret chamber commit"));
     }
 }

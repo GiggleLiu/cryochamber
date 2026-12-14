@@ -31,6 +31,13 @@ pub struct TranscriptTurn {
     pub timestamp: NaiveDateTime,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedTodo {
+    pub id: u32,
+    pub text: String,
+    pub at: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct CallRecord {
     pub call_id: String,
@@ -48,6 +55,8 @@ pub struct CallRecord {
     pub cited_files: Vec<String>,
     pub cited_urls: Vec<(String, String)>,
     pub delegated_tasks: Vec<String>,
+    /// New TODOs explicitly scheduled during this voice discussion.
+    pub created_todos: Vec<CreatedTodo>,
     /// Optional agent-initiated outbound call request ID / subject when this
     /// session answered a `cryo-agent call` ring.
     pub call_request_id: Option<String>,
@@ -56,7 +65,7 @@ pub struct CallRecord {
 
 impl CallRecord {
     pub fn has_meaningful_content(&self) -> bool {
-        !self.turns.is_empty() || !self.delegated_tasks.is_empty()
+        !self.turns.is_empty() || !self.delegated_tasks.is_empty() || !self.created_todos.is_empty()
     }
 }
 
@@ -81,7 +90,9 @@ pub async fn finalize_call(
         move || -> Result<Option<(String, crate::message::Message)>> {
             let raw_summary = match summarizer {
                 Some(cfg) => match summarize_via_llm(&cfg, &rec_for_blocking) {
-                    Ok(text) if !text.trim().is_empty() => text,
+                    Ok(text) if !text.trim().is_empty() => {
+                        ensure_created_todos_section(text, &rec_for_blocking.created_todos)
+                    }
                     Ok(_) => fallback_summary(&rec_for_blocking),
                     Err(err) => {
                         eprintln!("Voice call summarizer fell back after error: {err:#}");
@@ -211,6 +222,14 @@ fn write_transcript(record: &CallRecord) -> Result<String> {
         doc.push('\n');
     }
 
+    if !record.created_todos.is_empty() {
+        doc.push_str("## New TODOs from This Discussion\n");
+        for todo in &record.created_todos {
+            doc.push_str(&format!("- [ ] #{} ({}) {}\n", todo.id, todo.at, todo.text));
+        }
+        doc.push('\n');
+    }
+
     if !record.delegated_tasks.is_empty() {
         doc.push_str("## Tasks Delegated to Chamber Agent\n");
         for t in &record.delegated_tasks {
@@ -263,6 +282,17 @@ fn summarize_via_llm(cfg: &SummarizerConfig, record: &CallRecord) -> Result<Stri
             .collect();
         extras.push_str(&format!("\nWeb links: {}", links.join(", ")));
     }
+    if !record.created_todos.is_empty() {
+        let items: Vec<String> = record
+            .created_todos
+            .iter()
+            .map(|t| format!("#{} ({}) {}", t.id, t.at, t.text))
+            .collect();
+        extras.push_str(&format!(
+            "\nNew TODOs scheduled during this discussion: {}",
+            items.join("; ")
+        ));
+    }
     if !record.delegated_tasks.is_empty() {
         extras.push_str(&format!(
             "\nDelegated to chamber agent: {}",
@@ -273,10 +303,11 @@ fn summarize_via_llm(cfg: &SummarizerConfig, record: &CallRecord) -> Result<Stri
     let prompt = format!(
         "Summarize this technical voice call about project \"{}\" with caller \"{}\".\n\
          Match the primary language used in the conversation.\n\
-         Keep it concise and scannable in Markdown with at most 3 short sections:\n\
+         Keep it concise and scannable in Markdown with at most 4 short sections:\n\
          - **Topics & Takeaways** (2-5 crisp bullets with concrete technical details)\n\
+         - **New TODOs** (explicit checklist `- [ ] ...` of every new TODO scheduled or action item agreed during this discussion; omit only if none)\n\
          - **References** (only if files or URLs were cited)\n\
-         - **Follow-ups / Delegated** (only if tasks or open questions arose)\n\n\
+         - **Delegated to Chamber Agent** (only if tasks were delegated to the background agent)\n\n\
          Transcript:\n{transcript}{extras}",
         record.chamber_name, record.caller
     );
@@ -360,6 +391,11 @@ pub fn fallback_summary(record: &CallRecord) -> String {
         out.push('\n');
     }
 
+    if !record.created_todos.is_empty() {
+        out.push_str(&format_created_todos_block(&record.created_todos));
+        out.push_str("\n\n");
+    }
+
     if !record.delegated_tasks.is_empty() {
         out.push_str("**Delegated to chamber agent:**\n");
         for task in &record.delegated_tasks {
@@ -368,6 +404,30 @@ pub fn fallback_summary(record: &CallRecord) -> String {
     }
 
     neutralize_local_markdown_links(out.trim())
+}
+
+fn format_created_todos_block(todos: &[CreatedTodo]) -> String {
+    let mut out = String::from("**New TODOs:**\n");
+    for todo in todos {
+        out.push_str(&format!("- [ ] #{} ({}) {}\n", todo.id, todo.at, todo.text));
+    }
+    out.trim_end().to_string()
+}
+
+fn ensure_created_todos_section(summary: String, todos: &[CreatedTodo]) -> String {
+    if todos.is_empty() {
+        return summary;
+    }
+    let lower = summary.to_ascii_lowercase();
+    let has_all_ids = todos.iter().all(|t| lower.contains(&format!("#{}", t.id)));
+    if has_all_ids && lower.contains("todo") {
+        return summary;
+    }
+    format!(
+        "{}\n\n{}",
+        summary.trim_end(),
+        format_created_todos_block(todos)
+    )
 }
 
 /// Break any inline markdown link whose destination is not an `http://` or

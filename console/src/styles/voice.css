@@ -24,39 +24,21 @@
   color: var(--brand);
   background: var(--brand-tint);
   border-radius: var(--r-full);
-  transition: background-color var(--dur-1) var(--ease), transform var(--dur-1) var(--ease);
-}
-.room-row-call:active { background: var(--brand-btn); color: var(--on-brand-btn); transform: scale(0.94); }
-
-/* Voice-first room row pill button ("Talk" / "Call back" / "In call") */
-.room-row-talk {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  flex: none;
-  min-height: var(--tap);
-  padding: 0 14px;
-  margin-right: var(--sp-3);
-  font-size: var(--fs-xs);
-  font-weight: 600;
-  color: var(--brand-btn);
-  background: var(--brand-tint);
-  border-radius: var(--r-full);
-  white-space: nowrap;
   transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease),
     transform var(--dur-1) var(--ease);
 }
-.room-row-talk:active { background: var(--brand-btn); color: var(--on-brand-btn); transform: scale(0.95); }
-.room-row-talk:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
-.room-row-talk.is-missed {
+.room-row-call:active { background: var(--brand-btn); color: var(--on-brand-btn); transform: scale(0.94); }
+.room-row-call:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+.room-row-call.is-missed {
   color: #ffffff;
   background: #d93025;
 }
-.room-row-talk.is-missed:active { background: #b42318; }
-.room-row-talk.is-live {
+.room-row-call.is-missed:active { background: #b42318; }
+.room-row-call.is-missed:focus-visible { outline-color: var(--danger); }
+.room-row-call.is-live {
   color: var(--on-brand-btn);
   background: var(--brand-btn);
+  animation: call-dot-pulse 1.6s ease-out infinite;
 }
 
 /* Home screen Missed-Call Hotline Attention Strip */
@@ -129,6 +111,20 @@
 }
 .hotline-callback-btn:active { background: #b42318; transform: scale(0.95); }
 .hotline-callback-btn:focus-visible { outline: 2px solid var(--danger); outline-offset: 2px; }
+.hotline-dismiss-btn {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  min-height: var(--tap);
+  font-size: 1.25rem;
+  line-height: 1;
+  color: var(--ink-2);
+  border-radius: var(--r-full);
+  transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+.hotline-dismiss-btn:hover { background: rgba(217, 45, 32, 0.12); color: var(--ink); }
+.hotline-dismiss-btn:active { transform: scale(0.94); }
 
 /* Topbar title + voice readiness subtitle */
 .topbar-title-group {
@@ -155,27 +151,26 @@
   max-width: 100%;
 }
 
-/* Voice-first Room Bottom Dock (Talk primary, Keyboard 1-tap away) */
-.voice-room-dock {
-  flex: none;
-  display: flex;
+/* Unified Voice/Keyboard bottom dock inside .composer */
+.composer.composer-voice {
   align-items: center;
-  gap: var(--sp-2);
-  background: var(--surface);
-  border-top: 1px solid var(--line);
-  padding: var(--sp-3) max(var(--sp-4), var(--gutter), env(safe-area-inset-right))
-    calc(var(--sp-3) + env(safe-area-inset-bottom))
-    max(var(--sp-4), var(--gutter), env(safe-area-inset-left));
 }
-.voice-talk-hero {
+.dock-mode-btn {
+  color: var(--ink-2);
+}
+.dock-mode-btn:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+.voice-call-pill {
   flex: 1 1 auto;
   min-width: 0;
   display: flex;
   align-items: center;
   justify-content: center;
   gap: var(--sp-2);
-  min-height: 50px;
-  padding: var(--sp-3) var(--sp-5);
+  min-height: var(--tap);
+  padding: 0 var(--sp-5);
   font-size: var(--fs-md);
   font-weight: 600;
   color: var(--on-brand-btn);
@@ -185,7 +180,7 @@
   overflow: hidden;
   transition: background-color var(--dur-1) var(--ease), transform var(--dur-1) var(--ease);
 }
-.voice-talk-hero svg,
+.voice-call-pill svg,
 .visitor-call-hero svg { flex: none; }
 .voice-talk-label {
   min-width: 0;
@@ -193,72 +188,28 @@
   white-space: nowrap;
   text-overflow: ellipsis;
 }
-.voice-talk-hero:active:not(:disabled) { background: var(--brand-btn-press); transform: scale(0.985); }
-.voice-talk-hero:disabled,
+.voice-call-pill:active:not(:disabled) { background: var(--brand-btn-press); transform: scale(0.985); }
+.voice-call-pill:disabled,
 .visitor-call-hero:disabled { opacity: 0.45; cursor: default; }
-.voice-talk-hero:focus-visible,
+.voice-call-pill:focus-visible,
 .visitor-call-hero:focus-visible {
   outline: 2px solid var(--brand);
   outline-offset: 2px;
   box-shadow: var(--shadow-1), var(--focus-ring);
 }
-.voice-talk-hero.is-urgent {
+.voice-call-pill.is-urgent {
   color: #ffffff;
   background: #d93025;
 }
-.voice-talk-hero.is-urgent:active:not(:disabled) { background: #b42318; }
-.voice-talk-hero.is-urgent:focus-visible { outline-color: var(--danger); }
-.voice-talk-hero.is-live,
+.voice-call-pill.is-urgent:active:not(:disabled) { background: #b42318; }
+.voice-call-pill.is-urgent:focus-visible { outline-color: var(--danger); }
+.voice-call-pill.is-live,
 .visitor-call-hero.is-live {
   background: #0d6e3f;
   color: #ffffff;
 }
-.voice-dock-secondary {
-  position: relative;
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 50px;
-  height: 50px;
-  color: var(--ink-2);
-  background: var(--surface-2);
-  border: 1px solid var(--line);
-  border-radius: var(--r-full);
-  transition: background-color var(--dur-1) var(--ease), transform var(--dur-1) var(--ease);
-}
-.voice-dock-secondary:active { background: var(--surface-press); transform: scale(0.94); }
-.voice-dock-secondary:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
-.voice-dock-secondary.has-pending::after {
-  content: "";
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  width: 8px;
-  height: 8px;
-  border-radius: var(--r-full);
-  background: var(--warn);
-}
-.composer-slot[hidden] { display: none; }
-.composer-collapse-btn { color: var(--ink-3); }
-
-/* Voice-first empty state tappable orb */
-.empty-voice-orb {
-  display: grid;
-  place-items: center;
-  width: 72px;
-  height: 72px;
-  color: var(--on-brand-btn);
-  background: var(--brand-btn);
-  border-radius: var(--r-full);
-  box-shadow: 0 8px 24px rgba(7, 193, 96, 0.28);
-  transition: transform var(--dur-1) var(--ease), background-color var(--dur-1) var(--ease);
-}
-.empty-voice-orb:active:not(:disabled) { background: var(--brand-btn-press); transform: scale(0.94); }
-.empty-voice-orb:disabled { opacity: 0.45; cursor: default; }
-.empty-voice-orb:focus-visible {
-  outline: 2px solid var(--brand);
-  outline-offset: 3px;
-  box-shadow: 0 8px 24px rgba(7, 193, 96, 0.28), var(--focus-ring);
+.composer-dock.is-drop .voice-call-pill {
+  box-shadow: var(--shadow-1), var(--focus-ring);
 }
 
 /* Pulsing live call indicator dot */
@@ -416,25 +367,6 @@
   text-overflow: ellipsis;
 }
 
-/* Topbar & Composer call triggers */
-.topbar-call-btn { color: var(--brand); }
-.topbar-call-btn.is-live {
-  color: var(--on-brand-btn);
-  background: var(--brand-btn);
-}
-.room-call-btn {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: var(--tap);
-  height: var(--tap);
-  color: var(--brand);
-  background: var(--brand-tint);
-  border-radius: var(--r-full);
-  transition: background-color var(--dur-1) var(--ease), transform var(--dur-1) var(--ease);
-}
-.room-call-btn:active { background: var(--brand); color: var(--on-brand); transform: scale(0.94); }
-
 /* Visitor (Discuss link) bottom call dock */
 .visitor-call-dock {
   flex: none;
@@ -573,40 +505,42 @@
   vertical-align: middle;
 }
 
-/* SettingsTab project_dirs editor */
-.project-dirs-box {
-  padding: var(--sp-3) var(--sp-4);
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-2);
-}
-.project-dirs-input {
-  width: 100%;
-  min-height: 4.5rem;
-  padding: var(--sp-2) var(--sp-3);
+/* SettingsTab read-only project_dirs list & unified Workspace tabs */
+.project-dir-path {
   font-family: var(--font-mono);
-  font-size: var(--fs-xs);
-  line-height: var(--lh);
+  font-size: var(--fs-sm);
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.workspace-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 2px;
+  margin: 0 var(--sp-4) var(--sp-4);
+  padding: 3px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+}
+.workspace-tab {
+  min-height: 36px;
+  padding: 0 var(--sp-2);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--ink-2);
+  border-radius: calc(var(--r-md) - 3px);
+  transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+.workspace-tab.is-active {
   color: var(--ink);
   background: var(--surface-2);
-  border: 1px solid var(--line);
-  border-radius: var(--r-sm);
-  resize: vertical;
+  font-weight: 600;
+  box-shadow: var(--shadow-1);
 }
-.project-dirs-input:focus {
-  outline: none;
-  border-color: var(--brand);
-  background: var(--surface);
-}
-.project-dirs-actions {
-  display: flex;
-  justify-content: flex-end;
-}
-.project-dirs-actions .btn-primary {
-  width: auto;
-  min-height: 38px;
-  padding: 0 var(--sp-4);
-  font-size: var(--fs-sm);
+.workspace-tab:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
 }
 
 /* Full-screen CallOverlay (mobile-first live phone call surface on native <dialog>) */
@@ -993,6 +927,26 @@
   font-size: var(--fs-xs);
   color: var(--ink-3);
 }
+.call-request-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex: none;
+}
+.call-request-dismiss-btn {
+  flex: none;
+  min-height: 36px;
+  padding: 0 var(--sp-3);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  color: var(--ink-2);
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: var(--r-full);
+  transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+.call-request-dismiss-btn:hover { background: var(--surface-2); color: var(--ink); }
+.call-request-dismiss-btn:active { transform: scale(0.96); }
 .call-request-action-btn {
   flex: none;
   min-height: 36px;

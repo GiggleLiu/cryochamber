@@ -417,18 +417,6 @@
   border-color: var(--line-strong);
   font-style: italic;
 }
-.question-badge {
-  flex: none;
-  min-width: 18px;
-  padding: 0 5px;
-  font-size: var(--fs-2xs);
-  font-weight: 700;
-  line-height: 18px;
-  text-align: center;
-  color: var(--on-brand);
-  background: var(--warn);
-  border-radius: var(--r-full);
-}
 /* Stands where the folded groups would be, and turns into them when tapped. */
 .stream-reveal {
   display: block;

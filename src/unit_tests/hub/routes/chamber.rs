@@ -1089,3 +1089,80 @@ async fn post_restart_refuses_archived_chamber() {
         "expected unarchive refusal, got: {body}"
     );
 }
+
+#[tokio::test]
+async fn post_delete_removes_hub_managed_chamber_dir_and_refreshes_index() {
+    let state_home = tempfile::tempdir().unwrap();
+    let _state = crate::test_support::EnvVarGuard::set_path("XDG_STATE_HOME", state_home.path());
+    let (workspace, app, id) = one_chamber("pi");
+    let alpha = workspace.path().join("alpha");
+    crate::registry::remember_chamber(&alpha).unwrap();
+    assert!(alpha.exists());
+
+    let Json(status_before) = get_status(State(app.clone()), AxumPath(id.clone()))
+        .await
+        .unwrap();
+    assert_eq!(status_before["managed_by_hub"], true);
+
+    let Json(body) = post_delete(State(app.clone()), AxumPath(id.clone()))
+        .await
+        .unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["deleted_files"], true);
+    assert!(
+        !alpha.exists(),
+        "hub-managed chamber directory should be removed"
+    );
+    assert!(
+        !app.chambers.read().unwrap().contains_key(&id),
+        "deleted chamber must leave the hub index"
+    );
+    assert!(
+        crate::registry::list().unwrap().is_empty(),
+        "deleted chamber must leave the registry"
+    );
+}
+
+#[tokio::test]
+async fn post_delete_unregisters_external_chamber_without_deleting_files() {
+    let state_home = tempfile::tempdir().unwrap();
+    let _state = crate::test_support::EnvVarGuard::set_path("XDG_STATE_HOME", state_home.path());
+    let workspace = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    let ext_dir = external.path().join("my-repo");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    crate::config::save_config(
+        &crate::config::config_path(&ext_dir),
+        &crate::config::CryoConfig::default(),
+    )
+    .unwrap();
+    std::fs::write(ext_dir.join("important.rs"), "fn main() {}\n").unwrap();
+    crate::registry::remember_chamber(&ext_dir).unwrap();
+
+    let app = Arc::new(AppState::with_discovery_options(
+        workspace.path().to_path_buf(),
+        crate::hub::discovery::DiscoveryOptions::all_chambers(),
+    ));
+    app.refresh();
+    let id = crate::hub::discovery::encode_id(&ext_dir.canonicalize().unwrap());
+
+    let Json(status_before) = get_status(State(app.clone()), AxumPath(id.clone()))
+        .await
+        .unwrap();
+    assert_eq!(status_before["managed_by_hub"], false);
+
+    let Json(body) = post_delete(State(app.clone()), AxumPath(id.clone()))
+        .await
+        .unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["deleted_files"], false);
+    assert!(
+        ext_dir.join("important.rs").exists(),
+        "external chamber files must NEVER be deleted from disk"
+    );
+    assert!(
+        !app.chambers.read().unwrap().contains_key(&id),
+        "external chamber must be unregistered from the hub index"
+    );
+    assert!(crate::registry::list().unwrap().is_empty());
+}

@@ -408,6 +408,7 @@ fn fallback_summary_neutralizes_local_markdown_links_but_keeps_https() {
         cited_files: vec![],
         cited_urls: vec![("Rust".into(), "https://rust-lang.org".into())],
         delegated_tasks: vec![],
+        created_todos: vec![],
         call_request_id: None,
         call_request_subject: None,
     };
@@ -474,6 +475,29 @@ fn doubao_session_create_omits_volc_websearch_without_fusion_key() {
     assert!(names.contains(&"read_project_file"));
     assert!(names.contains(&"web_search"));
     assert!(!names.contains(&"delegate_to_agent"));
+
+    // Owner tools include front-desk `add_todo` and `delegate_to_agent`
+    // advertising `cryo-agent call`; collaborator tools exclude `add_todo` and
+    // outbound-call instructions; `web_search` warns against bare names.
+    let owner_tools = cryochamber::hub::voice::tools::tool_definitions(true, true);
+    let owner_todo = owner_tools.iter().find(|t| t.name == "add_todo").unwrap();
+    assert!(owner_todo.description.contains("cryo-agent call"));
+    let owner_delegate = owner_tools
+        .iter()
+        .find(|t| t.name == "delegate_to_agent")
+        .unwrap();
+    assert!(owner_delegate.description.contains("cryo-agent call"));
+
+    let collab_tools = cryochamber::hub::voice::tools::tool_definitions(false, true);
+    assert!(!collab_tools.iter().any(|t| t.name == "add_todo"));
+    let collab_delegate = collab_tools
+        .iter()
+        .find(|t| t.name == "delegate_to_agent")
+        .unwrap();
+    assert!(!collab_delegate.description.contains("cryo-agent call"));
+
+    let web_tool = owner_tools.iter().find(|t| t.name == "web_search").unwrap();
+    assert!(web_tool.description.contains("bare short project name"));
 }
 
 // ─── HTTP Permissions & Project Dirs Tests ────────────────────────────────────
@@ -1258,6 +1282,7 @@ async fn chamber_reset_prevents_stale_voice_summary_publication() {
         cited_files: vec![],
         cited_urls: vec![],
         delegated_tasks: vec![],
+        created_todos: vec![],
         call_request_id: None,
         call_request_subject: None,
     };
@@ -1463,6 +1488,23 @@ async fn outbound_agent_call_ring_claim_brief_greeting_and_decline() {
         "overview should flag unhandled missed call"
     );
 
+    let router2 = cryochamber::hub::build_router_public_with_config(
+        app.clone(),
+        AuthCtx::load(&tok_path).unwrap(),
+        HubConfig::default(),
+    );
+
+    // Owner-only dismiss clears has_missed_call without requiring a callback.
+    let dismiss_url = format!("/api/chambers/{alpha}/calls/requests/{}/dismiss", req.id);
+    let (status, _) = http_req(&router2, "POST", &dismiss_url, Some(&guest), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = http_req(&router2, "POST", &dismiss_url, Some(&owner), None).await;
+    assert_eq!(status, StatusCode::OK, "dismiss failed: {body}");
+    assert!(
+        !cryochamber::chamber_status::overview(&chamber_dir).has_missed_call,
+        "dismiss should clear unhandled missed call"
+    );
+
     // 5. Decline path writes an inbox notice and broadcasts CallClaimed(declined).
     let req2 = create_call_request(
         &chamber_dir,
@@ -1474,11 +1516,6 @@ async fn outbound_agent_call_ring_claim_brief_greeting_and_decline() {
         &cfg,
     )
     .unwrap();
-    let router2 = cryochamber::hub::build_router_public_with_config(
-        app.clone(),
-        AuthCtx::load(&tok_path).unwrap(),
-        HubConfig::default(),
-    );
     let decline_url = format!("/api/chambers/{alpha}/calls/requests/{}/decline", req2.id);
     let (status, _) = http_req(&router2, "POST", &decline_url, Some(&guest), None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -1722,4 +1759,142 @@ async fn guest_isolation_ticket_cap_and_secret_push_store_hardening() {
         CallRequestStatus::Ringing,
         "429 ticket cap must NOT strand call request in Claimed"
     );
+}
+
+#[tokio::test]
+async fn owner_add_todo_tool_persists_todo_and_lists_new_todos_after_call() {
+    use cryochamber::hub::voice::config::SearchConfig;
+    use cryochamber::hub::voice::summary::{finalize_call, CallRecord, TranscriptTurn};
+    use cryochamber::hub::voice::tools::{execute_tool, ToolExecCtx};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let chamber = tmp.path().join("fugu");
+    std::fs::create_dir_all(chamber.join("messages/inbox")).unwrap();
+    std::fs::create_dir_all(chamber.join("messages/outbox")).unwrap();
+    std::fs::write(chamber.join("cryo.toml"), "agent = \"agy\"\n").unwrap();
+    std::fs::write(chamber.join("plan.md"), "# fugu\n").unwrap();
+
+    let app = Arc::new(AppState::new(tmp.path().to_path_buf()));
+    let project = Arc::new(ProjectContext::load(chamber.clone(), "fugu".into()));
+    let gen = cryochamber::lifecycle::chamber_generation(&chamber);
+
+    // Non-owner collaborator is refused `add_todo`.
+    let guest_ctx = ToolExecCtx {
+        chamber_id: "fugu".into(),
+        chamber_generation: gen.clone(),
+        caller_name: "Alice".into(),
+        call_id: "call-guest".into(),
+        is_owner: false,
+        can_act: true,
+        auth_role: None,
+        auth_ctx: None,
+        bearer: None,
+        delegated_log: Arc::new(Mutex::new(Vec::new())),
+        created_todos_log: Arc::new(Mutex::new(Vec::new())),
+        project: project.clone(),
+        search: SearchConfig::default(),
+        app: app.clone(),
+    };
+    let denied = execute_tool(
+        &guest_ctx,
+        "add_todo",
+        r#"{"text":"Call back in 5 minutes","at":"+5 minutes"}"#,
+    )
+    .await;
+    assert!(denied.output.contains("Permission denied"));
+    assert!(cryochamber::chamber_status::todos(&chamber).is_empty());
+
+    // Owner succeeds, persists TODO, records it in `created_todos_log`, and shows a card.
+    let created_log = Arc::new(Mutex::new(Vec::new()));
+    let owner_ctx = ToolExecCtx {
+        chamber_id: "fugu".into(),
+        chamber_generation: gen.clone(),
+        caller_name: "human".into(),
+        call_id: "call-owner".into(),
+        is_owner: true,
+        can_act: true,
+        auth_role: None,
+        auth_ctx: None,
+        bearer: None,
+        delegated_log: Arc::new(Mutex::new(Vec::new())),
+        created_todos_log: Arc::clone(&created_log),
+        project: project.clone(),
+        search: SearchConfig::default(),
+        app: app.clone(),
+    };
+    let outcome = execute_tool(
+        &owner_ctx,
+        "add_todo",
+        r#"{"text":"Ring owner via cryo-agent call to review PR #37","at":"+10 minutes"}"#,
+    )
+    .await;
+    assert!(
+        outcome.output.contains("Added TODO #1"),
+        "unexpected output: {}",
+        outcome.output
+    );
+    assert_eq!(outcome.cards.len(), 1);
+    assert!(outcome.cards[0].title.starts_with("TODO #1 ("));
+
+    let disk_todos = cryochamber::chamber_status::todos(&chamber);
+    assert_eq!(disk_todos.len(), 1);
+    assert_eq!(
+        disk_todos[0].text,
+        "Ring owner via cryo-agent call to review PR #37"
+    );
+
+    // Owner hot brief includes Live Chamber Status + pending TODO; guest brief hides it.
+    let owner_brief = project.build_hot_brief(true);
+    assert!(owner_brief.contains("## Live Chamber Status"));
+    assert!(owner_brief.contains("#1 ("));
+    assert!(owner_brief.contains("review PR #37"));
+    let guest_brief = project.build_hot_brief(false);
+    assert!(!guest_brief.contains("## Live Chamber Status"));
+    assert!(!guest_brief.contains("review PR #37"));
+
+    // Finalizing the call lists the newly created TODOs explicitly in BOTH the
+    // shared room summary and the saved call transcript.
+    let now = chrono::Local::now().naive_local();
+    let record = CallRecord {
+        call_id: "call-owner".into(),
+        chamber_id: "fugu".into(),
+        chamber_dir: chamber.clone(),
+        chamber_name: "fugu".into(),
+        chamber_generation: gen,
+        caller: "human".into(),
+        started_at: now,
+        duration_secs: 30,
+        turns: vec![TranscriptTurn {
+            speaker: "human".into(),
+            text: "Add a todo to call me in 10 minutes".into(),
+            timestamp: now,
+        }],
+        cited_files: vec![],
+        cited_urls: vec![],
+        delegated_tasks: vec![],
+        created_todos: created_log.lock().unwrap().clone(),
+        call_request_id: None,
+        call_request_subject: None,
+    };
+    let (tx, _rx) = tokio::sync::broadcast::channel(8);
+    let msg_id = finalize_call(record, None, tx).await.unwrap();
+    assert!(msg_id.is_some());
+
+    let outbox = cryochamber::message::read_outbox(&chamber).unwrap();
+    assert_eq!(outbox.len(), 1);
+    assert!(
+        outbox[0].1.body.contains("**New TODOs:**"),
+        "summary body: {}",
+        outbox[0].1.body
+    );
+    assert!(outbox[0].1.body.contains("- [ ] #1 ("));
+    assert!(outbox[0]
+        .1
+        .body
+        .contains("Ring owner via cryo-agent call to review PR #37"));
+
+    let transcript_rel = outbox[0].1.metadata.get("transcript").unwrap();
+    let transcript = std::fs::read_to_string(chamber.join(transcript_rel)).unwrap();
+    assert!(transcript.contains("## New TODOs from This Discussion"));
+    assert!(transcript.contains("- [ ] #1 ("));
 }

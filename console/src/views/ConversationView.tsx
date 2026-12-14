@@ -22,16 +22,14 @@ import { splitChamberKey } from '../lib/hubKeys'
 import { MessageBody } from '../components/MessageBody'
 import { CallRequestCard } from '../components/CallRequestCard'
 import { CallSummaryCard } from '../components/CallSummaryCard'
-import { Composer, hasSavedDraft } from '../components/Composer'
+import { Composer, hasSavedDraft, type VoiceDockProps } from '../components/Composer'
 import { TranscriptSheet, type TranscriptState } from '../components/TranscriptSheet'
 import {
   AlertCircle,
   ArrowDown,
   ChevronLeft,
   Dots,
-  Keyboard,
   Message,
-  Mic,
   Phone,
   UserPlus,
 } from '../components/Icon'
@@ -101,15 +99,13 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
   const activeCallChamberId = useAppStore((s) => s.activeCallChamberId)
   const incomingCalls = useAppStore((s) => s.incomingCalls)
   const setCallMinimized = useAppStore((s) => s.setCallMinimized)
+  const updateChamberStatus = useAppStore((s) => s.updateChamberStatus)
   const creds = useAppStore((s) => s.creds)
   const isOwner = useIsOwner(chamberId)
   const canAct = useCanAct(chamberId)
   const voiceEnabled = useVoiceEnabled(chamberId)
   const voiceCallable = useVoiceCallable(chamberId)
   const [composerOpen, setComposerOpen] = useState(() => hasSavedDraft(creds, chamberId))
-  const [hasPendingUploads, setHasPendingUploads] = useState(false)
-  const typeBtnRef = useRef<HTMLButtonElement>(null)
-  const restoreTypeFocusRef = useRef(false)
   const [sheet, setSheet] = useState<'invite' | 'controls' | null>(null)
   const [transcriptSheet, setTranscriptSheet] = useState<TranscriptState | null>(null)
 
@@ -215,17 +211,9 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
     setComposerOpen(true)
   }, [])
 
-  const collapseComposer = useCallback(() => {
-    restoreTypeFocusRef.current = true
-    setComposerOpen(false)
+  const handleDockModeChange = useCallback((voiceMode: boolean) => {
+    setComposerOpen(!voiceMode)
   }, [])
-
-  useEffect(() => {
-    if (!composerOpen && restoreTypeFocusRef.current) {
-      restoreTypeFocusRef.current = false
-      typeBtnRef.current?.focus()
-    }
-  }, [composerOpen])
 
   const scrollToLatest = useCallback((behavior: ScrollBehavior = 'smooth') => {
     const el = scrollRef.current
@@ -328,6 +316,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
     setLoadingEarlier(false)
     transcriptReqRef.current += 1
     setTranscriptSheet(null)
+    setComposerOpen(hasSavedDraft(useAppStore.getState().creds, chamberId))
   }, [chamberId])
 
   async function copyMessage(id: string, body: string) {
@@ -442,6 +431,34 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
 
   if (!chamber) return null
 
+  const voiceDock: VoiceDockProps | undefined = voiceEnabled
+    ? {
+        active: !composerOpen,
+        label: activeCallHere
+          ? 'Return to call'
+          : activeRingHere && isOwner
+            ? 'Answer'
+            : latestMissedCall && isOwner
+              ? 'Call back'
+              : 'Call',
+        ariaLabel: activeCallHere
+          ? 'Return to call'
+          : activeRingHere && isOwner
+            ? `Answer ${chamber.name}`
+            : latestMissedCall && isOwner
+              ? `Call back ${chamber.name}`
+              : `Call ${chamber.name}`,
+        variant: activeCallHere
+          ? 'live'
+          : (activeRingHere || latestMissedCall) && isOwner
+            ? 'urgent'
+            : 'default',
+        disabled: !activeCallHere && !voiceCallable,
+        onCall: handlePrimaryTalk,
+        onModeChange: handleDockModeChange,
+      }
+    : undefined
+
   return (
     <div className="conversation">
       <header className="topbar">
@@ -470,16 +487,6 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
           )}
         </div>
         <div className="topbar-actions">
-          {voiceEnabled && (
-            <button
-              className={`icon-btn topbar-call-btn${activeCallHere ? ' is-live' : ''}`}
-              aria-label={activeCallHere ? 'Return to call' : 'Call project agent'}
-              disabled={!activeCallHere && !voiceCallable}
-              onClick={handlePrimaryTalk}
-            >
-              <Phone size={20} />
-            </button>
-          )}
           {isOwner && (
             <>
               <button className="icon-btn" aria-label="Invite" onClick={() => setSheet('invite')}>
@@ -516,24 +523,12 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
 
           {loaded && messages.length === 0 && !loadError && (
             <div className="empty-state">
-              {voiceEnabled ? (
-                <button
-                  type="button"
-                  className="empty-voice-orb"
-                  aria-label={`Talk to ${chamber.name}`}
-                  disabled={!activeCallHere && !voiceCallable}
-                  onClick={handlePrimaryTalk}
-                >
-                  <Mic size={30} />
-                </button>
-              ) : (
-                <Message size={40} />
-              )}
-              <h2>{voiceEnabled ? `Talk to ${chamber.name}` : 'No messages yet'}</h2>
+              {voiceEnabled ? <Phone size={40} /> : <Message size={40} />}
+              <h2>{voiceEnabled ? 'Ready to talk' : 'No messages yet'}</h2>
               <p>
                 {voiceEnabled
                   ? canAct
-                    ? 'Start a live voice call about this project — or tap the keyboard below to send an async note.'
+                    ? 'Tap Call below to talk about this project, or switch to the keyboard to send a note.'
                     : 'Tap Call below to start a live voice call about this project.'
                   : 'Send the first instruction and this project’s agent picks it up.'}
               </p>
@@ -593,6 +588,16 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
                     canCallBack={voiceCallable && isOwner}
                     onCallBack={(requestId, callback) =>
                       startCall(chamberId, { callRequestId: requestId, callback })
+                    }
+                    onDismiss={
+                      chamber && latestMissedCall?.requestId === m.callRequest?.request_id
+                        ? (requestId) => {
+                            updateChamberStatus([
+                              { ...chamber, hasMissedCall: false, latestMissedCall: null },
+                            ])
+                            void client?.dismissCallRequest?.(chamberId, requestId).catch(() => {})
+                          }
+                        : undefined
                     }
                   />
                 ) : (
@@ -668,53 +673,6 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
 
       {canAct ? (
         <>
-          {voiceEnabled && !composerOpen && (
-            <div className="voice-room-dock">
-              <button
-                type="button"
-                className={`voice-talk-hero${
-                  activeCallHere
-                    ? ' is-live'
-                    : (activeRingHere || latestMissedCall) && isOwner
-                      ? ' is-urgent'
-                      : ''
-                }`}
-                disabled={!activeCallHere && !voiceCallable}
-                onClick={handlePrimaryTalk}
-              >
-                {activeCallHere ? (
-                  <>
-                    <span className="voice-live-dot" aria-hidden="true" />
-                    <span className="voice-talk-label">Return to call</span>
-                  </>
-                ) : activeRingHere && isOwner ? (
-                  <>
-                    <Phone size={20} />
-                    <span className="voice-talk-label">Answer {chamber.name}</span>
-                  </>
-                ) : latestMissedCall && isOwner ? (
-                  <>
-                    <Phone size={20} />
-                    <span className="voice-talk-label">Call back {chamber.name}</span>
-                  </>
-                ) : (
-                  <>
-                    <Mic size={20} />
-                    <span className="voice-talk-label">Talk to {chamber.name}</span>
-                  </>
-                )}
-              </button>
-              <button
-                ref={typeBtnRef}
-                type="button"
-                className={`voice-dock-secondary${hasPendingUploads ? ' has-pending' : ''}`}
-                aria-label="Type a message"
-                onClick={() => setComposerOpen(true)}
-              >
-                <Keyboard size={20} />
-              </button>
-            </div>
-          )}
           {(!voiceEnabled || composerOpen) &&
             (chamber.running === false ? (
               <p className="asleep-note is-stopped" role="status">
@@ -727,19 +685,11 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
                 }`}
               </p>
             ) : null)}
-          {/* Keep Composer mounted while collapsed so in-flight uploads, queued
-              attachments, and failed-upload Retry controls are never lost. */}
-          <div className="composer-slot" hidden={voiceEnabled && !composerOpen}>
-            <Composer
-              chamberId={chamberId}
-              onCall={voiceEnabled && (activeCallHere || voiceCallable) ? handlePrimaryTalk : undefined}
-              onCollapse={voiceEnabled ? collapseComposer : undefined}
-              autoFocus={voiceEnabled && composerOpen}
-              visible={!voiceEnabled || composerOpen}
-              onUserActivity={handleComposerUserActivity}
-              onPendingUploadsChange={setHasPendingUploads}
-            />
-          </div>
+          <Composer
+            chamberId={chamberId}
+            voiceDock={voiceDock}
+            onUserActivity={handleComposerUserActivity}
+          />
         </>
       ) : (
         <div className="visitor-call-dock">
@@ -747,6 +697,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
             <button
               type="button"
               className={`visitor-call-hero${activeCallHere ? ' is-live' : ''}`}
+              aria-label={activeCallHere ? 'Return to call' : `Call ${chamber.name}`}
               disabled={!activeCallHere && !voiceCallable}
               onClick={handlePrimaryTalk}
             >
@@ -758,7 +709,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
               ) : (
                 <>
                   <Phone size={20} />
-                  <span className="voice-talk-label">Call {chamber.name}</span>
+                  <span className="voice-talk-label">Call</span>
                 </>
               )}
             </button>

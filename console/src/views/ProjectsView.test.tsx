@@ -216,14 +216,13 @@ describe('groups, badge and meta line', () => {
     expect(container.querySelectorAll('ul.stream-list')).toHaveLength(1)
   })
 
-  test('an open question is badged with an explanation', () => {
+  test('legacy hasOpenQuestion flag does not render a ? badge', () => {
     useAppStore.setState({
       chambers: [chamber('cham-a', 'alpha', { hasOpenQuestion: true })],
     })
     render(<ProjectsView />)
-    const badge = screen.getByTitle('Open question — agent is waiting on you')
-    expect(badge).toHaveTextContent('?')
-    expect(badge).toHaveAccessibleName('Open question — the agent is waiting on you')
+    expect(screen.queryByText('?')).toBeNull()
+    expect(screen.queryByTitle(/Open question/i)).toBeNull()
   })
 
   test('a running chamber shows its next wake; a stopped one does not', () => {

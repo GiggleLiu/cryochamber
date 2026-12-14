@@ -329,6 +329,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
               ? { callRequestId, callback: callCallback || attempt > 0 }
               : undefined,
           )
+          if (cancelled) return ''
           if (callRequestId) {
             useAppStore.getState().confirmCallRequestClaimed(chamberId, callRequestId)
           }

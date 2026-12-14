@@ -209,7 +209,9 @@ mod validate_name {
 }
 
 mod post_new {
-    use crate::hub::routes::chambers::{post_new, NewChamberPayload};
+    use crate::hub::routes::chambers::{
+        post_new, post_new_with_cloner, validate_git_url, NewChamberPayload,
+    };
     use crate::hub::state::AppState;
     use crate::test_support::EnvVarGuard;
     use axum::{extract::State, response::Json};
@@ -230,6 +232,7 @@ mod post_new {
                 api_key: None,
                 model: None,
                 start: false,
+                ..Default::default()
             }),
         )
         .await;
@@ -272,6 +275,7 @@ mod post_new {
                 api_key: None,
                 model: None,
                 start: false,
+                ..Default::default()
             }),
         )
         .await;
@@ -304,6 +308,7 @@ mod post_new {
                 api_key: None,
                 model: None,
                 start: false,
+                ..Default::default()
             }),
         )
         .await;
@@ -337,6 +342,7 @@ mod post_new {
                 api_key: None,
                 model: None,
                 start: false,
+                ..Default::default()
             }),
         )
         .await;
@@ -365,6 +371,7 @@ mod post_new {
                 api_key: None,
                 model: None,
                 start: true,
+                ..Default::default()
             }),
         )
         .await;
@@ -394,6 +401,7 @@ mod post_new {
                 api_key: Some("sk-test".into()),
                 model: Some("claude-sonnet".into()),
                 start: false,
+                ..Default::default()
             }),
         )
         .await;
@@ -428,6 +436,7 @@ mod post_new {
                 api_key: Some("sk-test".into()),
                 model: Some("claude-sonnet".into()),
                 start: false,
+                ..Default::default()
             }),
         )
         .await;
@@ -462,6 +471,7 @@ mod post_new {
                 api_key: Some("sk-test".into()),
                 model: None,
                 start: false,
+                ..Default::default()
             }),
         )
         .await;
@@ -488,6 +498,7 @@ mod post_new {
                 api_key: Some("sk-openai-test".into()),
                 model: Some("gpt-5".into()),
                 start: false,
+                ..Default::default()
             }),
         )
         .await;
@@ -524,6 +535,7 @@ mod post_new {
                 api_key: Some("sk-custom-test".into()),
                 model: Some("my-model".into()),
                 start: false,
+                ..Default::default()
             }),
         )
         .await;
@@ -555,6 +567,7 @@ mod post_new {
                 api_key: None,
                 model: None,
                 start: false,
+                ..Default::default()
             }),
         )
         .await;
@@ -574,6 +587,7 @@ mod post_new {
                 api_key: None,
                 model: None,
                 start: false,
+                ..Default::default()
             }),
         )
         .await;
@@ -593,6 +607,7 @@ mod post_new {
                 api_key: Some("   ".into()),
                 model: None,
                 start: false,
+                ..Default::default()
             }),
         )
         .await;
@@ -612,6 +627,7 @@ mod post_new {
                 api_key: Some("sk-test".into()),
                 model: None,
                 start: false,
+                ..Default::default()
             }),
         )
         .await;
@@ -639,6 +655,7 @@ mod post_new {
                 api_key: None,
                 model: None,
                 start: false,
+                ..Default::default()
             }),
         )
         .await;
@@ -661,6 +678,7 @@ mod post_new {
                 api_key: None,
                 model: None,
                 start: false,
+                ..Default::default()
             }),
         )
         .await;
@@ -696,6 +714,7 @@ mod post_new {
                 api_key: None,
                 model: None,
                 start: false,
+                ..Default::default()
             }),
         )
         .await;
@@ -705,6 +724,133 @@ mod post_new {
             .as_str()
             .unwrap_or_default()
             .contains("failed to create chamber root"));
+    }
+
+    #[test]
+    fn validate_git_url_accepts_safe_remotes_and_rejects_local_or_option_injection() {
+        assert!(validate_git_url("https://github.com/org/repo.git").is_ok());
+        assert!(validate_git_url("http://git.local:3000/team/app.git").is_ok());
+        assert!(validate_git_url("ssh://git@github.com/org/repo.git").is_ok());
+        assert!(validate_git_url("git@github.com:org/repo.git").is_ok());
+
+        for bad in [
+            "",
+            "   ",
+            "-u/evil",
+            "--upload-pack=sh",
+            "file:///etc/passwd",
+            "/home/user/local-repo",
+            "ext::sh -c id",
+            "git@github.com:../escape",
+            "https://github.com/org/repo\n--evil",
+            "https://github.com/org/repo with spaces",
+            "https://github.com",
+        ] {
+            assert!(
+                validate_git_url(bad).is_err(),
+                "expected validate_git_url({bad:?}) to reject"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_agent_overrides_host_default_and_invalid_agent_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = Arc::new(AppState::local_only(dir.path().to_path_buf()));
+
+        let (bad_status, Json(bad_body)) = post_new(
+            State(app.clone()),
+            Json(NewChamberPayload {
+                name: "bad-agent".into(),
+                agent: Some("definitely-not-an-installed-cryo-agent".into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(bad_status, axum::http::StatusCode::BAD_REQUEST);
+        assert!(bad_body["error"].as_str().unwrap().contains("not found"));
+        assert!(!dir.path().join("bad-agent").exists());
+
+        // `sh` is always present on Unix PATH so command validation succeeds cleanly.
+        let (ok_status, Json(_body)) = post_new(
+            State(app),
+            Json(NewChamberPayload {
+                name: "custom-agent".into(),
+                agent: Some("sh".into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(ok_status, axum::http::StatusCode::CREATED);
+        let cfg = crate::config::load_config(&dir.path().join("custom-agent/cryo.toml"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.agent, "sh");
+    }
+
+    #[tokio::test]
+    async fn git_url_clones_into_repo_subdir_attaches_project_dirs_and_rolls_back_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = Arc::new(AppState::local_only(dir.path().to_path_buf()));
+
+        // Invalid git URL rejected before directory creation.
+        let (bad_status, Json(bad_body)) = post_new_with_cloner(
+            app.clone(),
+            NewChamberPayload {
+                name: "bad-git".into(),
+                git_url: Some("file:///tmp/secret".into()),
+                ..Default::default()
+            },
+            |_url, _dest| async { panic!("cloner must not run on invalid URL") },
+        )
+        .await;
+        assert_eq!(bad_status, axum::http::StatusCode::BAD_REQUEST);
+        assert!(bad_body["error"].as_str().unwrap().contains("https://"));
+        assert!(!dir.path().join("bad-git").exists());
+
+        // Clone failure rolls back the chamber directory so the name can be retried.
+        let (fail_status, Json(fail_body)) = post_new_with_cloner(
+            app.clone(),
+            NewChamberPayload {
+                name: "fugu".into(),
+                git_url: Some("https://github.com/org/fugu.git".into()),
+                ..Default::default()
+            },
+            |_url, dest| async move {
+                std::fs::create_dir_all(&dest).unwrap();
+                Err("git clone failed: repository not found".to_string())
+            },
+        )
+        .await;
+        assert_eq!(fail_status, axum::http::StatusCode::BAD_REQUEST);
+        assert!(fail_body["error"]
+            .as_str()
+            .unwrap()
+            .contains("repository not found"));
+        assert!(!dir.path().join("fugu").exists());
+
+        // Successful clone writes canonical `<chamber>/repo` into `cryo.toml`'s `project_dirs`.
+        let (ok_status, Json(_ok_body)) = post_new_with_cloner(
+            app,
+            NewChamberPayload {
+                name: "fugu".into(),
+                git_url: Some("https://github.com/org/fugu.git".into()),
+                ..Default::default()
+            },
+            |url, dest| async move {
+                assert_eq!(url, "https://github.com/org/fugu.git");
+                std::fs::create_dir_all(&dest).unwrap();
+                std::fs::write(dest.join("README.md"), "# Fugu\n").unwrap();
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(ok_status, axum::http::StatusCode::CREATED);
+        let repo = dir.path().join("fugu/repo").canonicalize().unwrap();
+        let cfg = crate::config::load_config(&dir.path().join("fugu/cryo.toml"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.project_dirs, vec![repo]);
     }
 }
 

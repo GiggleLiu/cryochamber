@@ -17,6 +17,7 @@ use crate::hub::state::{AppState, SseEvent};
 use crate::hub::tokens::Role;
 use crate::hub::voice::config::SearchConfig;
 use crate::hub::voice::context::{truncate_chars, ProjectContext};
+use crate::hub::voice::summary::CreatedTodo;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolDef {
@@ -128,7 +129,7 @@ pub fn tool_definitions(is_owner: bool, can_act: bool) -> Vec<ToolDef> {
         chamber_ctx_tool,
         ToolDef {
             name: "web_search".into(),
-            description: "Search the live web for up-to-date technical docs, library versions, benchmarks, or news. Use this whenever asked about external or recent facts.".into(),
+            description: "Search the live web for external technical docs, papers, library versions, benchmarks, or news outside this repository. Prefer local project tools for questions about this project; if searching externally about this project, include its repository/domain rather than a bare short project name.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -153,10 +154,36 @@ pub fn tool_definitions(is_owner: bool, can_act: bool) -> Vec<ToolDef> {
         },
     ];
 
+    if is_owner && can_act {
+        tools.push(ToolDef {
+            name: "add_todo".into(),
+            description: "Record a scheduled TODO directly in this chamber's TODO list without immediately waking the full coding agent. Use this front-desk tool for reminders, scheduled follow-ups, or timed phone callbacks (include `cryo-agent call` in `text` when the owner wants a phone callback at that time).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "text": {
+                        "type": "string",
+                        "description": "Concrete actionable TODO description"
+                    },
+                    "at": {
+                        "type": "string",
+                        "description": "Scheduled wake time: relative offset like '+1 minutes', '+30 minutes', '+2 hours', '+1 days', or local ISO8601 like '2026-12-14T15:00'"
+                    }
+                },
+                "required": ["text", "at"]
+            }),
+        });
+    }
+
     if can_act {
+        let delegate_desc = if is_owner {
+            "Escalate an immediate coding, debugging, test-running, or investigation task to the background Cryochamber engineer. The chamber agent wakes asynchronously, works on the task, posts its result into this room, and can proactively ring the owner via `cryo-agent call` when needed."
+        } else {
+            "Hand off a concrete coding, debugging, test-running, or scheduling task to the background Cryochamber agent. The task runs asynchronously and posts its result into this room."
+        };
         tools.push(ToolDef {
             name: "delegate_to_agent".into(),
-            description: "Hand off a concrete coding, debugging, test-running, or scheduling task to the background Cryochamber agent. The task runs asynchronously and posts its result into this room.".into(),
+            description: delegate_desc.into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -190,6 +217,7 @@ pub fn tool_status_label(name: &str, args_json: &str) -> String {
             None => "Searching web…".into(),
         },
         "show_card" => "Preparing visual card…".into(),
+        "add_todo" => "Adding TODO…".into(),
         "delegate_to_agent" => "Handing task to chamber agent…".into(),
         other => format!("Running {other}…"),
     }
@@ -213,6 +241,9 @@ pub struct ToolExecCtx {
     /// Records delegated task summaries immediately upon inbox write so a
     /// hang-up during a parallel tool batch never loses delegated work.
     pub delegated_log: Arc<Mutex<Vec<String>>>,
+    /// Records newly scheduled TODOs immediately upon persistence so the
+    /// post-call summary and transcript always list them explicitly.
+    pub created_todos_log: Arc<Mutex<Vec<CreatedTodo>>>,
     pub project: Arc<ProjectContext>,
     pub search: SearchConfig,
     pub app: Arc<AppState>,
@@ -477,6 +508,122 @@ pub async fn execute_tool(ctx: &ToolExecCtx, name: &str, args_json: &str) -> Too
                 output: format!("Displayed card \"{title}\" on the caller's screen."),
                 cards: vec![card],
                 ..Default::default()
+            }
+        }
+        "add_todo" => {
+            if !(ctx.is_owner && ctx.can_act) {
+                return ToolOutcome {
+                    output: "Permission denied: only the room owner can add chamber TODOs.".into(),
+                    ..Default::default()
+                };
+            }
+            if let (Some(ref auth_ctx), Some(ref bearer)) = (&ctx.auth_ctx, &ctx.bearer) {
+                match auth_ctx.resolve(bearer) {
+                    Some(Role::Owner) => {}
+                    _ => {
+                        return ToolOutcome {
+                            output: "Permission denied: access token was revoked.".into(),
+                            ..Default::default()
+                        };
+                    }
+                }
+            }
+            let raw_text = args
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if raw_text.is_empty() {
+                return ToolOutcome {
+                    output: "Error: TODO text is empty.".into(),
+                    ..Default::default()
+                };
+            }
+            let text = truncate_chars(raw_text, 500);
+            let raw_at = args.get("at").and_then(Value::as_str).unwrap_or("").trim();
+            if raw_at.is_empty() {
+                return ToolOutcome {
+                    output: "Error: `at` time is required (e.g. '+1 minutes', '+2 hours', or '2026-12-14T15:00').".into(),
+                    ..Default::default()
+                };
+            }
+            let now = chrono::Local::now().naive_local();
+            let normalized_at = match crate::todo::normalize_wake_input(raw_at, now) {
+                Ok(ts) => ts,
+                Err(err) => {
+                    return ToolOutcome {
+                        output: format!("Invalid `at` time: {err}"),
+                        ..Default::default()
+                    };
+                }
+            };
+            if ctx
+                .app
+                .write_limiter
+                .refuse(ctx.auth_role.as_ref())
+                .is_some()
+            {
+                return ToolOutcome {
+                    output: "Rate limit reached: too many writes recently. Wait a moment before adding another TODO.".into(),
+                    ..Default::default()
+                };
+            }
+
+            let chamber_dir = ctx.project.chamber_dir.clone();
+            let expected_gen = ctx.chamber_generation.clone();
+            let text_clone = text.clone();
+            let at_clone = normalized_at.clone();
+            let add_res = tokio::task::spawn_blocking(move || {
+                add_chamber_todo(&chamber_dir, &expected_gen, &text_clone, &at_clone)
+            })
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("todo task failed: {e}")));
+
+            match add_res {
+                Ok((id, via_daemon)) => {
+                    let created = CreatedTodo {
+                        id,
+                        text: text.clone(),
+                        at: normalized_at.clone(),
+                    };
+                    {
+                        let mut guard = ctx
+                            .created_todos_log
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        if !guard.iter().any(|existing| existing.id == created.id) {
+                            guard.push(created);
+                        }
+                    }
+                    let _ = ctx.app.tx.send(SseEvent::StatusChange {
+                        chamber_id: ctx.chamber_id.clone(),
+                    });
+                    let card = VisualCard {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        kind: "delegated".into(),
+                        title: format!("TODO #{id} ({normalized_at})"),
+                        body: text.clone(),
+                        source: None,
+                    };
+                    let detail = if via_daemon {
+                        format!(
+                            "Added TODO #{id} scheduled for {normalized_at}. The running chamber daemon updated its wake schedule automatically."
+                        )
+                    } else {
+                        format!(
+                            "Added TODO #{id} scheduled for {normalized_at}. Note: the chamber daemon is currently stopped, so it will run once the chamber is started."
+                        )
+                    };
+                    ToolOutcome {
+                        output: detail,
+                        cards: vec![card],
+                        ..Default::default()
+                    }
+                }
+                Err(err) => ToolOutcome {
+                    output: format!("Failed to add TODO: {err}"),
+                    ..Default::default()
+                },
             }
         }
         "delegate_to_agent" => {
@@ -874,4 +1021,83 @@ fn fence_lang(path: &str) -> &'static str {
         "sql" => "sql",
         _ => "",
     }
+}
+
+/// Add a TODO to `chamber_dir`, routing through the running daemon's IPC socket
+/// first so `next_wake` refreshes immediately, and falling back to direct
+/// `todo.json` persistence when the daemon is stopped.
+fn add_chamber_todo(
+    chamber_dir: &std::path::Path,
+    expected_generation: &str,
+    text: &str,
+    normalized_at: &str,
+) -> anyhow::Result<(u32, bool)> {
+    // Check generation under reset lock without holding it across daemon IPC.
+    {
+        let _reset_lock = crate::lifecycle::chamber_reset_lock(chamber_dir)?;
+        if crate::lifecycle::chamber_generation(chamber_dir) != expected_generation {
+            anyhow::bail!(
+                "chamber was reset during this call; refusing to add TODO into the new generation"
+            );
+        }
+    }
+
+    let instance_id = crate::state::load_state(&crate::state::state_path(chamber_dir))
+        .ok()
+        .flatten()
+        .and_then(|s| s.instance_id);
+    let io_timeout = Some(Duration::from_secs(3));
+    let req = crate::socket::Request::TodoAdd {
+        text: text.to_string(),
+        at: normalized_at.to_string(),
+    };
+    match crate::socket::send_request_with_timeouts(
+        chamber_dir,
+        &req,
+        instance_id.as_deref(),
+        io_timeout,
+        io_timeout,
+    ) {
+        Ok(resp) if resp.ok => {
+            let id = parse_added_todo_id(&resp.message).unwrap_or_else(|| {
+                crate::todo::TodoFile::new(chamber_dir.join("todo.json"))
+                    .items()
+                    .ok()
+                    .and_then(|items| {
+                        items
+                            .into_iter()
+                            .rev()
+                            .find(|i| !i.done && i.text == text && i.at == normalized_at)
+                            .map(|i| i.id)
+                    })
+                    .unwrap_or(0)
+            });
+            return Ok((id, true));
+        }
+        Ok(resp) => {
+            anyhow::bail!("{}", resp.message);
+        }
+        Err(err) if err.to_string().contains("Cannot connect to daemon socket") => {}
+        Err(err) => return Err(err),
+    }
+
+    // Daemon is stopped: persist directly under the reset lock.
+    let _reset_lock = crate::lifecycle::chamber_reset_lock(chamber_dir)?;
+    if crate::lifecycle::chamber_generation(chamber_dir) != expected_generation {
+        anyhow::bail!(
+            "chamber was reset during this call; refusing to add TODO into the new generation"
+        );
+    }
+    let id = crate::todo::TodoFile::new(chamber_dir.join("todo.json"))
+        .add(text.to_string(), normalized_at.to_string())?;
+    Ok((id, false))
+}
+
+fn parse_added_todo_id(message: &str) -> Option<u32> {
+    let idx = message.find('#')?;
+    let digits: String = message[idx + 1..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
 }

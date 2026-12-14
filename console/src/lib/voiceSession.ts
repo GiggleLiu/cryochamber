@@ -101,7 +101,20 @@ export class AudioActivationRequiredError extends Error {
 }
 
 const AUDIO_RESUME_TIMEOUT_MS = 500
-const WS_CONNECT_TIMEOUT_MS = 15_000
+// Two attempts + retry delay (12s + 0.35s + 12s = 24.35s) fit inside the
+// server's 30-second single-use voice ticket lifetime.
+const WS_CONNECT_TIMEOUT_MS = 12_000
+const WS_RETRY_DELAY_MS = 350
+
+class WsPreOpenError extends Error {
+  constructor(
+    message: string,
+    readonly retryable: boolean,
+  ) {
+    super(message)
+    this.name = 'WsPreOpenError'
+  }
+}
 
 interface Transport {
   sendBinary(buffer: ArrayBuffer): void
@@ -149,7 +162,11 @@ async function openTransport(
     onError(msg: string): void
     onClose(): void
   },
+  signal?: AbortSignal,
 ): Promise<Transport> {
+  if (signal?.aborted) {
+    throw new WsPreOpenError('Voice call canceled before connecting.', false)
+  }
   // Inside the native Tauri shell, the WebView CSP deliberately withholds
   // external hub origins from `connect-src`, so every voice WebSocket rides
   // the Rust bridge (enforcing pinned fingerprints for self-signed hubs,
@@ -196,48 +213,182 @@ async function openTransport(
     }
   }
 
+  try {
+    return await openBrowserWebSocket(wsUrl, handlers, signal)
+  } catch (err) {
+    // On mobile/cellular networks, the brand-new TCP+TLS handshake for a
+    // WebSocket upgrade can drop once (`code 1006`) before reaching cryohub,
+    // leaving the single-use ticket unconsumed. Retry once cleanly before
+    // surfacing an error so an incoming call answer isn't lost to one hiccup.
+    if (err instanceof WsPreOpenError && err.retryable && !signal?.aborted) {
+      const waited = await abortableDelay(WS_RETRY_DELAY_MS, signal)
+      if (waited && !signal?.aborted) {
+        return await openBrowserWebSocket(wsUrl, handlers, signal)
+      }
+    }
+    throw err
+  }
+}
+
+function abortableDelay(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false)
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve(false)
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve(true)
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function matchesWsOrigin(blockedUri: string, wsUrl: string): boolean {
+  if (!blockedUri) return true
+  if (blockedUri === 'ws' || blockedUri === 'wss' || blockedUri === 'ws:' || blockedUri === 'wss:') {
+    return true
+  }
+  try {
+    const target = new URL(wsUrl)
+    const blocked = new URL(blockedUri)
+    return blocked.protocol === target.protocol && blocked.host === target.host
+  } catch {
+    return blockedUri.startsWith('ws:') || blockedUri.startsWith('wss:')
+  }
+}
+
+function openBrowserWebSocket(
+  wsUrl: string,
+  handlers: {
+    onOpen(): void
+    onText(text: string): void
+    onBinary(buf: ArrayBuffer): void
+    onError(msg: string): void
+    onClose(): void
+  },
+  signal?: AbortSignal,
+): Promise<Transport> {
   return new Promise<Transport>((resolve, reject) => {
-    const ws = new WebSocket(wsUrl)
+    if (signal?.aborted) {
+      reject(new WsPreOpenError('Voice call canceled before connecting.', false))
+      return
+    }
+    let cspBlockedDirective: string | null = null
+    const onCspViolation = (ev: Event) => {
+      const violation = ev as SecurityPolicyViolationEvent
+      if (violation.disposition && violation.disposition !== 'enforce') return
+      const directive = violation.effectiveDirective || violation.violatedDirective || ''
+      const blocked = violation.blockedURI || ''
+      if (directive.startsWith('connect-src') && matchesWsOrigin(blocked, wsUrl)) {
+        cspBlockedDirective = directive
+      }
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('securitypolicyviolation', onCspViolation)
+    }
+    const stopCspWatch = () => {
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('securitypolicyviolation', onCspViolation)
+      }
+    }
+
+    let ws: WebSocket
+    try {
+      ws = new WebSocket(wsUrl)
+    } catch (err) {
+      stopCspWatch()
+      const detail = err instanceof Error ? err.message : String(err)
+      reject(new WsPreOpenError(`Voice WebSocket blocked by browser (${detail}).`, false))
+      return
+    }
     ws.binaryType = 'arraybuffer'
+    // Keep `opened` distinct from `settled` and detach handlers on failed/aborted
+    // sockets so a delayed `onerror`/`onclose` from attempt #1 can NEVER kill a
+    // healthy replacement socket from attempt #2.
     let settled = false
-    const connectTimer = setTimeout(() => {
+    let opened = false
+    let errorTimer: ReturnType<typeof setTimeout> | null = null
+
+    const detachSocket = () => {
+      ws.onopen = null
+      ws.onmessage = null
+      ws.onerror = null
+      ws.onclose = null
+    }
+
+    const cleanupConnect = () => {
+      clearTimeout(connectTimer)
+      if (errorTimer !== null) {
+        clearTimeout(errorTimer)
+        errorTimer = null
+      }
+      stopCspWatch()
+      signal?.removeEventListener('abort', onAbort)
+    }
+
+    const failPreOpen = (message: string, retryable: boolean) => {
       if (settled) return
       settled = true
+      cleanupConnect()
+      detachSocket()
       try {
-        ws.close()
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+          ws.close()
+        }
       } catch {
         /* ignore */
       }
-      reject(new Error('Timed out connecting to voice room.'))
+      if (cspBlockedDirective) {
+        reject(
+          new WsPreOpenError(
+            `Voice WebSocket blocked by page CSP (${cspBlockedDirective}) — reload the page to update.`,
+            false,
+          ),
+        )
+      } else {
+        reject(new WsPreOpenError(message, retryable))
+      }
+    }
+
+    const onAbort = () => {
+      failPreOpen('Voice call canceled before connecting.', false)
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+
+    const connectTimer = setTimeout(() => {
+      failPreOpen('Timed out connecting to voice room.', true)
     }, WS_CONNECT_TIMEOUT_MS)
 
     ws.onopen = () => {
-      clearTimeout(connectTimer)
-      if (!settled) {
-        settled = true
-        resolve({
-          sendBinary(buffer: ArrayBuffer) {
-            if (ws.readyState === WebSocket.OPEN) ws.send(buffer)
-          },
-          sendText(text: string) {
-            if (ws.readyState === WebSocket.OPEN) ws.send(text)
-          },
-          async sendTextChecked(text: string): Promise<boolean> {
-            if (ws.readyState !== WebSocket.OPEN) return false
-            ws.send(text)
-            return true
-          },
-          close() {
-            if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
-              ws.close()
-            }
-          },
-        })
-      }
+      if (settled) return
+      settled = true
+      opened = true
+      cleanupConnect()
+      resolve({
+        sendBinary(buffer: ArrayBuffer) {
+          if (ws.readyState === WebSocket.OPEN) ws.send(buffer)
+        },
+        sendText(text: string) {
+          if (ws.readyState === WebSocket.OPEN) ws.send(text)
+        },
+        async sendTextChecked(text: string): Promise<boolean> {
+          if (ws.readyState !== WebSocket.OPEN) return false
+          ws.send(text)
+          return true
+        },
+        close() {
+          if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+            ws.close()
+          }
+        },
+      })
       handlers.onOpen()
     }
 
     ws.onmessage = (event) => {
+      if (!opened) return
       if (typeof event.data === 'string') {
         handlers.onText(event.data)
       } else if (event.data instanceof ArrayBuffer) {
@@ -248,23 +399,35 @@ async function openTransport(
     }
 
     ws.onerror = () => {
+      if (opened) {
+        handlers.onError('Voice WebSocket connection failed.')
+        return
+      }
+      if (settled) return
       clearTimeout(connectTimer)
-      const msg = 'Voice WebSocket connection failed.'
-      if (!settled) {
-        settled = true
-        reject(new Error(msg))
-      } else {
-        handlers.onError(msg)
+      // Give the immediately-following `close` event a beat to deliver its
+      // close code / reason before rejecting with the generic fallback.
+      if (errorTimer === null) {
+        errorTimer = setTimeout(() => {
+          errorTimer = null
+          failPreOpen('Voice WebSocket connection failed.', true)
+        }, 200)
       }
     }
 
-    ws.onclose = () => {
-      clearTimeout(connectTimer)
-      if (!settled) {
-        settled = true
-        reject(new Error('Voice connection closed before opening.'))
+    ws.onclose = (event) => {
+      if (opened) {
+        handlers.onClose()
+        return
       }
-      handlers.onClose()
+      if (settled) return
+      const code = typeof event?.code === 'number' && event.code > 0 ? event.code : 0
+      const codePart = code > 0 ? ` (code ${code})` : ''
+      const reasonPart = event?.reason ? `: ${event.reason}` : ''
+      failPreOpen(
+        `Voice WebSocket connection failed${codePart}${reasonPart}.`,
+        code === 0 || code === 1006,
+      )
     }
   })
 }
@@ -290,6 +453,7 @@ export class VoiceSession {
   private wakeLock: { release(): Promise<void> } | null = null
   private keepaliveTimer: ReturnType<typeof setInterval> | null = null
   private hangupTimer: ReturnType<typeof setTimeout> | null = null
+  private connectAbort: AbortController | null = null
   private disposed = false
   private terminalDelivered = false
   private muted = false
@@ -440,25 +604,32 @@ export class VoiceSession {
         return
       }
 
-      const transport = await openTransport(wsUrl, hub, {
-        onOpen: () => {
-          if (!this.disposed) this.cb.onPhase('connecting', 'Starting voice session…')
+      this.connectAbort = new AbortController()
+      const transport = await openTransport(
+        wsUrl,
+        hub,
+        {
+          onOpen: () => {
+            if (!this.disposed) this.cb.onPhase('connecting', 'Starting voice session…')
+          },
+          onText: (raw) => this.handleServerText(raw),
+          onBinary: (buf) => {
+            this.playbackNode?.port.postMessage({ type: 'pcm', buffer: buf }, [buf])
+          },
+          onError: (msg) => {
+            if (!this.disposed) this.cb.onError(msg)
+          },
+          onClose: () => {
+            this.clearHangupTimer()
+            if (!this.disposed) {
+              this.cleanupAudio()
+              this.deliverClosedOnce()
+            }
+          },
         },
-        onText: (raw) => this.handleServerText(raw),
-        onBinary: (buf) => {
-          this.playbackNode?.port.postMessage({ type: 'pcm', buffer: buf }, [buf])
-        },
-        onError: (msg) => {
-          if (!this.disposed) this.cb.onError(msg)
-        },
-        onClose: () => {
-          this.clearHangupTimer()
-          if (!this.disposed) {
-            this.cleanupAudio()
-            this.deliverClosedOnce()
-          }
-        },
-      })
+        this.connectAbort.signal,
+      )
+      this.connectAbort = null
 
       if (this.disposed) {
         transport.close()
@@ -595,6 +766,8 @@ export class VoiceSession {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    this.connectAbort?.abort()
+    this.connectAbort = null
     this.clearHangupTimer()
     this.transport?.close()
     this.transport = null

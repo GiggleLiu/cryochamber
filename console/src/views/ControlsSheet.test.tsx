@@ -97,42 +97,46 @@ test('state pill wording covers every state', () => {
 })
 
 describe('lifecycle row', () => {
-  test('a stopped chamber offers Launch, Archive and Reset', async () => {
+  test('a stopped chamber offers Start and Archive, with Reset chamber tucked inside Danger zone', async () => {
     renderSheet()
     await screen.findByText('Stopped')
-    expect(screen.getByRole('button', { name: 'Launch' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Start' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Archive' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Reset…' })).toBeInTheDocument()
+    expect(screen.getByText('Danger zone').closest('details')).not.toHaveAttribute('open')
+    expect(screen.getByRole('button', { name: 'Reset chamber…' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Stop' })).toBeNull()
   })
 
-  test('a running chamber offers Stop, Restart and Reset', async () => {
+  test('a running chamber offers Stop and Restart, with Reset chamber tucked inside Danger zone', async () => {
     useAppStore.setState({ client: makeHub(status({ running: true, agent_running: true })) })
     renderSheet()
     await screen.findByText('Working')
     expect(screen.getByRole('button', { name: 'Stop' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Restart' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Reset…' })).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Launch' })).toBeNull()
+    expect(screen.getByText('Danger zone').closest('details')).not.toHaveAttribute('open')
+    expect(screen.getByRole('button', { name: 'Reset chamber…' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Start' })).toBeNull()
     expect(screen.queryByRole('button', { name: 'Archive' })).toBeNull()
   })
 
-  test('an archived chamber offers Unarchive and nothing else', async () => {
+  test('an archived chamber offers Unarchive in the top strip and Delete chamber in Danger zone', async () => {
     renderSheet(true)
     await screen.findByText('Archived')
     expect(screen.getByRole('button', { name: 'Unarchive' })).toBeInTheDocument()
-    for (const name of ['Launch', 'Stop', 'Restart', 'Archive', 'Reset…']) {
+    for (const name of ['Start', 'Stop', 'Restart', 'Archive', 'Reset chamber…']) {
       expect(screen.queryByRole('button', { name })).toBeNull()
     }
+    expect(screen.getByText('Danger zone').closest('details')).not.toHaveAttribute('open')
+    expect(screen.getByRole('button', { name: 'Delete chamber…' })).toBeInTheDocument()
   })
 
-  test('Launch posts start, re-reads status, and shows what the hub said', async () => {
+  test('Start posts start, re-reads status, and shows what the hub said', async () => {
     const hub = useAppStore.getState().client as HubClient
     const refetch = deferred<ChamberStatus>()
     renderSheet()
     await screen.findByText('Stopped')
     vi.mocked(hub.chamberStatus).mockReturnValue(refetch.promise)
-    await userEvent.click(screen.getByRole('button', { name: 'Launch' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Start' }))
     expect(hub.lifecycle).toHaveBeenCalledWith('cham-a', 'start')
     // No optimistic UI: the POST has already answered, but until the refetch
     // does the pill still reports what the hub last said.
@@ -150,13 +154,13 @@ describe('lifecycle row', () => {
     vi.mocked(hub.lifecycle).mockReturnValue(posted.promise)
     renderSheet()
     await screen.findByText('Stopped')
-    await userEvent.click(screen.getByRole('button', { name: 'Launch' }))
-    for (const name of ['Launch', 'Archive', 'Reset…']) {
+    await userEvent.click(screen.getByRole('button', { name: 'Start' }))
+    for (const name of ['Start', 'Archive', 'Reset chamber…']) {
       expect(screen.getByRole('button', { name })).toBeDisabled()
     }
     posted.resolve({ ok: true, message: 'Started' })
     expect(await screen.findByRole('status')).toHaveTextContent('Started')
-    expect(screen.getByRole('button', { name: 'Launch' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Start' })).toBeEnabled()
   })
 
   test('a message-less response falls back to the action word', async () => {
@@ -175,11 +179,11 @@ describe('lifecycle row', () => {
     )
     renderSheet()
     await screen.findByText('Stopped')
-    await userEvent.click(screen.getByRole('button', { name: 'Launch' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Start' }))
     expect(await screen.findByRole('alert')).toHaveTextContent(
       'Unarchive the chamber before launching it',
     )
-    expect(screen.getByRole('button', { name: 'Launch' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Start' })).toBeEnabled()
   })
 
   test('a refusal outlives the status events that keep arriving', async () => {
@@ -189,7 +193,7 @@ describe('lifecycle row', () => {
     )
     renderSheet()
     await screen.findByText('Stopped')
-    await userEvent.click(screen.getByRole('button', { name: 'Launch' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Start' }))
     await screen.findByRole('alert')
     // The hub emits `status` every few seconds while a session runs; a
     // successful refetch must not quietly erase what the refusal said.
@@ -201,15 +205,16 @@ describe('lifecycle row', () => {
     )
   })
 
-  test('Reset asks first and only then posts', async () => {
+  test('Reset chamber asks first with full history-archive warning and only then posts', async () => {
     const hub = useAppStore.getState().client as HubClient
     renderSheet()
     await screen.findByText('Stopped')
-    await userEvent.click(screen.getByRole('button', { name: 'Reset…' }))
+    await userEvent.click(screen.getByText('Danger zone'))
+    await userEvent.click(screen.getByRole('button', { name: 'Reset chamber…' }))
     expect(hub.lifecycle).not.toHaveBeenCalled()
     expect(
       screen.getByText(
-        'Reset alpha? The session state and log are archived and the chamber starts fresh.',
+        /Stops the chamber and archives all messages, call history, notes, todos, and logs/,
       ),
     ).toBeInTheDocument()
     await userEvent.click(screen.getByRole('button', { name: 'Reset alpha' }))
@@ -240,10 +245,66 @@ describe('lifecycle row', () => {
     const hub = useAppStore.getState().client as HubClient
     renderSheet()
     await screen.findByText('Stopped')
-    await userEvent.click(screen.getByRole('button', { name: 'Reset…' }))
+    await userEvent.click(screen.getByText('Danger zone'))
+    await userEvent.click(screen.getByRole('button', { name: 'Reset chamber…' }))
     await userEvent.click(screen.getByRole('button', { name: 'Cancel' }))
     expect(hub.lifecycle).not.toHaveBeenCalled()
-    expect(screen.queryByText(/starts fresh/)).toBeNull()
+    expect(screen.queryByText(/archives all messages/)).toBeNull()
+  })
+
+  test('Delete chamber asks first, adapts copy for external chambers, prunes the store, and closes', async () => {
+    const hub = makeHub(status({ managed_by_hub: true }))
+    useAppStore.setState({
+      client: hub,
+      chambers: [
+        {
+          id: 'cham-a',
+          name: 'alpha',
+          running: false,
+          agentRunning: false,
+          nextWakeDisplay: null,
+          completed: false,
+          archived: false,
+          hasOpenQuestion: false,
+        },
+      ],
+      view: { name: 'conversation', chamberId: 'cham-a' },
+    })
+    const onClose = vi.fn()
+    render(
+      <ControlsSheet chamberId="cham-a" chamberName="alpha" archived={false} onClose={onClose} />,
+    )
+    await screen.findByText('Stopped')
+    await userEvent.click(screen.getByText('Danger zone'))
+    await userEvent.click(screen.getByRole('button', { name: 'Delete chamber…' }))
+    expect(hub.lifecycle).not.toHaveBeenCalled()
+    expect(screen.getByText(/Delete alpha permanently\?/)).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Delete alpha' }))
+    expect(hub.lifecycle).toHaveBeenCalledWith('cham-a', 'delete')
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1))
+    expect(useAppStore.getState().chambers).toEqual([])
+    expect(useAppStore.getState().view).toEqual({ name: 'projects' })
+    // Deleting must not trigger a post-delete GET /status (which would 404).
+    expect(hub.chamberStatus).toHaveBeenCalledTimes(1)
+  })
+
+  test('Delete chamber explains files are kept for external chambers and disables while in a call', async () => {
+    useAppStore.setState({
+      client: makeHub(status({ managed_by_hub: false })),
+      activeCallChamberId: 'cham-a',
+    })
+    renderSheet()
+    await screen.findByText('Stopped')
+    await userEvent.click(screen.getByText('Danger zone'))
+    expect(screen.getByRole('button', { name: 'Delete chamber…' })).toBeDisabled()
+
+    act(() => {
+      useAppStore.setState({ activeCallChamberId: null })
+    })
+    const delBtn = screen.getByRole('button', { name: 'Delete chamber…' })
+    expect(delBtn).toBeEnabled()
+    await userEvent.click(delBtn)
+    expect(screen.getByText(/Files on disk are kept/)).toBeInTheDocument()
   })
 
   test('a 401 from an action stays silent — the client already signed out', async () => {
@@ -251,7 +312,7 @@ describe('lifecycle row', () => {
     vi.mocked(hub.lifecycle).mockRejectedValue(new ApiError(401, 'HTTP 401'))
     renderSheet()
     await screen.findByText('Stopped')
-    await userEvent.click(screen.getByRole('button', { name: 'Launch' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Start' }))
     await waitFor(() => expect(hub.lifecycle).toHaveBeenCalled())
     expect(screen.queryByRole('alert')).toBeNull()
   })
@@ -261,7 +322,7 @@ describe('lifecycle row', () => {
     vi.mocked(hub.lifecycle).mockRejectedValue(new ApiError(502, 'HTTP 502'))
     renderSheet()
     await screen.findByText('Stopped')
-    await userEvent.click(screen.getByRole('button', { name: 'Launch' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Start' }))
     expect(await screen.findByRole('alert')).toHaveTextContent(
       /Could not start alpha\. Check your connection/,
     )
@@ -312,54 +373,68 @@ test('a failed status load stays inline in the sheet', async () => {
 })
 
 describe('detail sections', () => {
-  /** Each detail opens a sheet of its own, listed by a row in the controls
-   * sheet underneath. */
-  const open = (name: string) => userEvent.click(screen.getByRole('button', { name: new RegExp(`^${name}`) }))
+  /** Workspace unifies Plan, Notes, Todos, and Log into a single tabbed sheet;
+   * Settings opens its own sheet. */
+  const open = (name: 'Workspace' | 'Settings') =>
+    userEvent.click(screen.getByRole('button', { name: new RegExp(`^${name}`) }))
+  const selectTab = (name: 'Plan' | 'Notes' | 'Todos' | 'Log') =>
+    userEvent.click(screen.getByRole('tab', { name }))
   const closeTop = () => userEvent.click(screen.getAllByRole('button', { name: /close/i }).at(-1)!)
 
-  test('every section starts closed, and opening one fetches once', async () => {
-    // Closed by default: the state and the actions are what the sheet is
-    // opened for, and a closed section costs no request at all.
+  test('Workspace starts closed and Todos only fetches when its tab is selected', async () => {
     const hub = makeHub()
     vi.spyOn(hub, 'chamberTodos').mockResolvedValue([])
     useAppStore.setState({ client: hub })
     renderSheet()
     await screen.findByText('Stopped')
     expect(hub.chamberTodos).not.toHaveBeenCalled()
-    await open('Todos')
+    await open('Workspace')
+    expect(hub.chamberTodos).not.toHaveBeenCalled()
+    await selectTab('Todos')
     await waitFor(() => expect(hub.chamberTodos).toHaveBeenCalledTimes(1))
   })
 
-  test('Plan and Notes render their status HTML with their own empty copy', async () => {
+  test('Workspace unifies Plan, Notes, Todos, and Log inside one page', async () => {
     useAppStore.setState({
-      client: makeHub(status({ plan_html: '<p>the plan</p>', notes_html: '' })),
+      client: makeHub(
+        status({
+          plan_html: '<p>the plan</p>',
+          notes_html: '',
+          log_tail: 'boot line one',
+        }),
+      ),
     })
     renderSheet()
     await screen.findByText('Stopped')
 
-    await open('Plan')
+    await open('Workspace')
+    expect(screen.getByRole('dialog', { name: /alpha Workspace/ })).toBeInTheDocument()
     expect(await screen.findByText('the plan')).toBeInTheDocument()
 
-    await open('Notes')
+    await selectTab('Notes')
     expect(await screen.findByText('No NOTES.md in this chamber.')).toBeInTheDocument()
+
+    await selectTab('Todos')
+    expect(await screen.findByText('No todos in this chamber.')).toBeInTheDocument()
+
+    await selectTab('Log')
+    expect(await screen.findByText(/boot line one/)).toBeInTheDocument()
+    expect(screen.getByText('Session #7')).toBeInTheDocument()
   })
 
-  test('a detail opens over the controls and closing returns to them', async () => {
+  test('closing Workspace returns to ControlsSheet with actions reachable again', async () => {
     useAppStore.setState({
       client: makeHub(status({ plan_html: '<p>the plan</p>', notes_html: '<p>the notes</p>' })),
     })
     renderSheet()
     await screen.findByText('Stopped')
-    await open('Plan')
-    // Its own dialog, named for what it is reading, over the one that listed it.
+    await open('Workspace')
     expect(await screen.findByText('the plan')).toBeInTheDocument()
-    expect(screen.getByRole('dialog', { name: /alpha Plan/ })).toBeInTheDocument()
-    await closeTop()
-    expect(screen.queryByText('the plan')).toBeNull()
-    // Back on the controls, with the actions reachable again.
-    expect(screen.getByRole('button', { name: 'Launch' })).toBeInTheDocument()
-    await open('Notes')
+    await selectTab('Notes')
     expect(await screen.findByText('the notes')).toBeInTheDocument()
+    await closeTop()
+    expect(screen.queryByText('the notes')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Start' })).toBeInTheDocument()
   })
 
   test('escape closes the detail, not the whole stack', async () => {
@@ -370,37 +445,33 @@ describe('detail sections', () => {
       <ControlsSheet chamberId="cham-a" chamberName="alpha" archived={false} onClose={onClose} />,
     )
     await screen.findByText('Stopped')
-    await open('Plan')
+    await open('Workspace')
     await screen.findByText('the plan')
     await userEvent.keyboard('{Escape}')
     expect(screen.queryByText('the plan')).toBeNull()
     expect(onClose).not.toHaveBeenCalled()
-    expect(screen.getByRole('button', { name: 'Launch' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Start' })).toBeInTheDocument()
   })
 
-  test('the Settings and Log sections are wired to this chamber', async () => {
+  test('the Settings section is wired to this chamber and hides internal watch_dirs', async () => {
     const hub = makeHub(
       status({
-        log_tail: 'boot line one',
         has_config: true,
         config_agent: 'claude',
         settings_rows: [
           { key: 'agent', value: 'claude', kind: 'scalar' },
           { key: 'watch_dirs', value: '["messages/inbox"]', kind: 'scalar' },
+          { key: 'provider', value: 'anthropic · env: ANTHROPIC_API_KEY', kind: 'section' },
         ],
       }),
     )
     useAppStore.setState({ client: hub })
     renderSheet()
     await screen.findByText('Stopped')
-    await open('Log')
-    expect(await screen.findByText(/boot line one/)).toBeInTheDocument()
-    // The Log sheet is where the session number lives now.
-    expect(screen.getByText('Session #7')).toBeInTheDocument()
     await open('Settings')
-    // The runner is the dropdown; the read-only rows carry the rest of the file.
     expect(await screen.findByRole('combobox', { name: 'Agent' })).toHaveValue('claude')
-    expect(screen.getByText('["messages/inbox"]')).toBeInTheDocument()
+    expect(screen.getByText('anthropic · env: ANTHROPIC_API_KEY')).toBeInTheDocument()
+    expect(screen.queryByText('["messages/inbox"]')).toBeNull()
   })
 
   test('there is no Sync section', async () => {
@@ -413,7 +484,7 @@ describe('detail sections', () => {
     useAppStore.setState({ client: makeHub(status({ plan_html: '' })) })
     renderSheet()
     await screen.findByText('Stopped')
-    await open('Plan')
+    await open('Workspace')
     expect(await screen.findByText('No plan.md in this chamber.')).toBeInTheDocument()
   })
 })
@@ -485,7 +556,7 @@ describe('app mode', () => {
     const calls = enterAppMode()
     renderAppSheet()
     await screen.findByText('Stopped')
-    await userEvent.click(screen.getByRole('button', { name: 'Launch' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Start' }))
     expect(await screen.findByText('Started')).toBeInTheDocument()
     expect(calls).toContain('POST http://a.local:1/api/chambers/cham-a/start')
     expect(calls.filter((c) => c.endsWith('/api/chambers/cham-a/status'))).toHaveLength(2)
@@ -504,15 +575,16 @@ describe('app mode', () => {
     renderAppSheet()
     await screen.findByText('Stopped')
 
-    await openDetail('Todos')
-    expect(await screen.findByText('sweep the decoders')).toBeInTheDocument()
-    expect(calls).toContain('GET http://a.local:1/api/chambers/cham-a/todos')
-
-    await openDetail('Plan')
+    await openDetail('Workspace')
     // The edit affordance is the proof the tab found a client at all: it is
     // rendered only when one is reachable.
     expect(await screen.findByRole('button', { name: /Edit plan/ })).toBeInTheDocument()
 
+    await userEvent.click(screen.getByRole('tab', { name: 'Todos' }))
+    expect(await screen.findByText('sweep the decoders')).toBeInTheDocument()
+    expect(calls).toContain('GET http://a.local:1/api/chambers/cham-a/todos')
+
+    await userEvent.click(screen.getAllByRole('button', { name: /close/i }).at(-1)!)
     await openDetail('Settings')
     const agent = await screen.findByRole('combobox', { name: 'Agent' })
     expect(agent).toHaveValue('claude')
@@ -526,7 +598,7 @@ describe('app mode', () => {
     renderAppSheet()
     await screen.findByText('Stopped')
 
-    await openDetail('Plan')
+    await openDetail('Workspace')
     await userEvent.click(await screen.findByRole('button', { name: /Edit plan/ }))
     await userEvent.click(screen.getByRole('button', { name: /Save plan/ }))
     await waitFor(() => expect(calls).toContain('POST http://a.local:1/api/chambers/cham-a/plan'))
@@ -540,32 +612,32 @@ describe('app mode', () => {
 })
 
 describe('PlanTab safety guards', () => {
-  test('closing a dirty Plan detail sheet prompts to discard unsaved edits before closing', async () => {
+  test('switching Workspace tabs or closing while Plan is dirty prompts to discard unsaved edits', async () => {
     useAppStore.setState({
       client: makeHub(status({ plan_content: 'original plan', plan_html: '<p>original plan</p>' })),
     })
     renderSheet()
     await screen.findByText('Stopped')
 
-    await userEvent.click(screen.getByRole('button', { name: /^Plan/ }))
+    await userEvent.click(screen.getByRole('button', { name: /^Workspace/ }))
     await userEvent.click(await screen.findByRole('button', { name: /Edit plan/ }))
     const editor = screen.getByRole('textbox', { name: 'Plan markdown' })
     await userEvent.type(editor, ' + unsaved edit')
 
-    // Closing the Plan sheet via its Close button must prompt instead of losing edits.
-    await userEvent.click(screen.getAllByRole('button', { name: /close/i }).at(-1)!)
+    // Trying to switch to Notes tab prompts instead of silently discarding edits.
+    await userEvent.click(screen.getByRole('tab', { name: 'Notes' }))
     expect(screen.getByText('Discard unsaved changes to plan.md?')).toBeInTheDocument()
 
-    // Keep editing preserves the draft and keeps the sheet open.
+    // Keep editing preserves the draft and stays on Plan.
     await userEvent.click(screen.getByRole('button', { name: 'Keep editing' }))
     expect(screen.getByRole('textbox', { name: 'Plan markdown' })).toHaveValue(
       'original plan + unsaved edit',
     )
 
-    // Trying again and confirming Discard closes the Plan sheet.
-    await userEvent.click(screen.getAllByRole('button', { name: /close/i }).at(-1)!)
+    // Trying to switch to Notes and confirming Discard switches to Notes cleanly.
+    await userEvent.click(screen.getByRole('tab', { name: 'Notes' }))
     await userEvent.click(screen.getByRole('button', { name: 'Discard' }))
-    expect(screen.queryByRole('textbox', { name: 'Plan markdown' })).toBeNull()
+    expect(await screen.findByText('No NOTES.md in this chamber.')).toBeInTheDocument()
   })
 
   test('switching chamberId resets PlanTab draft so chamber A text can never save into chamber B', async () => {
@@ -576,7 +648,7 @@ describe('PlanTab safety guards', () => {
       <ControlsSheet chamberId="cham-a" chamberName="alpha" archived={false} onClose={() => {}} />,
     )
     await screen.findByText('Stopped')
-    await userEvent.click(screen.getByRole('button', { name: /^Plan/ }))
+    await userEvent.click(screen.getByRole('button', { name: /^Workspace/ }))
     await userEvent.click(await screen.findByRole('button', { name: /Edit plan/ }))
     await userEvent.type(screen.getByRole('textbox', { name: 'Plan markdown' }), ' secret-A')
 

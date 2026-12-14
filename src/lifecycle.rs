@@ -224,7 +224,7 @@ pub fn stop_chamber(dir: &Path) -> Result<()> {
     stop_chamber_locked(dir)
 }
 
-fn stop_chamber_locked(dir: &Path) -> Result<()> {
+pub(crate) fn stop_chamber_locked(dir: &Path) -> Result<()> {
     let _ = crate::service::uninstall("daemon", dir);
     if let Some(st) = state::load_state(&state::state_path(dir))? {
         // Distinguish confirmed termination, confirmed stale ownership, and

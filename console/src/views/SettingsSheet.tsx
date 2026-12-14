@@ -392,7 +392,7 @@ export function SettingsSheet() {
           this token, and whether the hub is answering at all. */}
       {app && (
         <>
-          <p className="group-label">Chamber access</p>
+          <p className="group-label">Hubs</p>
           <div className="group">
             {hubs.map((h) => {
               const version = versionByHub[h.id]
@@ -468,7 +468,7 @@ export function SettingsSheet() {
               )
             })}
             <button className="row" onClick={() => setAddingHub(true)}>
-              Add chamber
+              Add hub
             </button>
           </div>
         </>
@@ -521,15 +521,6 @@ export function SettingsSheet() {
               disabled={agentBusy}
               onChange={chooseDefaultAgent}
             />
-            <label className="row">
-              Show completed &amp; archived
-              <input
-                type="checkbox"
-                className="switch"
-                checked={showCompletedArchived}
-                onChange={(e) => setShowCompletedArchived(e.target.checked)}
-              />
-            </label>
           </div>
           {agentError && (
             <p className="group-hint" role="alert">
@@ -591,6 +582,15 @@ export function SettingsSheet() {
 
           <details className="group group-spaced settings-disclosure">
             <summary className="row">Advanced</summary>
+            <label className="row">
+              Show completed &amp; archived
+              <input
+                type="checkbox"
+                className="switch"
+                checked={showCompletedArchived}
+                onChange={(e) => setShowCompletedArchived(e.target.checked)}
+              />
+            </label>
             <button className="row" onClick={refreshChambers} disabled={refreshing}>
               Refresh chambers
               <span className="row-value" aria-hidden="true">
@@ -666,7 +666,7 @@ export function SettingsSheet() {
       </p>
 
       {addingHub && (
-        <Sheet title="Add chamber" label="Add chamber" onClose={() => setAddingHub(false)}>
+        <Sheet title="Add hub" label="Add hub" onClose={() => setAddingHub(false)}>
           <AddHubView compact onAdded={() => setAddingHub(false)} />
         </Sheet>
       )}

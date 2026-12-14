@@ -24,7 +24,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::call_request::{
-    decline_call_request_with_notify, is_valid_request_id, list_ringing,
+    decline_call_request_with_notify, dismiss_call_request, is_valid_request_id, list_ringing,
     release_call_request_reservation, reserve_call_request, ClaimOutcome, DeclineOutcome,
     ReleaseOutcome,
 };
@@ -213,6 +213,12 @@ pub async fn post_voice_ticket(
         });
     }
 
+    eprintln!(
+        "[voice:ticket] minted room={} outbound_req={} callback={}",
+        entry.name,
+        reserved_request.is_some(),
+        parsed_body.callback,
+    );
     let encoded_id = urlencoding::encode(&entry.id);
     (
         StatusCode::OK,
@@ -243,6 +249,7 @@ pub async fn get_voice_ws(
     auth_ctx: Option<Extension<Arc<AuthCtx>>>,
 ) -> Response {
     let Some(ticket_token) = query.ticket.as_deref().filter(|t| !t.is_empty()) else {
+        eprintln!("[voice:ws] rejected: missing ticket");
         return StatusCode::UNAUTHORIZED.into_response();
     };
     // Resolve the chamber first so the ticket is verified against the exact
@@ -250,9 +257,14 @@ pub async fn get_voice_ws(
     // already-decoded path segment. Unknown chambers still return 401 so
     // unauthenticated callers cannot probe chamber existence.
     let Some((chamber_path, entry)) = app.resolve(&id) else {
+        eprintln!("[voice:ws] rejected: unknown chamber id");
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let Some(ticket) = app.voice.take_ticket(ticket_token, &entry.id) else {
+        eprintln!(
+            "[voice:ws] rejected room={}: invalid, expired, or already-used ticket",
+            entry.name
+        );
         return StatusCode::UNAUTHORIZED.into_response();
     };
 
@@ -260,6 +272,7 @@ pub async fn get_voice_ws(
     let auth_ctx = auth_ctx.map(|Extension(ctx)| ctx);
     if let (Some(ref ctx), Some(ref bearer)) = (&auth_ctx, &ticket.bearer) {
         if ctx.resolve(bearer).is_none() {
+            eprintln!("[voice:ws] rejected room={}: bearer revoked", entry.name);
             broadcast_release_outcome(
                 &app,
                 &entry.id,
@@ -271,6 +284,10 @@ pub async fn get_voice_ws(
     }
 
     let Some(permit) = app.voice.acquire_session(&ticket) else {
+        eprintln!(
+            "[voice:ws] rejected room={}: active call concurrency cap reached",
+            entry.name
+        );
         broadcast_release_outcome(
             &app,
             &entry.id,
@@ -289,6 +306,10 @@ pub async fn get_voice_ws(
     let ws = match ws {
         Ok(ws) => ws,
         Err(rejection) => {
+            eprintln!(
+                "[voice:ws] rejected room={}: websocket upgrade failed ({rejection})",
+                entry.name
+            );
             broadcast_release_outcome(
                 &app,
                 &entry.id,
@@ -301,9 +322,31 @@ pub async fn get_voice_ws(
 
     let chamber_id = entry.id;
     let chamber_name = entry.name;
+    let ws_corr = uuid::Uuid::new_v4().to_string();
+    let corr_short = ws_corr[..8].to_string();
+    let corr_for_fail = corr_short.clone();
+    let corr_for_sess = corr_short.clone();
+    let ticket_for_fail = ticket.clone();
+    let app_for_fail = app.clone();
+    let id_for_fail = chamber_id.clone();
+    let name_for_fail = chamber_name.clone();
+    eprintln!(
+        "[voice:ws:{corr_short}] upgrading room={chamber_name} outbound_req={}",
+        ticket.call_request.is_some()
+    );
     ws.max_message_size(MAX_VOICE_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_VOICE_WS_MESSAGE_BYTES)
+        .on_failed_upgrade(move |err| {
+            eprintln!(
+                "[voice:ws:{corr_for_fail}] async upgrade failed room={name_for_fail}: {err}"
+            );
+            tokio::task::spawn_blocking(move || {
+                let outcome = release_ticket_reservation(&ticket_for_fail);
+                broadcast_release_outcome(&app_for_fail, &id_for_fail, &name_for_fail, outcome);
+            });
+        })
         .on_upgrade(move |socket| {
+            eprintln!("[voice:ws:{corr_for_sess}] upgrade completed room={chamber_name}");
             crate::hub::voice::session::run_voice_session(
                 socket,
                 app,
@@ -420,6 +463,44 @@ pub async fn post_decline_call_request(
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": format!("Failed to decline call request: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+/// Owner-only `POST /api/chambers/{id}/calls/requests/{req_id}/dismiss` —
+/// acknowledges and clears a missed or declined call notification without
+/// requiring a callback.
+pub async fn post_dismiss_call_request(
+    State(app): State<Arc<AppState>>,
+    AxumPath((id, req_id)): AxumPath<(String, String)>,
+) -> Response {
+    let Some((chamber_path, entry)) = app.resolve(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !is_valid_request_id(&req_id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invalid call request ID." })),
+        )
+            .into_response();
+    }
+    let now = Local::now().naive_local();
+    match dismiss_call_request(&chamber_path, &req_id, now) {
+        Ok(true) => {
+            let _ = app.tx.send(SseEvent::StatusChange {
+                chamber_id: entry.id,
+            });
+            (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
+        }
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Call request not found." })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Failed to dismiss call request: {err}") })),
         )
             .into_response(),
     }
