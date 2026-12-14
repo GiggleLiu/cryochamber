@@ -85,12 +85,12 @@ network-first.
 src/api/             hub client (typed methods, ApiError), hub router (one client per saved hub in app mode), SSE reader, types
 src/store/           app state (Zustand), hub accounts, credential storage, local cache
 src/hooks/           the event loop (one SSE stream per hub, backoff, resync)
-src/components/      MessageBody + sanitizer, Composer, Sheet, UpdateBar, icons
-src/views/           Login, Projects, Conversation, Settings, Invite, Controls, New chamber, Add chamber (app mode)
-src/views/controls/  the Controls sheet's tabs: todos, plan/notes, sync, settings, log
-src/lib/             markdown+KaTeX renderer, theme, outbox, SW update flow, Tauri seam (native store, pinned fetch), helpers
-src/styles.css       the design system (tokens first, then components, then dark)
-public/sw.js         service worker: precache list, cache-first assets, update prompt
+src/components/      MessageBody + sanitizer, Composer, CallRequestCard, Sheet, UpdateBar, icons
+src/views/           Login, Projects, Conversation, CallOverlay, Settings, Invite, Controls, New chamber, Add hub (app mode)
+src/views/controls/  the Controls sheet's tabs: Workspace (plan, notes, todos, log) and settings
+src/lib/             markdown+KaTeX renderer, voiceSession, webPush, androidMonitor, theme, outbox, SW update flow, Tauri seam (native store, pinned fetch/ws), helpers
+src/styles/          the design system split by domain (tokens, base, layout, conversation, voice, overlays, dark)
+public/sw.js         service worker: precache list, cache-first assets, Web Push call notifications, update prompt
 e2e/                 Playwright: smoke + layout contract, hub flows, screenshot harness
 scripts/             icon generation from public/icons/icon.svg
 deploy/Caddyfile     the reverse-proxy block the mdbook guide quotes

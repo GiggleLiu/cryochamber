@@ -1,19 +1,27 @@
 # Cryochamber — native shell
 
 A [Tauri v2](https://tauri.app) window that loads the **unchanged** Agent
-Console bundle (`console/dist`) and gives it three things a browser cannot:
+Console bundle (`console/dist`) and gives it capabilities a browser cannot:
 
-- **Native hub persistence.** Hub accounts — URL, label, trust
-  record — live in a JSON file in the app's private data directory
-  (`tauri-plugin-store`), not in `localStorage`. They survive a WebView data
-  eviction; a browser profile wipe does not cost the user their tokens.
-- **Native transport.** Every hub request goes out through the OS, not the
-  WebView's fetch, so there is no origin and therefore no CORS: one window can
-  talk to many hubs at once, and a hub on plain `http://` is reachable at all.
+- **Native hub persistence & OS credential storage.** Hub accounts — URL, label,
+  trust record — live in a JSON file in the app's private data directory
+  (`tauri-plugin-store`), while bearer tokens are stored in macOS Keychain or
+  Android Keystore (AES-GCM). They survive a WebView data eviction; a browser
+  profile wipe does not cost the user their tokens.
+- **Native HTTP, SSE & Voice WebSocket transport.** Every hub request, live
+  event stream, and Voice Room WebSocket goes out through the OS/rustls stack,
+  not the WebView's fetch, so there is no origin/CORS limit, multiple hubs can
+  connect at once, and self-signed/plain-HTTP hubs work cleanly.
 - **Trust the user decides.** A hub whose certificate the system does not
   trust is not silently accepted and not silently refused: the shell probes it,
   shows the SHA-256 fingerprint, and — if the user confirms it against what the
-  operator read out — pins that exact certificate for that hub from then on.
+  operator read out — pins that exact certificate for that hub across HTTP, SSE,
+  Voice WebSockets, and Android background call monitoring.
+- **Android native background call ringing.** `CallMonitorService` +
+  `IncomingCallActivity` paired with `src/call_monitor.rs` keep authenticated
+  SSE connections alive while Cryochamber is minimized or the screen is locked,
+  trigger native ringtones and full-screen incoming call UI on `call_ring`, and
+  handle native Decline even when the WebView is dead.
 
 The console itself is unaware of any of this. It reaches the shell through
 `window.__TAURI__` behind an `isTauri()` check (`app.withGlobalTauri = true`),
@@ -261,6 +269,8 @@ Before announcing the first APK:
 - Install it on an arm64 device running Android 7 or later.
 - Add one plain-HTTP hub and one HTTPS hub.
 - Open a conversation containing rendered math and an image attachment.
+- Start a Voice Room call (granting microphone permission) and verify two-way audio + post-call summary.
+- Enable **Settings → Background call ring**, minimize the app, trigger a test ring or `cryo-agent call`, and confirm native ringing + Answer/Decline.
 - Send a message, restart the app, and confirm both hubs remain.
 - Check `adb logcat` or `chrome://inspect` for CSP errors.
 
