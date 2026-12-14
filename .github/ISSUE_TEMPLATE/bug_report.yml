@@ -1,0 +1,32 @@
+name: Bug report
+description: Report a problem with cryo, cryohub, voice rooms, or the Cryochamber app
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Surface
+      options:
+        - cryohub web
+        - Cryochamber app (Android / macOS)
+        - Voice room
+        - cryo CLI / daemon
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      placeholder: e.g. v0.3.0
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Commands, UI actions, or relevant logs (redact tokens and host URLs).

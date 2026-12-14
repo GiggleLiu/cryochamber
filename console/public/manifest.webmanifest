@@ -1,6 +1,6 @@
 {
-  "name": "Agent Console",
-  "short_name": "Agents",
+  "name": "Cryochamber",
+  "short_name": "Cryochamber",
   "description": "Read and steer your project agents — one project, one conversation.",
   "start_url": "/",
   "scope": "/",

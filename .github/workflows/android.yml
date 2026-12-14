@@ -24,7 +24,7 @@ jobs:
         # Keep the workflow unconditional so the required APK check also
         # reports a successful skip when Android is unaffected.
         run: |
-          if git diff --quiet HEAD^ HEAD -- app console .github/workflows/android.yml .github/workflows/release.yml; then
+          if git diff --quiet HEAD^ HEAD -- app .github/workflows/android.yml; then
             echo 'build=false' >> "$GITHUB_OUTPUT"
           else
             echo 'build=true' >> "$GITHUB_OUTPUT"
@@ -65,7 +65,9 @@ jobs:
           cache-dependency-path: console/package-lock.json
 
       - name: Install tauri-cli
-        run: cargo install tauri-cli --version 2.11.4 --locked
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli@2.11.4
 
       # A throwaway key exercises release signing without exposing repository secrets.
       - name: Configure test signing

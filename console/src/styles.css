@@ -1023,6 +1023,8 @@ input, select, textarea { font: inherit; color: inherit; }
   white-space: nowrap;
 }
 .row-muted { color: var(--ink-3); font-size: var(--fs-sm); }
+.row-link { color: inherit; text-decoration: none; }
+.row-link:active { background: var(--surface-press); }
 .row-danger { color: var(--danger); font-weight: 500; }
 .row-danger:active { background: var(--surface-press); }
 

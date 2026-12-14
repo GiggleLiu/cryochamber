@@ -1,6 +1,6 @@
 import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { SettingsSheet } from './SettingsSheet'
+import { SettingsSheet, feedbackUrl } from './SettingsSheet'
 import { HubClient } from '../api/hubClient'
 import { ApiError } from '../api/types'
 import { useAppStore, resetAppStore, type Connection } from '../store/appStore'
@@ -425,4 +425,30 @@ test('a refresh that finishes after logout does not touch the next session', asy
   await new Promise((r) => setTimeout(r, 10))
   expect(useAppStore.getState().chambers).toEqual([])
   expect(useAppStore.getState().creds?.token).toBe('other-token')
+})
+
+describe('Send feedback link', () => {
+  test('points to GitHub issues with safe surface and version info', () => {
+    useAppStore.setState({
+      creds: { token: 'secret-token-123', name: 'alice@example.com', role: 'invite' },
+      hubRole: 'invite',
+      hubVersion: '0.3.0',
+    })
+    render(<SettingsSheet />)
+    const link = screen.getByRole('link', { name: /Send feedback/i })
+    expect(link).toHaveAttribute('target', '_blank')
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer')
+    const href = link.getAttribute('href') ?? ''
+    expect(href).toMatch(/^https:\/\/github\.com\/GiggleLiu\/cryochamber\/issues\/new\?/)
+    const body = new URL(href).searchParams.get('body') ?? ''
+    expect(body).toContain('cryohub web v0.3.0')
+    expect(body).not.toContain('secret-token-123')
+    expect(body).not.toContain('alice@example.com')
+    expect(body).not.toContain(window.location.origin)
+  })
+
+  test('formats app mode version cleanly', () => {
+    const url = new URL(feedbackUrl({ app: true, consoleVersion: '0.3.0', hubVersion: '0.2.8' }))
+    expect(url.searchParams.get('body')).toContain('Cryochamber app v0.3.0')
+  })
 })

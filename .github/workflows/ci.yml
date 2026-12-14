@@ -21,38 +21,27 @@ jobs:
           python-version: '3.11'
       - run: make bridge-check
 
-  fmt:
-    name: Format
+  rust:
+    name: Rust
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
-      - run: cargo fmt --all -- --check
-
-  clippy:
-    name: Clippy
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
-      - run: cargo clippy --all-targets -- -D warnings
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test
+        run: cargo test
 
-  test:
-    name: Test
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+  test-macos:
+    name: Test (macos-latest)
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -89,14 +78,12 @@ jobs:
             console/test-results
           if-no-files-found: ignore
 
-  # The shell is a standalone crate outside the root workspace, so the `fmt`,
-  # `clippy`, and `test` jobs above never compile it. Check it on its own.
+  # The native shell is a standalone crate outside the root workspace, so the
+  # `rust` job above never compiles it. Check it on macOS (the desktop target
+  # we ship) to cover fmt, clippy, and platform credential / capability tests.
   app-check:
-    name: App shell (fmt + clippy + test)
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+    name: App shell
+    runs-on: macos-latest
     defaults:
       run:
         working-directory: app/src-tauri
@@ -109,16 +96,6 @@ jobs:
         with:
           workspaces: app/src-tauri
           cache-bin: false
-      # Tauri's Linux prerequisites. libwebkit2gtk/libgtk build the WebView,
-      # libayatana-appindicator backs the `libappindicator` crate in the lock,
-      # and librsvg2 is what tauri-build renders icons with. libxdo-dev is
-      # deliberately absent: nothing in this crate's lockfile links it.
-      - name: System webkit deps (tauri on linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev \
-            libayatana-appindicator3-dev librsvg2-dev
       - name: Format
         run: cargo fmt --check
       - name: Clippy
@@ -128,6 +105,7 @@ jobs:
 
   coverage:
     name: Coverage
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

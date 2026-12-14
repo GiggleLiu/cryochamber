@@ -18,8 +18,9 @@ jobs:
   dependencies:
     uses: ./.github/workflows/security.yml
 
-  # Gate the release: tag/version consistency + format + lint + tests.
-  # Both create-release and publish-crate depend on this passing.
+  # Gate the release on release-specific invariants: console build carried in
+  # the packaged crate + tag/version consistency across Cargo.toml and Tauri.
+  # Format, clippy, unit tests, and Playwright E2E already run in `components`.
   verify:
     name: Verify
     runs-on: ubuntu-latest
@@ -28,10 +29,6 @@ jobs:
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-
-      - uses: Swatinem/rust-cache@v2
 
       - uses: actions/setup-node@v4
         with:
@@ -41,9 +38,6 @@ jobs:
 
       - name: Build the Agent Console
         run: cd console && npm ci && npm run build
-
-      - name: Test the Agent Console
-        run: cd console && npm test && npx playwright install --with-deps chromium && npm run e2e
 
       - name: Console build present
         run: test -f console/dist/index.html
@@ -81,15 +75,6 @@ jobs:
             echo "::error::Tag ${GITHUB_REF_NAME} does not match app/src-tauri/Cargo.toml version v${app_crate_version}"
             exit 1
           fi
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Test
-        run: cargo test
 
   # Create GitHub release
   create-release:
@@ -174,7 +159,9 @@ jobs:
           cache-dependency-path: console/package-lock.json
 
       - name: Install tauri-cli
-        run: cargo install tauri-cli --version 2.11.4 --locked
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli@2.11.4
 
       - name: Configure release signing
         env:
