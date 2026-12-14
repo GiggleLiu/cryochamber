@@ -7,13 +7,16 @@ import { INVALID_INVITE_REASON, MALFORMED_INVITE_REASON, signInWithHubToken } fr
 import { downloadUpload, filenameFromHref, HUB_FILES_RE } from './lib/download'
 import { isUnauthorized } from './api/types'
 import { HubClient } from './api/hubClient'
-import { isTauri } from './lib/env'
+import { isAndroidTauri, isTauri } from './lib/env'
 import { appRuntime, bootApp, parseInviteLink } from './lib/appBoot'
 import {
+  ackAndroidCallAction,
   cancelAndroidCallNotification,
+  drainPendingAndroidCallActions,
   loadAndroidBgRingPref,
   syncAndroidBackgroundMonitor,
 } from './lib/androidBgRing'
+import { reconcileWebPush } from './lib/webPush'
 import { dispatchBack } from './lib/backStack'
 import { chamberKey } from './lib/hubKeys'
 import { tauriInvoke, tauriListen } from './lib/tauri'
@@ -55,6 +58,8 @@ export default function App() {
   const mode = useAppStore((s) => s.mode)
   const hubs = useAppStore((s) => s.hubs)
   const roleByHub = useAppStore((s) => s.roleByHub)
+  const authFailedHubs = useAppStore((s) => s.authFailedHubs)
+  const pinFailedHubs = useAppStore((s) => s.pinFailedHubs)
   const view = useAppStore((s) => s.view)
   const connection = useAppStore((s) => s.connection)
   const settingsOpen = useAppStore((s) => s.settingsOpen)
@@ -63,6 +68,7 @@ export default function App() {
   const chambersLoaded = useAppStore((s) => s.chambersLoaded)
   const accessNotice = useAppStore((s) => s.accessNotice)
   const activeCallChamberId = useAppStore((s) => s.activeCallChamberId)
+  const activeCallSessionId = useAppStore((s) => s.activeCallSessionId)
   const incomingCall = useAppStore((s) => s.incomingCall)
   const [inviteToken] = useState<string | typeof MALFORMED_INVITE | null>(takeInviteToken)
   const [downloadNote, setDownloadNote] = useState<string | null>(null)
@@ -307,43 +313,113 @@ export default function App() {
   }, [downloadNote])
 
   // Keep native Android background call monitoring in sync whenever hubs/roles
-  // load or change, if the operator opted into background call ringing.
+  // or auth/pin states change, and rearm on return to foreground if opted in.
   useEffect(() => {
-    if (!isTauri() || mode !== 'app') return
+    if (!isAndroidTauri() || mode !== 'app') return
     if (!loadAndroidBgRingPref()) return
-    void syncAndroidBackgroundMonitor(true, hubs, roleByHub).catch(() => {})
-  }, [mode, hubs, roleByHub])
+    const sync = () => {
+      void syncAndroidBackgroundMonitor(true, hubs, roleByHub, {
+        authFailedHubs,
+        pinFailedHubs,
+      }).catch(() => {})
+    }
+    sync()
+    const onVis = () => {
+      if (document.visibilityState === 'visible') sync()
+    }
+    document.addEventListener('visibilitychange', onVis)
+    return () => document.removeEventListener('visibilitychange', onVis)
+  }, [mode, hubs, roleByHub, authFailedHubs, pinFailedHubs])
+
+  // Reconcile browser Web Push subscription on owner startup (re-registers if
+  // VAPID key rotated or a prior subscribe failed).
+  useEffect(() => {
+    if (isTauri() || !creds || hubRole !== 'owner' || !(client instanceof HubClient)) return
+    void reconcileWebPush(client).catch(() => {})
+  }, [creds, hubRole, client])
 
   // Bridge Service Worker notification clicks (browser/PWA) and native Android
   // notification actions / background SSE call_ring events into the store.
+  const isAuthenticated = mode === 'app' ? hubs.length > 0 : Boolean(creds)
+
   useEffect(() => {
     const handleCallAction = (payload: {
+      id?: string
       action?: string
       hubId?: string
       chamberId?: string
       requestId?: string
-    }) => {
+    }): boolean => {
       const store = useAppStore.getState()
+      // Never accept or execute notification actions while signed out.
+      const authed = store.mode === 'app' ? store.hubs.length > 0 : Boolean(store.creds)
+      if (!authed) return false
+
+      const hubId = payload.hubId ?? ''
       const rawChamberId = payload.chamberId ?? ''
+      if (store.mode === 'app' && hubId && !store.hubs.some((h) => h.id === hubId)) {
+        // Stale action for a removed hub: discard cleanly.
+        return true
+      }
       const scopedChamberId =
-        payload.hubId && rawChamberId ? chamberKey(payload.hubId, rawChamberId) : rawChamberId
+        hubId && rawChamberId ? chamberKey(hubId, rawChamberId) : rawChamberId
       const requestId = payload.requestId ?? ''
-      if (requestId) cancelAndroidCallNotification(requestId)
+      if (requestId) cancelAndroidCallNotification(requestId, hubId)
+
       if (payload.action === 'decline') {
-        store.clearIncomingCall(requestId || undefined)
+        store.clearIncomingCall(requestId || undefined, {
+          hubId: store.mode === 'app' ? hubId : '',
+          chamberId: scopedChamberId || undefined,
+          reason: 'declined',
+        })
         if (scopedChamberId && requestId) {
           void store.client?.declineCallRequest?.(scopedChamberId, requestId).catch(() => {})
         }
-        return
+        return true
       }
       if (payload.action === 'answer' && scopedChamberId) {
+        // Never silently hijack an active call (which would drop the ongoing
+        // session and reset microphone mute state).
+        if (store.activeCallChamberId) {
+          setDownloadNote('End your current voice call before answering another.')
+          return true
+        }
         store.navigate({ name: 'conversation', chamberId: scopedChamberId })
-        store.startCall(scopedChamberId, requestId ? { callRequestId: requestId, callback: false } : undefined)
-        return
+        store.startCall(
+          scopedChamberId,
+          requestId ? { callRequestId: requestId, callback: false } : undefined,
+        )
+        return true
       }
       if (scopedChamberId) {
         store.navigate({ name: 'conversation', chamberId: scopedChamberId })
       }
+      return true
+    }
+
+    const drainAndroidActions = () => {
+      if (!isAndroidTauri()) return
+      void drainPendingAndroidCallActions().then((actions) => {
+        for (const item of actions) {
+          if (handleCallAction(item)) {
+            ackAndroidCallAction(item.id)
+          }
+        }
+      })
+    }
+
+    const drainSwActions = () => {
+      if (isTauri()) return
+      try {
+        navigator.serviceWorker?.controller?.postMessage({ type: 'CRYO_DRAIN_PENDING_ACTIONS' })
+      } catch {
+        /* ignore */
+      }
+    }
+
+    if (isAuthenticated) {
+      drainAndroidActions()
+      drainSwActions()
     }
 
     const onSwMessage = (event: MessageEvent) => {
@@ -355,7 +431,15 @@ export default function App() {
       } | null
       if (data?.type === 'CRYO_CALL_ACTION') {
         handleCallAction(data)
+      } else if (data?.type === 'CRYO_PUSH_SUBSCRIPTION_CHANGED') {
+        const s = useAppStore.getState()
+        if (s.creds && s.hubRole === 'owner' && s.client instanceof HubClient) {
+          void reconcileWebPush(s.client).catch(() => {})
+        }
       }
+    }
+    const onNativePending = () => {
+      drainAndroidActions()
     }
     const onNativeAction = (event: Event) => {
       const detail = (event as CustomEvent<{
@@ -368,18 +452,21 @@ export default function App() {
     }
 
     navigator.serviceWorker?.addEventListener?.('message', onSwMessage)
+    window.addEventListener('cryo:call-action-pending', onNativePending)
     window.addEventListener('cryo:call-action', onNativeAction)
 
     let disposed = false
     const unlisteners: Array<() => void> = []
-    if (isTauri()) {
+    if (isAndroidTauri()) {
       try {
         void tauriListen<Record<string, unknown>>('cryo-bg-call-ring', (ev) => {
           const raw = ev.payload
           const hubId = typeof raw.hub_id === 'string' ? raw.hub_id : ''
+          const store = useAppStore.getState()
+          if (hubId && !store.hubs.some((h) => h.id === hubId)) return
           const call = toIncomingCall(raw)
           if (call) {
-            useAppStore.getState().setIncomingCall({
+            store.setIncomingCall({
               ...call,
               chamberId: hubId ? chamberKey(hubId, call.chamberId) : call.chamberId,
             })
@@ -390,9 +477,19 @@ export default function App() {
             else unlisteners.push(unlisten)
           })
           .catch(() => {})
-        void tauriListen<{ request_id?: string }>('cryo-bg-call-claimed', (ev) => {
-          useAppStore.getState().clearIncomingCall(ev.payload?.request_id)
-        })
+        void tauriListen<{ hub_id?: string; chamber_id?: string; request_id?: string; reason?: string }>(
+          'cryo-bg-call-claimed',
+          (ev) => {
+            const hubId = ev.payload?.hub_id ?? ''
+            const rawChamber = ev.payload?.chamber_id ?? ''
+            const chamberId = hubId && rawChamber ? chamberKey(hubId, rawChamber) : rawChamber
+            useAppStore.getState().clearIncomingCall(ev.payload?.request_id, {
+              hubId,
+              chamberId: chamberId || undefined,
+              reason: ev.payload?.reason,
+            })
+          },
+        )
           .then((unlisten) => {
             if (disposed) unlisten()
             else unlisteners.push(unlisten)
@@ -406,10 +503,11 @@ export default function App() {
     return () => {
       disposed = true
       navigator.serviceWorker?.removeEventListener?.('message', onSwMessage)
+      window.removeEventListener('cryo:call-action-pending', onNativePending)
       window.removeEventListener('cryo:call-action', onNativeAction)
       for (const un of unlisteners) un()
     }
-  }, [])
+  }, [isAuthenticated])
 
   useEventLoop()
 
@@ -473,12 +571,16 @@ export default function App() {
       </div>
       <ErrorBoundary>
         {view.name === 'conversation' ? (
-          <ConversationView chamberId={view.chamberId} />
+          <ConversationView key={view.chamberId} chamberId={view.chamberId} />
         ) : (
           <ProjectsView />
         )}
-        {activeCallChamberId && <CallOverlay chamberId={activeCallChamberId} />}
-        {!activeCallChamberId && incomingCall && <IncomingCallOverlay call={incomingCall} />}
+        {activeCallChamberId && (
+          <CallOverlay key={activeCallSessionId} chamberId={activeCallChamberId} />
+        )}
+        {!activeCallChamberId && incomingCall && (
+          <IncomingCallOverlay key={`${incomingCall.chamberId}::${incomingCall.requestId}`} call={incomingCall} />
+        )}
         {settingsOpen && <SettingsSheet />}
         {openedLink && (
           <Sheet title="Add hub" label="Add hub" onClose={() => setOpenedLink(null)}>

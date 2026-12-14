@@ -83,6 +83,9 @@ export function toIncomingCall(raw: unknown): IncomingCall | null {
     urgency: m.urgency === 'urgent' ? 'urgent' : 'normal',
     createdAt: typeof m.created_at === 'string' ? m.created_at : '',
     expiresAt: typeof m.expires_at === 'string' ? m.expires_at : '',
+    ...(typeof m.expires_at_ms === 'number' && Number.isFinite(m.expires_at_ms)
+      ? { expiresAtMs: m.expires_at_ms }
+      : {}),
   }
 }
 

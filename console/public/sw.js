@@ -20,6 +20,63 @@
  * "not installed" 503 would otherwise replay as the app while offline.
  */
 const PREFIX = 'agent-console-'
+const PENDING_ACTION_CACHE = 'agent-console-pending-actions'
+const PENDING_ACTION_KEY = '/__cryo_pending_call_action__'
+const PENDING_ACTION_TTL_MS = 5 * 60 * 1000
+
+function isConsoleClient(client) {
+  if (!client || typeof client.url !== 'string') return false
+  try {
+    const u = new URL(client.url)
+    return u.origin === self.location.origin && (u.pathname === '/' || u.pathname === '/index.html')
+  } catch {
+    return false
+  }
+}
+
+async function storePendingCallAction(entry) {
+  try {
+    const cache = await caches.open(PENDING_ACTION_CACHE)
+    const payload = JSON.stringify({ ...entry, createdAt: Date.now() })
+    await cache.put(
+      PENDING_ACTION_KEY,
+      new Response(payload, { headers: { 'Content-Type': 'application/json' } }),
+    )
+  } catch {
+    /* Cache API unavailable */
+  }
+}
+
+async function drainPendingCallAction() {
+  try {
+    const cache = await caches.open(PENDING_ACTION_CACHE)
+    const hit = await cache.match(PENDING_ACTION_KEY)
+    if (!hit) return null
+    await cache.delete(PENDING_ACTION_KEY)
+    const data = await hit.json()
+    if (!data || typeof data.createdAt !== 'number') return null
+    if (Date.now() - data.createdAt > PENDING_ACTION_TTL_MS) return null
+    return data
+  } catch {
+    return null
+  }
+}
+
+async function closeCallNotifications(requestId) {
+  try {
+    if (!self.registration || typeof self.registration.getNotifications !== 'function') return
+    const all = await self.registration.getNotifications()
+    for (const n of all) {
+      const tag = typeof n.tag === 'string' ? n.tag : ''
+      if (!tag.startsWith('cryo-call')) continue
+      if (!requestId || tag === `cryo-call-${requestId}` || n.data?.requestId === requestId) {
+        n.close()
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+}
 
 /**
  * The current cache name, resolved once per worker from the build manifest.
@@ -80,14 +137,53 @@ self.addEventListener('activate', (e) => {
       .then(({ name }) =>
         caches
           .keys()
-          .then((keys) => Promise.all(keys.filter((k) => k !== name).map((k) => caches.delete(k)))),
+          .then((keys) =>
+            Promise.all(
+              keys
+                .filter((k) => k !== name && k !== PENDING_ACTION_CACHE)
+                .map((k) => caches.delete(k)),
+            ),
+          ),
       )
       .then(() => self.clients.claim()),
   )
 })
 
 self.addEventListener('message', (e) => {
-  if (e.data && e.data.type === 'SKIP_WAITING') self.skipWaiting()
+  const data = e.data
+  if (!data || typeof data !== 'object') return
+  if (data.type === 'SKIP_WAITING') {
+    self.skipWaiting()
+    return
+  }
+  if (data.type === 'CRYO_CLOSE_CALL_NOTIFICATIONS') {
+    e.waitUntil(closeCallNotifications(data.requestId || ''))
+    return
+  }
+  if (data.type === 'CRYO_DRAIN_PENDING_ACTIONS') {
+    e.waitUntil(
+      drainPendingCallAction().then((pending) => {
+        if (!pending) return
+        if (e.ports && e.ports[0]) {
+          e.ports[0].postMessage({ type: 'CRYO_PENDING_ACTION', action: pending })
+        } else if (e.source && typeof e.source.postMessage === 'function') {
+          e.source.postMessage({ type: 'CRYO_CALL_ACTION', ...pending })
+        }
+      }),
+    )
+  }
+})
+
+self.addEventListener('pushsubscriptionchange', (e) => {
+  e.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: false }).then((list) => {
+      for (const client of list) {
+        if (isConsoleClient(client) && typeof client.postMessage === 'function') {
+          client.postMessage({ type: 'CRYO_PUSH_SUBSCRIPTION_CHANGED' })
+        }
+      }
+    }),
+  )
 })
 
 self.addEventListener('push', (e) => {
@@ -111,7 +207,7 @@ self.addEventListener('push', (e) => {
         : `Incoming call · ${chamberName}`
   const subject = payload.subject || 'Agent is calling'
   const body = payload.brief ? `${subject} — ${payload.brief}` : subject
-  const url = chamberId ? `/#c/${encodeURIComponent(chamberId)}` : '/'
+  const url = chamberId ? `/#/chamber/${chamberId}` : '/#/'
   const options = {
     body,
     icon: '/icons/icon-192.png',
@@ -120,7 +216,7 @@ self.addEventListener('push', (e) => {
     renotify: true,
     requireInteraction: kind !== 'test',
     vibrate: [300, 160, 300, 160, 300],
-    data: { kind, chamberId, requestId, url },
+    data: { kind, chamberId, requestId, url, expiresAtMs: payload.expires_at_ms || 0 },
     ...(kind === 'call_ring'
       ? {
           actions: [
@@ -137,22 +233,33 @@ self.addEventListener('notificationclick', (e) => {
   e.notification.close()
   const data = (e.notification && e.notification.data) || {}
   const action = e.action || 'open'
-  const targetUrl = data.url || '/'
+  const chamberId = data.chamberId || ''
+  const requestId = data.requestId || ''
+  const targetUrl = data.url || (chamberId ? `/#/chamber/${chamberId}` : '/#/')
+  const pendingEntry = { action, chamberId, requestId }
+
   e.waitUntil(
     self.clients
       .matchAll({ type: 'window', includeUncontrolled: true })
-      .then((list) => {
-        const existing = list.find((c) => 'focus' in c)
+      .then(async (list) => {
+        const consoleClients = list.filter((c) => isConsoleClient(c) && 'focus' in c)
+        const existing = consoleClients.find((c) => c.focused) || consoleClients[0]
         if (existing) {
           if (typeof existing.postMessage === 'function') {
             existing.postMessage({
               type: 'CRYO_CALL_ACTION',
               action,
-              chamberId: data.chamberId || '',
-              requestId: data.requestId || '',
+              chamberId,
+              requestId,
             })
           }
           return existing.focus()
+        }
+        // Cold-start handoff: persist the pending action (answer/decline/open)
+        // in Cache storage so the newly opened console window drains it once
+        // authenticated, rather than putting unchecked actions in the URL.
+        if (requestId && data.kind !== 'test') {
+          await storePendingCallAction(pendingEntry)
         }
         if (typeof self.clients.openWindow === 'function') {
           return self.clients.openWindow(targetUrl)

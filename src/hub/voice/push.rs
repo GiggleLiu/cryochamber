@@ -8,9 +8,10 @@
 //! 2. **Optional Webhook** (`[outbound_calls].webhook_url` in
 //!    `cryohub-voice.toml`) for Bark, ntfy, Pushover, Feishu, or custom hooks.
 
-use std::net::IpAddr;
+use std::collections::HashSet;
+use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
@@ -37,6 +38,10 @@ const WEBHOOK_HTTP_TIMEOUT_SECS: u64 = 5;
 const VAPID_SUBJECT: &str = "mailto:cryochamber@localhost";
 const VAPID_TTL_SECS: u64 = 12 * 3600;
 const RECORD_SIZE: u32 = 4096;
+/// RFC 8291 §4 / RFC 8188 single-record maximum plaintext budget:
+/// 4096 - 86 (header) - 16 (GCM tag) - 1 (0x02 delimiter) = 3993 bytes.
+pub const MAX_PUSH_PLAINTEXT_BYTES: usize = 3993;
+const MAX_CONCURRENT_PUSH_DISPATCHES: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushSubscription {
@@ -46,12 +51,23 @@ pub struct PushSubscription {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     pub created_at: String,
+    /// Monotonic revision assigned on every subscribe/refresh so stale 404/410
+    /// prunes from an earlier delivery never remove a freshly refreshed entry.
+    #[serde(default)]
+    pub revision: u64,
+    /// SHA-256 fingerprint of the owner token active when subscribed (`None`
+    /// in loopback open mode). Subscriptions bound to a rotated/previous owner
+    /// credential are ignored and pruned automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_gen: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PushStoreFile {
     vapid_pkcs8_b64: String,
     vapid_public_key_b64: String,
+    #[serde(default)]
+    next_revision: u64,
     #[serde(default)]
     subscriptions: Vec<PushSubscription>,
 }
@@ -102,13 +118,21 @@ impl PushHub {
                 .with_context(|| format!("read push store {}", path.display()))?;
             let parsed: PushStoreFile = serde_json::from_str(&raw)
                 .with_context(|| format!("parse push store {}", path.display()))?;
-            // Sanity-verify keypair parses cleanly.
+            // Sanity-verify keypair parses cleanly and its derived public key
+            // matches the stored `vapid_public_key_b64`.
             let pkcs8 = URL_SAFE_NO_PAD
                 .decode(parsed.vapid_pkcs8_b64.as_bytes())
                 .context("decode vapid pkcs8")?;
             let rng = SystemRandom::new();
-            let _ = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8, &rng)
+            let key_pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8, &rng)
                 .map_err(|_| anyhow::anyhow!("corrupt VAPID private key in {}", path.display()))?;
+            let derived_pub = URL_SAFE_NO_PAD.encode(key_pair.public_key().as_ref());
+            if derived_pub != parsed.vapid_public_key_b64 {
+                bail!(
+                    "inconsistent VAPID keypair in {}: stored public key does not match private key",
+                    path.display()
+                );
+            }
             return Ok(parsed);
         }
 
@@ -125,6 +149,7 @@ impl PushHub {
         let store = PushStoreFile {
             vapid_pkcs8_b64: URL_SAFE_NO_PAD.encode(pkcs8.as_ref()),
             vapid_public_key_b64: URL_SAFE_NO_PAD.encode(public_bytes),
+            next_revision: 1,
             subscriptions: Vec::new(),
         };
         save_store_unlocked(path, &store)?;
@@ -134,10 +159,21 @@ impl PushHub {
     /// Return `(vapid_public_key_b64url, subscription_count)`, creating and
     /// persisting a fresh VAPID keypair on first call.
     pub fn vapid_public_info(&self) -> Result<(String, usize)> {
+        self.vapid_public_info_for_owner(None)
+    }
+
+    /// Like [`vapid_public_info`], counting only subscriptions matching
+    /// `owner_gen` when public-mode owner auth is active.
+    pub fn vapid_public_info_for_owner(&self, owner_gen: Option<&str>) -> Result<(String, usize)> {
         let path = self.path();
         let _lock = FileLock::lock_exclusive(&Self::lock_path(&path)).context("lock push store")?;
         let store = Self::load_or_init_unlocked(&path)?;
-        Ok((store.vapid_public_key_b64, store.subscriptions.len()))
+        let count = store
+            .subscriptions
+            .iter()
+            .filter(|s| subscription_matches_owner(s, owner_gen))
+            .count();
+        Ok((store.vapid_public_key_b64, count))
     }
 
     /// Validate and upsert an owner Web Push subscription.
@@ -147,6 +183,18 @@ impl PushHub {
         p256dh: &str,
         auth: &str,
         label: Option<String>,
+    ) -> Result<usize> {
+        self.subscribe_for_owner(endpoint, p256dh, auth, label, None)
+    }
+
+    /// Validate and upsert an owner Web Push subscription bound to `owner_gen`.
+    pub fn subscribe_for_owner(
+        &self,
+        endpoint: &str,
+        p256dh: &str,
+        auth: &str,
+        label: Option<String>,
+        owner_gen: Option<String>,
     ) -> Result<usize> {
         let endpoint = endpoint.trim();
         validate_push_endpoint(endpoint)?;
@@ -167,12 +215,28 @@ impl PushHub {
         let path = self.path();
         let _lock = FileLock::lock_exclusive(&Self::lock_path(&path)).context("lock push store")?;
         let mut store = Self::load_or_init_unlocked(&path)?;
+        // Prune any subscriptions belonging to a rotated/stale owner token.
+        if let Some(ref current_gen) = owner_gen {
+            store
+                .subscriptions
+                .retain(|s| s.owner_gen.as_deref() == Some(current_gen.as_str()));
+        }
+        let max_existing = store
+            .subscriptions
+            .iter()
+            .map(|s| s.revision)
+            .max()
+            .unwrap_or(0);
+        let rev = store.next_revision.max(max_existing.saturating_add(1));
+        store.next_revision = rev.saturating_add(1);
         let sub = PushSubscription {
             endpoint: endpoint.to_string(),
             p256dh: URL_SAFE_NO_PAD.encode(&ua_pub),
             auth: URL_SAFE_NO_PAD.encode(&auth_bytes),
             label: clean_label,
             created_at: Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
+            revision: rev,
+            owner_gen,
         };
         if let Some(existing) = store
             .subscriptions
@@ -208,13 +272,43 @@ impl PushHub {
         Ok(store.subscriptions.len())
     }
 
-    fn snapshot_for_delivery(&self) -> Result<Option<DeliverySnapshot>> {
+    /// Remove a stale subscription ONLY if its persisted revision still matches
+    /// the failed delivery snapshot, preventing races with a fresh re-subscribe.
+    pub fn unsubscribe_if_revision(&self, endpoint: &str, expected_revision: u64) -> Result<bool> {
+        let endpoint = endpoint.trim();
+        let path = self.path();
+        if !path.exists() {
+            return Ok(false);
+        }
+        let _lock = FileLock::lock_exclusive(&Self::lock_path(&path)).context("lock push store")?;
+        let mut store = Self::load_or_init_unlocked(&path)?;
+        let before = store.subscriptions.len();
+        store
+            .subscriptions
+            .retain(|s| !(s.endpoint == endpoint && s.revision == expected_revision));
+        let removed = store.subscriptions.len() != before;
+        if removed {
+            save_store_unlocked(&path, &store)?;
+        }
+        Ok(removed)
+    }
+
+    fn snapshot_for_delivery(&self, owner_gen: Option<&str>) -> Result<Option<DeliverySnapshot>> {
         let path = self.path();
         if !path.exists() {
             return Ok(None);
         }
         let _lock = FileLock::lock_exclusive(&Self::lock_path(&path)).context("lock push store")?;
-        let store = Self::load_or_init_unlocked(&path)?;
+        let mut store = Self::load_or_init_unlocked(&path)?;
+        if let Some(current_gen) = owner_gen {
+            let before = store.subscriptions.len();
+            store
+                .subscriptions
+                .retain(|s| s.owner_gen.as_deref() == Some(current_gen));
+            if store.subscriptions.len() != before {
+                let _ = save_store_unlocked(&path, &store);
+            }
+        }
         if store.subscriptions.is_empty() {
             return Ok(None);
         }
@@ -231,26 +325,39 @@ impl PushHub {
     /// Deliver a JSON push payload to all subscribed owner browsers/PWAs.
     /// Returns `(delivered_count, pruned_count)`.
     pub fn send_to_all(&self, payload: &Value, ttl_secs: u64) -> Result<(usize, usize)> {
+        self.send_to_all_for_owner(payload, ttl_secs, None)
+    }
+
+    /// Deliver a JSON push payload only to subscriptions authorized under the
+    /// live `owner_gen` (if public mode is active), pruning rotated or gone
+    /// subscriptions safely by revision.
+    pub fn send_to_all_for_owner(
+        &self,
+        payload: &Value,
+        ttl_secs: u64,
+        owner_gen: Option<&str>,
+    ) -> Result<(usize, usize)> {
         let Some(DeliverySnapshot {
             pkcs8,
             vapid_pub_b64,
             subs,
-        }) = self.snapshot_for_delivery()?
+        }) = self.snapshot_for_delivery(owner_gen)?
         else {
             return Ok((0, 0));
         };
         let rng = SystemRandom::new();
         let key_pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8, &rng)
             .map_err(|_| anyhow::anyhow!("invalid VAPID private key"))?;
-        let payload_bytes = serde_json::to_vec(payload)?;
+        let payload_bytes = encode_bounded_push_payload(payload)?;
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(PUSH_HTTP_TIMEOUT_SECS)))
+            .max_redirects(0)
             .http_status_as_error(false)
             .build()
             .new_agent();
 
         let mut delivered = 0usize;
-        let mut stale_endpoints = Vec::new();
+        let mut stale: Vec<(String, u64)> = Vec::new();
         for sub in &subs {
             match send_one_web_push(
                 &agent,
@@ -261,18 +368,69 @@ impl PushHub {
                 ttl_secs,
             ) {
                 Ok(PushSendOutcome::Delivered) => delivered += 1,
-                Ok(PushSendOutcome::Gone) => stale_endpoints.push(sub.endpoint.clone()),
+                Ok(PushSendOutcome::Gone) => stale.push((sub.endpoint.clone(), sub.revision)),
                 Err(err) => {
                     eprintln!("[push] web push delivery failed: {err:#}");
                 }
             }
         }
-        let pruned = stale_endpoints.len();
-        for gone in stale_endpoints {
-            let _ = self.unsubscribe(&gone);
+        let mut pruned = 0usize;
+        for (gone, rev) in stale {
+            if self.unsubscribe_if_revision(&gone, rev).unwrap_or(false) {
+                pruned += 1;
+            }
         }
         Ok((delivered, pruned))
     }
+}
+
+fn subscription_matches_owner(sub: &PushSubscription, owner_gen: Option<&str>) -> bool {
+    match owner_gen {
+        Some(expected) => sub.owner_gen.as_deref() == Some(expected),
+        None => true,
+    }
+}
+
+/// Serialize a push payload within RFC 8291's 3993-byte single-record limit,
+/// falling back to a compact payload when long paths/briefs would overflow.
+pub fn encode_bounded_push_payload(payload: &Value) -> Result<Vec<u8>> {
+    let raw = serde_json::to_vec(payload)?;
+    if raw.len() <= MAX_PUSH_PLAINTEXT_BYTES {
+        return Ok(raw);
+    }
+    let compact = json!({
+        "type": payload.get("type").and_then(Value::as_str).unwrap_or("call_ring"),
+        "chamber_id": payload.get("chamber_id").and_then(Value::as_str).unwrap_or(""),
+        "chamber_name": crate::hub::voice::context::truncate_chars(
+            payload.get("chamber_name").and_then(Value::as_str).unwrap_or("Cryochamber"),
+            64,
+        ),
+        "request_id": payload.get("request_id").and_then(Value::as_str).unwrap_or(""),
+        "subject": crate::hub::voice::context::truncate_chars(
+            payload.get("subject").and_then(Value::as_str).unwrap_or("Incoming call"),
+            96,
+        ),
+        "brief": "",
+        "urgency": payload.get("urgency").and_then(Value::as_str).unwrap_or("normal"),
+        "expires_at": payload.get("expires_at").and_then(Value::as_str).unwrap_or(""),
+        "expires_at_ms": payload.get("expires_at_ms").and_then(Value::as_i64).unwrap_or(0),
+    });
+    let bytes = serde_json::to_vec(&compact)?;
+    if bytes.len() <= MAX_PUSH_PLAINTEXT_BYTES {
+        return Ok(bytes);
+    }
+    // Ultra-compact fallback if chamber_id itself is abnormally huge.
+    let minimal = json!({
+        "type": payload.get("type").and_then(Value::as_str).unwrap_or("call_ring"),
+        "request_id": payload.get("request_id").and_then(Value::as_str).unwrap_or(""),
+        "subject": "Incoming call",
+        "urgency": payload.get("urgency").and_then(Value::as_str).unwrap_or("normal"),
+    });
+    let min_bytes = serde_json::to_vec(&minimal)?;
+    if min_bytes.len() > MAX_PUSH_PLAINTEXT_BYTES {
+        bail!("push payload exceeds RFC 8291 single-record limit");
+    }
+    Ok(min_bytes)
 }
 
 fn save_store_unlocked(path: &Path, store: &PushStoreFile) -> Result<()> {
@@ -302,35 +460,76 @@ pub fn validate_push_endpoint(endpoint: &str) -> Result<String> {
     {
         bail!("push endpoint host cannot be local");
     }
-    let bare_host = host.trim_start_matches('[').trim_end_matches(']');
+    let bare_host = host_lower.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = bare_host.parse::<IpAddr>() {
         if is_non_public_ip(ip) {
             bail!("push endpoint cannot target private or loopback IP");
         }
     }
     let aud = match uri.port_u16() {
-        Some(port) if port != 443 => format!("https://{host}:{port}"),
-        _ => format!("https://{host}"),
+        Some(port) if port != 443 => format!("https://{host_lower}:{port}"),
+        _ => format!("https://{host_lower}"),
     };
     Ok(aud)
 }
 
+fn verify_endpoint_resolves_public(endpoint: &str) -> Result<()> {
+    let uri: Uri = endpoint.parse().context("invalid push endpoint URL")?;
+    let host = uri
+        .host()
+        .ok_or_else(|| anyhow::anyhow!("push endpoint missing host"))?;
+    let bare_host = host.trim_start_matches('[').trim_end_matches(']');
+    let port = uri.port_u16().unwrap_or(443);
+    let addrs: Vec<_> = (bare_host, port)
+        .to_socket_addrs()
+        .context("resolve push endpoint DNS")?
+        .collect();
+    if addrs.is_empty() {
+        bail!("push endpoint resolved to no addresses");
+    }
+    for addr in addrs {
+        if is_non_public_ip(addr.ip()) {
+            bail!("push endpoint resolved to non-public address {}", addr.ip());
+        }
+    }
+    Ok(())
+}
+
 fn is_non_public_ip(ip: IpAddr) -> bool {
-    match ip {
+    let canonical = match ip {
+        IpAddr::V6(v6) => v6.to_canonical(),
+        v4 => v4,
+    };
+    match canonical {
         IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_unspecified()
                 || v4.is_broadcast()
                 || v4.is_multicast()
+                // RFC 6598 CGNAT (100.64.0.0/10)
+                || (a == 100 && (64..=127).contains(&b))
+                // IETF protocol / TEST-NET / benchmark / reserved
+                || (a == 192 && b == 0 && (c == 0 || c == 2))
+                || (a == 198 && (b == 18 || b == 19))
+                || (a == 198 && b == 51 && c == 100)
+                || (a == 203 && b == 0 && c == 113)
+                || a >= 240
         }
         IpAddr::V6(v6) => {
+            let segs = v6.segments();
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                // Unique local (fc00::/7)
+                || (segs[0] & 0xfe00) == 0xfc00
+                // Link-local (fe80::/10) & deprecated site-local (fec0::/10)
+                || (segs[0] & 0xffc0) == 0xfe80
+                || (segs[0] & 0xffc0) == 0xfec0
+                // Documentation (2001:db8::/32)
+                || (segs[0] == 0x2001 && segs[1] == 0x0db8)
         }
     }
 }
@@ -435,6 +634,12 @@ fn seal_aes128gcm(
     if ua_public.len() != 65 || as_public.len() != 65 || auth_secret.len() != 16 {
         bail!("invalid RFC 8291 key/auth lengths");
     }
+    if plaintext.len() > MAX_PUSH_PLAINTEXT_BYTES {
+        bail!(
+            "Web Push plaintext ({} bytes) exceeds RFC 8291 single-record limit ({MAX_PUSH_PLAINTEXT_BYTES} bytes)",
+            plaintext.len()
+        );
+    }
 
     // 1. IKM = HKDF-Expand(HKDF-Extract(auth_secret, ecdh_secret), "WebPush: info\0" || ua_pub || as_pub, 32)
     let prk_key = Salt::new(HKDF_SHA256, auth_secret).extract(ecdh_secret);
@@ -487,6 +692,7 @@ fn send_one_web_push(
     ttl_secs: u64,
 ) -> Result<PushSendOutcome> {
     let aud = validate_push_endpoint(&sub.endpoint)?;
+    verify_endpoint_resolves_public(&sub.endpoint)?;
     let ua_pub = decode_base64url(&sub.p256dh)?;
     let auth = decode_base64url(&sub.auth)?;
     let encrypted = encrypt_aes128gcm(&ua_pub, &auth, plaintext)?;
@@ -524,18 +730,36 @@ pub fn send_webhook(url: &str, bearer: Option<&str>, payload: &Value) -> Result<
         return Ok(());
     }
     let uri: Uri = trimmed.parse().context("invalid outbound webhook_url")?;
-    if !matches!(uri.scheme_str(), Some("http" | "https")) {
+    let scheme = uri.scheme_str().unwrap_or("");
+    if !matches!(scheme, "http" | "https") {
         bail!("outbound webhook_url must start with http:// or https://");
+    }
+    let bearer_token = bearer.map(str::trim).filter(|s| !s.is_empty());
+    if bearer_token.is_some() && scheme == "http" {
+        let host = uri
+            .host()
+            .unwrap_or("")
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
+        let is_loopback =
+            host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        if !is_loopback {
+            bail!(
+                "outbound webhook_url with webhook_bearer must use https:// (plaintext http:// is only allowed for loopback)"
+            );
+        }
     }
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(WEBHOOK_HTTP_TIMEOUT_SECS)))
+        .max_redirects(0)
         .http_status_as_error(false)
         .build()
         .new_agent();
     let mut req = agent
         .post(trimmed)
         .header("Content-Type", "application/json");
-    if let Some(tok) = bearer.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(tok) = bearer_token {
         req = req.header("Authorization", &format!("Bearer {tok}"));
     }
     let resp = req
@@ -551,9 +775,107 @@ pub fn send_webhook(url: &str, bearer: Option<&str>, payload: &Value) -> Result<
 /// Spawn a single hub-lifetime background task that forwards every
 /// `SseEvent::CallRing` to registered Web Push subscriptions and any configured
 /// `[outbound_calls].webhook_url`.
+///
+/// Uses a bounded concurrency semaphore, deduplicates per `request_id`,
+/// verifies the request is still `Ringing` before delivering, computes TTL from
+/// remaining lifetime, runs webhooks independently of slow Web Push loops, and
+/// reconciles active calls after broadcast lag.
 pub fn spawn_call_ring_dispatcher(app: Arc<AppState>) {
     let mut rx = app.tx.subscribe();
+    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PUSH_DISPATCHES));
+    let dispatched: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+
     tokio::spawn(async move {
+        let dispatch_one = |app: Arc<AppState>,
+                            sem: Arc<tokio::sync::Semaphore>,
+                            dispatched: Arc<Mutex<HashSet<String>>>,
+                            chamber_id: String,
+                            chamber_name: String,
+                            request_id: String,
+                            subject: String,
+                            brief: String,
+                            urgency: String,
+                            expires_at: String,
+                            expires_at_ms: i64| {
+            {
+                let mut seen = dispatched.lock().unwrap_or_else(|e| e.into_inner());
+                if seen.len() > 512 {
+                    seen.clear();
+                }
+                if !seen.insert(request_id.clone()) {
+                    return;
+                }
+            }
+            let payload = json!({
+                "type": "call_ring",
+                "chamber_id": chamber_id,
+                "chamber_name": chamber_name,
+                "request_id": request_id,
+                "subject": subject,
+                "brief": crate::hub::voice::context::truncate_chars(&brief, 240),
+                "urgency": urgency,
+                "expires_at": expires_at,
+                "expires_at_ms": expires_at_ms,
+            });
+            tokio::spawn(async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return;
+                };
+                // Verify the request is still actively ringing before pushing.
+                let still_ringing = app.resolve(&chamber_id).is_some_and(|(path, _)| {
+                    crate::call_request::peek_call_request(
+                        &path,
+                        &request_id,
+                        Local::now().naive_local(),
+                    )
+                    .is_some_and(|r| r.status == crate::call_request::CallRequestStatus::Ringing)
+                });
+                if !still_ringing {
+                    return;
+                }
+                let remaining_secs =
+                    ((expires_at_ms - chrono::Utc::now().timestamp_millis()) / 1000).max(15) as u64;
+                let ttl = remaining_secs.clamp(15, 600);
+                let outbound = app
+                    .voice
+                    .load_config()
+                    .ok()
+                    .flatten()
+                    .map(|c| c.outbound_calls)
+                    .unwrap_or_default();
+                let owner_gen = app.owner_generation();
+
+                // Dispatch Web Push and optional Webhook independently so slow
+                // Web Push endpoints never stall the webhook.
+                let app_for_push = app.clone();
+                let payload_for_push = payload.clone();
+                let push_task = tokio::task::spawn_blocking(move || {
+                    if let Err(err) = app_for_push.push.send_to_all_for_owner(
+                        &payload_for_push,
+                        ttl,
+                        owner_gen.as_deref(),
+                    ) {
+                        eprintln!("[push] failed sending call_ring web push: {err:#}");
+                    }
+                });
+
+                let webhook_task = outbound.webhook_url.map(|url| {
+                    let bearer = outbound.webhook_bearer;
+                    let payload_for_hook = payload;
+                    tokio::task::spawn_blocking(move || {
+                        if let Err(err) = send_webhook(&url, bearer.as_deref(), &payload_for_hook) {
+                            eprintln!("[push] failed sending call_ring webhook: {err:#}");
+                        }
+                    })
+                });
+
+                let _ = push_task.await;
+                if let Some(hook) = webhook_task {
+                    let _ = hook.await;
+                }
+            });
+        };
+
         loop {
             match rx.recv().await {
                 Ok(SseEvent::CallRing {
@@ -564,42 +886,53 @@ pub fn spawn_call_ring_dispatcher(app: Arc<AppState>) {
                     brief,
                     urgency,
                     expires_at,
+                    expires_at_ms,
                     ..
                 }) => {
-                    let app_clone = app.clone();
-                    let payload = json!({
-                        "type": "call_ring",
-                        "chamber_id": chamber_id,
-                        "chamber_name": chamber_name,
-                        "request_id": request_id,
-                        "subject": subject,
-                        "brief": crate::hub::voice::context::truncate_chars(&brief, 240),
-                        "urgency": urgency,
-                        "expires_at": expires_at,
-                    });
-                    tokio::task::spawn_blocking(move || {
-                        let outbound = app_clone
-                            .voice
-                            .load_config()
-                            .ok()
-                            .flatten()
-                            .map(|c| c.outbound_calls)
-                            .unwrap_or_default();
-                        let ttl = outbound.ring_timeout_secs.clamp(30, 600);
-                        if let Err(err) = app_clone.push.send_to_all(&payload, ttl) {
-                            eprintln!("[push] failed sending call_ring web push: {err:#}");
-                        }
-                        if let Some(ref url) = outbound.webhook_url {
-                            if let Err(err) =
-                                send_webhook(url, outbound.webhook_bearer.as_deref(), &payload)
-                            {
-                                eprintln!("[push] failed sending call_ring webhook: {err:#}");
-                            }
-                        }
-                    });
+                    dispatch_one(
+                        app.clone(),
+                        sem.clone(),
+                        dispatched.clone(),
+                        chamber_id,
+                        chamber_name,
+                        request_id,
+                        subject,
+                        brief,
+                        urgency,
+                        expires_at,
+                        expires_at_ms,
+                    );
                 }
                 Ok(_) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    // Reconcile any active ringing calls missed during broadcast lag.
+                    let entries: Vec<_> = {
+                        let idx = app.chambers.read().unwrap_or_else(|e| e.into_inner());
+                        idx.values()
+                            .filter(|e| !e.archived)
+                            .map(|e| (e.id.clone(), e.name.clone(), e.path.clone()))
+                            .collect()
+                    };
+                    let now = Local::now().naive_local();
+                    for (chamber_id, chamber_name, path) in entries {
+                        for req in crate::call_request::list_ringing_readonly(&path, now) {
+                            let expires_at_ms = req.expires_at_utc_ms(now);
+                            dispatch_one(
+                                app.clone(),
+                                sem.clone(),
+                                dispatched.clone(),
+                                chamber_id.clone(),
+                                chamber_name.clone(),
+                                req.id,
+                                req.subject,
+                                req.brief,
+                                req.urgency.as_str().to_string(),
+                                req.expires_at,
+                                expires_at_ms,
+                            );
+                        }
+                    }
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -798,5 +1131,70 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn hardening_checks_ssrf_owner_gen_revision_prune_budget_and_vapid_mismatch() {
+        // 1. SSRF: IPv4-mapped IPv6, CGNAT, and mixed-case aud canonicalization.
+        assert!(validate_push_endpoint("https://[::ffff:127.0.0.1]/push").is_err());
+        assert!(validate_push_endpoint("https://100.64.0.1/push").is_err());
+        assert_eq!(
+            validate_push_endpoint("https://Web.Push.Apple.COM:8443/abc").unwrap(),
+            "https://web.push.apple.com:8443"
+        );
+
+        // 2. Plaintext HTTP webhook with bearer token rejected for remote hosts.
+        assert!(send_webhook(
+            "http://hooks.example.com/ring",
+            Some("secret-bearer"),
+            &json!({"type": "test"}),
+        )
+        .is_err());
+
+        // 3. RFC 8291 single-record 3993-byte plaintext budget enforced.
+        let huge = json!({
+            "type": "call_ring",
+            "chamber_id": "cham",
+            "chamber_name": "Alpha",
+            "request_id": "req-1",
+            "subject": "S".repeat(500),
+            "brief": "B".repeat(5000),
+            "urgency": "urgent",
+            "expires_at": "2026-06-01T10:01:30",
+            "expires_at_ms": 1_800_000_000_000_i64,
+        });
+        let bounded = encode_bounded_push_payload(&huge).unwrap();
+        assert!(bounded.len() <= MAX_PUSH_PLAINTEXT_BYTES);
+
+        // 4. Owner credential rotation invalidates old subscriptions & revision
+        //    check protects refreshed endpoints from stale 404/410 pruning.
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("push.json");
+        let hub = PushHub::with_store_path(store_path.clone());
+        let rng = SystemRandom::new();
+        let ua = EphemeralPrivateKey::generate(&ECDH_P256, &rng).unwrap();
+        let pub_b64 = URL_SAFE_NO_PAD.encode(ua.compute_public_key().unwrap().as_ref());
+        let auth_b64 = URL_SAFE_NO_PAD.encode([3u8; 16]);
+        let ep = "https://fcm.googleapis.com/fcm/send/token-1";
+
+        hub.subscribe_for_owner(ep, &pub_b64, &auth_b64, None, Some("gen-1".into()))
+            .unwrap();
+        assert_eq!(hub.vapid_public_info_for_owner(Some("gen-1")).unwrap().1, 1);
+        assert_eq!(hub.vapid_public_info_for_owner(Some("gen-2")).unwrap().1, 0);
+
+        // Refresh bumps revision (from 1 -> 2); stale rev-1 prune must NOT delete it.
+        hub.subscribe_for_owner(ep, &pub_b64, &auth_b64, None, Some("gen-1".into()))
+            .unwrap();
+        assert!(!hub.unsubscribe_if_revision(ep, 1).unwrap());
+        assert_eq!(hub.vapid_public_info_for_owner(Some("gen-1")).unwrap().1, 1);
+        assert!(hub.unsubscribe_if_revision(ep, 2).unwrap());
+        assert_eq!(hub.vapid_public_info_for_owner(Some("gen-1")).unwrap().1, 0);
+
+        // 5. Corrupted/mismatched stored VAPID public key vs PKCS#8 is rejected.
+        let mut parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&store_path).unwrap()).unwrap();
+        parsed["vapid_public_key_b64"] = json!("AAAA_wrong_public_key");
+        std::fs::write(&store_path, serde_json::to_string(&parsed).unwrap()).unwrap();
+        assert!(hub.vapid_public_info().is_err());
     }
 }

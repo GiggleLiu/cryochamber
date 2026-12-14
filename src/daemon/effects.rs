@@ -148,41 +148,63 @@ impl SessionEffects for FsSessionEffects<'_> {
         urgency: crate::call_request::CallUrgency,
         timestamp: NaiveDateTime,
     ) -> Result<crate::call_request::CallRequest> {
-        let outbound_cfg = crate::hub::voice::config::load_voice_config()
-            .ok()
-            .flatten()
-            .map(|c| c.outbound_calls)
-            .unwrap_or_default();
-        let req = crate::call_request::create_call_request(
+        let voice_cfg = match crate::hub::voice::config::load_voice_config() {
+            Ok(cfg) => cfg,
+            Err(_) => {
+                // Fail closed on malformed cryohub-voice.toml without echoing
+                // raw TOML lines (which could contain API keys) to the agent.
+                anyhow::bail!(
+                    "call request refused: cryohub-voice.toml could not be loaded or has invalid \
+                     configuration (check syntax and [outbound_calls].quiet_hours). Send a text \
+                     message with `cryo-agent send` instead."
+                );
+            }
+        };
+        let Some(voice_cfg) = voice_cfg.filter(|c| c.is_configured()) else {
+            anyhow::bail!(
+                "call request refused: voice is not configured on this host \
+                 (~/.config/cryo/cryohub-voice.toml). Send a text message with `cryo-agent send` instead."
+            );
+        };
+        let staged = crate::call_request::stage_call_request(
             self.dir,
             subject,
             brief,
             files,
             urgency,
             timestamp,
-            &outbound_cfg,
+            &voice_cfg.outbound_calls,
         )?;
         let mut metadata = std::collections::BTreeMap::new();
         metadata.insert("kind".into(), "call_request".into());
-        metadata.insert("call_request_id".into(), req.id.clone());
-        metadata.insert("call_subject".into(), req.subject.clone());
-        metadata.insert("call_urgency".into(), req.urgency.as_str().to_string());
-        if !req.files.is_empty() {
-            metadata.insert("call_files".into(), req.files.join(","));
+        metadata.insert("call_request_id".into(), staged.id.clone());
+        metadata.insert("call_subject".into(), staged.subject.clone());
+        metadata.insert("call_urgency".into(), staged.urgency.as_str().to_string());
+        if !staged.files.is_empty() {
+            if let Ok(encoded) = serde_json::to_string(&staged.files) {
+                metadata.insert("call_files".into(), encoded);
+            }
         }
         if let Some(ref thread_id) = self.thread {
             metadata.insert("thread_id".into(), thread_id.clone());
         }
         let msg = crate::message::Message {
             from: ReplyAuthor::Agent.from().to_string(),
-            subject: format!("Call request: {}", req.subject),
-            body: req.brief.clone(),
+            subject: format!("Call request: {}", staged.subject),
+            body: staged.brief.clone(),
             timestamp,
             metadata,
             is_question: false,
         };
-        super::inbox::send(self.dir, msg)?;
-        Ok(req)
+        // Write directly via MessageStore::send_out (NOT inbox::send) so
+        // requesting a call publishes a visible outbox card without consuming
+        // any open Invariant 2 reply obligation. Roll back the staged record if
+        // outbox publication fails so no orphan ring can fire.
+        if let Err(err) = self.message_store().send_out(&msg) {
+            crate::call_request::abort_staged_call_request(self.dir, &staged.id);
+            return Err(err);
+        }
+        crate::call_request::activate_call_request(self.dir, &staged.id)
     }
 
     fn todo_add(&mut self, text: &str, at: &str) -> Result<u32> {

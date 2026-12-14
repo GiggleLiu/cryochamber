@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -35,11 +36,13 @@ pub enum WsEvent {
 const MAX_WS_AUDIO_BACKLOG: usize = 32;
 /// Bounded text control frame queue (`mute`, `unmute`, `note`, `ping`, `hangup`).
 const MAX_WS_CTRL_BACKLOG: usize = 32;
+/// Hard deadline for completing the WebSocket TLS + HTTP upgrade handshake.
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct WsSessionHandle {
     generation: u64,
-    audio_tx: mpsc::Sender<Vec<u8>>,
-    ctrl_tx: mpsc::Sender<String>,
+    audio_tx: Option<mpsc::Sender<Vec<u8>>>,
+    ctrl_tx: Option<mpsc::Sender<String>>,
     close_tx: watch::Sender<bool>,
 }
 
@@ -128,27 +131,84 @@ pub async fn pinned_ws_connect(
     let pin = sha256.as_deref().filter(|s| !s.is_empty());
     validate_ws_url(&url, pin, allow_insecure.unwrap_or(false))?;
     let connector = ws_connector(pin)?;
-    let (stream, _response) = connect_async_tls_with_config(url.as_str(), None, false, connector)
-        .await
-        .map_err(|e| transport_message(&e.to_string()))?;
+
+    // Register a pre-connect cancellation handle BEFORE starting the handshake
+    // so `pinned_ws_close` can abort a hung connect immediately.
+    let (close_tx, mut close_rx) = watch::channel(false);
+    let generation = state.next_gen.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut sessions = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = WsSessionHandle {
+            generation,
+            audio_tx: None,
+            ctrl_tx: None,
+            close_tx: close_tx.clone(),
+        };
+        if let Some(prev) = sessions.insert(id.clone(), pending) {
+            let _ = prev.close_tx.send(true);
+        }
+    }
+
+    let connect_res = tokio::select! {
+        biased;
+        _ = wait_closed(&mut close_rx) => {
+            let mut sessions = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if sessions.get(&id).is_some_and(|h| h.generation == generation) {
+                sessions.remove(&id);
+            }
+            return Err("Voice connection was cancelled.".to_string());
+        }
+        res = tokio::time::timeout(
+            WS_CONNECT_TIMEOUT,
+            connect_async_tls_with_config(url.as_str(), None, false, connector),
+        ) => res,
+    };
+
+    let (stream, _response) = match connect_res {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => {
+            let mut sessions = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if sessions
+                .get(&id)
+                .is_some_and(|h| h.generation == generation)
+            {
+                sessions.remove(&id);
+            }
+            return Err(transport_message(&e.to_string()));
+        }
+        Err(_) => {
+            let mut sessions = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if sessions
+                .get(&id)
+                .is_some_and(|h| h.generation == generation)
+            {
+                sessions.remove(&id);
+            }
+            return Err("Timed out opening voice WebSocket connection.".to_string());
+        }
+    };
 
     let (mut write, mut read) = stream.split();
     let (audio_tx, mut audio_rx) = mpsc::channel::<Vec<u8>>(MAX_WS_AUDIO_BACKLOG);
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<String>(MAX_WS_CTRL_BACKLOG);
-    let (close_tx, mut close_rx) = watch::channel(false);
-    let generation = state.next_gen.fetch_add(1, Ordering::Relaxed);
 
-    let handle = WsSessionHandle {
-        generation,
-        audio_tx,
-        ctrl_tx,
-        close_tx,
-    };
     {
         let mut sessions = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(prev) = sessions.insert(id.clone(), handle) {
-            let _ = prev.close_tx.send(true);
+        let still_current = sessions
+            .get(&id)
+            .is_some_and(|h| h.generation == generation && !*close_rx.borrow());
+        if !still_current {
+            return Err("Voice connection was cancelled.".to_string());
         }
+        sessions.insert(
+            id.clone(),
+            WsSessionHandle {
+                generation,
+                audio_tx: Some(audio_tx),
+                ctrl_tx: Some(ctrl_tx),
+                close_tx,
+            },
+        );
     }
 
     let _ = on_event.send(WsEvent::Open { open: true });
@@ -249,7 +309,7 @@ pub fn pinned_ws_send_bin(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&id)
-        .map(|h| h.audio_tx.clone());
+        .and_then(|h| h.audio_tx.clone());
     if let Some(tx) = tx {
         let _ = tx.try_send(bytes);
     }
@@ -267,11 +327,12 @@ pub fn pinned_ws_send_text(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&id)
-        .map(|h| h.ctrl_tx.clone());
-    if let Some(tx) = tx {
-        let _ = tx.try_send(text);
-    }
-    Ok(())
+        .and_then(|h| h.ctrl_tx.clone());
+    let Some(tx) = tx else {
+        return Err("Voice connection is not ready.".to_string());
+    };
+    tx.try_send(text)
+        .map_err(|_| "Voice control channel is busy or closed.".to_string())
 }
 
 #[tauri::command]

@@ -448,17 +448,10 @@ fn cmd_clean(force: bool) -> Result<()> {
         std::fs::remove_file(&obligation_path)?;
         println!("Removed .cryo/reply-obligation.json");
     }
-    let cryo_dir = dir.join(".cryo");
-    // Drop our lifecycle lock handle before removing `.cryo/` if empty.
+    // Keep `.cryo/.lifecycle.lock`, `.cryo/.daemon.lock`, `.cryo/.reset.lock`,
+    // and `.cryo/.call-requests.lock` in place — unlinking advisory lock files
+    // allows an existing waiter and a subsequent caller to lock different inodes.
     drop(_lifecycle_lock);
-    let lifecycle_lock_file = lifecycle::lifecycle_lock_path(&dir);
-    let _ = std::fs::remove_file(&lifecycle_lock_file);
-    let daemon_lock_file = lifecycle::daemon_lock_path(&dir);
-    let _ = std::fs::remove_file(&daemon_lock_file);
-    if cryo_dir.exists() && cryo_dir.read_dir()?.next().is_none() {
-        std::fs::remove_dir(&cryo_dir)?;
-        println!("Removed .cryo/");
-    }
 
     println!("Clean.");
     Ok(())

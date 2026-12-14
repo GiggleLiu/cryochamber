@@ -297,6 +297,16 @@ pub fn call_request_meta(msg: &Message, chamber_dir: Option<&Path>) -> Option<Ca
         .metadata
         .get("call_files")
         .map(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.starts_with('[') {
+                if let Ok(parsed) = serde_json::from_str::<Vec<String>>(trimmed) {
+                    return parsed
+                        .into_iter()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
+            }
             raw.split(',')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -584,7 +594,7 @@ fn has_open_question_for(store: &MessageStore) -> bool {
 
 fn latest_human_inbox_timestamp(store: &MessageStore) -> Option<chrono::NaiveDateTime> {
     let mut messages = Vec::new();
-    if let Ok(inbox) = store.read_inbox_named() {
+    if let Ok(inbox) = store.read_inbox_readonly_named() {
         messages.extend(inbox);
     }
     if let Ok(archive) = store.read_inbox_archive_named() {
@@ -654,7 +664,7 @@ fn collect_messages(
 ) {
     let messages = match source {
         "inbox/archive" => store.read_inbox_archive_named(),
-        "inbox" => store.read_inbox_named(),
+        "inbox" => store.read_inbox_readonly_named(),
         "outbox" => store.read_outbox_named(),
         "outbox/archive" => store.read_outbox_archive_named(),
         "outbox/failed" => store.read_outbox_failed_named(),
@@ -700,7 +710,7 @@ fn last_message_preview(dir: &Path) -> Option<String> {
     if let Ok(archived) = store.read_inbox_archive_named() {
         messages.extend(archived);
     }
-    if let Ok(inbox) = store.read_inbox_named() {
+    if let Ok(inbox) = store.read_inbox_readonly_named() {
         messages.extend(inbox);
     }
     if let Ok(outbox) = store.read_outbox_named() {
@@ -709,6 +719,9 @@ fn last_message_preview(dir: &Path) -> Option<String> {
     if let Ok(archived) = store.read_outbox_archive_named() {
         messages.extend(archived);
     }
+    // Exclude owner-only call_request cards from the shared chamber preview so
+    // guests cannot read outbound call briefs via GET /api/chambers.
+    messages.retain(|(_, m)| m.metadata.get("kind").map(String::as_str) != Some("call_request"));
     messages
         .into_iter()
         .max_by(|(file_a, msg_a), (file_b, msg_b)| {

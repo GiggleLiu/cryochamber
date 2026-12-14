@@ -538,3 +538,55 @@ describe('app mode', () => {
     expect(calls.some((c) => c.includes('b.local'))).toBe(false)
   })
 })
+
+describe('PlanTab safety guards', () => {
+  test('closing a dirty Plan detail sheet prompts to discard unsaved edits before closing', async () => {
+    useAppStore.setState({
+      client: makeHub(status({ plan_content: 'original plan', plan_html: '<p>original plan</p>' })),
+    })
+    renderSheet()
+    await screen.findByText('Stopped')
+
+    await userEvent.click(screen.getByRole('button', { name: /^Plan/ }))
+    await userEvent.click(await screen.findByRole('button', { name: /Edit plan/ }))
+    const editor = screen.getByRole('textbox', { name: 'Plan markdown' })
+    await userEvent.type(editor, ' + unsaved edit')
+
+    // Closing the Plan sheet via its Close button must prompt instead of losing edits.
+    await userEvent.click(screen.getAllByRole('button', { name: /close/i }).at(-1)!)
+    expect(screen.getByText('Discard unsaved changes to plan.md?')).toBeInTheDocument()
+
+    // Keep editing preserves the draft and keeps the sheet open.
+    await userEvent.click(screen.getByRole('button', { name: 'Keep editing' }))
+    expect(screen.getByRole('textbox', { name: 'Plan markdown' })).toHaveValue(
+      'original plan + unsaved edit',
+    )
+
+    // Trying again and confirming Discard closes the Plan sheet.
+    await userEvent.click(screen.getAllByRole('button', { name: /close/i }).at(-1)!)
+    await userEvent.click(screen.getByRole('button', { name: 'Discard' }))
+    expect(screen.queryByRole('textbox', { name: 'Plan markdown' })).toBeNull()
+  })
+
+  test('switching chamberId resets PlanTab draft so chamber A text can never save into chamber B', async () => {
+    const hub = makeHub(status({ plan_content: 'plan A', plan_html: '<p>plan A</p>' }))
+    const saveSpy = vi.spyOn(hub, 'setChamberPlan')
+    useAppStore.setState({ client: hub })
+    const { rerender } = render(
+      <ControlsSheet chamberId="cham-a" chamberName="alpha" archived={false} onClose={() => {}} />,
+    )
+    await screen.findByText('Stopped')
+    await userEvent.click(screen.getByRole('button', { name: /^Plan/ }))
+    await userEvent.click(await screen.findByRole('button', { name: /Edit plan/ }))
+    await userEvent.type(screen.getByRole('textbox', { name: 'Plan markdown' }), ' secret-A')
+
+    vi.mocked(hub.chamberStatus).mockResolvedValue(
+      status({ plan_content: 'plan B', plan_html: '<p>plan B</p>' }),
+    )
+    rerender(
+      <ControlsSheet chamberId="cham-b" chamberName="beta" archived={false} onClose={() => {}} />,
+    )
+    await waitFor(() => expect(screen.queryByDisplayValue(/secret-A/)).toBeNull())
+    expect(saveSpy).not.toHaveBeenCalled()
+  })
+})

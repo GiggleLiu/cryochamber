@@ -1568,3 +1568,152 @@ async fn web_push_routes_are_owner_only_and_manage_subscriptions() {
     assert_eq!(st, StatusCode::OK, "unsubscribe failed: {unsub_body}");
     assert_eq!(unsub_body["subscription_count"], 0);
 }
+
+#[tokio::test]
+async fn guest_isolation_ticket_cap_and_secret_push_store_hardening() {
+    use cryochamber::call_request::{
+        create_call_request, peek_call_request, CallRequestStatus, CallUrgency,
+    };
+    use cryochamber::hub::voice::config::OutboundCallConfig;
+    use cryochamber::hub::voice::context::ProjectContext;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let project_dir = tmp.path().join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    // Plant a cryohub-push.json inside an attached project dir to verify secret policy.
+    std::fs::write(
+        project_dir.join("cryohub-push.json"),
+        r#"{"vapid_pkcs8_b64":"SECRET_PRIVATE_KEY","vapid_public_key_b64":"PUB"}"#,
+    )
+    .unwrap();
+    let alpha = make_chamber(tmp.path(), "alpha", vec![project_dir.clone()]);
+    let chamber_dir = tmp.path().join("alpha");
+
+    // 1. Secret policy blocks cryohub-push.json from direct reads and search.
+    let ctx_proj =
+        ProjectContext::load(chamber_dir.clone(), "alpha".into()).with_owner_access(false);
+    assert!(ctx_proj.read_file("cryohub-push.json", None, None).is_err());
+    assert!(ctx_proj
+        .search_files("SECRET_PRIVATE_KEY", None)
+        .unwrap()
+        .is_empty());
+
+    // 2. Create an outbound call request + outbox call_request card.
+    let cfg = OutboundCallConfig {
+        enabled: true,
+        min_interval_secs: 0,
+        ring_timeout_secs: 90,
+        ..Default::default()
+    };
+    let req = create_call_request(
+        &chamber_dir,
+        "Owner private topic",
+        "Sensitive owner brief",
+        &["src/main.rs".into()],
+        CallUrgency::Urgent,
+        chrono::Local::now().naive_local(),
+        &cfg,
+    )
+    .unwrap();
+    let mut meta = std::collections::BTreeMap::new();
+    meta.insert("kind".into(), "call_request".into());
+    meta.insert("call_request_id".into(), req.id.clone());
+    meta.insert("call_subject".into(), req.subject.clone());
+    cryochamber::channel::store::MessageStore::new(chamber_dir.clone())
+        .send_out(&cryochamber::message::Message {
+            from: "agent".into(),
+            subject: format!("Call request: {}", req.subject),
+            body: req.brief.clone(),
+            timestamp: chrono::Local::now().naive_local(),
+            metadata: meta,
+            is_question: false,
+        })
+        .unwrap();
+
+    // Also verify guest hot brief omits call_request messages.
+    let guest_brief = ctx_proj.build_hot_brief(false);
+    assert!(!guest_brief.contains("Sensitive owner brief"));
+
+    let voice_hub = Arc::new(VoiceHub::with_factory(
+        Arc::new(MockVoiceFactory {
+            recorded: Arc::new(MockRecorded::default()),
+            scenario: MockScenario::ReadyOnly,
+        }),
+        VoiceConfig::default(),
+    ));
+    let app = Arc::new(AppState::local_only(tmp.path().to_path_buf()).with_voice(voice_hub));
+    app.refresh();
+
+    let mut tf = TokenFile::default();
+    tf.ensure_owner().unwrap();
+    let owner = tf.owner.clone().unwrap();
+    let guest = tf
+        .create_invite_with_access("bob", vec![alpha.clone()], InviteAccess::Collaborator)
+        .unwrap()
+        .token;
+    let tok_path = tmp.path().join("tokens.json");
+    save_tokens(&tok_path, &tf).unwrap();
+    let auth_ctx = AuthCtx::load(&tok_path).unwrap();
+    let router =
+        cryochamber::hub::build_router_public_with_config(app, auth_ctx, HubConfig::default());
+
+    // 3. Guest cannot fetch calls/requests/<id>.json via /file, nor see call_request
+    //    in /messages, nor see has_missed_call in /chambers.
+    let req_file_url = format!(
+        "/api/chambers/{alpha}/file?path=calls/requests/{}.json",
+        req.id
+    );
+    let (st, _) = http_req(&router, "GET", &req_file_url, Some(&guest), None).await;
+    assert_eq!(
+        st,
+        StatusCode::NOT_FOUND,
+        "calls/requests/*.json must not be served"
+    );
+
+    let (st, guest_msgs) = http_req(
+        &router,
+        "GET",
+        &format!("/api/chambers/{alpha}/messages"),
+        Some(&guest),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!guest_msgs.to_string().contains("Sensitive owner brief"));
+    assert!(!guest_msgs.to_string().contains(&req.id));
+
+    let (st, owner_msgs) = http_req(
+        &router,
+        "GET",
+        &format!("/api/chambers/{alpha}/messages"),
+        Some(&owner),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(owner_msgs.to_string().contains(&req.id));
+
+    // 4. Exhaust the 4-pending-ticket cap BEFORE answering: answering must return
+    //    429 while leaving the call request Ringing (never stranded in Claimed!).
+    let ticket_url = format!("/api/chambers/{alpha}/voice/ticket");
+    for _ in 0..4 {
+        let (st, _) = http_req(&router, "POST", &ticket_url, Some(&owner), None).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    let (st, _) = http_req(
+        &router,
+        "POST",
+        &ticket_url,
+        Some(&owner),
+        Some(json!({ "call_request_id": req.id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        peek_call_request(&chamber_dir, &req.id, chrono::Local::now().naive_local())
+            .unwrap()
+            .status,
+        CallRequestStatus::Ringing,
+        "429 ticket cap must NOT strand call request in Claimed"
+    );
+}

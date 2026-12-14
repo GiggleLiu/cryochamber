@@ -70,18 +70,24 @@ export function AddHubView({
   initialUrl = '',
   initialToken = '',
   initialLabel = '',
+  repairMode,
   compact = false,
 }: {
-  onAdded?: () => void
+  onAdded?: (account: HubAccount) => void
   initialLink?: string
   initialUrl?: string
   initialToken?: string
   initialLabel?: string
+  /** When repairing a saved hub's certificate pin or rotating its token, lock
+   * the hub origin so credentials can never be redirected to another host, and
+   * on `repin` always require explicit replacement-fingerprint confirmation. */
+  repairMode?: 'repin' | 'token'
   compact?: boolean
 }) {
   const initial = parseInviteLink(initialLink)
+  const lockedOrigin = repairMode && initialUrl ? normalizeHubUrl(initialUrl) : null
   const [link, setLink] = useState('')
-  const [url, setUrl] = useState(initial?.url ?? initialUrl)
+  const [url, setUrl] = useState(lockedOrigin ?? initial?.url ?? initialUrl)
   const [token, setToken] = useState(initial?.token ?? initialToken)
   const [label, setLabel] = useState(initialLabel)
   const [showToken, setShowToken] = useState(false)
@@ -130,6 +136,7 @@ export function AddHubView({
   /** The acknowledgement is about one address, so a changed address asks
    * again — otherwise a box ticked for one host silently covers the next. */
   function changeUrl(next: string) {
+    if (lockedOrigin) return
     setUrl(next)
     setAcknowledged(false)
   }
@@ -142,8 +149,12 @@ export function AddHubView({
       setLink(text)
       return
     }
+    if (lockedOrigin && normalizeHubUrl(invite.url) !== lockedOrigin) {
+      setError(`This repair flow is locked to ${lockedOrigin}. Paste a link for that hub.`)
+      return
+    }
     setLink('')
-    changeUrl(invite.url)
+    if (!lockedOrigin) changeUrl(invite.url)
     setToken(invite.token)
   }
 
@@ -170,6 +181,26 @@ export function AddHubView({
       // a bad certificate still surfaces as the whoami's own failure.
       if (isTauri() && !plainHttp) {
         const report = await probeHub(address.url)
+        // On explicit certificate re-pin, ALWAYS require confirming the
+        // replacement fingerprint — even if the new cert passes system trust —
+        // so re-pinning never silently drops pinning or leaks the existing
+        // bearer token before confirmation.
+        if (repairMode === 'repin') {
+          if (!report.fingerprint) {
+            setError('Could not read a replacement TLS certificate fingerprint from this hub.')
+            return
+          }
+          setPin({
+            sha256: report.fingerprint,
+            account: makeHubAccount({
+              url: address.url,
+              token: token.trim(),
+              label: label.trim(),
+              trust: { kind: 'pinned', sha256: report.fingerprint },
+            }),
+          })
+          return
+        }
         // No fingerprint means no handshake at all: the hub is unreachable, and
         // the whoami below says so in the words the user already knows.
         if (!report.https_valid && report.fingerprint) {
@@ -195,17 +226,18 @@ export function AddHubView({
         trust,
       })
       const who = await verificationClient(account).whoami()
+      const saved: HubAccount = { ...account, role: who.role, name: who.name ?? account.name }
       await useAppStore
         .getState()
         .addHub(
-          { ...account, role: who.role, name: who.name ?? account.name },
+          saved,
           {
             access: who.access ?? (who.role === 'owner' ? 'owner' : 'collaborator'),
             voiceEnabled: who.voice_enabled === true,
             version: who.hub_version ?? null,
           },
         )
-      onAdded?.()
+      onAdded?.(saved)
     } catch (err) {
       setError(errorText(err))
     } finally {
@@ -226,10 +258,15 @@ export function AddHubView({
       // decides the handshake. A hub that will not answer — or will not take
       // this token — is not stored, exactly as on the unpinned path.
       const who = await verificationClient(pin.account).whoami()
+      const saved: HubAccount = {
+        ...pin.account,
+        role: who.role,
+        name: who.name ?? pin.account.name,
+      }
       await useAppStore
         .getState()
         .addHub(
-          { ...pin.account, role: who.role, name: who.name ?? pin.account.name },
+          saved,
           {
             access: who.access ?? (who.role === 'owner' ? 'owner' : 'collaborator'),
             voiceEnabled: who.voice_enabled === true,
@@ -237,7 +274,7 @@ export function AddHubView({
           },
         )
       setPin(null)
-      onAdded?.()
+      onAdded?.(saved)
     } catch (err) {
       // The form behind is where an error is read, so the sheet gets out of
       // the way rather than holding a message the user cannot act on.
@@ -286,19 +323,21 @@ export function AddHubView({
       )}
 
       <form className="login" onSubmit={submit}>
-        <label className="field">
-          <span>Admin or invite link</span>
-          <input
-            type="text"
-            autoComplete="off"
-            autoCapitalize="none"
-            autoCorrect="off"
-            spellCheck={false}
-            placeholder="Paste a link to fill in both fields"
-            value={link}
-            onChange={(e) => takeLink(e.target.value)}
-          />
-        </label>
+        {repairMode !== 'repin' && (
+          <label className="field">
+            <span>Admin or invite link</span>
+            <input
+              type="text"
+              autoComplete="off"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              placeholder="Paste a link to fill in both fields"
+              value={link}
+              onChange={(e) => takeLink(e.target.value)}
+            />
+          </label>
+        )}
         <label className="field">
           <span>Hub address</span>
           <input
@@ -310,31 +349,34 @@ export function AddHubView({
             spellCheck={false}
             placeholder="https://hub.example:8765"
             value={url}
+            readOnly={Boolean(lockedOrigin)}
             onChange={(e) => changeUrl(e.target.value)}
           />
         </label>
-        <label className="field">
-          <span>Access token</span>
-          <span className="token-field">
-            <input
-              type={showToken ? 'text' : 'password'}
-              autoComplete="off"
-              autoCapitalize="none"
-              autoCorrect="off"
-              spellCheck={false}
-              value={token}
-              onChange={(e) => setToken(e.target.value)}
-            />
-            <button
-              type="button"
-              className="token-toggle"
-              aria-pressed={showToken}
-              onClick={() => setShowToken((shown) => !shown)}
-            >
-              {showToken ? 'Hide' : 'Show'}
-            </button>
-          </span>
-        </label>
+        {repairMode !== 'repin' && (
+          <label className="field">
+            <span>Access token</span>
+            <span className="token-field">
+              <input
+                type={showToken ? 'text' : 'password'}
+                autoComplete="off"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                value={token}
+                onChange={(e) => setToken(e.target.value)}
+              />
+              <button
+                type="button"
+                className="token-toggle"
+                aria-pressed={showToken}
+                onClick={() => setShowToken((shown) => !shown)}
+              >
+                {showToken ? 'Hide' : 'Show'}
+              </button>
+            </span>
+          </label>
+        )}
         <label className="field">
           <span>Label (optional)</span>
           <input

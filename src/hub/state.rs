@@ -40,6 +40,8 @@ pub enum SseEvent {
         urgency: String,
         created_at: String,
         expires_at: String,
+        /// Unambiguous UTC epoch-millisecond deadline for Android/browser timers.
+        expires_at_ms: i64,
     },
     /// Owner-only notification that a ringing call request was answered, declined, or expired.
     CallClaimed {
@@ -71,6 +73,9 @@ pub struct AppState {
     pub voice: Arc<crate::hub::voice::VoiceHub>,
     /// Owner Web Push VAPID keys and subscriptions for background call rings.
     pub push: Arc<crate::hub::voice::push::PushHub>,
+    /// Live public-mode auth context (when configured), used to bind Web Push
+    /// subscriptions to the current owner credential generation.
+    pub auth_ctx: RwLock<Option<Arc<crate::hub::auth::AuthCtx>>>,
 }
 
 fn watcher_targets(idx: &ChamberIndex) -> (BTreeSet<PathBuf>, Vec<(String, String, PathBuf)>) {
@@ -131,6 +136,40 @@ impl AppState {
             ),
             voice: Arc::new(crate::hub::voice::VoiceHub::new()),
             push: Arc::new(crate::hub::voice::push::PushHub::new()),
+            auth_ctx: RwLock::new(None),
+        }
+    }
+
+    pub fn set_auth_ctx(&self, ctx: Arc<crate::hub::auth::AuthCtx>) {
+        if let Ok(mut guard) = self.auth_ctx.write() {
+            *guard = Some(ctx);
+        }
+    }
+
+    /// Current owner credential generation fingerprint (`None` in open mode).
+    pub fn owner_generation(&self) -> Option<String> {
+        let ctx = self.auth_ctx.read().ok()?.clone()?;
+        ctx.owner_generation()
+    }
+
+    /// Recover any `Claimed` outbound call requests stranded by a previous hub
+    /// restart or crash. Invoke once at startup before accepting voice sessions.
+    pub fn recover_orphaned_call_claims(&self) {
+        let paths: Vec<PathBuf> = {
+            let idx = self.chambers.read().unwrap_or_else(|e| e.into_inner());
+            idx.values()
+                .filter(|e| !e.archived)
+                .map(|e| e.path.clone())
+                .collect()
+        };
+        let now = chrono::Local::now().naive_local();
+        for path in paths {
+            if let Err(err) = crate::call_request::recover_orphaned_claims(&path, now) {
+                eprintln!(
+                    "[hub] failed to recover orphaned call claims in {}: {err:#}",
+                    path.display()
+                );
+            }
         }
     }
 

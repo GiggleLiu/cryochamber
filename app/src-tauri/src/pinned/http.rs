@@ -1,9 +1,14 @@
 //! Buffered HTTP `fetch` requests against a certificate-pinned hub.
 
+use std::time::Duration;
+
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 
 use super::{header_pairs, pinned_client, require_https, transport_error};
+
+const PINNED_HTTP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+const PINNED_HTTP_BODY_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// One request the console would otherwise have made with `fetch`. The body
 /// crosses as base64: the IPC bridge speaks JSON, and an upload is bytes.
@@ -52,10 +57,16 @@ pub async fn pinned_fetch(req: PinnedRequest) -> Result<PinnedResponse, String> 
     if let Some(body) = body {
         request = request.body(body);
     }
-    let response = request.send().await.map_err(|e| transport_error(&e))?;
+    let response = tokio::time::timeout(PINNED_HTTP_RESPONSE_TIMEOUT, request.send())
+        .await
+        .map_err(|_| "Request timed out waiting for the hub to respond.".to_string())?
+        .map_err(|e| transport_error(&e))?;
     let status = response.status().as_u16();
     let headers = header_pairs(response.headers());
-    let bytes = response.bytes().await.map_err(|e| transport_error(&e))?;
+    let bytes = tokio::time::timeout(PINNED_HTTP_BODY_TIMEOUT, response.bytes())
+        .await
+        .map_err(|_| "Timed out reading the response body from the hub.".to_string())?
+        .map_err(|e| transport_error(&e))?;
     Ok(PinnedResponse {
         status,
         headers,

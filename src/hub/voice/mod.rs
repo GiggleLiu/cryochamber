@@ -39,6 +39,9 @@ pub const MAX_PENDING_TICKETS_PER_CRED: usize = 4;
 #[derive(Debug, Clone)]
 pub struct VoiceTicket {
     pub chamber_id: String,
+    pub chamber_path: PathBuf,
+    /// Chamber reset generation observed when the ticket was minted.
+    pub chamber_generation: String,
     pub role: Role,
     /// Exact `Role` attached by auth middleware (`None` in loopback open mode).
     pub auth_role: Option<Role>,
@@ -46,7 +49,7 @@ pub struct VoiceTicket {
     pub bearer: Option<String>,
     pub cred_key: String,
     pub expires_at: Instant,
-    /// Optional agent-initiated outbound call request claimed when this ticket
+    /// Optional agent-initiated outbound call request reserved when this ticket
     /// was minted.
     pub call_request: Option<crate::call_request::CallRequest>,
 }
@@ -213,6 +216,40 @@ impl VoiceHub {
         Ok((factory, cfg))
     }
 
+    /// Pre-check admission limits before reserving an external call request so
+    /// a guaranteed 429 never even touches `calls/requests/`.
+    pub fn check_can_mint(
+        &self,
+        role: &Role,
+        auth_role: Option<&Role>,
+    ) -> std::result::Result<(), MintTicketError> {
+        let cred_key = credential_key(auth_role);
+        let max_active = max_active_sessions_for(role);
+        {
+            let active = self
+                .active_sessions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if active.get(&cred_key).copied().unwrap_or(0) >= max_active {
+                return Err(MintTicketError::TooManyActiveSessions);
+            }
+        }
+        let now = Instant::now();
+        let expired = {
+            let mut guard = self.tickets.lock().unwrap_or_else(|p| p.into_inner());
+            let expired = drain_expired_tickets(&mut guard, now);
+            let pending = guard.values().filter(|t| t.cred_key == cred_key).count();
+            if pending >= MAX_PENDING_TICKETS_PER_CRED {
+                drop(guard);
+                release_expired_ticket_reservations(&expired);
+                return Err(MintTicketError::TooManyPendingTickets);
+            }
+            expired
+        };
+        release_expired_ticket_reservations(&expired);
+        Ok(())
+    }
+
     /// Mint a single-use WebSocket ticket bound to `chamber_id` (the resolved
     /// encoded chamber ID) and `role`, enforcing per-credential session and
     /// pending-ticket admission limits.
@@ -224,14 +261,26 @@ impl VoiceHub {
         caller_name: String,
         bearer: Option<String>,
     ) -> std::result::Result<String, MintTicketError> {
-        self.mint_ticket_with_request(chamber_id, role, auth_role, caller_name, bearer, None)
+        self.mint_ticket_with_request(
+            chamber_id,
+            PathBuf::new(),
+            String::new(),
+            role,
+            auth_role,
+            caller_name,
+            bearer,
+            None,
+        )
     }
 
-    /// Mint a single-use WebSocket ticket, optionally bound to a claimed
+    /// Mint a single-use WebSocket ticket, optionally bound to a reserved
     /// agent-initiated [`crate::call_request::CallRequest`].
+    #[allow(clippy::too_many_arguments)]
     pub fn mint_ticket_with_request(
         &self,
         chamber_id: String,
+        chamber_path: PathBuf,
+        chamber_generation: String,
         role: Role,
         auth_role: Option<Role>,
         caller_name: String,
@@ -251,39 +300,56 @@ impl VoiceHub {
         }
 
         let now = Instant::now();
-        let mut guard = self.tickets.lock().unwrap_or_else(|p| p.into_inner());
-        guard.retain(|_, t| t.expires_at > now);
-        let pending = guard.values().filter(|t| t.cred_key == cred_key).count();
-        if pending >= MAX_PENDING_TICKETS_PER_CRED {
-            return Err(MintTicketError::TooManyPendingTickets);
-        }
-
-        let token = crate::hub::tokens::generate_token().map_err(MintTicketError::Internal)?;
-        let ticket = VoiceTicket {
-            chamber_id,
-            role,
-            auth_role,
-            caller_name,
-            bearer,
-            cred_key,
-            expires_at: now + VOICE_TICKET_TTL,
-            call_request,
+        let (result, expired) = {
+            let mut guard = self.tickets.lock().unwrap_or_else(|p| p.into_inner());
+            let expired = drain_expired_tickets(&mut guard, now);
+            let pending = guard.values().filter(|t| t.cred_key == cred_key).count();
+            if pending >= MAX_PENDING_TICKETS_PER_CRED {
+                (Err(MintTicketError::TooManyPendingTickets), expired)
+            } else {
+                match crate::hub::tokens::generate_token().map_err(MintTicketError::Internal) {
+                    Ok(token) => {
+                        let ticket = VoiceTicket {
+                            chamber_id,
+                            chamber_path,
+                            chamber_generation,
+                            role,
+                            auth_role,
+                            caller_name,
+                            bearer,
+                            cred_key,
+                            expires_at: now + VOICE_TICKET_TTL,
+                            call_request,
+                        };
+                        guard.insert(token.clone(), ticket);
+                        (Ok(token), expired)
+                    }
+                    Err(e) => (Err(e), expired),
+                }
+            }
         };
-        guard.insert(token.clone(), ticket);
-        Ok(token)
+        release_expired_ticket_reservations(&expired);
+        result
     }
 
     /// Atomically consume a ticket, verifying it has not expired and matches
     /// the resolved chamber's encoded ID (`entry.id`) verbatim.
     pub fn take_ticket(&self, token: &str, resolved_chamber_id: &str) -> Option<VoiceTicket> {
         let now = Instant::now();
-        let mut guard = self.tickets.lock().unwrap_or_else(|p| p.into_inner());
-        guard.retain(|_, t| t.expires_at > now);
-        let entry = guard.remove(token)?;
+        let (entry, expired) = {
+            let mut guard = self.tickets.lock().unwrap_or_else(|p| p.into_inner());
+            let expired = drain_expired_tickets(&mut guard, now);
+            let entry = guard.remove(token);
+            (entry, expired)
+        };
+        release_expired_ticket_reservations(&expired);
+        let entry = entry?;
         if entry.expires_at <= now {
+            release_ticket_reservation(&entry);
             return None;
         }
         if entry.chamber_id != resolved_chamber_id {
+            release_ticket_reservation(&entry);
             return None;
         }
         Some(entry)
@@ -307,4 +373,43 @@ impl VoiceHub {
             cred_key: ticket.cred_key.clone(),
         })
     }
+}
+
+fn drain_expired_tickets(map: &mut HashMap<String, VoiceTicket>, now: Instant) -> Vec<VoiceTicket> {
+    let expired_keys: Vec<String> = map
+        .iter()
+        .filter(|(_, t)| t.expires_at <= now)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut expired = Vec::with_capacity(expired_keys.len());
+    for k in expired_keys {
+        if let Some(t) = map.remove(&k) {
+            expired.push(t);
+        }
+    }
+    expired
+}
+
+fn release_expired_ticket_reservations(expired: &[VoiceTicket]) {
+    for ticket in expired {
+        release_ticket_reservation(ticket);
+    }
+}
+
+/// Release any outbound call reservation attached to an un-upgraded ticket.
+pub fn release_ticket_reservation(
+    ticket: &VoiceTicket,
+) -> Option<crate::call_request::ReleaseOutcome> {
+    let req = ticket.call_request.as_ref()?;
+    let res_id = req.reservation_id.as_deref()?;
+    if ticket.chamber_path.as_os_str().is_empty() {
+        return None;
+    }
+    crate::call_request::release_call_request_reservation(
+        &ticket.chamber_path,
+        &req.id,
+        res_id,
+        chrono::Local::now().naive_local(),
+    )
+    .ok()
 }

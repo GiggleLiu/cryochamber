@@ -1,23 +1,24 @@
 package com.cryochamber.console
 
-import android.Manifest
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import android.util.Base64
-import androidx.core.app.ActivityCompat
-import androidx.core.content.ContextCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.FileProvider
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
+import app.tauri.plugin.JSArray
+import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import java.io.File
+import java.util.UUID
 
 @InvokeArg
 class OpenUrlArgs {
@@ -34,6 +35,7 @@ class ShareFileArgs {
 @InvokeArg
 class BgMonitorArgs {
     var enabled: Boolean = false
+    var request_permission: Boolean = false
 }
 
 @InvokeArg
@@ -45,15 +47,25 @@ class ShowCallNotifArgs {
     var subject: String = ""
     var brief: String = ""
     var urgency: String = "normal"
+    var timeout_ms: Long = 90_000L
 }
 
 @InvokeArg
 class CancelCallNotifArgs {
+    var hub_id: String = ""
     var request_id: String = ""
 }
 
+@InvokeArg
+class AckCallActionArgs {
+    var id: String = ""
+    var hub_id: String = ""
+    var request_id: String = ""
+    var action: String = ""
+}
+
 /** Native Android bridge for external browser links, FileProvider downloads,
- *  and root-screen minimize on hardware/gesture Back. */
+ *  root-screen minimize on hardware/gesture Back, and incoming-call ringing. */
 @TauriPlugin
 class ShellPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
@@ -93,10 +105,19 @@ class ShellPlugin(private val activity: Activity) : Plugin(activity) {
             val safeName = rawName.filter { !it.isISOControl() && it != '/' && it != '\\' }
                 .take(180)
                 .ifEmpty { "download" }
-            val dir = File(activity.cacheDir, "downloads").apply { mkdirs() }
-            // Keep cache tidy: prune older temporary downloads beyond a handful.
-            dir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(20)?.forEach { it.delete() }
-            val outFile = File(dir, safeName)
+            val rootDir = File(activity.cacheDir, "downloads").apply { mkdirs() }
+            // Prune transfer subdirectories older than 24h so active FileProvider
+            // URI grants for recent shares can never be overwritten or deleted.
+            val cutoff = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
+            rootDir.listFiles()?.forEach { entry ->
+                if (entry.lastModified() < cutoff) {
+                    entry.deleteRecursively()
+                }
+            }
+            // Isolate every share into its own unique directory while keeping the
+            // user-visible filename intact.
+            val transferDir = File(rootDir, UUID.randomUUID().toString()).apply { mkdirs() }
+            val outFile = File(transferDir, safeName)
             outFile.writeBytes(bytes)
 
             val uri = FileProvider.getUriForFile(
@@ -136,37 +157,95 @@ class ShellPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    private fun buildMonitorStatus(fgsStarted: Boolean): JSObject {
+        val notificationsEnabled = NotificationManagerCompat.from(activity).areNotificationsEnabled()
+        val callChannelEnabled = CallNotifier.isCallChannelEnabled(activity)
+        val fullScreenAllowed = CallNotifier.canUseFullScreenIntent(activity)
+        return JSObject().apply {
+            put("fgs_running", fgsStarted || CallMonitorService.isRunning)
+            put("notifications_enabled", notificationsEnabled)
+            put("call_channel_enabled", callChannelEnabled)
+            put("full_screen_allowed", fullScreenAllowed)
+        }
+    }
+
+    @Command
+    fun getBackgroundMonitorStatus(invoke: Invoke) {
+        activity.runOnUiThread {
+            invoke.resolve(buildMonitorStatus(CallMonitorService.isRunning))
+        }
+    }
+
     @Command
     fun setBackgroundMonitor(invoke: Invoke) {
         try {
-            val enabled = invoke.parseArgs(BgMonitorArgs::class.java).enabled
+            val args = invoke.parseArgs(BgMonitorArgs::class.java)
             activity.runOnUiThread {
-                try {
-                    if (enabled) {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            val granted = ContextCompat.checkSelfPermission(
-                                activity,
-                                Manifest.permission.POST_NOTIFICATIONS
-                            ) == PackageManager.PERMISSION_GRANTED
-                            if (!granted) {
-                                ActivityCompat.requestPermissions(
-                                    activity,
-                                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-                                    1001
-                                )
-                            }
-                        }
+                if (!args.enabled) {
+                    CallMonitorService.stop(activity)
+                    invoke.resolve(buildMonitorStatus(false))
+                    return@runOnUiThread
+                }
+
+                val finishStart = {
+                    val notificationsEnabled =
+                        NotificationManagerCompat.from(activity).areNotificationsEnabled()
+                    val callChannelEnabled = CallNotifier.isCallChannelEnabled(activity)
+                    val fgsStarted = if (notificationsEnabled && callChannelEnabled) {
                         CallMonitorService.start(activity)
                     } else {
                         CallMonitorService.stop(activity)
+                        false
                     }
-                    invoke.resolve()
-                } catch (err: Exception) {
-                    invoke.reject(err.message ?: "Could not update background monitor.")
+                    invoke.resolve(buildMonitorStatus(fgsStarted))
+                }
+
+                val mainAct = activity as? MainActivity
+                if (args.request_permission && mainAct != null) {
+                    mainAct.requestNotificationPermission { _ ->
+                        finishStart()
+                    }
+                } else {
+                    finishStart()
                 }
             }
         } catch (err: Exception) {
             invoke.reject(err.message ?: "Invalid background monitor arguments.")
+        }
+    }
+
+    @Command
+    fun openNotificationSettings(invoke: Invoke) {
+        activity.runOnUiThread {
+            val appNotifIntent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, activity.packageName)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val notificationsEnabled =
+                NotificationManagerCompat.from(activity).areNotificationsEnabled()
+            val callChannelEnabled = CallNotifier.isCallChannelEnabled(activity)
+            val needsFullScreenOnly = notificationsEnabled &&
+                callChannelEnabled &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                !CallNotifier.canUseFullScreenIntent(activity)
+            try {
+                if (needsFullScreenOnly) {
+                    val fsiIntent = Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT).apply {
+                        data = Uri.parse("package:${activity.packageName}")
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    try {
+                        activity.startActivity(fsiIntent)
+                    } catch (_: ActivityNotFoundException) {
+                        activity.startActivity(appNotifIntent)
+                    }
+                } else {
+                    activity.startActivity(appNotifIntent)
+                }
+                invoke.resolve()
+            } catch (err: Exception) {
+                invoke.reject(err.message ?: "Could not open notification settings.")
+            }
         }
     }
 
@@ -182,7 +261,8 @@ class ShellPlugin(private val activity: Activity) : Plugin(activity) {
                 requestId = args.request_id,
                 subject = args.subject.ifBlank { "Incoming agent call" },
                 brief = args.brief,
-                urgency = args.urgency
+                urgency = args.urgency,
+                timeoutMs = args.timeout_ms
             )
             invoke.resolve()
         } catch (err: Exception) {
@@ -193,11 +273,65 @@ class ShellPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun cancelCallNotification(invoke: Invoke) {
         try {
-            val reqId = invoke.parseArgs(CancelCallNotifArgs::class.java).request_id
-            CallNotifier.cancelIncomingCall(activity.applicationContext, reqId)
+            val args = invoke.parseArgs(CancelCallNotifArgs::class.java)
+            CallNotifier.cancelIncomingCall(activity.applicationContext, args.hub_id, args.request_id)
             invoke.resolve()
         } catch (err: Exception) {
             invoke.reject(err.message ?: "Could not cancel call notification.")
+        }
+    }
+
+    @Command
+    fun drainPendingCallActions(invoke: Invoke) {
+        try {
+            val items = CallActionQueue.peekAll(activity.applicationContext)
+            val arr = JSArray()
+            for (item in items) {
+                arr.put(item.toJson())
+            }
+            val res = JSObject().apply {
+                put("actions", arr)
+            }
+            invoke.resolve(res)
+        } catch (err: Exception) {
+            invoke.reject(err.message ?: "Could not read pending call actions.")
+        }
+    }
+
+    @Command
+    fun ackCallAction(invoke: Invoke) {
+        try {
+            val args = invoke.parseArgs(AckCallActionArgs::class.java)
+            if (args.id.isNotBlank()) {
+                CallActionQueue.ack(activity.applicationContext, args.id)
+            } else if (args.request_id.isNotBlank() && args.action.isNotBlank()) {
+                CallActionQueue.ackByRequest(
+                    activity.applicationContext,
+                    args.hub_id,
+                    args.request_id,
+                    args.action
+                )
+            }
+            invoke.resolve()
+        } catch (err: Exception) {
+            invoke.reject(err.message ?: "Could not acknowledge call action.")
+        }
+    }
+
+    @Command
+    fun takePendingNativeDeclines(invoke: Invoke) {
+        try {
+            val items = CallNotifier.takePendingNativeDeclines()
+            val arr = JSArray()
+            for (item in items) {
+                arr.put(item.toJson())
+            }
+            val res = JSObject().apply {
+                put("declines", arr)
+            }
+            invoke.resolve(res)
+        } catch (err: Exception) {
+            invoke.reject(err.message ?: "Could not read pending native declines.")
         }
     }
 }

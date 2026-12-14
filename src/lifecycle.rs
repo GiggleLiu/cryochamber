@@ -370,7 +370,8 @@ pub fn archive_runtime(dir: &Path) -> Result<PathBuf> {
         })?;
     }
     let next_gen = uuid::Uuid::new_v4().to_string();
-    let _ = crate::persistence::write_durable(&dir.join(".cryo").join("generation"), next_gen);
+    crate::persistence::write_durable(&dir.join(".cryo").join("generation"), next_gen)
+        .context("Failed to persist next chamber generation")?;
     Ok(archive)
 }
 

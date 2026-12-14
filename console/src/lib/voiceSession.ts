@@ -93,9 +93,20 @@ export function microphoneDeniedGuidance(): string {
   return 'Microphone permission was denied. Allow microphone access for this site in your browser settings, then try again.'
 }
 
+export class AudioActivationRequiredError extends Error {
+  constructor() {
+    super('Tap Connect to enable microphone and speaker audio.')
+    this.name = 'AudioActivationRequiredError'
+  }
+}
+
+const AUDIO_RESUME_TIMEOUT_MS = 500
+const WS_CONNECT_TIMEOUT_MS = 15_000
+
 interface Transport {
   sendBinary(buffer: ArrayBuffer): void
   sendText(text: string): void
+  sendTextChecked?(text: string): Promise<boolean>
   close(): void
 }
 
@@ -171,6 +182,14 @@ async function openTransport(
       sendText(text: string) {
         void tauriInvoke('pinned_ws_send_text', { id, text }).catch(() => {})
       },
+      async sendTextChecked(text: string): Promise<boolean> {
+        try {
+          await tauriInvoke('pinned_ws_send_text', { id, text })
+          return true
+        } catch {
+          return false
+        }
+      },
       close() {
         void tauriInvoke('pinned_ws_close', { id }).catch(() => {})
       },
@@ -181,8 +200,19 @@ async function openTransport(
     const ws = new WebSocket(wsUrl)
     ws.binaryType = 'arraybuffer'
     let settled = false
+    const connectTimer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      try {
+        ws.close()
+      } catch {
+        /* ignore */
+      }
+      reject(new Error('Timed out connecting to voice room.'))
+    }, WS_CONNECT_TIMEOUT_MS)
 
     ws.onopen = () => {
+      clearTimeout(connectTimer)
       if (!settled) {
         settled = true
         resolve({
@@ -191,6 +221,11 @@ async function openTransport(
           },
           sendText(text: string) {
             if (ws.readyState === WebSocket.OPEN) ws.send(text)
+          },
+          async sendTextChecked(text: string): Promise<boolean> {
+            if (ws.readyState !== WebSocket.OPEN) return false
+            ws.send(text)
+            return true
           },
           close() {
             if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
@@ -213,6 +248,7 @@ async function openTransport(
     }
 
     ws.onerror = () => {
+      clearTimeout(connectTimer)
       const msg = 'Voice WebSocket connection failed.'
       if (!settled) {
         settled = true
@@ -223,6 +259,7 @@ async function openTransport(
     }
 
     ws.onclose = () => {
+      clearTimeout(connectTimer)
       if (!settled) {
         settled = true
         reject(new Error('Voice connection closed before opening.'))
@@ -282,7 +319,25 @@ export class VoiceSession {
       const ctx = consumePrewarmedVoiceAudio() ?? new AudioCtx()
       this.audioCtx = ctx
       if (ctx.state === 'suspended') {
-        await ctx.resume()
+        // On autoplay-restricted browsers (e.g. iOS Safari / notification Answer
+        // outside a document user gesture), AudioContext.resume() may stay
+        // pending indefinitely. Bound the wait so CallOverlay can surface an
+        // explicit "Tap to connect" activation button instead of hanging.
+        let resumeTimer: ReturnType<typeof setTimeout> | null = null
+        try {
+          await Promise.race([
+            ctx.resume(),
+            new Promise<void>((resolve) => {
+              resumeTimer = setTimeout(resolve, AUDIO_RESUME_TIMEOUT_MS)
+            }),
+          ])
+        } finally {
+          if (resumeTimer !== null) clearTimeout(resumeTimer)
+        }
+        if (ctx.state === 'suspended') {
+          this.cleanupAudio()
+          throw new AudioActivationRequiredError()
+        }
       }
       if (this.disposed) {
         this.cleanupAudio()
@@ -500,10 +555,15 @@ export class VoiceSession {
     this.transport?.sendText(JSON.stringify({ type: 'interrupt' }))
   }
 
-  sendNote(text: string): void {
+  async sendNote(text: string): Promise<boolean> {
     const trimmed = text.trim()
-    if (!trimmed) return
-    this.transport?.sendText(JSON.stringify({ type: 'note', text: trimmed }))
+    if (!trimmed || !this.transport || this.disposed) return false
+    const payload = JSON.stringify({ type: 'note', text: trimmed })
+    if (this.transport.sendTextChecked) {
+      return this.transport.sendTextChecked(payload)
+    }
+    this.transport.sendText(payload)
+    return true
   }
 
   /** Clean hang-up: ask hub to finalize transcript & post shared summary, then

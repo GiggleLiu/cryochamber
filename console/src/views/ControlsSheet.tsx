@@ -72,6 +72,8 @@ export function ControlsSheet({
   // every sheet open. `null` — where this starts — is the controls list
   // itself, which is what the sheet is opened for.
   const [section, setSection] = useState<ControlsSection | null>(null)
+  const [planDirty, setPlanDirty] = useState(false)
+  const [planCloseAttempt, setPlanCloseAttempt] = useState(0)
 
   const load = useCallback(async () => {
     if (!client) return
@@ -296,10 +298,31 @@ export function ControlsSheet({
           because on a phone a popover over a sheet is a third layer that
           cannot scroll properly, and this one gets its own title and scroll. */}
       {section !== null && status !== null && (
-        <Sheet title={section} label={`${chamberName} ${section}`} onClose={() => setSection(null)}>
+        <Sheet
+          title={section}
+          label={`${chamberName} ${section}`}
+          onClose={() => {
+            if (section === 'Plan' && planDirty) {
+              setPlanCloseAttempt((n) => n + 1)
+              return
+            }
+            setSection(null)
+          }}
+        >
           {section === 'Todos' && <TodosTab chamberId={chamberId} />}
           {section === 'Plan' && (
-            <PlanTab status={status} chamberId={chamberId} onSaved={load} />
+            <PlanTab
+              key={chamberId}
+              status={status}
+              chamberId={chamberId}
+              onSaved={load}
+              onDirtyChange={setPlanDirty}
+              closeAttempt={planCloseAttempt}
+              onDiscardAndClose={() => {
+                setPlanDirty(false)
+                setSection(null)
+              }}
+            />
           )}
           {section === 'Notes' && (
             <HtmlTab html={status.notes_html} empty="No NOTES.md in this chamber." />

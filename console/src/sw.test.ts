@@ -1,3 +1,4 @@
+import { viewFromHash } from './lib/hashRoute'
 // The exact bytes that ship as /sw.js — `?raw` keeps this test pinned to the
 // deployed file rather than a copy that could drift.
 import SOURCE from '../public/sw.js?raw'
@@ -54,6 +55,12 @@ function loadWorker(opts: {
       }),
       addAll: vi.fn(async () => {}),
       match: vi.fn(async (req: { url: string } | string) => stores[name][key(req)]),
+      delete: vi.fn(async (req: { url: string } | string) => {
+        const k = key(req)
+        const existed = k in stores[name]
+        delete stores[name][k]
+        return existed
+      }),
     }
   }
   function open(name: string) {
@@ -100,11 +107,22 @@ function loadWorker(opts: {
     skipWaiting: vi.fn(),
     clients: {
       claim: vi.fn(async () => {}),
-      matchAll: vi.fn(async () => [] as Array<{ focus: () => Promise<void>; postMessage: (m: unknown) => void }>),
+      matchAll: vi.fn(
+        async () =>
+          [] as Array<{
+            url: string
+            focused?: boolean
+            focus: () => Promise<void>
+            postMessage: (m: unknown) => void
+          }>,
+      ),
       openWindow: vi.fn(async () => null),
     },
     registration: {
       showNotification: vi.fn(async () => {}),
+      getNotifications: vi.fn(
+        async () => [] as Array<{ tag?: string; data?: Record<string, unknown>; close: () => void }>,
+      ),
     },
     location: { origin: 'https://app.example' },
   }
@@ -112,12 +130,29 @@ function loadWorker(opts: {
     this.url = url
     this.init = init
   } as unknown as typeof globalThis.Request
+  class MockResponse {
+    body: string
+    ok = true
+    status = 200
+    constructor(body = '') {
+      this.body = body
+    }
+    clone() {
+      return new MockResponse(this.body)
+    }
+    async json() {
+      return JSON.parse(this.body)
+    }
+    static error() {
+      return { error: true }
+    }
+  }
   new Function('self', 'caches', 'fetch', 'URL', 'Response', 'Request', SOURCE)(
     self,
     caches,
     network,
     URL,
-    { error: () => ({ error: true }) },
+    MockResponse,
     Request,
   )
   return { listeners, caches, entry, entryFor: open, network, self, stores }
@@ -403,23 +438,56 @@ describe('background call push notifications', () => {
     )
   })
 
-  test('notificationclick focuses an open client and posts CRYO_CALL_ACTION, or opens a window', async () => {
+  test('push event builds a #/chamber/ URL that viewFromHash parses cleanly', async () => {
+    const { listeners, self } = loadWorker()
+    const waitUntil = vi.fn()
+    listeners.push({
+      data: {
+        json: () => ({
+          type: 'call_ring',
+          chamber_id: 'fugu-dev',
+          chamber_name: 'Fugu',
+          request_id: 'req-hash-1',
+          subject: 'Check route',
+          urgency: 'normal',
+        }),
+      },
+      waitUntil,
+    })
+    await waitUntil.mock.calls[0][0]
+    const [, options] = self.registration.showNotification.mock.calls[0] as unknown as [
+      string,
+      { data: { url: string } },
+    ]
+    expect(options.data.url).toBe('/#/chamber/fugu-dev')
+    const parsed = viewFromHash(new URL(options.data.url, 'https://app.example').hash)
+    expect(parsed).toEqual({ name: 'conversation', chamberId: 'fugu-dev' })
+  })
+
+  test('notificationclick focuses an open console client and posts CRYO_CALL_ACTION, or persists + opens on cold start', async () => {
     const { listeners, self } = loadWorker()
     const focus = vi.fn(async () => {})
     const postMessage = vi.fn()
-    self.clients.matchAll.mockResolvedValueOnce([{ focus, postMessage }])
+    const nonConsoleFocus = vi.fn(async () => {})
+    const nonConsolePost = vi.fn()
+    self.clients.matchAll.mockResolvedValueOnce([
+      { url: 'https://app.example/docs', focus: nonConsoleFocus, postMessage: nonConsolePost },
+      { url: 'https://app.example/', focus, postMessage },
+    ])
     const close = vi.fn()
     const waitUntil = vi.fn()
     listeners.notificationclick({
       action: 'answer',
       notification: {
         close,
-        data: { chamberId: 'cham-a', requestId: 'req-1', url: '/#c/cham-a' },
+        data: { chamberId: 'cham-a', requestId: 'req-1', url: '/#/chamber/cham-a' },
       },
       waitUntil,
     })
     await waitUntil.mock.calls[0][0]
     expect(close).toHaveBeenCalled()
+    expect(nonConsoleFocus).not.toHaveBeenCalled()
+    expect(nonConsolePost).not.toHaveBeenCalled()
     expect(postMessage).toHaveBeenCalledWith({
       type: 'CRYO_CALL_ACTION',
       action: 'answer',
@@ -428,18 +496,84 @@ describe('background call push notifications', () => {
     })
     expect(focus).toHaveBeenCalled()
 
-    // When no window is open, openWindow navigates to the chamber.
-    self.clients.matchAll.mockResolvedValueOnce([])
+    // When only non-console tabs (or no tabs) are open, persist the action for
+    // cold-start handoff and open the console route.
+    self.clients.matchAll.mockResolvedValueOnce([
+      { url: 'https://app.example/docs', focus: nonConsoleFocus, postMessage: nonConsolePost },
+    ])
     const waitUntil2 = vi.fn()
     listeners.notificationclick({
-      action: '',
+      action: 'answer',
       notification: {
         close: vi.fn(),
-        data: { chamberId: 'cham-a', requestId: 'req-1', url: '/#c/cham-a' },
+        data: { chamberId: 'cham-a', requestId: 'req-cold-1', url: '/#/chamber/cham-a' },
       },
       waitUntil: waitUntil2,
     })
     await waitUntil2.mock.calls[0][0]
-    expect(self.clients.openWindow).toHaveBeenCalledWith('/#c/cham-a')
+    expect(self.clients.openWindow).toHaveBeenCalledWith('/#/chamber/cham-a')
+
+    // Draining returns the stored action once, and clears it so a second drain is a no-op.
+    const sourcePost = vi.fn()
+    const waitDrain1 = vi.fn()
+    listeners.message({
+      data: { type: 'CRYO_DRAIN_PENDING_ACTIONS' },
+      source: { postMessage: sourcePost },
+      waitUntil: waitDrain1,
+    })
+    await waitDrain1.mock.calls[0][0]
+    expect(sourcePost).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'CRYO_CALL_ACTION',
+        action: 'answer',
+        chamberId: 'cham-a',
+        requestId: 'req-cold-1',
+      }),
+    )
+
+    const sourcePost2 = vi.fn()
+    const waitDrain2 = vi.fn()
+    listeners.message({
+      data: { type: 'CRYO_DRAIN_PENDING_ACTIONS' },
+      source: { postMessage: sourcePost2 },
+      waitUntil: waitDrain2,
+    })
+    await waitDrain2.mock.calls[0][0]
+    expect(sourcePost2).not.toHaveBeenCalled()
+  })
+
+  test('CRYO_CLOSE_CALL_NOTIFICATIONS closes matching call notifications only', async () => {
+    const { listeners, self } = loadWorker()
+    const closeMatch = vi.fn()
+    const closeOtherCall = vi.fn()
+    const closeNonCall = vi.fn()
+    self.registration.getNotifications.mockResolvedValueOnce([
+      { tag: 'cryo-call-req-1', data: { requestId: 'req-1' }, close: closeMatch },
+      { tag: 'cryo-call-req-2', data: { requestId: 'req-2' }, close: closeOtherCall },
+      { tag: 'other-notif', data: {}, close: closeNonCall },
+    ])
+    const waitUntil = vi.fn()
+    listeners.message({
+      data: { type: 'CRYO_CLOSE_CALL_NOTIFICATIONS', requestId: 'req-1' },
+      waitUntil,
+    })
+    await waitUntil.mock.calls[0][0]
+    expect(closeMatch).toHaveBeenCalledTimes(1)
+    expect(closeOtherCall).not.toHaveBeenCalled()
+    expect(closeNonCall).not.toHaveBeenCalled()
+
+    // Empty requestId closes all call notifications (e.g. on logout) but leaves unrelated ones.
+    self.registration.getNotifications.mockResolvedValueOnce([
+      { tag: 'cryo-call-req-2', data: { requestId: 'req-2' }, close: closeOtherCall },
+      { tag: 'other-notif', data: {}, close: closeNonCall },
+    ])
+    const waitAll = vi.fn()
+    listeners.message({
+      data: { type: 'CRYO_CLOSE_CALL_NOTIFICATIONS', requestId: '' },
+      waitUntil: waitAll,
+    })
+    await waitAll.mock.calls[0][0]
+    expect(closeOtherCall).toHaveBeenCalledTimes(1)
+    expect(closeNonCall).not.toHaveBeenCalled()
   })
 })

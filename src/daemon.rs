@@ -630,6 +630,14 @@ impl Daemon {
         let mut consecutive_inbox_failures: u32 = 0;
         let mut inbox_retry_wake: Option<NaiveDateTime> = None;
 
+        // Expire any overdue outbound call requests and retry pending
+        // unanswered-call inbox wakes before checking the inbox at startup so
+        // headless or hub-offline chambers still wake on missed calls.
+        if let Err(e) = crate::call_request::sweep_call_requests(&self.dir, self.clock.local_now())
+        {
+            eprintln!("Daemon: failed to sweep call requests at startup: {e:#}");
+        }
+
         // Inbox messages delivered while the daemon was down (after `cryo
         // restart`, a service auto-restart, or a crash-restart) were never seen
         // by the notify watcher, which only reports files created *after* it
@@ -674,7 +682,12 @@ impl Daemon {
                 }
                 pending_todo_finalizations = still_pending;
                 if progressed {
-                    next_wake = next_wake_from_todos(&self.dir);
+                    let todo_wake = next_wake_from_todos(&self.dir);
+                    next_wake = match (todo_wake, inbox_retry_wake) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) | (None, Some(a)) => Some(a),
+                        (None, None) => None,
+                    };
                 }
             }
 
@@ -908,8 +921,29 @@ impl Daemon {
                 };
             }
 
-            // Wait for next event
-            let timeout = compute_sleep_timeout(next_wake, self.clock.local_now())
+            let now_idle = self.clock.local_now();
+            if let Ok(expired_calls) = crate::call_request::sweep_call_requests(&self.dir, now_idle)
+            {
+                if !expired_calls.is_empty()
+                    && crate::message::list_valid_inbox(&self.dir)
+                        .map(|f| !f.is_empty())
+                        .unwrap_or(false)
+                {
+                    run_now = true;
+                    inbox_wake = true;
+                    continue;
+                }
+            }
+
+            // Wait for next event (wake promptly for overdue outbound call expiry
+            // even when cryohub is not running).
+            let effective_sleep_wake =
+                match (next_wake, crate::call_request::next_call_expiry(&self.dir)) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                };
+            let timeout = compute_sleep_timeout(effective_sleep_wake, now_idle)
                 .min(Duration::from_millis(250));
 
             match wait_for_idle_event(rx, timeout, next_wake, || self.clock.local_now()) {
@@ -1065,7 +1099,6 @@ impl Daemon {
                         return Ok(());
                     }
                 };
-                let has_claimed_batch = state.inbox_state.has_claimed_batch();
                 match effects.request_call(
                     &subject,
                     &brief,
@@ -1074,11 +1107,11 @@ impl Daemon {
                     self.clock.local_now(),
                 ) {
                     Ok(req) => {
-                        if has_claimed_batch {
-                            state.inbox_state.complete_agent_send();
-                        } else {
-                            state.inbox_state.record_status_send();
-                        }
+                        // A call request posts a visible outbox card (satisfying
+                        // Invariant 1) without discharging an active Invariant 2
+                        // inbox reply obligation until an explicit `send` or
+                        // completed conversation answers the operator.
+                        state.inbox_state.record_status_send();
                         state.logger.log_event(&format!(
                             "call requested: id={} urgency={} subject=\"{}\"",
                             req.id,
@@ -1573,6 +1606,11 @@ impl Daemon {
                 });
                 if todo_check_due {
                     wait_state.last_todo_check = Some(now_mono);
+                    // Expire overdue call requests while lingering so an agent
+                    // parked after `cryo-agent call` gets woken immediately on
+                    // ring timeout even if cryohub is offline.
+                    let _ =
+                        crate::call_request::sweep_call_requests(&self.dir, self.clock.local_now());
                 }
                 if runtime.reclaim_parked_if_disconnected() {
                     wait_state.parked_deadline = None;

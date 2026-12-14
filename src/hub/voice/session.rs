@@ -144,27 +144,149 @@ impl OutboundClient {
     }
 }
 
-fn try_send_provider(cmd_tx: &mpsc::Sender<ProviderCommand>, cmd: ProviderCommand) {
-    let _ = cmd_tx.try_send(cmd);
+/// Fallible send for ephemeral PCM audio frames (drop on backpressure rather
+/// than stalling the session loop).
+fn try_send_provider_audio(cmd_tx: &mpsc::Sender<ProviderCommand>, pcm: Vec<u8>) {
+    let _ = cmd_tx.try_send(ProviderCommand::SendAudioPcm16k(pcm));
 }
 
-/// RAII guard ensuring a claimed outbound call request is transitioned from
-/// `Claimed` to `Completed` on every exit path (normal hangup, provider
-/// connection failure, client disconnect, or panic) so it never gets wedged in
-/// `Claimed`.
+/// Bounded async send for control commands (`Mute`, `Unmute`, `CancelResponse`,
+/// `InjectContext`, `SendToolResults`, `Close`) so a burst of PCM audio frames
+/// cannot silently drop critical state transitions.
+async fn send_provider_ctrl(cmd_tx: &mpsc::Sender<ProviderCommand>, cmd: ProviderCommand) {
+    let _ = tokio::time::timeout(Duration::from_millis(250), cmd_tx.send(cmd)).await;
+}
+
+/// Unified RAII finalizer ensuring a claimed outbound call request is
+/// transitioned out of `Claimed` on EVERY exit path (provider init failure,
+/// connect timeout, hangup during connect, normal hangup, client disconnect,
+/// or panic).
+///
+/// Defaults to `CallRequestStatus::Missed` and transitions to `Completed` ONLY
+/// once the operator actually participates (speaks, sends a note, or delegates
+/// a task). Persists state under the chamber reset lock BEFORE emitting SSE
+/// notifications or running remote summarization.
 struct OutboundCallGuard {
+    app_tx: tokio::sync::broadcast::Sender<SseEvent>,
+    chamber_id: String,
     chamber_path: PathBuf,
+    chamber_generation: String,
     request_id: String,
+    reservation_id: Option<String>,
     final_status: crate::call_request::CallRequestStatus,
+    finalized: bool,
+}
+
+impl OutboundCallGuard {
+    fn mark_operator_responded(&mut self) {
+        self.final_status = crate::call_request::CallRequestStatus::Completed;
+    }
+
+    fn did_operator_respond(&self) -> bool {
+        self.final_status == crate::call_request::CallRequestStatus::Completed
+    }
+
+    fn run_finalize(
+        app_tx: &tokio::sync::broadcast::Sender<SseEvent>,
+        chamber_id: &str,
+        chamber_path: &std::path::Path,
+        chamber_generation: &str,
+        request_id: &str,
+        reservation_id: Option<&str>,
+        final_status: crate::call_request::CallRequestStatus,
+    ) {
+        let now = Local::now().naive_local();
+        match crate::call_request::finish_call_request_checked(
+            chamber_path,
+            request_id,
+            reservation_id,
+            final_status,
+            Some(chamber_generation),
+            now,
+        ) {
+            Ok(maybe_written) => {
+                if let Some((written, msg)) = maybe_written {
+                    let msg_id = crate::chamber_status::message_id_for_path("inbox", &written);
+                    let _ = app_tx.send(SseEvent::NewMessage {
+                        id: msg_id,
+                        chamber_id: chamber_id.to_string(),
+                        direction: "inbox".into(),
+                        from: msg.from,
+                        subject: msg.subject,
+                        body: msg.body,
+                        timestamp: msg.timestamp.format("%Y-%m-%dT%H:%M:%S").to_string(),
+                        is_question: false,
+                        thread_id: None,
+                        shared_from: None,
+                        kind: None,
+                        call_meta: None,
+                        call_request: None,
+                    });
+                }
+                let reason = match final_status {
+                    crate::call_request::CallRequestStatus::Completed => "completed",
+                    crate::call_request::CallRequestStatus::Missed => "missed",
+                    crate::call_request::CallRequestStatus::Declined => "declined",
+                    _ => "ended",
+                };
+                let _ = app_tx.send(SseEvent::CallClaimed {
+                    chamber_id: chamber_id.to_string(),
+                    request_id: request_id.to_string(),
+                    reason: reason.to_string(),
+                });
+                let _ = app_tx.send(SseEvent::StatusChange {
+                    chamber_id: chamber_id.to_string(),
+                });
+            }
+            Err(err) => {
+                eprintln!("[voice] failed to finalize outbound call request {request_id}: {err:#}");
+            }
+        }
+    }
+
+    /// Finalize explicitly on the blocking pool (used before remote
+    /// summarization so disk state and SSE notifications update immediately).
+    async fn finalize_now(&mut self) {
+        if self.finalized {
+            return;
+        }
+        self.finalized = true;
+        let app_tx = self.app_tx.clone();
+        let chamber_id = self.chamber_id.clone();
+        let chamber_path = self.chamber_path.clone();
+        let chamber_generation = self.chamber_generation.clone();
+        let request_id = self.request_id.clone();
+        let reservation_id = self.reservation_id.clone();
+        let final_status = self.final_status;
+        let _ = tokio::task::spawn_blocking(move || {
+            Self::run_finalize(
+                &app_tx,
+                &chamber_id,
+                &chamber_path,
+                &chamber_generation,
+                &request_id,
+                reservation_id.as_deref(),
+                final_status,
+            );
+        })
+        .await;
+    }
 }
 
 impl Drop for OutboundCallGuard {
     fn drop(&mut self) {
-        let _ = crate::call_request::finish_call_request(
+        if self.finalized {
+            return;
+        }
+        self.finalized = true;
+        Self::run_finalize(
+            &self.app_tx,
+            &self.chamber_id,
             &self.chamber_path,
+            &self.chamber_generation,
             &self.request_id,
+            self.reservation_id.as_deref(),
             self.final_status,
-            Local::now().naive_local(),
         );
     }
 }
@@ -180,17 +302,63 @@ pub async fn run_voice_session(
     auth_ctx: Option<Arc<AuthCtx>>,
     permit: VoiceSessionPermit,
 ) {
-    let mut outbound_guard = ticket.call_request.as_ref().map(|req| OutboundCallGuard {
-        chamber_path: chamber_path.clone(),
-        request_id: req.id.clone(),
-        final_status: crate::call_request::CallRequestStatus::Completed,
-    });
+    let chamber_generation = if !ticket.chamber_generation.is_empty() {
+        ticket.chamber_generation.clone()
+    } else {
+        crate::lifecycle::chamber_generation(&chamber_path)
+    };
     let (raw_client_tx, mut client_rx) = socket.split();
     let client_out = OutboundClient::spawn(raw_client_tx);
+
+    // Commit the ticket's call-request reservation now that the WebSocket is
+    // live and the session permit is held; if the reservation expired in flight,
+    // abort cleanly instead of running an orphaned call.
+    if let Some(ref req) = ticket.call_request {
+        if let Some(ref res_id) = req.reservation_id {
+            let path_for_commit = chamber_path.clone();
+            let req_id = req.id.clone();
+            let res_id_owned = res_id.clone();
+            let committed = tokio::task::spawn_blocking(move || {
+                crate::call_request::commit_call_request_claim(
+                    &path_for_commit,
+                    &req_id,
+                    &res_id_owned,
+                )
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(false);
+            if !committed {
+                client_out
+                    .send_json_and_close(Some(&json!({
+                        "type": "error",
+                        "message": "Call reservation expired before connection completed. Please try again."
+                    })))
+                    .await;
+                return;
+            }
+        }
+    }
+
+    let mut outbound_guard = ticket.call_request.as_ref().map(|req| OutboundCallGuard {
+        app_tx: app.tx.clone(),
+        chamber_id: chamber_id.clone(),
+        chamber_path: chamber_path.clone(),
+        chamber_generation: chamber_generation.clone(),
+        request_id: req.id.clone(),
+        reservation_id: req.reservation_id.clone(),
+        // Default to unanswered (Missed) until the operator actually participates.
+        final_status: crate::call_request::CallRequestStatus::Missed,
+        finalized: false,
+    });
 
     let (factory, voice_cfg) = match app.voice.resolve_factory() {
         Ok(pair) => pair,
         Err(err) => {
+            if let Some(ref mut g) = outbound_guard {
+                g.finalize_now().await;
+            }
             client_out
                 .send_json_and_close(Some(
                     &json!({ "type": "error", "message": format!("Voice unavailable: {err}") }),
@@ -206,7 +374,6 @@ pub async fn run_voice_session(
     let max_secs = voice_cfg.max_call_secs_for_role(&ticket.role);
     let started_at = Local::now().naive_local();
     let start_instant = Instant::now();
-    let chamber_generation = crate::lifecycle::chamber_generation(&chamber_path);
 
     client_out.send_json(
         &json!({ "type": "state", "state": "connecting", "detail": "Loading project context…" }),
@@ -232,6 +399,9 @@ pub async fn run_voice_session(
         {
             Ok(res) => res,
             Err(err) => {
+                if let Some(ref mut g) = outbound_guard {
+                    g.finalize_now().await;
+                }
                 client_out
                     .send_json_and_close(Some(&json!({
                         "type": "error",
@@ -281,6 +451,9 @@ pub async fn run_voice_session(
                 match res {
                     Ok(Ok(handle)) => break handle,
                     Ok(Err(err)) => {
+                        if let Some(ref mut g) = outbound_guard {
+                            g.finalize_now().await;
+                        }
                         client_out
                             .send_json_and_close(Some(&json!({
                                 "type": "error",
@@ -290,6 +463,9 @@ pub async fn run_voice_session(
                         return;
                     }
                     Err(_) => {
+                        if let Some(ref mut g) = outbound_guard {
+                            g.finalize_now().await;
+                        }
                         client_out
                             .send_json_and_close(Some(&json!({
                                 "type": "error",
@@ -312,6 +488,9 @@ pub async fn run_voice_session(
                                     let _ = client_out.send_json(&json!({ "type": "pong" }));
                                 }
                                 "hangup" => {
+                                    if let Some(ref mut g) = outbound_guard {
+                                        g.finalize_now().await;
+                                    }
                                     client_out.close().await;
                                     return;
                                 }
@@ -321,6 +500,9 @@ pub async fn run_voice_session(
                     }
                     Some(Ok(AxumWsMessage::Binary(_))) | Some(Ok(AxumWsMessage::Pong(_))) => {}
                     Some(Ok(AxumWsMessage::Close(_))) | Some(Err(_)) | None => {
+                        if let Some(ref mut g) = outbound_guard {
+                            g.finalize_now().await;
+                        }
                         client_out.close().await;
                         return;
                     }
@@ -336,6 +518,7 @@ pub async fn run_voice_session(
     let delegated_log = Arc::new(Mutex::new(Vec::new()));
     let tool_ctx = Arc::new(ToolExecCtx {
         chamber_id: chamber_id.clone(),
+        chamber_generation: chamber_generation.clone(),
         caller_name: ticket.caller_name.clone(),
         call_id: call_id.clone(),
         is_owner,
@@ -406,7 +589,7 @@ pub async fn run_voice_session(
                             } else {
                                 pcm.to_vec()
                             };
-                            try_send_provider(&provider_cmd, ProviderCommand::SendAudioPcm16k(bounded));
+                            try_send_provider_audio(&provider_cmd, bounded);
                         }
                     }
                     Some(Ok(AxumWsMessage::Text(text))) => {
@@ -416,13 +599,17 @@ pub async fn run_voice_session(
                                     let _ = client_out.send_json(&json!({ "type": "pong" }));
                                 }
                                 "mute" => {
-                                    try_send_provider(&provider_cmd, ProviderCommand::Mute);
+                                    send_provider_ctrl(&provider_cmd, ProviderCommand::Mute).await;
                                 }
                                 "unmute" => {
-                                    try_send_provider(&provider_cmd, ProviderCommand::Unmute);
+                                    send_provider_ctrl(&provider_cmd, ProviderCommand::Unmute).await;
                                 }
                                 "interrupt" => {
-                                    try_send_provider(&provider_cmd, ProviderCommand::CancelResponse);
+                                    send_provider_ctrl(
+                                        &provider_cmd,
+                                        ProviderCommand::CancelResponse,
+                                    )
+                                    .await;
                                 }
                                 "note" => {
                                     let raw_note = val
@@ -439,18 +626,22 @@ pub async fn run_voice_session(
                                         } else {
                                             notes_sent += 1;
                                             let note = truncate_chars(raw_note, MAX_NOTE_CHARS);
+                                            if let Some(ref mut g) = outbound_guard {
+                                                g.mark_operator_responded();
+                                            }
                                             push_turn(
                                                 &mut record,
                                                 &mut retained_transcript_chars,
                                                 format!("{} (note)", ticket.caller_name),
                                                 &note,
                                             );
-                                            try_send_provider(
+                                            send_provider_ctrl(
                                                 &provider_cmd,
                                                 ProviderCommand::InjectContext(format!(
                                                     "[Caller pasted note]: {note}"
                                                 )),
-                                            );
+                                            )
+                                            .await;
                                             let _ = client_out.send_json(&json!({
                                                 "type": "caption",
                                                 "speaker": "user",
@@ -558,6 +749,9 @@ pub async fn run_voice_session(
                     }
                     ProviderEvent::UserTranscript { text, is_final } => {
                         if is_final && !text.trim().is_empty() {
+                            if let Some(ref mut g) = outbound_guard {
+                                g.mark_operator_responded();
+                            }
                             push_turn(
                                 &mut record,
                                 &mut retained_transcript_chars,
@@ -613,7 +807,11 @@ pub async fn run_voice_session(
                                     output: "Error: too many concurrent tool calls in flight; try again shortly.".into(),
                                 })
                                 .collect();
-                            try_send_provider(&provider_cmd, ProviderCommand::SendToolResults(busy_results));
+                            send_provider_ctrl(
+                                &provider_cmd,
+                                ProviderCommand::SendToolResults(busy_results),
+                            )
+                            .await;
                             continue;
                         }
                         let ctx = Arc::clone(&tool_ctx);
@@ -690,7 +888,11 @@ pub async fn run_voice_session(
                             output: outcome.output,
                         });
                     }
-                    try_send_provider(&provider_cmd, ProviderCommand::SendToolResults(results));
+                    send_provider_ctrl(
+                        &provider_cmd,
+                        ProviderCommand::SendToolResults(results),
+                    )
+                    .await;
                 }
             }
 
@@ -706,9 +908,11 @@ pub async fn run_voice_session(
                     ..
                 }) = sse
                 {
+                    let is_private_call_request = kind.as_deref() == Some("call_request");
                     if ev_chamber == chamber_id
                         && direction == "outbox"
                         && kind.as_deref() != Some("call_summary")
+                        && (is_owner || !is_private_call_request)
                     {
                         let title = if subject.trim().is_empty() {
                             format!("Chamber agent ({from}) replied")
@@ -722,13 +926,14 @@ pub async fn run_voice_session(
                             "title": title,
                             "body": truncate_chars(&body, 3_000),
                         }));
-                        try_send_provider(
+                        send_provider_ctrl(
                             &provider_cmd,
                             ProviderCommand::InjectContext(format!(
                                 "[Background chamber agent update from {from}]: {}",
                                 truncate_chars(&body, 1_200)
                             )),
-                        );
+                        )
+                        .await;
                     }
                 }
             }
@@ -789,7 +994,7 @@ pub async fn run_voice_session(
     // Shut down the provider transport cleanly and await bounded exit BEFORE
     // releasing the concurrency permit so a replacement call never overlaps a
     // still-live upstream provider socket.
-    try_send_provider(&provider_cmd, ProviderCommand::Close);
+    send_provider_ctrl(&provider_cmd, ProviderCommand::Close).await;
     drop(provider_cmd);
     if let Some(shutdown) = provider_shutdown {
         shutdown.shutdown_and_wait(PROVIDER_SHUTDOWN_TIMEOUT).await;
@@ -803,55 +1008,27 @@ pub async fn run_voice_session(
         record.turns.len()
     );
 
-    // If the operator answered an agent-initiated call and hung up before
-    // speaking (or disconnected before responding), mark it missed and wake
-    // the chamber agent via inbox so it posts a concise text summary instead.
-    if let Some(ref req) = ticket.call_request {
-        let operator_responded = record
-            .turns
-            .iter()
-            .any(|t| !t.speaker.eq_ignore_ascii_case("agent"));
-        if !operator_responded {
-            if let Some(ref mut guard) = outbound_guard {
-                guard.final_status = crate::call_request::CallRequestStatus::Missed;
-            }
-            let dir_for_notify = chamber_path.clone();
-            let req_for_notify = req.clone();
-            let now_for_notify = Local::now().naive_local();
-            if let Ok(Ok((written, msg))) = tokio::task::spawn_blocking(move || {
-                crate::call_request::notify_agent_call_unanswered(
-                    &dir_for_notify,
-                    &req_for_notify,
-                    crate::call_request::UnansweredReason::HungUpEarly,
-                    now_for_notify,
-                )
-            })
-            .await
-            {
-                let msg_id = crate::chamber_status::message_id_for_path("inbox", &written);
-                let _ = app.tx.send(SseEvent::NewMessage {
-                    id: msg_id,
-                    chamber_id: chamber_id.clone(),
-                    direction: "inbox".into(),
-                    from: msg.from,
-                    subject: msg.subject,
-                    body: msg.body,
-                    timestamp: msg.timestamp.format("%Y-%m-%dT%H:%M:%S").to_string(),
-                    is_question: false,
-                    thread_id: None,
-                    shared_from: None,
-                    kind: None,
-                    call_meta: None,
-                    call_request: None,
-                });
-            }
-            let _ = app.tx.send(SseEvent::StatusChange {
-                chamber_id: chamber_id.clone(),
-            });
+    // Finalize the outbound call request BEFORE running remote summarization
+    // (which can take up to 60s) so disk state, missed-call badges, and the
+    // chamber agent's text-summary fallback are immediately consistent.
+    if !record.delegated_tasks.is_empty() {
+        if let Some(ref mut g) = outbound_guard {
+            g.mark_operator_responded();
         }
     }
+    let skip_unanswered_outbound_summary = outbound_guard
+        .as_ref()
+        .is_some_and(|g| !g.did_operator_respond());
+    if let Some(ref mut g) = outbound_guard {
+        g.finalize_now().await;
+    }
 
-    let summary_event =
+    let summary_event = if skip_unanswered_outbound_summary {
+        // The operator hung up before speaking on an outbound call; the chamber
+        // agent is already woken to post a concise text summary — skip writing
+        // a redundant assistant-only greeting Call Summary.
+        None
+    } else {
         match finalize_call(record, voice_cfg.summarizer.clone(), app.tx.clone()).await {
             Ok(Some(message_id)) if client_alive => Some(
                 json!({ "type": "summary_ready", "message_id": message_id, "reason": exit_reason }),
@@ -861,7 +1038,8 @@ pub async fn run_voice_session(
                 eprintln!("[voice:{short_id}] failed to finalize voice call summary: {err:#}");
                 None
             }
-        };
+        }
+    };
 
     if client_alive {
         client_out.send_json_and_close(summary_event.as_ref()).await;

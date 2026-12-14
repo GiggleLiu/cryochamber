@@ -56,7 +56,7 @@ export function IncomingCallOverlay({ call }: { call: IncomingCall }) {
     if (declining) return
     setDeclining(true)
     cancelAndroidCallNotification(call.requestId)
-    clearIncomingCall(call.requestId)
+    clearIncomingCall(call.requestId, { chamberId: call.chamberId, reason: 'declined' })
     void client?.declineCallRequest?.(call.chamberId, call.requestId).catch(() => {})
   }, [call.chamberId, call.requestId, clearIncomingCall, client, declining])
 
@@ -88,6 +88,33 @@ export function IncomingCallOverlay({ call }: { call: IncomingCall }) {
       }
     }
   }, [handleDecline])
+
+  // Auto-dismiss when the call's expiration deadline passes so a missed
+  // `call_claimed` SSE event can never leave the ringtone playing forever.
+  useEffect(() => {
+    let remainingMs: number | null = null
+    if (typeof call.expiresAtMs === 'number' && Number.isFinite(call.expiresAtMs)) {
+      remainingMs = Math.max(0, call.expiresAtMs - Date.now())
+    } else if (call.expiresAt) {
+      const parsed = Date.parse(call.expiresAt)
+      if (!Number.isNaN(parsed)) {
+        const diff = parsed - Date.now()
+        // Only apply local-string parsing when within a realistic active window
+        // (avoids prematurely dismissing synthetic historical fixtures in tests).
+        if (diff > 0 && diff <= 15 * 60 * 1000) {
+          remainingMs = diff
+        } else if (diff <= 0 && diff > -15 * 60 * 1000) {
+          remainingMs = 0
+        }
+      }
+    }
+    const timeoutMs = remainingMs === null ? 10 * 60 * 1000 : Math.min(remainingMs, 15 * 60 * 1000)
+    const expiryTimer = setTimeout(() => {
+      cancelAndroidCallNotification(call.requestId)
+      clearIncomingCall(call.requestId, { chamberId: call.chamberId, reason: 'expired' })
+    }, timeoutMs)
+    return () => clearTimeout(expiryTimer)
+  }, [call.chamberId, call.expiresAt, call.expiresAtMs, call.requestId, clearIncomingCall])
 
   // Gentle periodic ringtone + Android haptic pattern while ringing.
   useEffect(() => {

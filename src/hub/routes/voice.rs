@@ -24,14 +24,15 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::call_request::{
-    claim_call_request, decline_call_request, is_valid_request_id, list_ringing,
-    notify_agent_call_unanswered, ClaimOutcome, DeclineOutcome, UnansweredReason,
+    decline_call_request_with_notify, is_valid_request_id, list_ringing,
+    release_call_request_reservation, reserve_call_request, ClaimOutcome, DeclineOutcome,
+    ReleaseOutcome,
 };
 use crate::hub::auth::{AuthCtx, BearerToken};
 use crate::hub::config::OwnerName;
 use crate::hub::state::{AppState, SseEvent};
 use crate::hub::tokens::Role;
-use crate::hub::voice::{MintTicketError, VOICE_TICKET_TTL};
+use crate::hub::voice::{release_ticket_reservation, MintTicketError, VOICE_TICKET_TTL};
 
 /// Maximum single WebSocket frame / message accepted from a voice client.
 /// Legitimate PCM frames are 3.2 KiB (100 ms @ 16 kHz) and control JSON frames
@@ -103,7 +104,16 @@ pub async fn post_voice_ticket(
         .flatten()
         .and_then(|cfg| cfg.max_call_secs_for_role(&resolved_role));
 
-    let claimed_request = if let Some(req_id) = parsed_body
+    // Pre-check admission limits before reserving an outbound call request so a
+    // 429 cap error never temporarily takes a ringing call off other devices.
+    if let Err(err) = app.voice.check_can_mint(&resolved_role, auth_role.as_ref()) {
+        return mint_error_response(err);
+    }
+
+    let chamber_generation = crate::lifecycle::chamber_generation(&chamber_path);
+    let reservation_ttl_secs = VOICE_TICKET_TTL.as_secs() + 5;
+
+    let reserved_request = if let Some(req_id) = parsed_body
         .call_request_id
         .as_deref()
         .map(str::trim)
@@ -123,23 +133,14 @@ pub async fn post_voice_ticket(
             )
                 .into_response();
         }
-        match claim_call_request(
+        match reserve_call_request(
             &chamber_path,
             req_id,
             Local::now().naive_local(),
+            reservation_ttl_secs,
             parsed_body.callback,
         ) {
-            Ok(ClaimOutcome::Claimed(req)) => {
-                let _ = app.tx.send(SseEvent::CallClaimed {
-                    chamber_id: entry.id.clone(),
-                    request_id: req.id.clone(),
-                    reason: "answered".to_string(),
-                });
-                let _ = app.tx.send(SseEvent::StatusChange {
-                    chamber_id: entry.id.clone(),
-                });
-                Some(req)
-            }
+            Ok(ClaimOutcome::Claimed(req)) => Some(*req),
             Ok(ClaimOutcome::AlreadyClaimed) => {
                 return (
                     StatusCode::CONFLICT,
@@ -166,7 +167,7 @@ pub async fn post_voice_ticket(
             Err(err) => {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": format!("Failed to claim call request: {err}") })),
+                    Json(json!({ "error": format!("Failed to reserve call request: {err}") })),
                 )
                     .into_response();
             }
@@ -177,39 +178,40 @@ pub async fn post_voice_ticket(
 
     let ticket = match app.voice.mint_ticket_with_request(
         entry.id.clone(),
+        chamber_path.clone(),
+        chamber_generation,
         resolved_role.clone(),
         auth_role,
         caller_name,
         bearer_str,
-        claimed_request,
+        reserved_request.clone(),
     ) {
         Ok(t) => t,
-        Err(MintTicketError::TooManyActiveSessions) => {
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(json!({
-                    "error": "A voice call is already active for this link. End the current call before starting another."
-                })),
-            )
-                .into_response();
-        }
-        Err(MintTicketError::TooManyPendingTickets) => {
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(json!({
-                    "error": "Too many pending voice connection attempts. Wait a moment and try again."
-                })),
-            )
-                .into_response();
-        }
-        Err(MintTicketError::Internal(err)) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("could not mint voice ticket: {err}") })),
-            )
-                .into_response();
+        Err(err) => {
+            if let Some(ref req) = reserved_request {
+                if let Some(ref res_id) = req.reservation_id {
+                    let _ = release_call_request_reservation(
+                        &chamber_path,
+                        &req.id,
+                        res_id,
+                        Local::now().naive_local(),
+                    );
+                }
+            }
+            return mint_error_response(err);
         }
     };
+
+    if let Some(ref req) = reserved_request {
+        let _ = app.tx.send(SseEvent::CallClaimed {
+            chamber_id: entry.id.clone(),
+            request_id: req.id.clone(),
+            reason: "answered".to_string(),
+        });
+        let _ = app.tx.send(SseEvent::StatusChange {
+            chamber_id: entry.id.clone(),
+        });
+    }
 
     let encoded_id = urlencoding::encode(&entry.id);
     (
@@ -258,11 +260,23 @@ pub async fn get_voice_ws(
     let auth_ctx = auth_ctx.map(|Extension(ctx)| ctx);
     if let (Some(ref ctx), Some(ref bearer)) = (&auth_ctx, &ticket.bearer) {
         if ctx.resolve(bearer).is_none() {
+            broadcast_release_outcome(
+                &app,
+                &entry.id,
+                &entry.name,
+                release_ticket_reservation(&ticket),
+            );
             return StatusCode::UNAUTHORIZED.into_response();
         }
     }
 
     let Some(permit) = app.voice.acquire_session(&ticket) else {
+        broadcast_release_outcome(
+            &app,
+            &entry.id,
+            &entry.name,
+            release_ticket_reservation(&ticket),
+        );
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(json!({
@@ -274,7 +288,15 @@ pub async fn get_voice_ws(
 
     let ws = match ws {
         Ok(ws) => ws,
-        Err(rejection) => return rejection.into_response(),
+        Err(rejection) => {
+            broadcast_release_outcome(
+                &app,
+                &entry.id,
+                &entry.name,
+                release_ticket_reservation(&ticket),
+            );
+            return rejection.into_response();
+        }
     };
 
     let chamber_id = entry.id;
@@ -318,6 +340,7 @@ pub async fn get_ringing_calls(State(app): State<Arc<AppState>>) -> Response {
                 });
             }
             for req in ringing {
+                let expires_at_ms = req.expires_at_utc_ms(now);
                 calls.push(json!({
                     "chamber_id": chamber_id,
                     "chamber_name": chamber_name,
@@ -328,6 +351,7 @@ pub async fn get_ringing_calls(State(app): State<Arc<AppState>>) -> Response {
                     "urgency": req.urgency.as_str(),
                     "created_at": req.created_at,
                     "expires_at": req.expires_at,
+                    "expires_at_ms": expires_at_ms,
                 }));
             }
         }
@@ -353,16 +377,14 @@ pub async fn post_decline_call_request(
             .into_response();
     }
     let now = Local::now().naive_local();
-    match decline_call_request(&chamber_path, &req_id, now) {
-        Ok(DeclineOutcome::Declined(req)) => {
+    match decline_call_request_with_notify(&chamber_path, &req_id, now) {
+        Ok((DeclineOutcome::Declined(req), written_msg)) => {
             let _ = app.tx.send(SseEvent::CallClaimed {
                 chamber_id: entry.id.clone(),
                 request_id: req.id.clone(),
                 reason: "declined".to_string(),
             });
-            if let Ok((written, msg)) =
-                notify_agent_call_unanswered(&chamber_path, &req, UnansweredReason::Declined, now)
-            {
+            if let Some((written, msg)) = written_msg {
                 let msg_id = crate::chamber_status::message_id_for_path("inbox", &written);
                 let _ = app.tx.send(SseEvent::NewMessage {
                     id: msg_id,
@@ -385,12 +407,12 @@ pub async fn post_decline_call_request(
             });
             (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
         }
-        Ok(DeclineOutcome::NotRinging) => (
+        Ok((DeclineOutcome::NotRinging, _)) => (
             StatusCode::CONFLICT,
             Json(json!({ "error": "This call request is no longer ringing." })),
         )
             .into_response(),
-        Ok(DeclineOutcome::NotFound) => (
+        Ok((DeclineOutcome::NotFound, _)) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "Call request not found." })),
         )
@@ -400,5 +422,74 @@ pub async fn post_decline_call_request(
             Json(json!({ "error": format!("Failed to decline call request: {err}") })),
         )
             .into_response(),
+    }
+}
+
+fn mint_error_response(err: MintTicketError) -> Response {
+    match err {
+        MintTicketError::TooManyActiveSessions => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": "A voice call is already active for this link. End the current call before starting another."
+            })),
+        )
+            .into_response(),
+        MintTicketError::TooManyPendingTickets => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": "Too many pending voice connection attempts. Wait a moment and try again."
+            })),
+        )
+            .into_response(),
+        MintTicketError::Internal(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("could not mint voice ticket: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+fn broadcast_release_outcome(
+    app: &AppState,
+    chamber_id: &str,
+    chamber_name: &str,
+    outcome: Option<ReleaseOutcome>,
+) {
+    let now = Local::now().naive_local();
+    match outcome {
+        Some(ReleaseOutcome::RestoredRinging(req)) => {
+            let expires_at_ms = req.expires_at_utc_ms(now);
+            let _ = app.tx.send(SseEvent::CallRing {
+                chamber_id: chamber_id.to_string(),
+                chamber_name: chamber_name.to_string(),
+                request_id: req.id,
+                subject: req.subject,
+                brief: req.brief,
+                files: req.files,
+                urgency: req.urgency.as_str().to_string(),
+                created_at: req.created_at,
+                expires_at: req.expires_at,
+                expires_at_ms,
+            });
+            let _ = app.tx.send(SseEvent::StatusChange {
+                chamber_id: chamber_id.to_string(),
+            });
+        }
+        Some(ReleaseOutcome::ExpiredToMissed(req)) => {
+            let _ = app.tx.send(SseEvent::CallClaimed {
+                chamber_id: chamber_id.to_string(),
+                request_id: req.id,
+                reason: "expired".to_string(),
+            });
+            let _ = app.tx.send(SseEvent::StatusChange {
+                chamber_id: chamber_id.to_string(),
+            });
+        }
+        Some(ReleaseOutcome::RestoredOther(_)) => {
+            let _ = app.tx.send(SseEvent::StatusChange {
+                chamber_id: chamber_id.to_string(),
+            });
+        }
+        Some(ReleaseOutcome::NotMatching) | None => {}
     }
 }

@@ -31,6 +31,10 @@ impl MessageStore {
         message::read_inbox(&self.dir)
     }
 
+    pub fn read_inbox_readonly_named(&self) -> Result<Vec<(String, Message)>> {
+        message::read_inbox_readonly(&self.dir)
+    }
+
     pub fn read_inbox_archive_named(&self) -> Result<Vec<(String, Message)>> {
         message::read_inbox_archive(&self.dir)
     }

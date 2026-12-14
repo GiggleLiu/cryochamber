@@ -3,7 +3,7 @@ import { isUnauthorized, type Chamber, type ChamberMessage } from '../api/types'
 import { isSseStall } from '../api/sse'
 import { HubClient, toIncomingCall } from '../api/hubClient'
 import { HubRouter, type ConsoleClient } from '../api/hubRouter'
-import { chamberKey } from '../lib/hubKeys'
+import { chamberKey, splitChamberKey } from '../lib/hubKeys'
 import { isCertPinMismatch } from '../lib/pinnedFetch'
 import { useAppStore } from '../store/appStore'
 import { emitChamberEvent } from '../store/chamberEvents'
@@ -127,6 +127,25 @@ export function useEventLoop(): void {
           // re-fetches its history over whatever the events left behind.
           store.getState().setChambersForHub(hubId, chambers)
           store.getState().setConnectionForHub(hubId, 'live')
+          // If this hub still has any locally ringing calls from before a
+          // disconnect/resync, reconcile against the server so any call answered,
+          // declined, or expired while offline stops ringing immediately.
+          const hasLocalRingsForHub = store
+            .getState()
+            .incomingCalls.some((c) => splitChamberKey(c.chamberId).hubId === hubId)
+          if (hasLocalRingsForHub) {
+            const fetchRinging =
+              hubId !== '' && storeClient instanceof HubRouter
+                ? storeClient.listRingingCallsFor(hubId)
+                : client.listRingingCalls?.()
+            if (fetchRinging) {
+              void fetchRinging
+                .then((live) => {
+                  if (!stopped) store.getState().reconcileHubCalls(hubId, live)
+                })
+                .catch(() => {})
+            }
+          }
           // A successful index read says nothing about the stream that follows:
           // resetting the backoff here made a connection that dies instantly
           // retry forever at one second. The reset waits for proof — a first
@@ -219,8 +238,16 @@ export function useEventLoop(): void {
               }
               if (event === 'call_claimed') {
                 try {
-                  const { request_id } = JSON.parse(payload) as { request_id?: string }
-                  store.getState().clearIncomingCall(request_id)
+                  const { chamber_id, request_id, reason } = JSON.parse(payload) as {
+                    chamber_id?: string
+                    request_id?: string
+                    reason?: string
+                  }
+                  store.getState().clearIncomingCall(request_id, {
+                    hubId,
+                    chamberId: chamber_id ? chamberKey(hubId, chamber_id) : undefined,
+                    reason,
+                  })
                 } catch {
                   /* malformed payload */
                 }

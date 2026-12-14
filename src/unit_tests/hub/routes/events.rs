@@ -381,6 +381,7 @@ async fn call_ring_and_claimed_events_are_owner_only() {
             urgency: "urgent".into(),
             created_at: "2026-06-01T10:00:00".into(),
             expires_at: "2026-06-01T10:01:30".into(),
+            expires_at_ms: 1_800_000_090_000,
         })
         .unwrap();
     app.tx

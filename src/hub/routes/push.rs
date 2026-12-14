@@ -18,7 +18,8 @@ use crate::hub::state::AppState;
 /// `GET /api/push/vapid-key` — return the hub's base64url P-256 VAPID public
 /// key (auto-generated on first call) and active subscription count.
 pub async fn get_vapid_key(State(app): State<Arc<AppState>>) -> Response {
-    match app.push.vapid_public_info() {
+    let owner_gen = app.owner_generation();
+    match app.push.vapid_public_info_for_owner(owner_gen.as_deref()) {
         Ok((public_key, subscription_count)) => (
             StatusCode::OK,
             Json(json!({
@@ -55,11 +56,13 @@ pub async fn post_subscribe(
     State(app): State<Arc<AppState>>,
     Json(body): Json<SubscribeBody>,
 ) -> Response {
-    match app.push.subscribe(
+    let owner_gen = app.owner_generation();
+    match app.push.subscribe_for_owner(
         &body.endpoint,
         &body.keys.p256dh,
         &body.keys.auth,
         body.label,
+        owner_gen,
     ) {
         Ok(count) => (
             StatusCode::OK,
@@ -111,8 +114,12 @@ pub async fn post_test_push(State(app): State<Arc<AppState>>) -> Response {
         "brief": "Your device will ring here when an agent calls you.",
         "urgency": "normal",
     });
+    let owner_gen = app.owner_generation();
     let res = tokio::task::spawn_blocking(move || {
-        let (delivered, pruned) = app_clone.push.send_to_all(&payload, 60)?;
+        let (delivered, pruned) =
+            app_clone
+                .push
+                .send_to_all_for_owner(&payload, 60, owner_gen.as_deref())?;
         let webhook_sent = if let Some(outbound) = app_clone
             .voice
             .load_config()

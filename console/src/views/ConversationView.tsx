@@ -321,8 +321,13 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
         if (cancelled) return
         pageLoaded.current = chamberId
         const preserveOlder = loadedOlderRef.current
-        useAppStore.getState().setMessages(chamberId, page.messages, { preserveOlder })
-        if (!preserveOlder) setNextPage(page.next)
+        const preserved = useAppStore
+          .getState()
+          .setMessages(chamberId, page.messages, { preserveOlder })
+        if (!preserveOlder || !preserved) {
+          loadedOlderRef.current = false
+          setNextPage(page.next)
+        }
       })
       .catch((e) => {
         if (cancelled) return

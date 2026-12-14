@@ -84,7 +84,13 @@ export async function bootApp(rt: AppRuntime): Promise<void> {
         // it back would resurrect the removed entry — token included — or
         // clobber the fresh token with this stale one.
         const current = store.hubs.find((h) => h.id === hub.id)
-        if (!current || current.token !== hub.token) return
+        if (
+          !current ||
+          current.token !== hub.token ||
+          JSON.stringify(current.trust) !== JSON.stringify(hub.trust)
+        ) {
+          return
+        }
         store.setHubIdentity(hub.id, {
           role: who.role,
           access: who.access ?? (who.role === 'owner' ? 'owner' : 'collaborator'),

@@ -5,6 +5,7 @@ import { isUnauthorized } from '../api/types'
 import { registerBackHandler } from '../lib/backStack'
 import { splitChamberKey } from '../lib/hubKeys'
 import {
+  AudioActivationRequiredError,
   buildVoiceWsUrl,
   prewarmVoiceAudio,
   VoiceSession,
@@ -81,7 +82,10 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   const [warning, setWarning] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [needsAudioActivation, setNeedsAudioActivation] = useState(false)
   const [confirmEnd, setConfirmEnd] = useState(false)
+  const clientRef = useRef(client)
+  clientRef.current = client
 
   const dialogRef = useRef<HTMLDialogElement>(null)
   const haloRef = useRef<HTMLDivElement>(null)
@@ -145,7 +149,8 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   }, [handleBackAction])
 
   useEffect(() => {
-    if (!client?.createVoiceTicket) {
+    const activeClient = clientRef.current
+    if (!activeClient?.createVoiceTicket) {
       setError('This hub client does not support voice calls.')
       setPhase('ended')
       return
@@ -155,12 +160,14 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
     let timer: ReturnType<typeof setInterval> | null = null
     userHungUpRef.current = false
     hasErrorRef.current = false
+    setMuted(false)
     setPhase('connecting')
     setDetail('Preparing microphone…')
     setElapsed(0)
     setWarning(null)
     setNotice(null)
     setError(null)
+    setNeedsAudioActivation(false)
     setConfirmEnd(false)
 
     const session = new VoiceSession({
@@ -265,16 +272,16 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
     void (async () => {
       try {
         const baseUrl =
-          client instanceof HubClient
-            ? client.baseUrl()
-            : client instanceof HubRouter
-              ? client.hubForChamber(chamberId)?.url ?? ''
+          activeClient instanceof HubClient
+            ? activeClient.baseUrl()
+            : activeClient instanceof HubRouter
+              ? activeClient.hubForChamber(chamberId)?.url ?? ''
               : ''
-        const hub = client instanceof HubRouter ? client.hubForChamber(chamberId) : undefined
+        const hub = activeClient instanceof HubRouter ? activeClient.hubForChamber(chamberId) : undefined
         // Prepare microphone & AudioContext first so the 30s voice ticket is
         // minted only after permission is granted, immediately before connecting.
         await session.start(async () => {
-          const ticket = await client.createVoiceTicket!(
+          const ticket = await activeClient.createVoiceTicket!(
             chamberId,
             callRequestId
               ? { callRequestId, callback: callCallback || attempt > 0 }
@@ -289,6 +296,12 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
           endCall()
           return
         }
+        if (err instanceof AudioActivationRequiredError) {
+          setNeedsAudioActivation(true)
+          setPhase('connecting')
+          setDetail('Tap Connect to enable call audio')
+          return
+        }
         hasErrorRef.current = true
         setError(err instanceof Error ? err.message : 'Could not start voice call.')
         setPhase('ended')
@@ -301,7 +314,9 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
       session.dispose()
       sessionRef.current = null
     }
-  }, [chamberId, client, endCall, attempt, callRequestId, callCallback])
+    // Intentionally omit `client` so updating an unrelated hub in app mode
+    // never tears down and restarts an active voice call.
+  }, [chamberId, endCall, attempt, callRequestId, callCallback])
 
   // Auto-scroll live captions when pinned near the bottom, stopping if the user
   // scrolls up to re-read an earlier turn.
@@ -329,10 +344,18 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
     if (next) setUnreadCards(0)
   }
 
-  function submitNote() {
+  async function submitNote() {
     const text = noteText.trim()
     if (!text) return
-    sessionRef.current?.sendNote(text)
+    if (phase === 'connecting' || phase === 'ending' || phase === 'ended') {
+      setWarning('Wait until the voice call is connected before sending a note.')
+      return
+    }
+    const ok = await sessionRef.current?.sendNote(text)
+    if (!ok) {
+      setWarning('Could not send note — voice connection is not ready.')
+      return
+    }
     setNoteText('')
     setNoteOpen(false)
   }
@@ -340,6 +363,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   function retryCall() {
     prewarmVoiceAudio()
     setMuted(false)
+    setNeedsAudioActivation(false)
     setAttempt((n) => n + 1)
   }
 
@@ -416,6 +440,20 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
       {warning && (
         <div className="call-banner call-banner-warn" role="status">
           <span>{warning}</span>
+        </div>
+      )}
+
+      {needsAudioActivation && !error && (
+        <div className="call-banner call-banner-info" role="status">
+          <span>Your browser paused audio until you tap to connect.</span>
+          <div className="call-banner-actions">
+            <button type="button" className="call-chip-btn is-on" onClick={retryCall}>
+              Tap to connect
+            </button>
+            <button type="button" className="call-chip-btn" onClick={handleHangup}>
+              Cancel
+            </button>
+          </div>
         </div>
       )}
 
@@ -535,7 +573,14 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
             }}
             autoFocus
           />
-          <button type="button" className="call-chip-btn is-on" onClick={submitNote}>
+          <button
+            type="button"
+            className="call-chip-btn is-on"
+            onClick={() => void submitNote()}
+            disabled={
+              !noteText.trim() || phase === 'connecting' || phase === 'ending' || phase === 'ended'
+            }
+          >
             Send
           </button>
           <button
@@ -566,7 +611,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
           className={`call-ctrl-btn${noteOpen ? ' is-active' : ''}`}
           aria-label="Paste note or link"
           onClick={() => setNoteOpen((v) => !v)}
-          disabled={phase === 'ending' || phase === 'ended'}
+          disabled={phase === 'connecting' || phase === 'ending' || phase === 'ended'}
         >
           <Message size={20} />
           <span>Note</span>

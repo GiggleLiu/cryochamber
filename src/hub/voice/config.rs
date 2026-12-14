@@ -240,6 +240,14 @@ pub fn load_voice_config_at(path: &Path) -> Result<Option<VoiceConfig>> {
         .with_context(|| format!("reading voice config {}", path.display()))?;
     let cfg: VoiceConfig =
         toml::from_str(&raw).with_context(|| format!("parsing voice config {}", path.display()))?;
+    if let Some(ref window) = cfg.outbound_calls.quiet_hours {
+        let trimmed = window.trim();
+        if !trimmed.is_empty() {
+            crate::call_request::validate_quiet_hours(trimmed).with_context(|| {
+                format!("invalid [outbound_calls].quiet_hours in {}", path.display())
+            })?;
+        }
+    }
     Ok(Some(cfg))
 }
 
