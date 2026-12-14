@@ -211,30 +211,69 @@ jobs:
           files: cryochamber-${{ github.ref_name }}-android-arm64.apk
 
   # Build the macOS bundle from the native shell and attach it to the release.
+  # Customer macOS installers must be Developer ID signed and notarized: if no
+  # APPLE_* secrets are configured yet, skip the macOS job rather than falling
+  # back to ad-hoc signing; if only a subset is configured, fail fast so partial
+  # setups are caught.
   build-macos:
     name: macOS app
     needs: [verify, create-release]
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Check Apple signing credentials
+        id: apple-creds
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY_CONTENT }}
+        run: |
+          present=0
+          missing=()
+          for value in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_CONTENT; do
+            if [ -n "${!value}" ]; then
+              present=$((present + 1))
+            else
+              missing+=("$value")
+            fi
+          done
+          if [ "$present" -eq 0 ]; then
+            echo "::notice::Apple signing secrets are not configured; skipping signed macOS app build."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          elif [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Incomplete Apple signing configuration; missing: ${missing[*]}"
+            exit 1
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.apple-creds.outputs.ready == 'true'
+        uses: actions/checkout@v4
 
       - name: Install Rust stable
+        if: steps.apple-creds.outputs.ready == 'true'
         uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
+      - if: steps.apple-creds.outputs.ready == 'true'
+        uses: Swatinem/rust-cache@v2
         with:
           workspaces: app/src-tauri
 
-      - uses: actions/setup-node@v4
+      - if: steps.apple-creds.outputs.ready == 'true'
+        uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: console/package-lock.json
 
       - name: Install tauri-cli
+        if: steps.apple-creds.outputs.ready == 'true'
         run: cargo install tauri-cli --version 2.11.4 --locked
 
       - name: Build signed and notarized app
+        if: steps.apple-creds.outputs.ready == 'true'
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -254,6 +293,7 @@ jobs:
           cargo tauri build --bundles app
 
       - name: Verify notarization and package artifacts
+        if: steps.apple-creds.outputs.ready == 'true'
         run: |
           app="$(find app/src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app' | head -1)"
           test -n "$app" || { echo "::error::no .app produced"; exit 1; }
@@ -268,6 +308,7 @@ jobs:
             "cryochamber-${GITHUB_REF_NAME}-macos-arm64.dmg"
 
       - name: Attach to release
+        if: steps.apple-creds.outputs.ready == 'true'
         uses: softprops/action-gh-release@v1
         with:
           draft: true
