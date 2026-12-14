@@ -69,6 +69,8 @@ pub struct AppState {
     pub write_limiter: crate::hub::ratelimit::RateLimiter,
     /// Voice gateway config, provider factory, and single-use WS ticket store.
     pub voice: Arc<crate::hub::voice::VoiceHub>,
+    /// Owner Web Push VAPID keys and subscriptions for background call rings.
+    pub push: Arc<crate::hub::voice::push::PushHub>,
 }
 
 fn watcher_targets(idx: &ChamberIndex) -> (BTreeSet<PathBuf>, Vec<(String, String, PathBuf)>) {
@@ -128,12 +130,19 @@ impl AppState {
                 crate::hub::ratelimit::WRITE_REFILL_PER_MIN,
             ),
             voice: Arc::new(crate::hub::voice::VoiceHub::new()),
+            push: Arc::new(crate::hub::voice::push::PushHub::new()),
         }
     }
 
     /// Replace the voice gateway hub (used in integration tests with a mock provider).
     pub fn with_voice(mut self, voice: Arc<crate::hub::voice::VoiceHub>) -> Self {
         self.voice = voice;
+        self
+    }
+
+    /// Replace the Web Push store (used in integration tests).
+    pub fn with_push(mut self, push: Arc<crate::hub::voice::push::PushHub>) -> Self {
+        self.push = push;
         self
     }
 

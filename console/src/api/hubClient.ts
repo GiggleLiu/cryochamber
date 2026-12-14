@@ -27,6 +27,7 @@ export function toChamber(raw: Record<string, unknown>): Chamber {
     completed: raw.completed === true,
     archived: raw.archived === true,
     hasOpenQuestion: raw.has_open_question === true,
+    hasMissedCall: raw.has_missed_call === true,
   }
 }
 
@@ -417,6 +418,41 @@ export class HubClient {
   async declineCallRequest(chamberId: string, requestId: string): Promise<void> {
     await this.request(
       `/api/chambers/${encodeURIComponent(chamberId)}/calls/requests/${encodeURIComponent(requestId)}/decline`,
+      { method: 'POST' },
+    )
+  }
+
+  /** Owner-only VAPID public key for browser/PWA Web Push registration. */
+  async getVapidKey(): Promise<{ public_key: string; subscription_count: number }> {
+    return this.request<{ public_key: string; subscription_count: number }>('/api/push/vapid-key')
+  }
+
+  /** Owner-only register/update a Web Push subscription on this hub. */
+  async subscribePush(payload: {
+    endpoint: string
+    keys: { p256dh: string; auth: string }
+    label?: string
+  }): Promise<{ subscription_count: number }> {
+    return this.request<{ subscription_count: number }>('/api/push/subscribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+  }
+
+  /** Owner-only remove a Web Push subscription from this hub. */
+  async unsubscribePush(endpoint: string): Promise<{ subscription_count: number }> {
+    return this.request<{ subscription_count: number }>('/api/push/unsubscribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ endpoint }),
+    })
+  }
+
+  /** Owner-only send a test Web Push / webhook notification. */
+  async testPush(): Promise<{ delivered: number; pruned: number; webhook_sent: boolean }> {
+    return this.request<{ delivered: number; pruned: number; webhook_sent: boolean }>(
+      '/api/push/test',
       { method: 'POST' },
     )
   }

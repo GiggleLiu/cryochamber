@@ -303,6 +303,9 @@ fn spawn_watcher(
                         request_id: req.id,
                         reason: "expired".to_string(),
                     });
+                    let _ = tx_calls.send(SseEvent::StatusChange {
+                        chamber_id: id_calls.clone(),
+                    });
                 }
                 known_ringing.retain(|id| active_ids.contains(id));
             }

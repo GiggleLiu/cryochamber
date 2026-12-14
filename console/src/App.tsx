@@ -9,8 +9,15 @@ import { isUnauthorized } from './api/types'
 import { HubClient } from './api/hubClient'
 import { isTauri } from './lib/env'
 import { appRuntime, bootApp, parseInviteLink } from './lib/appBoot'
+import {
+  cancelAndroidCallNotification,
+  loadAndroidBgRingPref,
+  syncAndroidBackgroundMonitor,
+} from './lib/androidBgRing'
 import { dispatchBack } from './lib/backStack'
+import { chamberKey } from './lib/hubKeys'
 import { tauriInvoke, tauriListen } from './lib/tauri'
+import { toIncomingCall } from './api/hubClient'
 import { AddHubView } from './views/AddHubView'
 import { LoginView } from './views/LoginView'
 import { ProjectsView } from './views/ProjectsView'
@@ -47,6 +54,7 @@ export default function App() {
   const client = useAppStore((s) => s.client)
   const mode = useAppStore((s) => s.mode)
   const hubs = useAppStore((s) => s.hubs)
+  const roleByHub = useAppStore((s) => s.roleByHub)
   const view = useAppStore((s) => s.view)
   const connection = useAppStore((s) => s.connection)
   const settingsOpen = useAppStore((s) => s.settingsOpen)
@@ -297,6 +305,111 @@ export default function App() {
     const timer = setTimeout(() => setDownloadNote(null), 6000)
     return () => clearTimeout(timer)
   }, [downloadNote])
+
+  // Keep native Android background call monitoring in sync whenever hubs/roles
+  // load or change, if the operator opted into background call ringing.
+  useEffect(() => {
+    if (!isTauri() || mode !== 'app') return
+    if (!loadAndroidBgRingPref()) return
+    void syncAndroidBackgroundMonitor(true, hubs, roleByHub).catch(() => {})
+  }, [mode, hubs, roleByHub])
+
+  // Bridge Service Worker notification clicks (browser/PWA) and native Android
+  // notification actions / background SSE call_ring events into the store.
+  useEffect(() => {
+    const handleCallAction = (payload: {
+      action?: string
+      hubId?: string
+      chamberId?: string
+      requestId?: string
+    }) => {
+      const store = useAppStore.getState()
+      const rawChamberId = payload.chamberId ?? ''
+      const scopedChamberId =
+        payload.hubId && rawChamberId ? chamberKey(payload.hubId, rawChamberId) : rawChamberId
+      const requestId = payload.requestId ?? ''
+      if (requestId) cancelAndroidCallNotification(requestId)
+      if (payload.action === 'decline') {
+        store.clearIncomingCall(requestId || undefined)
+        if (scopedChamberId && requestId) {
+          void store.client?.declineCallRequest?.(scopedChamberId, requestId).catch(() => {})
+        }
+        return
+      }
+      if (payload.action === 'answer' && scopedChamberId) {
+        store.navigate({ name: 'conversation', chamberId: scopedChamberId })
+        store.startCall(scopedChamberId, requestId ? { callRequestId: requestId, callback: false } : undefined)
+        return
+      }
+      if (scopedChamberId) {
+        store.navigate({ name: 'conversation', chamberId: scopedChamberId })
+      }
+    }
+
+    const onSwMessage = (event: MessageEvent) => {
+      const data = event.data as {
+        type?: string
+        action?: string
+        chamberId?: string
+        requestId?: string
+      } | null
+      if (data?.type === 'CRYO_CALL_ACTION') {
+        handleCallAction(data)
+      }
+    }
+    const onNativeAction = (event: Event) => {
+      const detail = (event as CustomEvent<{
+        action?: string
+        hubId?: string
+        chamberId?: string
+        requestId?: string
+      }>).detail
+      if (detail) handleCallAction(detail)
+    }
+
+    navigator.serviceWorker?.addEventListener?.('message', onSwMessage)
+    window.addEventListener('cryo:call-action', onNativeAction)
+
+    let disposed = false
+    const unlisteners: Array<() => void> = []
+    if (isTauri()) {
+      try {
+        void tauriListen<Record<string, unknown>>('cryo-bg-call-ring', (ev) => {
+          const raw = ev.payload
+          const hubId = typeof raw.hub_id === 'string' ? raw.hub_id : ''
+          const call = toIncomingCall(raw)
+          if (call) {
+            useAppStore.getState().setIncomingCall({
+              ...call,
+              chamberId: hubId ? chamberKey(hubId, call.chamberId) : call.chamberId,
+            })
+          }
+        })
+          .then((unlisten) => {
+            if (disposed) unlisten()
+            else unlisteners.push(unlisten)
+          })
+          .catch(() => {})
+        void tauriListen<{ request_id?: string }>('cryo-bg-call-claimed', (ev) => {
+          useAppStore.getState().clearIncomingCall(ev.payload?.request_id)
+        })
+          .then((unlisten) => {
+            if (disposed) unlisten()
+            else unlisteners.push(unlisten)
+          })
+          .catch(() => {})
+      } catch {
+        /* non-tauri / test */
+      }
+    }
+
+    return () => {
+      disposed = true
+      navigator.serviceWorker?.removeEventListener?.('message', onSwMessage)
+      window.removeEventListener('cryo:call-action', onNativeAction)
+      for (const un of unlisteners) un()
+    }
+  }, [])
 
   useEventLoop()
 

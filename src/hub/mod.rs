@@ -128,6 +128,22 @@ pub fn build_router_with_config(
             post(crate::hub::routes::voice::post_decline_call_request),
         )
         .route(
+            "/api/push/vapid-key",
+            get(crate::hub::routes::push::get_vapid_key),
+        )
+        .route(
+            "/api/push/subscribe",
+            post(crate::hub::routes::push::post_subscribe),
+        )
+        .route(
+            "/api/push/unsubscribe",
+            post(crate::hub::routes::push::post_unsubscribe),
+        )
+        .route(
+            "/api/push/test",
+            post(crate::hub::routes::push::post_test_push),
+        )
+        .route(
             "/api/chambers/{id}/start",
             post(crate::hub::routes::chamber::post_start),
         )
@@ -323,6 +339,7 @@ pub async fn serve(host: &str, port: u16, public: bool) -> anyhow::Result<()> {
     let app = Arc::new(WebAppState::global());
     app.refresh();
     app.spawn_registry_watch();
+    crate::hub::voice::push::spawn_call_ring_dispatcher(app.clone());
     let router = match ctx {
         Some(ctx) => {
             println!("Cryochamber hub: PUBLIC mode (bearer auth enforced)");

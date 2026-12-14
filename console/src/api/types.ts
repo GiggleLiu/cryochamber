@@ -57,6 +57,7 @@ export interface Chamber {
   completed: boolean
   archived: boolean
   hasOpenQuestion: boolean
+  hasMissedCall?: boolean
 }
 
 export interface ChamberMessage {

@@ -1,4 +1,5 @@
-# Add project specific ProGuard rules here.
+# Keep Cryochamber Tauri plugins, @InvokeArg payloads, and Android call service/receiver.
+-keep class com.cryochamber.console.** { *; }
 # You can control the set of applied configuration files using the
 # proguardFiles setting in build.gradle.
 #

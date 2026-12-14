@@ -179,6 +179,83 @@ pub async fn minimize_app(_app: tauri::AppHandle) -> Result<(), String> {
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CallNotificationPayload {
+    pub hub_id: String,
+    pub chamber_id: String,
+    pub chamber_name: String,
+    pub request_id: String,
+    pub subject: String,
+    pub brief: String,
+    pub urgency: String,
+}
+
+/// Start or stop the native Android foreground call-monitor service.
+/// No-op on non-Android platforms.
+pub fn set_android_background_monitor(
+    _app: &tauri::AppHandle,
+    _enabled: bool,
+) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        _app.state::<ShellBridge>()
+            .0
+            .run_mobile_plugin::<serde_json::Value>(
+                "setBackgroundMonitor",
+                serde_json::json!({ "enabled": _enabled }),
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Ok(())
+    }
+}
+
+/// Post a native Android high-priority incoming-call notification with ringtone
+/// and lock-screen full-screen intent. No-op on non-Android platforms.
+pub fn show_android_call_notification(
+    _app: &tauri::AppHandle,
+    _payload: &CallNotificationPayload,
+) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        _app.state::<ShellBridge>()
+            .0
+            .run_mobile_plugin::<serde_json::Value>("showCallNotification", _payload)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Ok(())
+    }
+}
+
+/// Cancel an active native Android incoming-call notification and stop its
+/// ringtone immediately. No-op on non-Android platforms.
+pub fn cancel_android_call_notification(
+    _app: &tauri::AppHandle,
+    _request_id: &str,
+) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        _app.state::<ShellBridge>()
+            .0
+            .run_mobile_plugin::<serde_json::Value>(
+                "cancelCallNotification",
+                serde_json::json!({ "request_id": _request_id }),
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

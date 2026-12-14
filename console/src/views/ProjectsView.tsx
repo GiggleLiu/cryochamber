@@ -162,7 +162,16 @@ export function ProjectsView() {
                 {pinFailed ? ' · cert changed' : unreachable ? ' · unreachable' : ''}
               </span>
             )}
-            {c.hasOpenQuestion && (
+            {c.hasMissedCall && (
+              <span
+                className="missed-call-badge"
+                title="Missed call — agent tried to reach you"
+                aria-label="Missed call — the agent tried to reach you"
+              >
+                Missed call
+              </span>
+            )}
+            {c.hasOpenQuestion && !c.hasMissedCall && (
               <span
                 className="question-badge"
                 title="Open question — agent is waiting on you"

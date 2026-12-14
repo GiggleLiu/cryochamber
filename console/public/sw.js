@@ -90,6 +90,78 @@ self.addEventListener('message', (e) => {
   if (e.data && e.data.type === 'SKIP_WAITING') self.skipWaiting()
 })
 
+self.addEventListener('push', (e) => {
+  let payload = {}
+  try {
+    payload = e.data ? e.data.json() : {}
+  } catch {
+    const text = e.data ? e.data.text() : ''
+    payload = { subject: text || 'Incoming agent call' }
+  }
+  const kind = payload.type || 'call_ring'
+  const chamberName = payload.chamber_name || 'Cryochamber'
+  const chamberId = payload.chamber_id || ''
+  const requestId = payload.request_id || ''
+  const urgent = payload.urgency === 'urgent'
+  const title =
+    kind === 'test'
+      ? `${chamberName} · Test ring`
+      : urgent
+        ? `Urgent call · ${chamberName}`
+        : `Incoming call · ${chamberName}`
+  const subject = payload.subject || 'Agent is calling'
+  const body = payload.brief ? `${subject} — ${payload.brief}` : subject
+  const url = chamberId ? `/#c/${encodeURIComponent(chamberId)}` : '/'
+  const options = {
+    body,
+    icon: '/icons/icon-192.png',
+    badge: '/icons/icon-192.png',
+    tag: requestId ? `cryo-call-${requestId}` : 'cryo-call',
+    renotify: true,
+    requireInteraction: kind !== 'test',
+    vibrate: [300, 160, 300, 160, 300],
+    data: { kind, chamberId, requestId, url },
+    ...(kind === 'call_ring'
+      ? {
+          actions: [
+            { action: 'answer', title: 'Answer' },
+            { action: 'decline', title: 'Decline' },
+          ],
+        }
+      : {}),
+  }
+  e.waitUntil(self.registration.showNotification(title, options))
+})
+
+self.addEventListener('notificationclick', (e) => {
+  e.notification.close()
+  const data = (e.notification && e.notification.data) || {}
+  const action = e.action || 'open'
+  const targetUrl = data.url || '/'
+  e.waitUntil(
+    self.clients
+      .matchAll({ type: 'window', includeUncontrolled: true })
+      .then((list) => {
+        const existing = list.find((c) => 'focus' in c)
+        if (existing) {
+          if (typeof existing.postMessage === 'function') {
+            existing.postMessage({
+              type: 'CRYO_CALL_ACTION',
+              action,
+              chamberId: data.chamberId || '',
+              requestId: data.requestId || '',
+            })
+          }
+          return existing.focus()
+        }
+        if (typeof self.clients.openWindow === 'function') {
+          return self.clients.openWindow(targetUrl)
+        }
+        return undefined
+      }),
+  )
+})
+
 function isPrivate(pathname) {
   return pathname === '/api' || pathname.startsWith('/api/')
 }

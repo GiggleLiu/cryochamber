@@ -219,8 +219,70 @@ fn save_unlocked(chamber_dir: &Path, req: &CallRequest) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnansweredReason {
+    Declined,
+    Missed,
+    HungUpEarly,
+}
+
+/// Write a `from: cryochamber` inbox message informing the chamber agent that
+/// its outbound voice call was not completed (declined, missed, or hung up
+/// before speaking), and instructing it to post a concise text summary via
+/// `cryo-agent send` so the operator can read and reply when free.
+pub fn notify_agent_call_unanswered(
+    chamber_dir: &Path,
+    req: &CallRequest,
+    reason: UnansweredReason,
+    now: NaiveDateTime,
+) -> Result<(PathBuf, crate::message::Message)> {
+    let (subject, body) = match reason {
+        UnansweredReason::Declined => (
+            format!("Call declined: {}", req.subject),
+            format!(
+                "The operator declined your voice call request (\"{}\") — they cannot take a \
+                 phone call right now. Please post a concise text summary in the room \
+                 (`cryo-agent send`) covering the key context, options, and decision needed so \
+                 they can read and reply when available.",
+                req.subject
+            ),
+        ),
+        UnansweredReason::Missed => (
+            format!("Missed call: {}", req.subject),
+            format!(
+                "Your voice call request (\"{}\") went unanswered (missed call) — the operator \
+                 may be away or unable to take a call right now. Please post a concise text \
+                 summary in the room (`cryo-agent send`) covering the key context, options, and \
+                 decision needed so they can review and reply asynchronously.",
+                req.subject
+            ),
+        ),
+        UnansweredReason::HungUpEarly => (
+            format!("Call ended early: {}", req.subject),
+            format!(
+                "The operator hung up your voice call (\"{}\") before responding — they may be \
+                 unable to talk right now. Please post a concise text summary in the room \
+                 (`cryo-agent send`) covering the key context, options, and decision needed so \
+                 they can read and reply when available.",
+                req.subject
+            ),
+        ),
+    };
+    let msg = crate::message::Message {
+        from: "cryochamber".to_string(),
+        subject,
+        body,
+        timestamp: now,
+        metadata: std::collections::BTreeMap::new(),
+        is_question: false,
+    };
+    let path = crate::channel::store::MessageStore::new(chamber_dir.to_path_buf()).send_in(&msg)?;
+    Ok((path, msg))
+}
+
 /// Expire any `Ringing` entries whose `expires_at <= now`, persisting `Missed`
-/// status on disk and returning those newly expired requests.
+/// status on disk, notifying the chamber agent's inbox once per expired call,
+/// and returning those newly expired requests.
 fn expire_stale_unlocked(
     chamber_dir: &Path,
     all: &mut [CallRequest],
@@ -232,11 +294,71 @@ fn expire_stale_unlocked(
         if req.status == CallRequestStatus::Ringing && req.is_expired_at(now) {
             req.status = CallRequestStatus::Missed;
             req.ended_at = Some(now_str.clone());
-            let _ = save_unlocked(chamber_dir, req);
+            if save_unlocked(chamber_dir, req).is_ok() {
+                let _ =
+                    notify_agent_call_unanswered(chamber_dir, req, UnansweredReason::Missed, now);
+            }
             expired.push(req.clone());
         }
     }
     expired
+}
+
+/// True iff this chamber has an unhandled missed or declined agent call newer
+/// than both the latest human inbox reply and any completed/active call.
+pub fn has_unhandled_missed_call(
+    chamber_dir: &Path,
+    last_human_reply: Option<NaiveDateTime>,
+    now: NaiveDateTime,
+) -> bool {
+    let dir = requests_dir(chamber_dir);
+    if !dir.exists() {
+        return false;
+    }
+    let all = load_all_unlocked(chamber_dir);
+    if all.is_empty() {
+        return false;
+    }
+    let latest_answered_ts = all
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.status,
+                CallRequestStatus::Claimed | CallRequestStatus::Completed
+            )
+        })
+        .filter_map(|r| {
+            r.claimed_at
+                .as_deref()
+                .and_then(|s| NaiveDateTime::parse_from_str(s, CALL_TIMESTAMP_FMT).ok())
+                .or_else(|| r.created_datetime())
+        })
+        .max();
+    let clear_watermark = match (last_human_reply, latest_answered_ts) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    };
+
+    all.iter().any(|r| {
+        let is_unhandled_state = matches!(
+            r.status,
+            CallRequestStatus::Missed | CallRequestStatus::Declined
+        ) || (r.status == CallRequestStatus::Ringing
+            && r.is_expired_at(now));
+        if !is_unhandled_state {
+            return false;
+        }
+        let Some(ts) = r
+            .ended_at
+            .as_deref()
+            .and_then(|s| NaiveDateTime::parse_from_str(s, CALL_TIMESTAMP_FMT).ok())
+            .or_else(|| r.created_datetime())
+        else {
+            return false;
+        };
+        clear_watermark.is_none_or(|wm| ts > wm)
+    })
 }
 
 /// Create and persist a new outbound call request after checking guardrails
@@ -431,8 +553,14 @@ pub fn decline_call_request(
     Ok(DeclineOutcome::Declined(req))
 }
 
-/// Mark a `Claimed` call request as `Completed` once its voice session ends.
-pub fn complete_call_request(chamber_dir: &Path, id: &str, now: NaiveDateTime) -> Result<()> {
+/// Mark a `Claimed` call request as `Completed` (or `Missed` if the operator
+/// hung up early before speaking) once its voice session ends.
+pub fn finish_call_request(
+    chamber_dir: &Path,
+    id: &str,
+    final_status: CallRequestStatus,
+    now: NaiveDateTime,
+) -> Result<()> {
     if !is_valid_request_id(id) {
         return Ok(());
     }
@@ -448,11 +576,16 @@ pub fn complete_call_request(chamber_dir: &Path, id: &str, now: NaiveDateTime) -
     let mut req: CallRequest =
         serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
     if req.status == CallRequestStatus::Claimed {
-        req.status = CallRequestStatus::Completed;
+        req.status = final_status;
         req.ended_at = Some(now.format(CALL_TIMESTAMP_FMT).to_string());
         save_unlocked(chamber_dir, &req)?;
     }
     Ok(())
+}
+
+/// Mark a `Claimed` call request as `Completed` once its voice session ends.
+pub fn complete_call_request(chamber_dir: &Path, id: &str, now: NaiveDateTime) -> Result<()> {
+    finish_call_request(chamber_dir, id, CallRequestStatus::Completed, now)
 }
 
 #[cfg(test)]
@@ -521,6 +654,7 @@ mod tests {
             min_interval_secs: 300,
             ring_timeout_secs: 90,
             enabled: true,
+            ..Default::default()
         };
         let req = create_call_request(
             dir.path(),
