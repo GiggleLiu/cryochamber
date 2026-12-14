@@ -9,12 +9,8 @@ pub mod http;
 pub mod sse;
 pub mod ws;
 
-pub use http::{decode_body, pinned_fetch, PinnedRequest, PinnedResponse};
-pub use sse::{cancel_stream, pinned_sse, pinned_sse_cancel, SseEvent, SseStreams};
-pub use ws::{
-    pinned_ws_close, pinned_ws_connect, pinned_ws_send_bin, pinned_ws_send_text, validate_ws_url,
-    PinnedWsSessions, WsEvent,
-};
+pub use sse::SseStreams;
+pub use ws::PinnedWsSessions;
 
 use crate::probe::{client_with_verifier_timeout, CapturingVerifier};
 
