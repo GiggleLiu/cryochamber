@@ -259,6 +259,24 @@ pub fn update_macos_ring_indicator(app: &AppHandle, tooltip: Option<&str>, bounc
 }
 
 #[cfg(target_os = "macos")]
+fn install_child_for_gen(
+    slot: &Mutex<Option<(u64, std::process::Child)>>,
+    gen_ref: &AtomicU64,
+    my_gen: u64,
+    mut child: std::process::Child,
+) -> bool {
+    if let Ok(mut guard) = slot.lock() {
+        if gen_ref.load(Ordering::Acquire) == my_gen {
+            *guard = Some((my_gen, child));
+            return true;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
+}
+
+#[cfg(target_os = "macos")]
 fn wait_child_bounded(
     slot: &Mutex<Option<(u64, std::process::Child)>>,
     gen_ref: &AtomicU64,
@@ -331,20 +349,8 @@ pub fn show_macos_call_notification(
             .arg(&subtitle)
             .arg(&body)
             .spawn();
-        if let Ok(mut child) = spawned {
-            let installed = if let Ok(mut guard) = notif_slot.lock() {
-                if notif_gen.load(Ordering::Acquire) != my_gen {
-                    false
-                } else {
-                    *guard = Some((my_gen, child));
-                    true
-                }
-            } else {
-                false
-            };
-            if !installed {
-                let _ = child.kill();
-                let _ = child.wait();
+        if let Ok(child) = spawned {
+            if !install_child_for_gen(&notif_slot, &notif_gen, my_gen, child) {
                 return;
             }
             wait_child_bounded(
@@ -383,20 +389,8 @@ pub fn show_macos_call_notification(
                     .spawn()
                     .ok()
             });
-            if let Some(mut child) = spawned {
-                let installed = if let Ok(mut guard) = audio_slot.lock() {
-                    if gen_ref.load(Ordering::Acquire) != my_gen {
-                        false
-                    } else {
-                        *guard = Some((my_gen, child));
-                        true
-                    }
-                } else {
-                    false
-                };
-                if !installed {
-                    let _ = child.kill();
-                    let _ = child.wait();
+            if let Some(child) = spawned {
+                if !install_child_for_gen(&audio_slot, &gen_ref, my_gen, child) {
                     break;
                 }
                 wait_child_bounded(&audio_slot, &gen_ref, my_gen, deadline);
