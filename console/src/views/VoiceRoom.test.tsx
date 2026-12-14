@@ -587,4 +587,20 @@ describe('Agent-initiated calls UI', () => {
     expect(st.activeCallRequestId).toBe('req-missed-1')
     expect(st.activeCallCallback).toBe(true)
   })
+
+  test('ProjectsView shows Missed call badge instead of ? when hasMissedCall is true', () => {
+    useAppStore.setState({
+      creds: ownerCreds,
+      selfName: ownerCreds.name,
+      hubRole: 'owner',
+      hubAccess: 'owner',
+      voiceEnabled: true,
+      client: fakeClient(),
+      chambers: [makeChamber({ hasMissedCall: true, hasOpenQuestion: true })],
+      chambersLoaded: true,
+    })
+    render(<ProjectsView />)
+    expect(screen.getByText('Missed call')).toBeInTheDocument()
+    expect(screen.queryByText('?')).not.toBeInTheDocument()
+  })
 })

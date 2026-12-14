@@ -154,6 +154,12 @@ pub struct OutboundCallConfig {
     /// Allow `--urgency urgent` calls to ring during `quiet_hours` (default: `false`).
     #[serde(default)]
     pub urgent_bypasses_quiet_hours: bool,
+    /// Optional webhook URL notified on every `call_ring` (e.g. ntfy, Bark, Pushover, Feishu).
+    #[serde(default)]
+    pub webhook_url: Option<String>,
+    /// Optional bearer token sent as `Authorization: Bearer <token>` to `webhook_url`.
+    #[serde(default)]
+    pub webhook_bearer: Option<String>,
 }
 
 impl Default for OutboundCallConfig {
@@ -164,6 +170,8 @@ impl Default for OutboundCallConfig {
             min_interval_secs: default_outbound_min_interval_secs(),
             quiet_hours: None,
             urgent_bypasses_quiet_hours: false,
+            webhook_url: None,
+            webhook_bearer: None,
         }
     }
 }

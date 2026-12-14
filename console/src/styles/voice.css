@@ -628,6 +628,17 @@
   color: #ffffff;
   background: #d93025;
 }
+.missed-call-badge {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  padding: 2px 7px;
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  color: #ffffff;
+  background: #d93025;
+  border-radius: var(--r-full);
+}
 
 .incoming-call-overlay {
   position: fixed;

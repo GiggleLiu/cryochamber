@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { IncomingCall } from '../api/types'
 import { registerBackHandler } from '../lib/backStack'
+import { cancelAndroidCallNotification } from '../lib/androidBgRing'
 import { useAppStore } from '../store/appStore'
 import { Phone, PhoneOff } from '../components/Icon'
 
@@ -54,11 +55,13 @@ export function IncomingCallOverlay({ call }: { call: IncomingCall }) {
   const handleDecline = useCallback(() => {
     if (declining) return
     setDeclining(true)
+    cancelAndroidCallNotification(call.requestId)
     clearIncomingCall(call.requestId)
     void client?.declineCallRequest?.(call.chamberId, call.requestId).catch(() => {})
   }, [call.chamberId, call.requestId, clearIncomingCall, client, declining])
 
   const handleAnswer = useCallback(() => {
+    cancelAndroidCallNotification(call.requestId)
     navigate({ name: 'conversation', chamberId: call.chamberId })
     // Call startCall synchronously inside the tap gesture so iOS Safari unlocks
     // Web Audio before CallOverlay mounts.

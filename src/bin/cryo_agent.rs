@@ -43,9 +43,8 @@ enum Commands {
         /// containing shell-sensitive characters such as backticks or `$`.
         #[arg(long)]
         stdin: bool,
-        /// Mark this message as a question awaiting a human reply.
-        /// The hub rail shows a `?` badge until any human inbox message arrives.
-        #[arg(long)]
+        /// Deprecated backward-compatible flag; prefer `cryo-agent call` when human input is needed.
+        #[arg(long, hide = true)]
         question: bool,
     },
     /// Request a live voice call with the human operator

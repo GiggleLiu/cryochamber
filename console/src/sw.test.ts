@@ -98,7 +98,14 @@ function loadWorker(opts: {
       listeners[type] = fn
     },
     skipWaiting: vi.fn(),
-    clients: { claim: vi.fn(async () => {}) },
+    clients: {
+      claim: vi.fn(async () => {}),
+      matchAll: vi.fn(async () => [] as Array<{ focus: () => Promise<void>; postMessage: (m: unknown) => void }>),
+      openWindow: vi.fn(async () => null),
+    },
+    registration: {
+      showNotification: vi.fn(async () => {}),
+    },
     location: { origin: 'https://app.example' },
   }
   const Request = function (this: { url: string; init?: unknown }, url: string, init?: unknown) {
@@ -361,4 +368,78 @@ test('other same-origin GETs are network-first with cache fallback', async () =>
   const e = fetchEvent('https://app.example/icons/icon-192.png')
   listeners.fetch(e)
   expect(await e.respondWith.mock.calls[0][0]).toBe(stale)
+})
+
+describe('background call push notifications', () => {
+  test('push event shows an interactive call notification with Answer/Decline actions', async () => {
+    const { listeners, self } = loadWorker()
+    const waitUntil = vi.fn()
+    listeners.push({
+      data: {
+        json: () => ({
+          type: 'call_ring',
+          chamber_id: 'cham-a',
+          chamber_name: 'Fugu',
+          request_id: 'req-1',
+          subject: 'Schema trade-off',
+          brief: 'Pick A or B',
+          urgency: 'urgent',
+        }),
+      },
+      waitUntil,
+    })
+    await waitUntil.mock.calls[0][0]
+    expect(self.registration.showNotification).toHaveBeenCalledWith(
+      'Urgent call · Fugu',
+      expect.objectContaining({
+        body: 'Schema trade-off — Pick A or B',
+        tag: 'cryo-call-req-1',
+        requireInteraction: true,
+        actions: [
+          { action: 'answer', title: 'Answer' },
+          { action: 'decline', title: 'Decline' },
+        ],
+      }),
+    )
+  })
+
+  test('notificationclick focuses an open client and posts CRYO_CALL_ACTION, or opens a window', async () => {
+    const { listeners, self } = loadWorker()
+    const focus = vi.fn(async () => {})
+    const postMessage = vi.fn()
+    self.clients.matchAll.mockResolvedValueOnce([{ focus, postMessage }])
+    const close = vi.fn()
+    const waitUntil = vi.fn()
+    listeners.notificationclick({
+      action: 'answer',
+      notification: {
+        close,
+        data: { chamberId: 'cham-a', requestId: 'req-1', url: '/#c/cham-a' },
+      },
+      waitUntil,
+    })
+    await waitUntil.mock.calls[0][0]
+    expect(close).toHaveBeenCalled()
+    expect(postMessage).toHaveBeenCalledWith({
+      type: 'CRYO_CALL_ACTION',
+      action: 'answer',
+      chamberId: 'cham-a',
+      requestId: 'req-1',
+    })
+    expect(focus).toHaveBeenCalled()
+
+    // When no window is open, openWindow navigates to the chamber.
+    self.clients.matchAll.mockResolvedValueOnce([])
+    const waitUntil2 = vi.fn()
+    listeners.notificationclick({
+      action: '',
+      notification: {
+        close: vi.fn(),
+        data: { chamberId: 'cham-a', requestId: 'req-1', url: '/#c/cham-a' },
+      },
+      waitUntil: waitUntil2,
+    })
+    await waitUntil2.mock.calls[0][0]
+    expect(self.clients.openWindow).toHaveBeenCalledWith('/#c/cham-a')
+  })
 })

@@ -1444,10 +1444,24 @@ async fn outbound_agent_call_ring_claim_brief_greeting_and_decline() {
         );
     }
 
+    // Hanging up an outbound call before speaking marks it Missed and wakes the
+    // chamber agent via inbox so it posts a concise text summary instead.
     assert!(common::wait_until(Duration::from_secs(2), || {
         peek_call_request(&chamber_dir, &req.id, chrono::Local::now().naive_local())
-            .is_some_and(|r| r.status == CallRequestStatus::Completed)
+            .is_some_and(|r| r.status == CallRequestStatus::Missed)
     }));
+    let inbox_after_early_hangup = cryochamber::message::read_inbox(&chamber_dir).unwrap();
+    assert!(
+        inbox_after_early_hangup.iter().any(|(_, m)| m
+            .subject
+            .contains("Call ended early: Routing API trade-off")
+            && m.body.contains("concise text summary")),
+        "early hangup must notify chamber agent to post a text summary"
+    );
+    assert!(
+        cryochamber::chamber_status::overview(&chamber_dir).has_missed_call,
+        "overview should flag unhandled missed call"
+    );
 
     // 5. Decline path writes an inbox notice and broadcasts CallClaimed(declined).
     let req2 = create_call_request(
@@ -1482,4 +1496,75 @@ async fn outbound_agent_call_ring_claim_brief_greeting_and_decline() {
     );
 
     server.abort();
+}
+
+#[tokio::test]
+async fn web_push_routes_are_owner_only_and_manage_subscriptions() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    use cryochamber::hub::voice::push::PushHub;
+    use ring::agreement::{EphemeralPrivateKey, ECDH_P256};
+    use ring::rand::SystemRandom;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let alpha = make_chamber(tmp.path(), "alpha", vec![]);
+    let push = Arc::new(PushHub::with_store_path(tmp.path().join("push.json")));
+    let app = Arc::new(AppState::local_only(tmp.path().to_path_buf()).with_push(push));
+    app.refresh();
+
+    let mut tf = TokenFile::default();
+    tf.ensure_owner().unwrap();
+    let owner = tf.owner.clone().unwrap();
+    let guest = tf
+        .create_invite_with_access("bob", vec![alpha], InviteAccess::Collaborator)
+        .unwrap()
+        .token;
+    let tok_path = tmp.path().join("tokens.json");
+    save_tokens(&tok_path, &tf).unwrap();
+    let ctx = AuthCtx::load(&tok_path).unwrap();
+    let router = cryochamber::hub::build_router_public_with_config(app, ctx, HubConfig::default());
+
+    // Guest is forbidden on all /api/push/* routes.
+    let (st, _) = http_req(&router, "GET", "/api/push/vapid-key", Some(&guest), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Owner gets auto-generated VAPID key.
+    let (st, body) = http_req(&router, "GET", "/api/push/vapid-key", Some(&owner), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let pub_key = body["public_key"].as_str().unwrap();
+    assert!(!pub_key.is_empty());
+    assert_eq!(body["subscription_count"], 0);
+
+    // Owner registers a valid subscription and unsubscribes.
+    let rng = SystemRandom::new();
+    let ua = EphemeralPrivateKey::generate(&ECDH_P256, &rng).unwrap();
+    let p256dh = URL_SAFE_NO_PAD.encode(ua.compute_public_key().unwrap().as_ref());
+    let auth = URL_SAFE_NO_PAD.encode([9u8; 16]);
+    let endpoint = "https://fcm.googleapis.com/fcm/send/fake-token";
+
+    let (st, sub_body) = http_req(
+        &router,
+        "POST",
+        "/api/push/subscribe",
+        Some(&owner),
+        Some(json!({
+            "endpoint": endpoint,
+            "keys": { "p256dh": p256dh, "auth": auth },
+            "label": "Pixel"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "subscribe failed: {sub_body}");
+    assert_eq!(sub_body["subscription_count"], 1);
+
+    let (st, unsub_body) = http_req(
+        &router,
+        "POST",
+        "/api/push/unsubscribe",
+        Some(&owner),
+        Some(json!({ "endpoint": endpoint })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "unsubscribe failed: {unsub_body}");
+    assert_eq!(unsub_body["subscription_count"], 0);
 }

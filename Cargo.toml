@@ -61,6 +61,7 @@ axum = { version = "0.8", features = ["multipart", "ws"] }
 base64 = "0.22"
 futures-util = "0.3"
 ignore = "0.4"
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync", "time"] }

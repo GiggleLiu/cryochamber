@@ -155,13 +155,15 @@ fn try_send_provider(cmd_tx: &mpsc::Sender<ProviderCommand>, cmd: ProviderComman
 struct OutboundCallGuard {
     chamber_path: PathBuf,
     request_id: String,
+    final_status: crate::call_request::CallRequestStatus,
 }
 
 impl Drop for OutboundCallGuard {
     fn drop(&mut self) {
-        let _ = crate::call_request::complete_call_request(
+        let _ = crate::call_request::finish_call_request(
             &self.chamber_path,
             &self.request_id,
+            self.final_status,
             Local::now().naive_local(),
         );
     }
@@ -178,9 +180,10 @@ pub async fn run_voice_session(
     auth_ctx: Option<Arc<AuthCtx>>,
     permit: VoiceSessionPermit,
 ) {
-    let _outbound_guard = ticket.call_request.as_ref().map(|req| OutboundCallGuard {
+    let mut outbound_guard = ticket.call_request.as_ref().map(|req| OutboundCallGuard {
         chamber_path: chamber_path.clone(),
         request_id: req.id.clone(),
+        final_status: crate::call_request::CallRequestStatus::Completed,
     });
     let (raw_client_tx, mut client_rx) = socket.split();
     let client_out = OutboundClient::spawn(raw_client_tx);
@@ -799,6 +802,54 @@ pub async fn run_voice_session(
         record.duration_secs,
         record.turns.len()
     );
+
+    // If the operator answered an agent-initiated call and hung up before
+    // speaking (or disconnected before responding), mark it missed and wake
+    // the chamber agent via inbox so it posts a concise text summary instead.
+    if let Some(ref req) = ticket.call_request {
+        let operator_responded = record
+            .turns
+            .iter()
+            .any(|t| !t.speaker.eq_ignore_ascii_case("agent"));
+        if !operator_responded {
+            if let Some(ref mut guard) = outbound_guard {
+                guard.final_status = crate::call_request::CallRequestStatus::Missed;
+            }
+            let dir_for_notify = chamber_path.clone();
+            let req_for_notify = req.clone();
+            let now_for_notify = Local::now().naive_local();
+            if let Ok(Ok((written, msg))) = tokio::task::spawn_blocking(move || {
+                crate::call_request::notify_agent_call_unanswered(
+                    &dir_for_notify,
+                    &req_for_notify,
+                    crate::call_request::UnansweredReason::HungUpEarly,
+                    now_for_notify,
+                )
+            })
+            .await
+            {
+                let msg_id = crate::chamber_status::message_id_for_path("inbox", &written);
+                let _ = app.tx.send(SseEvent::NewMessage {
+                    id: msg_id,
+                    chamber_id: chamber_id.clone(),
+                    direction: "inbox".into(),
+                    from: msg.from,
+                    subject: msg.subject,
+                    body: msg.body,
+                    timestamp: msg.timestamp.format("%Y-%m-%dT%H:%M:%S").to_string(),
+                    is_question: false,
+                    thread_id: None,
+                    shared_from: None,
+                    kind: None,
+                    call_meta: None,
+                    call_request: None,
+                });
+            }
+            let _ = app.tx.send(SseEvent::StatusChange {
+                chamber_id: chamber_id.clone(),
+            });
+        }
+    }
 
     let summary_event =
         match finalize_call(record, voice_cfg.summarizer.clone(), app.tx.clone()).await {

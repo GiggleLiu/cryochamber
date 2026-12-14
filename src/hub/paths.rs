@@ -30,6 +30,10 @@ pub fn hub_voice_config_path() -> PathBuf {
     config_root().join("cryo").join("cryohub-voice.toml")
 }
 
+pub fn hub_push_store_path() -> PathBuf {
+    config_root().join("cryo").join("cryohub-push.json")
+}
+
 pub fn global_chambers_dir() -> PathBuf {
     if let Some(home) = dirs::home_dir() {
         return home.join(".cryo").join("chambers");

@@ -41,6 +41,7 @@ const LIVENESS_FIELDS = [
   'completed',
   'archived',
   'hasOpenQuestion',
+  'hasMissedCall',
 ] as const satisfies ReadonlyArray<keyof Chamber>
 
 export const AUTH_LOGOUT_REASON = 'Your session is no longer valid — please sign in again.'

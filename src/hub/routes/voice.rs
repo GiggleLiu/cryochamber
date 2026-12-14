@@ -24,10 +24,9 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::call_request::{
-    claim_call_request, decline_call_request, is_valid_request_id, list_ringing, ClaimOutcome,
-    DeclineOutcome,
+    claim_call_request, decline_call_request, is_valid_request_id, list_ringing,
+    notify_agent_call_unanswered, ClaimOutcome, DeclineOutcome, UnansweredReason,
 };
-use crate::channel::store::MessageStore;
 use crate::hub::auth::{AuthCtx, BearerToken};
 use crate::hub::config::OwnerName;
 use crate::hub::state::{AppState, SseEvent};
@@ -135,6 +134,9 @@ pub async fn post_voice_ticket(
                     chamber_id: entry.id.clone(),
                     request_id: req.id.clone(),
                     reason: "answered".to_string(),
+                });
+                let _ = app.tx.send(SseEvent::StatusChange {
+                    chamber_id: entry.id.clone(),
                 });
                 Some(req)
             }
@@ -339,7 +341,6 @@ pub async fn get_ringing_calls(State(app): State<Arc<AppState>>) -> Response {
 pub async fn post_decline_call_request(
     State(app): State<Arc<AppState>>,
     AxumPath((id, req_id)): AxumPath<(String, String)>,
-    owner_name: Option<Extension<OwnerName>>,
 ) -> Response {
     let Some((chamber_path, entry)) = app.resolve(&id) else {
         return StatusCode::NOT_FOUND.into_response();
@@ -359,25 +360,13 @@ pub async fn post_decline_call_request(
                 request_id: req.id.clone(),
                 reason: "declined".to_string(),
             });
-            let from = owner_name
-                .map(|Extension(OwnerName(n))| n)
-                .unwrap_or_else(|| "human".into());
-            let msg = crate::message::Message {
-                from,
-                subject: format!("Call declined: {}", req.subject),
-                body: format!(
-                    "I declined the voice call request (\"{}\") for now. Please share details or ask in text if it can wait.",
-                    req.subject
-                ),
-                timestamp: now,
-                metadata: std::collections::BTreeMap::new(),
-                is_question: false,
-            };
-            if let Ok(written) = MessageStore::new(chamber_path).send_in(&msg) {
+            if let Ok((written, msg)) =
+                notify_agent_call_unanswered(&chamber_path, &req, UnansweredReason::Declined, now)
+            {
                 let msg_id = crate::chamber_status::message_id_for_path("inbox", &written);
                 let _ = app.tx.send(SseEvent::NewMessage {
                     id: msg_id,
-                    chamber_id: entry.id,
+                    chamber_id: entry.id.clone(),
                     direction: "inbox".into(),
                     from: msg.from,
                     subject: msg.subject,
@@ -391,6 +380,9 @@ pub async fn post_decline_call_request(
                     call_request: None,
                 });
             }
+            let _ = app.tx.send(SseEvent::StatusChange {
+                chamber_id: entry.id,
+            });
             (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
         }
         Ok(DeclineOutcome::NotRinging) => (

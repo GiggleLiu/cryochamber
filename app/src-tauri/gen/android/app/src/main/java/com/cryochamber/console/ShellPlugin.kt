@@ -1,11 +1,16 @@
 package com.cryochamber.console
 
+import android.Manifest
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.util.Base64
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
@@ -24,6 +29,27 @@ class ShareFileArgs {
     lateinit var filename: String
     var mime: String? = null
     lateinit var data_b64: String
+}
+
+@InvokeArg
+class BgMonitorArgs {
+    var enabled: Boolean = false
+}
+
+@InvokeArg
+class ShowCallNotifArgs {
+    var hub_id: String = ""
+    var chamber_id: String = ""
+    var chamber_name: String = ""
+    var request_id: String = ""
+    var subject: String = ""
+    var brief: String = ""
+    var urgency: String = "normal"
+}
+
+@InvokeArg
+class CancelCallNotifArgs {
+    var request_id: String = ""
 }
 
 /** Native Android bridge for external browser links, FileProvider downloads,
@@ -107,6 +133,71 @@ class ShellPlugin(private val activity: Activity) : Plugin(activity) {
         activity.runOnUiThread {
             activity.moveTaskToBack(true)
             invoke.resolve()
+        }
+    }
+
+    @Command
+    fun setBackgroundMonitor(invoke: Invoke) {
+        try {
+            val enabled = invoke.parseArgs(BgMonitorArgs::class.java).enabled
+            activity.runOnUiThread {
+                try {
+                    if (enabled) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            val granted = ContextCompat.checkSelfPermission(
+                                activity,
+                                Manifest.permission.POST_NOTIFICATIONS
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (!granted) {
+                                ActivityCompat.requestPermissions(
+                                    activity,
+                                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                                    1001
+                                )
+                            }
+                        }
+                        CallMonitorService.start(activity)
+                    } else {
+                        CallMonitorService.stop(activity)
+                    }
+                    invoke.resolve()
+                } catch (err: Exception) {
+                    invoke.reject(err.message ?: "Could not update background monitor.")
+                }
+            }
+        } catch (err: Exception) {
+            invoke.reject(err.message ?: "Invalid background monitor arguments.")
+        }
+    }
+
+    @Command
+    fun showCallNotification(invoke: Invoke) {
+        try {
+            val args = invoke.parseArgs(ShowCallNotifArgs::class.java)
+            CallNotifier.showIncomingCall(
+                context = activity.applicationContext,
+                hubId = args.hub_id,
+                chamberId = args.chamber_id,
+                chamberName = args.chamber_name.ifBlank { "Cryochamber" },
+                requestId = args.request_id,
+                subject = args.subject.ifBlank { "Incoming agent call" },
+                brief = args.brief,
+                urgency = args.urgency
+            )
+            invoke.resolve()
+        } catch (err: Exception) {
+            invoke.reject(err.message ?: "Could not show call notification.")
+        }
+    }
+
+    @Command
+    fun cancelCallNotification(invoke: Invoke) {
+        try {
+            val reqId = invoke.parseArgs(CancelCallNotifArgs::class.java).request_id
+            CallNotifier.cancelIncomingCall(activity.applicationContext, reqId)
+            invoke.resolve()
+        } catch (err: Exception) {
+            invoke.reject(err.message ?: "Could not cancel call notification.")
         }
     }
 }

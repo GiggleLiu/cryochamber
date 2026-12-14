@@ -10,6 +10,18 @@ import { applyTheme, readTheme, type Theme } from '../lib/theme'
 import { Sheet } from '../components/Sheet'
 import { AddHubView } from './AddHubView'
 import { appAccessLink } from '../lib/appBoot'
+import {
+  disableWebPush,
+  enableWebPush,
+  getActiveWebPushSubscription,
+  getWebPushSupport,
+} from '../lib/webPush'
+import {
+  loadAndroidBgRingPref,
+  saveAndroidBgRingPref,
+  syncAndroidBackgroundMonitor,
+  testAndroidRingNotification,
+} from '../lib/androidBgRing'
 
 const THEMES: Array<{ value: Theme; label: string }> = [
   { value: '', label: 'System' },
@@ -86,6 +98,9 @@ export function SettingsSheet() {
   const [agentBusy, setAgentBusy] = useState(false)
   const [agentError, setAgentError] = useState<string | null>(null)
   const [copyNote, setCopyNote] = useState<string | null>(null)
+  const [bgRingEnabled, setBgRingEnabled] = useState(false)
+  const [bgRingBusy, setBgRingBusy] = useState(false)
+  const [bgRingNote, setBgRingNote] = useState<string | null>(null)
   const [addingHub, setAddingHub] = useState(false)
   const [repairHub, setRepairHub] = useState<{
     mode: 'repin' | 'token'
@@ -122,6 +137,21 @@ export function SettingsSheet() {
       cancelled = true
     }
   }, [ownerHub, isOwner, client])
+
+  useEffect(() => {
+    if (!isOwner) return
+    if (app) {
+      setBgRingEnabled(loadAndroidBgRingPref())
+      return
+    }
+    let cancelled = false
+    void getActiveWebPushSubscription().then((sub) => {
+      if (!cancelled) setBgRingEnabled(sub !== null)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [app, isOwner, ownerHubId])
 
   // App mode's sign-in is its hub list, not a credential.
   if (!creds && !app) return null
@@ -228,6 +258,65 @@ export function SettingsSheet() {
 
   const accessLabel =
     hubRole === 'owner' ? 'Owner' : hubAccess === 'visitor' ? 'Discuss' : 'Collaborator'
+
+  const webPushSupport = !app ? getWebPushSupport() : 'ready'
+
+  async function toggleBackgroundRing(next: boolean) {
+    if (bgRingBusy) return
+    setBgRingBusy(true)
+    setBgRingNote(null)
+    try {
+      if (app) {
+        saveAndroidBgRingPref(next)
+        await syncAndroidBackgroundMonitor(next, hubs, roleByHub)
+        setBgRingEnabled(next)
+        setBgRingNote(
+          next
+            ? 'Background ring active — your phone will ring even when the app is minimized.'
+            : 'Background ring disabled.',
+        )
+      } else {
+        if (!ownerHub) return
+        if (next) {
+          await enableWebPush(ownerHub)
+          setBgRingEnabled(true)
+          setBgRingNote('Background notifications enabled on this device.')
+        } else {
+          await disableWebPush(ownerHub)
+          setBgRingEnabled(false)
+          setBgRingNote('Background notifications disabled on this device.')
+        }
+      }
+    } catch (err) {
+      if (app) saveAndroidBgRingPref(!next)
+      setBgRingNote(err instanceof Error ? err.message : 'Could not update background call ring.')
+    } finally {
+      setBgRingBusy(false)
+    }
+  }
+
+  async function sendTestRing() {
+    if (bgRingBusy) return
+    setBgRingBusy(true)
+    setBgRingNote(null)
+    try {
+      if (app) {
+        await testAndroidRingNotification()
+        setBgRingNote('Test call notification triggered on this device.')
+      } else if (ownerHub) {
+        const res = await ownerHub.testPush()
+        if (res.delivered > 0 || res.webhook_sent) {
+          setBgRingNote('Test notification sent.')
+        } else {
+          setBgRingNote('No subscribed browser devices reached — toggle Background call ring off and back on.')
+        }
+      }
+    } catch (err) {
+      setBgRingNote(err instanceof Error ? err.message : 'Could not send test ring.')
+    } finally {
+      setBgRingBusy(false)
+    }
+  }
 
   return (
     <Sheet title="Settings" label="Settings" onClose={() => setSettingsOpen(false)}>
@@ -389,6 +478,43 @@ export function SettingsSheet() {
           {agentError && (
             <p className="group-hint" role="alert">
               {agentError}
+            </p>
+          )}
+
+          <p className="group-label">Calls</p>
+          <div className="group">
+            <label className="row">
+              Background call ring
+              <input
+                type="checkbox"
+                className="switch"
+                checked={bgRingEnabled}
+                disabled={bgRingBusy || (!app && webPushSupport === 'unsupported')}
+                onChange={(e) => void toggleBackgroundRing(e.target.checked)}
+              />
+            </label>
+            {bgRingEnabled && (
+              <button className="row" onClick={() => void sendTestRing()} disabled={bgRingBusy}>
+                Send test ring
+                <span className="row-value" aria-hidden="true">
+                  Test
+                </span>
+              </button>
+            )}
+          </div>
+          {!app && webPushSupport === 'ios-needs-pwa' && !bgRingNote && (
+            <p className="group-hint">
+              On iPhone, add Cryochamber to your Home Screen (Share → Add to Home Screen) to enable background call notifications.
+            </p>
+          )}
+          {!app && webPushSupport === 'denied' && !bgRingNote && (
+            <p className="group-hint" role="alert">
+              Notifications are blocked in your browser settings. Allow notifications for this site to enable background calls.
+            </p>
+          )}
+          {bgRingNote && (
+            <p className="group-hint" role="status">
+              {bgRingNote}
             </p>
           )}
 

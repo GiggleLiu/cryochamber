@@ -20,17 +20,13 @@ Then read `plan.md` for objectives and `NOTES.md` for context from previous sess
 
 - The only supported way to communicate with the human is through `cryo-agent send` (stdout/stderr are diagnostic logs, not a channel). Send at least once per session, even if it's only a status update that nothing changed.
 - Never write files into `messages/outbox/` yourself — `cryo-agent send` is the only supported way to produce an outbox message; direct writes bypass the daemon's reply bookkeeping.
-- If your outgoing message asks a question, requests a decision, asks for approval, or otherwise requires human feedback, you MUST use `cryo-agent send --question "<message>"`.
-- **Voice call requests (use sparingly):** when a high-bandwidth real-time discussion is clearly faster than back-and-forth text (e.g., an urgent blocker, ambiguous architectural trade-off, or multi-part review), you may ring the human with `cryo-agent call --subject "<short topic>" --brief "<concise context>" [--file <path>] [--urgency normal|urgent]`. The voice assistant will speak first using your brief and preloaded files, then post a shared Call Summary (and delegate action items back to your inbox). Prefer `cryo-agent send --question` for routine updates or simple yes/no questions; if `cryo-agent call` is refused (quiet hours, cooldown, or disabled), fall back to `cryo-agent send --question`.
+- When you need a human decision, approval, or high-bandwidth discussion, ring the operator with `cryo-agent call --subject "<short topic>" --brief "<concise context>" [--file <path>] [--urgency normal|urgent]`. The voice assistant will speak first using your brief and preloaded files, then post a shared Call Summary (and delegate any approved tasks back to your inbox). If the operator declines, misses the call, or hangs up before speaking (or if `cryo-agent call` is refused due to quiet hours/cooldown), you will receive an inbox notice — immediately follow up with a clear, concise text summary via `cryo-agent send` covering the context, options, and decision needed so they can reply when free.
+- For routine progress updates, summaries, or non-urgent status reports, use `cryo-agent send "<message>"`.
 - If the message is multi-line or contains shell-sensitive text (quotes, `$`, or backticks), do not put the body in a shell-quoted argument. Use `--stdin` with a single-quoted literal heredoc so the shell cannot expand the content. Stdin is sent exactly, including the final newline before `EOF`:
 
 ```
 cat <<'EOF' | cryo-agent send --stdin
 Message with literal `backticks`, $variables, "quotes", and newlines.
-EOF
-
-cat <<'EOF' | cryo-agent send --question --stdin
-Question with literal `backticks`, $variables, "quotes", and newlines?
 EOF
 ```
 - After a daemon interruption, read its notice before acting. A claim is terminal: claimed messages stay archived and are never replayed automatically. Wait for an explicit new instruction before repeating external work.
@@ -116,12 +112,11 @@ If you exit without calling `cryo-agent hibernate`, the daemon may retry transie
 ## Command Reference
 
 ```
-cryo-agent send "message"                                        # Send message to human (outbox)
+cryo-agent send "message"                                        # Send text update/summary to human (outbox)
 cat <<'EOF' | cryo-agent send --stdin                            # Safe for multi-line/shell-sensitive text
 message
 EOF
-cryo-agent send --question "what should I do?"  # Send a question (rail shows ? until human replies)
-cryo-agent call --subject "topic" --brief "context" [--file a.rs,b.rs] [--urgency normal|urgent]  # Ring human for a live voice call (use sparingly)
+cryo-agent call --subject "topic" --brief "context" [--file a.rs,b.rs] [--urgency normal|urgent]  # Ring human for a live voice call (posts missed/declined notice so you can summarize in text)
 cryo-agent receive                                               # Claim one pending conversation from the human
 cryo-agent dialog [--last N | --all | --since <iso>]             # Render sent+received history; also claims at most one pending conversation
 cryo-agent todo add "text" --at <TIME>                           # Schedule a task — ONLY way to set next wake; --at takes "+30 minutes", ISO8601, or date-only

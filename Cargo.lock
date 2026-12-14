@@ -481,6 +481,7 @@ dependencies = [
  "predicates",
  "proptest",
  "pulldown-cmark",
+ "ring",
  "rust-embed",
  "rustls",
  "serde",

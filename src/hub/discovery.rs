@@ -73,6 +73,7 @@ pub struct ChamberEntry {
     pub next_wake_display: Option<String>,
     pub wake_imminent: bool,
     pub has_open_question: bool,
+    pub has_missed_call: bool,
     pub task: Option<String>,
     pub last_message_preview: Option<String>,
     pub completed: bool,
@@ -150,6 +151,7 @@ pub fn scan_workspace(dir: &Path) -> ChamberIndex {
                 next_wake_display: None,
                 wake_imminent: false,
                 has_open_question: false,
+                has_missed_call: false,
                 task: None,
                 last_message_preview: None,
                 completed: false,
@@ -205,6 +207,7 @@ fn registry_entry_for_path(workspace: &Path, path: PathBuf) -> Option<ChamberEnt
         next_wake_display: None,
         wake_imminent: false,
         has_open_question: false,
+        has_missed_call: false,
         task: None,
         last_message_preview: None,
         completed: false,
@@ -242,6 +245,7 @@ pub fn populate_runtime(idx: &mut ChamberIndex) {
         entry.next_wake_display = overview.next_wake_display;
         entry.wake_imminent = overview.wake_imminent;
         entry.has_open_question = overview.has_open_question;
+        entry.has_missed_call = overview.has_missed_call;
         entry.task = overview.task;
         entry.last_message_preview = overview.last_message_preview;
         entry.completed = overview.completed;

@@ -1,3 +1,4 @@
+mod call_monitor;
 mod credentials;
 mod pinned;
 mod probe;
@@ -27,6 +28,7 @@ pub fn run() {
         // send from the console can find the connection it means.
         .manage(pinned::SseStreams::default())
         .manage(pinned::PinnedWsSessions::default())
+        .manage(call_monitor::BackgroundCallMonitor::default())
         .manage(OpenedUrls::default())
         .invoke_handler(tauri::generate_handler![
             take_opened_urls,
@@ -35,6 +37,9 @@ pub fn run() {
             shell::open_external_url,
             shell::save_or_share_file,
             shell::minimize_app,
+            call_monitor::configure_background_monitor,
+            call_monitor::cancel_call_notification,
+            call_monitor::trigger_test_ring_notification,
             probe::probe_hub,
             pinned::http::pinned_fetch,
             pinned::sse::pinned_sse,
