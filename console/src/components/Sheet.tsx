@@ -3,6 +3,7 @@ import { isTopBackHandler, registerBackHandler } from '../lib/backStack'
 import { useAppStore } from '../store/appStore'
 import { MiniCallBar } from './MiniCallBar'
 import { ChevronLeft, Close } from './Icon'
+import { useI18n } from '../lib/i18n'
 
 /**
  * The full-screen sheet every secondary surface uses: Settings, Invite,
@@ -26,6 +27,7 @@ export function Sheet({
   footer?: ReactNode
   backLabel?: string
 }) {
+  const { t } = useI18n()
   const rootRef = useRef<HTMLDialogElement>(null)
   const closeRef = useRef<HTMLButtonElement>(null)
   const hasMiniCall = useAppStore(
@@ -94,7 +96,7 @@ export function Sheet({
           ref={closeRef}
           type="button"
           className={`icon-btn ${backLabel ? 'bar-start' : 'bar-end'}`}
-          aria-label={backLabel ?? 'Close'}
+          aria-label={backLabel ?? t('common.close')}
           onClick={onClose}
         >
           {backLabel ? <ChevronLeft /> : <Close />}

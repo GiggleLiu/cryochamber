@@ -7,6 +7,14 @@ import type { HubAccount } from '../store/hubs'
 import { isUnauthorized } from '../api/types'
 import { compareVersions } from '../lib/format'
 import { applyTheme, readTheme, type Theme } from '../lib/theme'
+import {
+  renderUiMessage,
+  useI18n,
+  useLanguagePref,
+  type LanguagePref,
+  type MessageKey,
+  type UiMessage,
+} from '../lib/i18n'
 import { Sheet } from '../components/Sheet'
 import { AddHubView } from './AddHubView'
 import { appAccessLink } from '../lib/appBoot'
@@ -25,10 +33,16 @@ import {
   testAndroidRingNotification,
 } from '../lib/androidBgRing'
 
-const THEMES: Array<{ value: Theme; label: string }> = [
-  { value: '', label: 'System' },
-  { value: 'light', label: 'Light' },
-  { value: 'dark', label: 'Dark' },
+const THEMES: Array<{ value: Theme; labelKey: MessageKey }> = [
+  { value: '', labelKey: 'settings.theme.system' },
+  { value: 'light', labelKey: 'settings.theme.light' },
+  { value: 'dark', labelKey: 'settings.theme.dark' },
+]
+
+const LANGUAGES: Array<{ value: LanguagePref; labelKey?: MessageKey; literal?: string }> = [
+  { value: '', labelKey: 'settings.language.auto' },
+  { value: 'en', literal: 'English' },
+  { value: 'zh', literal: '中文' },
 ]
 
 /** This bundle's own version, baked in at build time from the crate the
@@ -73,6 +87,8 @@ export function hubLabel(): string {
  * the page's origin.
  */
 export function SettingsSheet() {
+  const { locale, t, setLanguage } = useI18n()
+  const languagePref = useLanguagePref()
   // Which hub the owner rows act on, and the choice that steers it — shared
   // with the New Chamber sheet, which asks the same question of the same hubs.
   const { app, ownedHubs, ownerHubId, ownerHub, isOwner, chooseHub } = useOwnerHub()
@@ -97,14 +113,14 @@ export function SettingsSheet() {
   const logout = useAppStore((s) => s.logout)
   const [theme, setTheme] = useState<Theme>(readTheme)
   const [refreshing, setRefreshing] = useState(false)
-  const [refreshError, setRefreshError] = useState<string | null>(null)
+  const [refreshError, setRefreshError] = useState<UiMessage | null>(null)
   const [defaultAgent, setDefaultAgent] = useState('')
   const [agentBusy, setAgentBusy] = useState(false)
-  const [agentError, setAgentError] = useState<string | null>(null)
-  const [copyNote, setCopyNote] = useState<string | null>(null)
+  const [agentError, setAgentError] = useState<UiMessage | null>(null)
+  const [copyNote, setCopyNote] = useState<UiMessage | null>(null)
   const [bgRingEnabled, setBgRingEnabled] = useState(false)
   const [bgRingBusy, setBgRingBusy] = useState(false)
-  const [bgRingNote, setBgRingNote] = useState<string | null>(null)
+  const [bgRingNote, setBgRingNote] = useState<UiMessage | null>(null)
   const [androidNeedsSettings, setAndroidNeedsSettings] = useState(false)
   const [addingHub, setAddingHub] = useState(false)
   const [repairHub, setRepairHub] = useState<{
@@ -135,7 +151,7 @@ export function SettingsSheet() {
       },
       (error) => {
         if (cancelled || useAppStore.getState().client !== client || isUnauthorized(error)) return
-        setAgentError('Could not load the host agent setting.')
+        setAgentError({ key: 'settings.agentLoadError' })
       },
     )
     return () => {
@@ -165,13 +181,11 @@ export function SettingsSheet() {
                 !status.fullScreenAllowed,
             )
             if (!status.notificationsEnabled) {
-              setBgRingNote('Notifications are disabled for Cryochamber in Android settings.')
+              setBgRingNote({ key: 'settings.androidNotifDisabled' })
             } else if (!status.callChannelEnabled) {
-              setBgRingNote('The "Incoming agent calls" channel is disabled in Android settings.')
+              setBgRingNote({ key: 'settings.androidChannelDisabled' })
             } else if (!status.fullScreenAllowed) {
-              setBgRingNote(
-                'Full-screen lock-screen alerts are disabled in Android settings; calls will ring as heads-up notifications.',
-              )
+              setBgRingNote({ key: 'settings.androidFullscreenDisabled' })
             }
           } else {
             setAndroidNeedsSettings(false)
@@ -233,7 +247,7 @@ export function SettingsSheet() {
     } catch (e) {
       if (stale(hubId)) return
       if (isUnauthorized(e)) return
-      setRefreshError('Could not refresh. Check your connection and try again.')
+      setRefreshError({ key: 'settings.refreshError' })
     } finally {
       setRefreshing(false)
     }
@@ -260,7 +274,7 @@ export function SettingsSheet() {
       setDefaultAgent(previous)
       if (isUnauthorized(error)) return
       setAgentError(
-        error instanceof Error ? error.message : 'Could not save the host agent setting.',
+        error instanceof Error ? { raw: error.message } : { key: 'settings.agentSaveError' },
       )
     } finally {
       setAgentBusy(false)
@@ -270,9 +284,7 @@ export function SettingsSheet() {
   /** Forgetting a hub throws away conversations, watermarks and unsent
    * messages that only exist on this device, so it asks first. */
   function forgetHub(hub: HubAccount) {
-    const ok = window.confirm(
-      `Forget ${hub.label}? Its projects and their conversations leave this device.`,
-    )
+    const ok = window.confirm(t('settings.forgetConfirm', { label: hub.label }))
     if (!ok) return
     void removeHub(hub.id)
   }
@@ -284,19 +296,23 @@ export function SettingsSheet() {
         ? { url: window.location.origin, token: creds.token }
         : null
     if (!access) return
-    if (!window.confirm('Anyone with this link can administer every chamber on this hub. Copy it?')) {
+    if (!window.confirm(t('settings.copyAdminConfirm'))) {
       return
     }
     try {
       await navigator.clipboard.writeText(appAccessLink(access.url, access.token))
-      setCopyNote('Admin link copied.')
+      setCopyNote({ key: 'settings.copyAdminCopied' })
     } catch {
-      setCopyNote('Could not copy the admin link.')
+      setCopyNote({ key: 'settings.copyAdminFailed' })
     }
   }
 
   const accessLabel =
-    hubRole === 'owner' ? 'Owner' : hubAccess === 'visitor' ? 'Discuss' : 'Collaborator'
+    hubRole === 'owner'
+      ? t('role.owner')
+      : hubAccess === 'visitor'
+        ? t('role.discuss')
+        : t('role.collaborator')
 
   const webPushSupport = !app ? getWebPushSupport() : 'ready'
 
@@ -307,7 +323,7 @@ export function SettingsSheet() {
     try {
       if (app) {
         if (!supportsNativeBgRing()) {
-          setBgRingNote('Background call ringing is only supported on Android and macOS.')
+          setBgRingNote({ key: 'settings.bgRingUnsupported' })
           return
         }
         const result = await syncAndroidBackgroundMonitor(next, hubs, roleByHub, {
@@ -326,14 +342,14 @@ export function SettingsSheet() {
               !result.fullScreenAllowed),
         )
         if (result.warning) {
-          setBgRingNote(result.warning)
+          setBgRingNote({ raw: result.warning })
         } else {
           setBgRingNote(
             active
               ? isMacosTauri()
-                ? 'Background ring active — Cryochamber stays in the menu bar and rings when an agent calls.'
-                : 'Background ring active — your phone will ring while Cryochamber is minimized.'
-              : 'Background ring disabled.',
+                ? { key: 'settings.bgRingActiveMac' }
+                : { key: 'settings.bgRingActiveAndroid' }
+              : { key: 'settings.bgRingDisabled' },
           )
         }
       } else {
@@ -341,17 +357,17 @@ export function SettingsSheet() {
         if (next) {
           await enableWebPush(ownerHub)
           setBgRingEnabled(true)
-          setBgRingNote('Background notifications enabled on this device.')
+          setBgRingNote({ key: 'settings.webPushEnabled' })
         } else {
           await disableWebPush(ownerHub)
           setBgRingEnabled(false)
-          setBgRingNote('Background notifications disabled on this device.')
+          setBgRingNote({ key: 'settings.webPushDisabled' })
         }
       }
     } catch (err) {
       if (app) setBgRingPref(false)
       setBgRingEnabled(false)
-      setBgRingNote(err instanceof Error ? err.message : 'Could not update background call ring.')
+      setBgRingNote(err instanceof Error ? { raw: err.message } : { key: 'settings.bgRingError' })
     } finally {
       setBgRingBusy(false)
     }
@@ -364,24 +380,24 @@ export function SettingsSheet() {
     try {
       if (app) {
         await testAndroidRingNotification()
-        setBgRingNote('Test call notification triggered on this device.')
+        setBgRingNote({ key: 'settings.testRingNative' })
       } else if (ownerHub) {
         const res = await ownerHub.testPush()
         if (res.delivered > 0 || res.webhook_sent) {
-          setBgRingNote('Test notification sent.')
+          setBgRingNote({ key: 'settings.testRingSent' })
         } else {
-          setBgRingNote('No subscribed browser devices reached — toggle Background call ring off and back on.')
+          setBgRingNote({ key: 'settings.testRingNone' })
         }
       }
     } catch (err) {
-      setBgRingNote(err instanceof Error ? err.message : 'Could not send test ring.')
+      setBgRingNote(err instanceof Error ? { raw: err.message } : { key: 'settings.testRingError' })
     } finally {
       setBgRingBusy(false)
     }
   }
 
   return (
-    <Sheet title="Settings" label="Settings" onClose={() => setSettingsOpen(false)}>
+    <Sheet title={t('settings.title')} label={t('settings.title')} onClose={() => setSettingsOpen(false)}>
       {creds && (
         <div className="group">
           <div className="row account-row">
@@ -398,7 +414,7 @@ export function SettingsSheet() {
           this token, and whether the hub is answering at all. */}
       {app && (
         <>
-          <p className="group-label">Hubs</p>
+          <p className="group-label">{t('settings.hubs')}</p>
           <div className="group">
             {hubs.map((h) => {
               const version = versionByHub[h.id]
@@ -406,10 +422,10 @@ export function SettingsSheet() {
               const authFailed = authFailedHubs.includes(h.id)
               const hubRoleLabel =
                 roleByHub[h.id] === 'owner'
-                  ? 'Owner'
+                  ? t('role.owner')
                   : accessByHub[h.id] === 'visitor'
-                    ? 'Discuss'
-                    : 'Collaborator'
+                    ? t('role.discuss')
+                    : t('role.collaborator')
               const older =
                 !!version &&
                 CONSOLE_VERSION !== '' &&
@@ -425,75 +441,94 @@ export function SettingsSheet() {
                     </span>
                     {pinFailed && (
                       <span className="hub-note hub-note-danger">
-                        certificate changed — re-pin required
+                        {t('settings.hubCertChanged')}
                       </span>
                     )}
                     {!pinFailed && !authFailed && connectionByHub[h.id] === 'offline' && (
-                      <span className="hub-note">unreachable</span>
+                      <span className="hub-note">{t('settings.hubUnreachable')}</span>
                     )}
                     {!pinFailed && connectionByHub[h.id] === 'connecting' && (
-                      <span className="hub-note">connecting…</span>
+                      <span className="hub-note">{t('settings.hubConnecting')}</span>
                     )}
                     {authFailed && (
                       <span className="hub-note hub-note-danger">
-                        sign-in failed — token revoked?
+                        {t('settings.hubAuthFailed')}
                       </span>
                     )}
                     {older && (
-                      <span className="hub-note">hub is older — some features may be missing</span>
+                      <span className="hub-note">{t('settings.hubOlder')}</span>
                     )}
                   </span>
                   <span className="hub-actions">
                     {pinFailed && (
                       <button
                         className="row-action"
-                        aria-label={`Re-pin ${h.label}`}
+                        aria-label={t('settings.repinAria', { label: h.label })}
                         onClick={() => setRepairHub({ mode: 'repin', hub: h })}
                       >
-                        Re-pin
+                        {t('settings.repin')}
                       </button>
                     )}
                     {authFailed && (
                       <button
                         className="row-action"
-                        aria-label={`Update token for ${h.label}`}
+                        aria-label={t('settings.updateTokenAria', { label: h.label })}
                         onClick={() => setRepairHub({ mode: 'token', hub: h })}
                       >
-                        Update token
+                        {t('settings.updateToken')}
                       </button>
                     )}
                     <button
                       className="row-action row-action-danger"
-                      aria-label={`Remove ${h.label}`}
+                      aria-label={t('settings.removeAria', { label: h.label })}
                       onClick={() => forgetHub(h)}
                     >
-                      Remove
+                      {t('common.remove')}
                     </button>
                   </span>
                 </div>
               )
             })}
             <button className="row" onClick={() => setAddingHub(true)}>
-              Add hub
+              {t('settings.addHub')}
             </button>
           </div>
         </>
       )}
 
-      <p className="group-label">Appearance</p>
+      <p className="group-label">{t('settings.appearance')}</p>
       <div className="group">
         <div className="row">
-          Theme
-          <div className="segmented" role="radiogroup" aria-label="Theme">
-            {THEMES.map((t) => (
-              <label key={t.label} className={`segment${theme === t.value ? ' is-on' : ''}`}>
+          {t('settings.theme')}
+          <div className="segmented" role="radiogroup" aria-label={t('settings.theme')}>
+            {THEMES.map((opt) => (
+              <label key={opt.value || 'system'} className={`segment${theme === opt.value ? ' is-on' : ''}`}>
                 <input
                   type="radio"
                   name="theme"
-                  checked={theme === t.value}
-                  onChange={() => chooseTheme(t.value)}
+                  checked={theme === opt.value}
+                  onChange={() => chooseTheme(opt.value)}
                 />
-                {t.label}
+                {t(opt.labelKey)}
+              </label>
+            ))}
+          </div>
+        </div>
+        <div className="row">
+          {t('settings.language')}
+          <div className="segmented" role="radiogroup" aria-label={t('settings.language')}>
+            {LANGUAGES.map((opt) => (
+              <label
+                key={opt.value || 'auto'}
+                className={`segment${languagePref === opt.value ? ' is-on' : ''}`}
+              >
+                <input
+                  type="radio"
+                  name="language"
+                  checked={languagePref === opt.value}
+                  onChange={() => setLanguage(opt.value)}
+                />
+                {opt.literal ?? t(opt.labelKey!)}
               </label>
             ))}
           </div>
@@ -502,14 +537,14 @@ export function SettingsSheet() {
 
       {isOwner && (
         <>
-          <p className="group-label">Chambers</p>
+          <p className="group-label">{t('settings.chambers')}</p>
           <div className="group">
             {ownedHubs.length > 1 && (
               <label className="row">
-                Hub
+                {t('settings.hub')}
                 <select
                   className="row-input is-select"
-                  aria-label="Hub"
+                  aria-label={t('settings.hub')}
                   value={ownerHubId}
                   onChange={(e) => chooseHub(e.target.value)}
                 >
@@ -522,7 +557,7 @@ export function SettingsSheet() {
               </label>
             )}
             <AgentSelect
-              label="Default agent"
+              label={t('settings.defaultAgent')}
               value={defaultAgent}
               disabled={agentBusy}
               onChange={chooseDefaultAgent}
@@ -530,16 +565,16 @@ export function SettingsSheet() {
           </div>
           {agentError && (
             <p className="group-hint" role="alert">
-              {agentError}
+              {renderUiMessage(agentError, locale)}
             </p>
           )}
 
           {showCallsSection && (
             <>
-              <p className="group-label">Calls</p>
+              <p className="group-label">{t('settings.calls')}</p>
               <div className="group">
                 <label className="row">
-                  Background call ring
+                  {t('settings.bgRing')}
                   <input
                     type="checkbox"
                     className="switch"
@@ -550,9 +585,9 @@ export function SettingsSheet() {
                 </label>
                 {bgRingEnabled && (
                   <button className="row" onClick={() => void sendTestRing()} disabled={bgRingBusy}>
-                    Send test ring
+                    {t('settings.sendTestRing')}
                     <span className="row-value" aria-hidden="true">
-                      Test
+                      {t('settings.testBadge')}
                     </span>
                   </button>
                 )}
@@ -561,35 +596,33 @@ export function SettingsSheet() {
                     className="row"
                     onClick={() => void openAndroidNotificationSettings().catch(() => {})}
                   >
-                    Open Android notification settings
+                    {t('settings.openAndroidSettings')}
                     <span className="row-value" aria-hidden="true">
-                      System
+                      {t('settings.systemBadge')}
                     </span>
                   </button>
                 )}
               </div>
               {!app && webPushSupport === 'ios-needs-pwa' && !bgRingNote && (
-                <p className="group-hint">
-                  On iPhone, add Cryochamber to your Home Screen (Share → Add to Home Screen) to enable background call notifications.
-                </p>
+                <p className="group-hint">{t('settings.iosPwaHint')}</p>
               )}
               {!app && webPushSupport === 'denied' && !bgRingNote && (
                 <p className="group-hint" role="alert">
-                  Notifications are blocked in your browser settings. Allow notifications for this site to enable background calls.
+                  {t('settings.notificationsBlocked')}
                 </p>
               )}
               {bgRingNote && (
                 <p className="group-hint" role="status">
-                  {bgRingNote}
+                  {renderUiMessage(bgRingNote, locale)}
                 </p>
               )}
             </>
           )}
 
           <details className="group group-spaced settings-disclosure">
-            <summary className="row">Advanced</summary>
+            <summary className="row">{t('settings.advanced')}</summary>
             <label className="row">
-              Show completed &amp; archived
+              {t('settings.showCompletedArchived')}
               <input
                 type="checkbox"
                 className="switch"
@@ -598,24 +631,24 @@ export function SettingsSheet() {
               />
             </label>
             <button className="row" onClick={refreshChambers} disabled={refreshing}>
-              Refresh chambers
+              {t('settings.refreshChambers')}
               <span className="row-value" aria-hidden="true">
-                {refreshing ? 'Refreshing…' : 'Re-scan'}
+                {refreshing ? t('settings.refreshing') : t('settings.rescan')}
               </span>
             </button>
             <button className="row" onClick={copyAdminLink}>
-              Copy admin link
-              <span className="row-value">Full access</span>
+              {t('settings.copyAdminLink')}
+              <span className="row-value">{t('settings.fullAccess')}</span>
             </button>
           </details>
           {refreshError && (
             <p className="group-hint" role="alert">
-              {refreshError}
+              {renderUiMessage(refreshError, locale)}
             </p>
           )}
           {copyNote && (
             <p className="group-hint" role="status">
-              {copyNote}
+              {renderUiMessage(copyNote, locale)}
             </p>
           )}
         </>
@@ -628,7 +661,7 @@ export function SettingsSheet() {
           target="_blank"
           rel="noopener noreferrer"
         >
-          Send feedback
+          {t('settings.sendFeedback')}
           <span className="row-value" aria-hidden="true">
             GitHub ↗
           </span>
@@ -639,19 +672,17 @@ export function SettingsSheet() {
         <div className="group group-spaced">
           {confirmLogout ? (
             <div className="row confirm-row">
-              <span className="confirm-question">
-                Log out of this hub? You will need your access token or invite link to sign back in.
-              </span>
+              <span className="confirm-question">{t('settings.logoutConfirm')}</span>
               <button className="row-action" onClick={() => setConfirmLogout(false)}>
-                Cancel
+                {t('common.cancel')}
               </button>
               <button className="row-action row-action-danger" onClick={() => logout()}>
-                Confirm log out
+                {t('settings.confirmLogout')}
               </button>
             </div>
           ) : (
             <button className="row row-danger" onClick={() => setConfirmLogout(true)}>
-              Log out
+              {t('settings.logout')}
             </button>
           )}
         </div>
@@ -672,15 +703,27 @@ export function SettingsSheet() {
       </p>
 
       {addingHub && (
-        <Sheet title="Add hub" label="Add hub" onClose={() => setAddingHub(false)}>
+        <Sheet
+          title={t('addHub.sheetTitle')}
+          label={t('addHub.sheetTitle')}
+          onClose={() => setAddingHub(false)}
+        >
           <AddHubView compact onAdded={() => setAddingHub(false)} />
         </Sheet>
       )}
 
       {repairHub && (
         <Sheet
-          title={repairHub.mode === 'repin' ? `Re-pin ${repairHub.hub.label}` : `Update token for ${repairHub.hub.label}`}
-          label={repairHub.mode === 'repin' ? 'Re-pin hub certificate' : 'Update hub token'}
+          title={
+            repairHub.mode === 'repin'
+              ? t('settings.repinSheetTitle', { label: repairHub.hub.label })
+              : t('settings.updateTokenSheetTitle', { label: repairHub.hub.label })
+          }
+          label={
+            repairHub.mode === 'repin'
+              ? t('settings.repinSheetLabel')
+              : t('settings.updateTokenSheetLabel')
+          }
           onClose={() => setRepairHub(null)}
         >
           <AddHubView

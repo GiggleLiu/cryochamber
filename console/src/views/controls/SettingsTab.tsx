@@ -3,6 +3,7 @@ import type { ChamberStatus } from '../../api/hubClient'
 import { AgentSelect } from '../../components/AgentSelect'
 import { useAppStore } from '../../store/appStore'
 import { isUnauthorized } from '../../api/types'
+import { renderUiMessage, useI18n, type UiMessage } from '../../lib/i18n'
 
 const HIDDEN_SETTINGS_KEYS = new Set([
   'agent',
@@ -32,12 +33,13 @@ export function SettingsTab({
   /** Refetch the status so the rows below the dropdown catch up. */
   onAgentChanged: () => void
 }) {
+  const { locale, t } = useI18n()
   const client = useAppStore((s) => s.client)
   // What `cryo.toml` says, which is what this dropdown writes back — never
   // `status.agent`, which is the CLI override when one is in force.
   const [agent, setAgent] = useState(status.config_agent)
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<UiMessage | null>(null)
   const [saved, setSaved] = useState<{ restart: boolean; override: boolean } | null>(null)
 
   // The hub emits `status` every few seconds while a session runs, and the file
@@ -73,42 +75,48 @@ export function SettingsTab({
       if (stale()) return
       setAgent(previous)
       if (isUnauthorized(e)) return
-      setError(e instanceof Error ? e.message : 'Could not change the agent.')
+      setError(e instanceof Error ? { raw: e.message } : { key: 'chamberSettings.saveError' })
     } finally {
       setBusy(false)
     }
   }
 
-  if (!status.has_config) return <p className="tab-empty">No cryo.toml in this chamber.</p>
+  if (!status.has_config) return <p className="tab-empty">{t('chamberSettings.noConfig')}</p>
   const projectDirs = (status.project_dirs ?? []).filter((d) => d.trim().length > 0)
   const rows = status.settings_rows.filter(isVisibleConfigRow)
   return (
     <>
-      <p className="group-label">Agent</p>
+      <p className="group-label">{t('chamberSettings.agent')}</p>
       <div className="group">
-        <AgentSelect label="Agent" value={agent} disabled={!client || busy} onChange={chooseAgent} />
+        <AgentSelect
+          label={t('chamberSettings.agent')}
+          value={agent}
+          disabled={!client || busy}
+          onChange={chooseAgent}
+        />
       </div>
       {error ? (
         <p className="group-hint" role="alert">
-          {error}
+          {renderUiMessage(error, locale)}
         </p>
       ) : saved?.override ? (
         <p className="group-hint" role="status">
-          Saved to <code>cryo.toml</code>, but this chamber was started with{' '}
-          <code>cryo start --agent {status.agent}</code>, and that override wins until it is
-          started again without the flag.
+          {t('chamberSettings.savedOverrideBefore')} <code>cryo.toml</code>
+          {t('chamberSettings.savedOverrideBetween')}{' '}
+          <code>cryo start --agent {status.agent}</code>
+          {t('chamberSettings.savedOverrideAfter')}
         </p>
       ) : saved?.restart ? (
         <p className="group-hint" role="status">
-          Saved. Restart this chamber to run it — the daemon reads <code>cryo.toml</code> when it
-          starts.
+          {t('chamberSettings.savedRestartBefore')} <code>cryo.toml</code>{' '}
+          {t('chamberSettings.savedRestartAfter')}
         </p>
       ) : null}
 
       {projectDirs.length > 0 && (
         <>
-          <p className="group-label">Project folders</p>
-          <ul className="group disclosure-list" aria-label="Project folders">
+          <p className="group-label">{t('chamberSettings.projectFolders')}</p>
+          <ul className="group disclosure-list" aria-label={t('chamberSettings.projectFolders')}>
             {projectDirs.map((dir) => (
               <li key={dir}>
                 <div className="row">
@@ -118,17 +126,18 @@ export function SettingsTab({
             ))}
           </ul>
           <p className="group-hint">
-            Read-only in the console. Configured in <code>cryo.toml</code> on the host.
+            {t('chamberSettings.projectFoldersHintBefore')} <code>cryo.toml</code>{' '}
+            {t('chamberSettings.projectFoldersHintAfter')}
           </p>
         </>
       )}
 
       {status.settings_rows.length === 0 ? (
-        <p className="tab-empty">(could not parse cryo.toml — open it on disk)</p>
+        <p className="tab-empty">{t('chamberSettings.parseError')}</p>
       ) : (
         rows.length > 0 && (
           <details className="group group-spaced settings-disclosure">
-            <summary className="row">Config details</summary>
+            <summary className="row">{t('chamberSettings.configDetails')}</summary>
             <ul className="disclosure-list">
               {rows.map((row) => (
                 <li key={row.key}>

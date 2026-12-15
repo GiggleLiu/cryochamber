@@ -15,9 +15,16 @@ import { AddHubView } from './AddHubView'
 import { NewChamberSheet } from './NewChamberSheet'
 import { Sheet } from '../components/Sheet'
 import { StatusDot } from '../components/StatusDot'
+import { getLocale, t as tr, useI18n, type Locale } from '../lib/i18n'
 
 export const SETUP_GUIDE_URL =
   'https://giggleliu.github.io/cryochamber/guide/getting-started.html'
+
+export function setupGuideUrl(locale: Locale = getLocale()): string {
+  return locale === 'zh'
+    ? 'https://giggleliu.github.io/cryochamber/zh/guide/getting-started.html'
+    : SETUP_GUIDE_URL
+}
 
 function formatCallDurationShort(secs?: number): string {
   if (!secs || secs <= 0) return ''
@@ -26,16 +33,18 @@ function formatCallDurationShort(secs?: number): string {
   return m > 0 ? `${m}m ${s}s` : `${s}s`
 }
 
-function rowPreview(last: ChamberMessage | undefined): string {
+function rowPreview(last: ChamberMessage | undefined, locale: Locale): string {
   if (!last) return ''
-  const snippet = previewText(last.body)
+  const snippet = previewText(last.body, locale)
   if (last.kind === 'call_summary') {
     const dur = formatCallDurationShort(last.callMeta?.duration_secs)
-    return dur ? `Call (${dur}) · ${snippet}` : `Call · ${snippet}`
+    return dur
+      ? tr('projects.callPreviewWithDuration', { dur, snippet }, locale)
+      : tr('projects.callPreview', { snippet }, locale)
   }
   if (last.kind === 'call_request') {
     const subj = last.callRequest?.subject?.trim()
-    return subj ? `Call request: ${subj}` : snippet
+    return subj ? tr('projects.callRequestPreview', { subject: subj }, locale) : snippet
   }
   return snippet
 }
@@ -59,10 +68,14 @@ function resolveMissedTarget(
 
 /** How the folded chambers are counted on the reveal row. Naming both kinds
  * only when both exist keeps the row from claiming an archive that is empty. */
-export function foldedLabel(completed: number, archived: number): string {
+export function foldedLabel(
+  completed: number,
+  archived: number,
+  locale: Locale = getLocale(),
+): string {
   const parts: string[] = []
-  if (completed > 0) parts.push(`${completed} completed`)
-  if (archived > 0) parts.push(`${archived} archived`)
+  if (completed > 0) parts.push(tr('projects.completedCount', { count: completed }, locale))
+  if (archived > 0) parts.push(tr('projects.archivedCount', { count: archived }, locale))
   return parts.join(' · ')
 }
 
@@ -106,6 +119,7 @@ function SkeletonList() {
 }
 
 export function ProjectsView() {
+  const { locale, t } = useI18n()
   const chambers = useAppStore((s) => s.chambers)
   // Selected once, at the top: `unreadCount` is derived per row inside `card`,
   // because a selector returning a fresh map would re-render on every store
@@ -165,12 +179,12 @@ export function ProjectsView() {
   const [guestGuideOpen, setGuestGuideOpen] = useState(false)
   const [guestAddAttempt, setGuestAddAttempt] = useState<number | null>(null)
   const [guestAddCommitting, setGuestAddCommitting] = useState(false)
-  const [guestAddNotice, setGuestAddNotice] = useState<string | null>(null)
+  const [guestAddNotice, setGuestAddNotice] = useState<boolean>(false)
   const guestAddAttemptRef = useRef(0)
 
   function openGuestAddHub() {
     const attempt = ++guestAddAttemptRef.current
-    setGuestAddNotice(null)
+    setGuestAddNotice(false)
     setGuestAddCommitting(false)
     setGuestAddAttempt(attempt)
   }
@@ -186,7 +200,7 @@ export function ProjectsView() {
     guestAddAttemptRef.current += 1
     setGuestGuideOpen(false)
     setGuestAddAttempt(null)
-    setGuestAddNotice(null)
+    setGuestAddNotice(false)
   }
   const showCompletedArchived = useAppStore((s) => s.showCompletedArchived)
   const setShowCompletedArchived = useAppStore((s) => s.setShowCompletedArchived)
@@ -263,7 +277,7 @@ export function ProjectsView() {
       c.id,
     )
     const last = messagesByChamber[c.id]?.at(-1)
-    const preview = rowPreview(last)
+    const preview = rowPreview(last, locale)
     const inCallHere = activeCallChamberId === c.id
     const showQuickCall = inCallHere || callableFor(c)
     const rowLabelSuffix = showHubs && hub ? ` (${hub.label})` : ''
@@ -290,22 +304,22 @@ export function ProjectsView() {
             {hub && (showHubs || unreachable || pinFailed) && (
               <span className={`hub-chip${unreachable || pinFailed ? ' is-unreachable' : ''}`}>
                 {hub.label}
-                {pinFailed ? ' · cert changed' : unreachable ? ' · unreachable' : ''}
+                {pinFailed ? t('projects.certChanged') : unreachable ? t('projects.unreachable') : ''}
               </span>
             )}
             {c.hasMissedCall && (
               <span
                 className="missed-call-badge"
-                title="Missed call — agent tried to reach you"
-                aria-label="Missed call — the agent tried to reach you"
+                title={t('projects.missedBadgeTitle')}
+                aria-label={t('projects.missedBadgeAria')}
               >
-                Missed call
+                {t('projects.missedBadge')}
               </span>
             )}
           </span>
-          {last && <span className="stream-meta">{listTimeLabel(messageSeconds(last))}</span>}
+          {last && <span className="stream-meta">{listTimeLabel(messageSeconds(last), undefined, locale)}</span>}
           {count > 0 && (
-            <span className="unread-badge" aria-label={`${count} unread`}>
+            <span className="unread-badge" aria-label={t('projects.unread', { count })}>
               {count}
             </span>
           )}
@@ -313,7 +327,7 @@ export function ProjectsView() {
           {/* Only a started chamber has a real schedule; a stopped one reports
               whatever was pending when it died. */}
           {c.running && c.nextWakeDisplay && (
-            <span className="stream-wake">next wake {c.nextWakeDisplay}</span>
+            <span className="stream-wake">{t('projects.nextWake', { when: c.nextWakeDisplay })}</span>
           )}
         </button>
         {showQuickCall && (
@@ -322,12 +336,12 @@ export function ProjectsView() {
             className={`room-row-call${inCallHere ? ' is-live' : isRowMissed ? ' is-missed' : ''}`}
             aria-label={
               inCallHere
-                ? `Return to call with ${c.name}${rowLabelSuffix}`
+                ? t('projects.quickCallReturn', { name: c.name, suffix: rowLabelSuffix })
                 : rowMissedTarget
-                  ? `Call back ${c.name}${rowLabelSuffix}`
+                  ? t('projects.quickCallBack', { name: c.name, suffix: rowLabelSuffix })
                   : isRowMissed
-                    ? `Open ${c.name}${rowLabelSuffix} missed call`
-                    : `Call ${c.name}${rowLabelSuffix}`
+                    ? t('projects.quickCallMissed', { name: c.name, suffix: rowLabelSuffix })
+                    : t('projects.quickCall', { name: c.name, suffix: rowLabelSuffix })
             }
             onClick={() => startOrCallback(c)}
           >
@@ -341,18 +355,18 @@ export function ProjectsView() {
   return (
     <div className="projects">
       <header className="topbar">
-        <h1>Chambers</h1>
+        <h1>{t('projects.title')}</h1>
         <div className="topbar-actions">
           {showCreateButton && (
             <button
               className="icon-btn"
-              aria-label="New chamber"
+              aria-label={t('projects.newChamber')}
               onClick={() => {
                 if (canCreate) {
                   setNewChamberInitialHubId(undefined)
                   setNewChamberOpen(true)
                 } else {
-                  setGuestAddNotice(null)
+                  setGuestAddNotice(false)
                   setGuestGuideOpen(true)
                 }
               }}
@@ -360,7 +374,7 @@ export function ProjectsView() {
               <Plus />
             </button>
           )}
-          <button className="icon-btn" aria-label="Settings" onClick={() => setSettingsOpen(true)}>
+          <button className="icon-btn" aria-label={t('projects.settings')} onClick={() => setSettingsOpen(true)}>
             <Gear />
           </button>
         </div>
@@ -370,12 +384,12 @@ export function ProjectsView() {
         {loading && <SkeletonList />}
 
         {!loading && missedAttention.length > 0 && (
-          <section className="hotline-attention" aria-label="Missed calls">
+          <section className="hotline-attention" aria-label={t('projects.missedCallsLabel')}>
             {missedAttention.map((c) => {
               const hub = mode === 'app' ? hubs.find((h) => h.id === hubIdOf(c)) : undefined
               const displayName = showHubs && hub ? `${c.name} · ${hub.label}` : c.name
               const missed = resolveMissedTarget(c, messagesByChamber[c.id])
-              const summary = missed?.subject?.trim() || 'Agent tried to reach you'
+              const summary = missed?.subject?.trim() || t('projects.agentTriedToReach')
               const a11ySuffix = showHubs && hub ? ` (${hub.label})` : ''
               return (
                 <div key={c.id} className="hotline-card">
@@ -388,7 +402,7 @@ export function ProjectsView() {
                       <Phone size={16} />
                     </span>
                     <span className="hotline-card-text">
-                      <strong>{displayName} tried to call</strong>
+                      <strong>{t('projects.triedToCall', { name: displayName })}</strong>
                       <span>{summary}</span>
                     </span>
                   </button>
@@ -397,19 +411,22 @@ export function ProjectsView() {
                     className="hotline-callback-btn"
                     aria-label={
                       missed
-                        ? `Call back ${c.name}${a11ySuffix}`
-                        : `Open ${c.name}${a11ySuffix} missed call`
+                        ? t('projects.quickCallBack', { name: c.name, suffix: a11ySuffix })
+                        : t('projects.quickCallMissed', { name: c.name, suffix: a11ySuffix })
                     }
                     onClick={() => startOrCallback(c)}
                   >
-                    {missed ? 'Call back' : 'Open'}
+                    {missed ? t('projects.callBack') : t('common.open')}
                   </button>
                   {missed && (
                     <button
                       type="button"
                       className="hotline-dismiss-btn"
-                      aria-label={`Dismiss missed call from ${c.name}${a11ySuffix}`}
-                      title="Dismiss"
+                      aria-label={t('projects.dismissMissedAria', {
+                        name: c.name,
+                        suffix: a11ySuffix,
+                      })}
+                      title={t('common.dismiss')}
                       onClick={() => dismissMissed(c, missed.requestId)}
                     >
                       ×
@@ -430,16 +447,17 @@ export function ProjectsView() {
                   toggle off has projects — the empty state must say where. */}
               {!showGroups && completedList.length + archivedList.length > 0 ? (
                 <>
-                  <h2>No active chambers</h2>
+                  <h2>{t('projects.noActiveTitle')}</h2>
                   <p>
-                    {completedList.length + archivedList.length} completed or archived — turn on
-                    “Show completed &amp; archived” in Settings to see them.
+                    {t('projects.noActiveBody', {
+                      count: completedList.length + archivedList.length,
+                    })}
                   </p>
                 </>
               ) : (
                 <>
-                  <h2>No chambers yet</h2>
-                  <p>Every chamber this token can reach shows up here.</p>
+                  <h2>{t('projects.emptyTitle')}</h2>
+                  <p>{t('projects.emptyBrowser')}</p>
                 </>
               )}
             </div>
@@ -448,45 +466,47 @@ export function ProjectsView() {
         {!loading && mode === 'app' && visible.length === 0 && (
           <div className="empty-state">
             <Inbox size={40} />
-            <h2>No chambers yet</h2>
-            <p>Add an admin or invite link to see its chambers here.</p>
+            <h2>{t('projects.emptyTitle')}</h2>
+            <p>{t('projects.emptyApp')}</p>
           </div>
         )}
 
         {!loading && mode === 'app' && visible.length > 0 && (
           <>
-            <h2 className="stream-category">Owned ({owned.length})</h2>
+            <h2 className="stream-category">{t('projects.owned', { count: owned.length })}</h2>
             {ownedActive.length > 0 ? (
               <ul className="stream-list">{ownedActive.map(card)}</ul>
             ) : (
-              <p className="stream-category-empty">No active owned chambers.</p>
+              <p className="stream-category-empty">{t('projects.noActiveOwned')}</p>
             )}
 
             {!showGroups && completedList.length + archivedList.length > 0 && (
               <button className="stream-reveal" onClick={() => setShowCompletedArchived(true)}>
-                Show {foldedLabel(completedList.length, archivedList.length)}
+                {t('projects.showFolded', {
+                  label: foldedLabel(completedList.length, archivedList.length, locale),
+                })}
               </button>
             )}
 
             {showGroups && completedList.length > 0 && (
               <details className="stream-group">
-                <summary>Completed ({completedList.length})</summary>
+                <summary>{t('projects.completedGroup', { count: completedList.length })}</summary>
                 <ul className="stream-list">{completedList.map(card)}</ul>
               </details>
             )}
 
             {showGroups && archivedList.length > 0 && (
               <details className="stream-group">
-                <summary>Archived ({archivedList.length})</summary>
+                <summary>{t('projects.archivedGroup', { count: archivedList.length })}</summary>
                 <ul className="stream-list">{archivedList.map(card)}</ul>
               </details>
             )}
 
-            <h2 className="stream-category">Joined ({joined.length})</h2>
+            <h2 className="stream-category">{t('projects.joined', { count: joined.length })}</h2>
             {joined.length > 0 ? (
               <ul className="stream-list">{joined.map(card)}</ul>
             ) : (
-              <p className="stream-category-empty">No joined chambers.</p>
+              <p className="stream-category-empty">{t('projects.noJoined')}</p>
             )}
           </>
         )}
@@ -500,20 +520,22 @@ export function ProjectsView() {
             there is no active list to sit under. */}
         {mode !== 'app' && !showGroups && active.length > 0 && completedList.length + archivedList.length > 0 && (
           <button className="stream-reveal" onClick={() => setShowCompletedArchived(true)}>
-            Show {foldedLabel(completedList.length, archivedList.length)}
+            {t('projects.showFolded', {
+              label: foldedLabel(completedList.length, archivedList.length, locale),
+            })}
           </button>
         )}
 
         {mode !== 'app' && showGroups && completedList.length > 0 && (
           <details className="stream-group">
-            <summary>Completed ({completedList.length})</summary>
+            <summary>{t('projects.completedGroup', { count: completedList.length })}</summary>
             <ul className="stream-list">{completedList.map(card)}</ul>
           </details>
         )}
 
         {mode !== 'app' && showGroups && archivedList.length > 0 && (
           <details className="stream-group">
-            <summary>Archived ({archivedList.length})</summary>
+            <summary>{t('projects.archivedGroup', { count: archivedList.length })}</summary>
             <ul className="stream-list">{archivedList.map(card)}</ul>
           </details>
         )}
@@ -531,45 +553,40 @@ export function ProjectsView() {
 
       {guestGuideOpen && !canCreate && (
         <Sheet
-          title="Create a chamber"
-          label="How to create a chamber"
+          title={t('guestGuide.title')}
+          label={t('guestGuide.label')}
           onClose={closeGuestGuide}
         >
-          <p className="group-label">Current access</p>
+          <p className="group-label">{t('guestGuide.currentAccess')}</p>
           <div className="group">
             <div className="guide-body">
-              <p>
-                {mode === 'app'
-                  ? 'You joined through a chamber invite link, which only grants access to the shared chamber. Creating new chambers requires an Owner connection to a cryohub.'
-                  : 'This session is signed in with a chamber invite link, which only grants access to shared chambers. Creating new chambers requires an Owner token for this hub.'}
-              </p>
+              <p>{mode === 'app' ? t('guestGuide.descApp') : t('guestGuide.descBrowser')}</p>
             </div>
           </div>
 
-          <p className="group-label">How to connect as Owner</p>
+          <p className="group-label">{t('guestGuide.howToConnect')}</p>
           <div className="group">
             <div className="guide-body">
               {mode === 'app' ? (
                 <ol className="guide-steps">
                   <li>
-                    Copy the admin link from an owner device (Settings → Advanced → Copy admin
-                    link), or get the hub address (<code>cryohub status</code>) and owner token (
-                    <code>cryohub token owner</code>) on the host running <code>cryohub</code>.
+                    {t('guestGuide.appStep1BeforeHub')} <code>cryohub</code>
+                    {t('guestGuide.appStep1BeforeStatus')}
+                    <code>cryohub status</code>
+                    {t('guestGuide.appStep1Between')}
+                    <code>cryohub token owner</code>
+                    {t('guestGuide.appStep1AfterToken')}
                   </li>
-                  <li>
-                    Add that Owner hub below. Your joined chambers stay right where they are.
-                  </li>
+                  <li>{t('guestGuide.appStep2')}</li>
                 </ol>
               ) : (
                 <ol className="guide-steps">
                   <li>
-                    On the host running <code>cryohub</code>, run <code>cryohub token owner</code>{' '}
-                    to print the owner access token.
+                    {t('guestGuide.browserStep1Before')} <code>cryohub</code>
+                    {t('guestGuide.browserStep1Between')} <code>cryohub token owner</code>{' '}
+                    {t('guestGuide.browserStep1After')}
                   </li>
-                  <li>
-                    Open Settings, log out of this invite session, and sign in with your owner
-                    access token.
-                  </li>
+                  <li>{t('guestGuide.browserStep2')}</li>
                 </ol>
               )}
             </div>
@@ -577,14 +594,14 @@ export function ProjectsView() {
 
           {guestAddNotice && (
             <p className="group-hint" role="status">
-              {guestAddNotice}
+              {t('guestGuide.stillInviteNotice')}
             </p>
           )}
 
           <div className="sheet-action">
             {mode === 'app' ? (
               <button type="button" className="btn-primary" onClick={openGuestAddHub}>
-                Add owner hub
+                {t('guestGuide.addOwnerHub')}
               </button>
             ) : (
               <button
@@ -595,7 +612,7 @@ export function ProjectsView() {
                   setSettingsOpen(true)
                 }}
               >
-                Open Settings
+                {t('guestGuide.openSettings')}
               </button>
             )}
           </div>
@@ -603,13 +620,13 @@ export function ProjectsView() {
           <div className="group">
             <a
               className="row row-link"
-              href={SETUP_GUIDE_URL}
+              href={setupGuideUrl(locale)}
               target="_blank"
               rel="noopener noreferrer"
             >
-              Set up your own Cryohub
+              {t('guestGuide.setupOwn')}
               <span className="row-value" aria-hidden="true">
-                Docs ↗
+                {t('guestGuide.docsBadge')}
               </span>
             </a>
             {mode === 'app' && (
@@ -621,7 +638,7 @@ export function ProjectsView() {
                   setSettingsOpen(true)
                 }}
               >
-                Open Settings
+                {t('guestGuide.openSettings')}
               </button>
             )}
           </div>
@@ -629,7 +646,11 @@ export function ProjectsView() {
       )}
 
       {guestAddAttempt !== null && (
-        <Sheet title="Add hub" label="Add hub" onClose={closeGuestAddHub}>
+        <Sheet
+          title={t('addHub.sheetTitle')}
+          label={t('addHub.sheetTitle')}
+          onClose={closeGuestAddHub}
+        >
           <AddHubView
             key={guestAddAttempt}
             compact
@@ -642,13 +663,11 @@ export function ProjectsView() {
               setGuestAddAttempt(null)
               if (added.role === 'owner') {
                 setGuestGuideOpen(false)
-                setGuestAddNotice(null)
+                setGuestAddNotice(false)
                 setNewChamberInitialHubId(added.id)
                 setNewChamberOpen(true)
               } else {
-                setGuestAddNotice(
-                  'That link is also an invite link. Paste an Owner link or token to create chambers.',
-                )
+                setGuestAddNotice(true)
               }
             }}
           />

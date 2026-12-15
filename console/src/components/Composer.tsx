@@ -6,6 +6,7 @@ import { IMAGE_EXT_RE } from '../lib/images'
 import { ArrowUp, Keyboard, Mic, Paperclip, Phone } from './Icon'
 import { attachmentMarkdown, fileSize } from '../lib/attachments'
 import type { Credentials } from '../api/types'
+import { renderUiMessage, useI18n, type UiMessage } from '../lib/i18n'
 
 /** True when this room already holds an unsent text draft or staged files so
  * the voice-first room dock can keep the text composer open without hiding it. */
@@ -29,7 +30,7 @@ interface StagedFile {
   file?: File
   preview?: string
   url?: string
-  error?: string
+  error?: UiMessage
   state: 'queued' | 'uploading' | 'ready' | 'failed'
 }
 
@@ -85,6 +86,7 @@ function DraftComposer({
   voiceDock?: VoiceDockProps
   onUserActivity?: () => void
 }) {
+  const { locale, t } = useI18n()
   const client = useAppStore(s => s.client)
   const [text, setText] = useState(() => localStorage.getItem(storageKey) ?? '')
   const [files, setFiles] = useState<StagedFile[]>(() => {
@@ -95,7 +97,7 @@ function DraftComposer({
         && typeof f.url === 'string' && f.url.startsWith('/api/chambers/') && f.state === 'ready') : []
     } catch { return [] }
   })
-  const [notice, setNotice] = useState('')
+  const [notice, setNotice] = useState<UiMessage | null>(null)
   const [isDrop, setIsDrop] = useState(false)
   const ta = useRef<HTMLTextAreaElement>(null)
   const modeBtn = useRef<HTMLButtonElement>(null)
@@ -186,7 +188,9 @@ function DraftComposer({
       if (alive.current) setFiles(current => current.map(f => f.id === next.id ? { ...f, url, file: undefined, state: 'ready' } : f))
     }, (error: unknown) => {
       if (alive.current) setFiles(current => current.map(f => f.id === next.id ? {
-        ...f, state: 'failed', error: error instanceof Error ? error.message : 'Upload failed',
+        ...f,
+        state: 'failed',
+        error: error instanceof Error ? { raw: error.message } : { key: 'composer.uploadFailedDefault' },
       } : f))
     }).finally(() => {
       busy.current = false
@@ -196,11 +200,11 @@ function DraftComposer({
 
   function addFiles(incoming: File[]) {
     if (!incoming.length) return
-    setNotice('')
+    setNotice(null)
     const added: StagedFile[] = []
     for (const file of incoming) {
-      if (file.size > 25 * 1024 * 1024) { setNotice(`${file.name} exceeds the 25 MB file limit.`); continue }
-      if (files.length + added.length >= 10) { setNotice('Attach up to 10 files per message.'); break }
+      if (file.size > 25 * 1024 * 1024) { setNotice({ key: 'composer.fileTooLarge', vars: { name: file.name } }); continue }
+      if (files.length + added.length >= 10) { setNotice({ key: 'composer.tooManyFiles' }); break }
       const preview = IMAGE_EXT_RE.test(file.name) && !/\.svg$/i.test(file.name) && typeof URL.createObjectURL === 'function'
         ? URL.createObjectURL(file) : undefined
       if (preview) previews.current.add(preview)
@@ -237,26 +241,26 @@ function DraftComposer({
     onDragOver={e => { if (Array.from(e.dataTransfer.types).includes('Files')) { e.preventDefault(); setIsDrop(true) } }}
     onDragLeave={e => { if (!(e.relatedTarget instanceof Node) || !e.currentTarget.contains(e.relatedTarget)) setIsDrop(false) }}
     onDrop={e => { if (Array.from(e.dataTransfer.types).includes('Files')) { e.preventDefault(); setIsDrop(false); addFiles(Array.from(e.dataTransfer.files)) } }}>
-    {notice && <p role="alert" className="composer-alert">{notice}</p>}
-    {files.length > 0 && <ul className="staged-files" aria-label="Attachments">
+    {notice && <p role="alert" className="composer-alert">{renderUiMessage(notice, locale)}</p>}
+    {files.length > 0 && <ul className="staged-files" aria-label={t('composer.attachments')}>
       {files.map(file => <li key={file.id} className="staged-file">
         {file.preview ? <img src={file.preview} alt={file.name} /> : <Paperclip size={22} />}
         <div className="staged-file-info"><strong>{file.name}</strong><small>{fileSize(file.size)}</small>
-          {(file.state === 'queued' || file.state === 'uploading') && <span role="status">Uploading {file.name}… <progress aria-label={`Uploading ${file.name}`} /></span>}
-          {file.state === 'failed' && <><span role="alert">Could not upload {file.name}. {file.error}</span>
-            <button type="button" onClick={() => setFiles(current => current.map(f => f.id === file.id ? { ...f, state: 'queued', error: undefined } : f))}>Retry {file.name}</button></>}
+          {(file.state === 'queued' || file.state === 'uploading') && <span role="status">{t('composer.uploading', { name: file.name })} <progress aria-label={t('composer.uploadingAria', { name: file.name })} /></span>}
+          {file.state === 'failed' && <><span role="alert">{t('composer.uploadFailed', { name: file.name, error: renderUiMessage(file.error, locale) ?? '' })}</span>
+            <button type="button" onClick={() => setFiles(current => current.map(f => f.id === file.id ? { ...f, state: 'queued', error: undefined } : f))}>{t('composer.retryFile', { name: file.name })}</button></>}
         </div>
-        <button type="button" className="attachment-remove" aria-label={`Remove ${file.name}`} onClick={() => remove(file)}>×</button>
+        <button type="button" className="attachment-remove" aria-label={t('composer.removeFile', { name: file.name })} onClick={() => remove(file)}>×</button>
       </li>)}
     </ul>}
-    <input ref={input} type="file" aria-label="Attach file" hidden multiple onChange={e => { addFiles(Array.from(e.target.files ?? [])); e.target.value = '' }} />
+    <input ref={input} type="file" aria-label={t('composer.attachFile')} hidden multiple onChange={e => { addFiles(Array.from(e.target.files ?? [])); e.target.value = '' }} />
     {voiceDock?.active ? (
       <div className="composer composer-voice">
         <button
           ref={modeBtn}
           type="button"
           className="icon-btn dock-mode-btn"
-          aria-label="Switch to keyboard"
+          aria-label={t('composer.switchToKeyboard')}
           onClick={() => {
             focusNext.current = 'textarea'
             voiceDock.onModeChange(false)
@@ -287,7 +291,7 @@ function DraftComposer({
         <button
           type="button"
           className="icon-btn"
-          aria-label="Attach file"
+          aria-label={t('composer.attachFile')}
           onClick={() => input.current?.click()}
         >
           <Paperclip size={21} />
@@ -300,7 +304,7 @@ function DraftComposer({
             ref={modeBtn}
             type="button"
             className="icon-btn dock-mode-btn"
-            aria-label="Switch to voice"
+            aria-label={t('composer.switchToVoice')}
             onClick={() => {
               focusNext.current = 'mode'
               voiceDock.onModeChange(true)
@@ -312,13 +316,13 @@ function DraftComposer({
           <button
             type="button"
             className="icon-btn"
-            aria-label="Attach file"
+            aria-label={t('composer.attachFile')}
             onClick={() => input.current?.click()}
           >
             <Paperclip size={21} />
           </button>
         )}
-        <textarea ref={ta} rows={1} value={text} aria-label="Message" placeholder="Message the agent…"
+        <textarea ref={ta} rows={1} value={text} aria-label={t('composer.messageLabel')} placeholder={t('composer.placeholder')}
           onFocus={() => onUserActivity?.()}
           onChange={e => { onUserActivity?.(); draftDirtyRef.current = true; setText(e.target.value) }}
           onPaste={e => { onUserActivity?.(); const pasted = Array.from(e.clipboardData.files); if (pasted.length) { e.preventDefault(); addFiles(pasted) } }}
@@ -327,13 +331,13 @@ function DraftComposer({
           <button
             type="button"
             className="icon-btn"
-            aria-label="Attach file"
+            aria-label={t('composer.attachFile')}
             onClick={() => input.current?.click()}
           >
             <Paperclip size={21} />
           </button>
         )}
-        <button type="button" className="send-btn" aria-label="Send" onClick={send} disabled={pending || (!text.trim() && !files.length)}><ArrowUp size={21} /></button>
+        <button type="button" className="send-btn" aria-label={t('common.send')} onClick={send} disabled={pending || (!text.trim() && !files.length)}><ArrowUp size={21} /></button>
       </div>
     )}
   </div>

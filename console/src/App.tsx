@@ -33,6 +33,7 @@ import { Sheet } from './components/Sheet'
 import { Logo } from './components/Icon'
 import { preloadMarkdown } from './components/MessageBody'
 import { hashForView, viewFromHash } from './lib/hashRoute'
+import { renderUiMessage, translateKnownNotice, useI18n, type UiMessage } from './lib/i18n'
 
 /** Returned by takeInviteToken for a `#invite=` fragment whose value is not a
  * usable token — the caller says so on the login screen rather than dropping
@@ -53,6 +54,7 @@ export function takeInviteToken(): string | typeof MALFORMED_INVITE | null {
 }
 
 export default function App() {
+  const { locale, t } = useI18n()
   const creds = useAppStore((s) => s.creds)
   const client = useAppStore((s) => s.client)
   const mode = useAppStore((s) => s.mode)
@@ -75,7 +77,7 @@ export default function App() {
   const setCallNotice = useAppStore((s) => s.setCallNotice)
   const incomingCall = useAppStore((s) => s.incomingCall)
   const [inviteToken] = useState<string | typeof MALFORMED_INVITE | null>(takeInviteToken)
-  const [downloadNote, setDownloadNote] = useState<string | null>(null)
+  const [downloadNote, setDownloadNote] = useState<UiMessage | null>(null)
   const [openedLink, setOpenedLink] = useState<string | null>(null)
   const [routeRevision, setRouteRevision] = useState(0)
   const explicitConversationRoute = useRef(viewFromHash()?.name === 'conversation')
@@ -260,7 +262,7 @@ export default function App() {
         href,
       ).catch((err) => {
         if (isUnauthorized(err)) return
-        setDownloadNote(`Could not download ${name}. Check your connection and try again.`)
+        setDownloadNote({ key: 'app.downloadFailed', vars: { name } })
       })
     }
     document.addEventListener('click', onClick)
@@ -302,7 +304,7 @@ export default function App() {
       if (HUB_FILES_RE.test(rel)) return
       e.preventDefault()
       void tauriInvoke('open_external_url', { url: anchor.href }).catch(() => {
-        setDownloadNote('Could not open that link in your browser.')
+        setDownloadNote({ key: 'app.openLinkFailed' })
       })
     }
     document.addEventListener('click', onExternalClick)
@@ -562,9 +564,9 @@ export default function App() {
   if (isTauri()) {
     if (mode !== 'app') {
       return (
-        <div className="boot-screen" role="status" aria-label="Loading Cryochamber">
+        <div className="boot-screen" role="status" aria-label={t('app.loadingLabel')}>
           <Logo className="login-mark" />
-          <p className="boot-label">Opening Cryochamber…</p>
+          <p className="boot-label">{t('app.opening')}</p>
         </div>
       )
     }
@@ -590,16 +592,16 @@ export default function App() {
     <div className={`app${activeCallChamberId && callMinimized ? ' has-mini-call' : ''}`}>
       <div className="banner-stack">
         {showReconnecting && (
-          <div className="banner" role="status">Reconnecting</div>
+          <div className="banner" role="status">{t('app.reconnecting')}</div>
         )}
         <UpdateBar />
         {downloadNote && (
           <div className="banner banner-info" role="status">
-            <span>{downloadNote}</span>
+            <span>{renderUiMessage(downloadNote, locale)}</span>
             <button
               type="button"
               className="banner-dismiss"
-              aria-label="Dismiss notice"
+              aria-label={t('app.dismissNotice')}
               onClick={() => setDownloadNote(null)}
             >
               ×
@@ -608,11 +610,11 @@ export default function App() {
         )}
         {callNotice && (
           <div className="banner banner-info" role="status">
-            <span>{callNotice}</span>
+            <span>{translateKnownNotice(callNotice, locale)}</span>
             <button
               type="button"
               className="banner-dismiss"
-              aria-label="Dismiss call notice"
+              aria-label={t('app.dismissCallNotice')}
               onClick={() => setCallNotice(null)}
             >
               ×
@@ -622,7 +624,9 @@ export default function App() {
         {/* A chamber pruned from under the user leaves them on the list with no
             explanation otherwise; cleared by the next navigation. */}
         {accessNotice && (
-          <div className="banner banner-info" role="status">{accessNotice}</div>
+          <div className="banner banner-info" role="status">
+            {translateKnownNotice(accessNotice, locale)}
+          </div>
         )}
       </div>
       <ErrorBoundary>
@@ -639,7 +643,11 @@ export default function App() {
         )}
         {settingsOpen && <SettingsSheet />}
         {openedLink && (
-          <Sheet title="Add hub" label="Add hub" onClose={() => setOpenedLink(null)}>
+          <Sheet
+            title={t('addHub.sheetTitle')}
+            label={t('addHub.sheetTitle')}
+            onClose={() => setOpenedLink(null)}
+          >
             <AddHubView
               key={openedLink}
               initialLink={openedLink}

@@ -9,23 +9,19 @@ import { useAppStore } from '../store/appStore'
 import { isUnauthorized } from '../api/types'
 import { AlertCircle, Logo } from '../components/Icon'
 import { Sheet } from '../components/Sheet'
+import {
+  renderUiMessage,
+  translateKnownNotice,
+  useI18n,
+  type MessageKey,
+  type UiMessage,
+} from '../lib/i18n'
 
 /** The one thing a user can act on when a hub answers 401: the address was
  * right, the token was not. */
 export const REJECTED_TOKEN_ERROR = 'The hub rejected this token'
 
-const BAD_URL_ERROR =
-  'That is not a hub address. Use the full address, like https://hub.example:8765.'
-
-/** `normalizeHubUrl` refuses a scheme it cannot speak; it says so in the
- * language of the code, and this is the same thing said to a person. */
-const BAD_SCHEME_ERROR = 'Enter an http:// or https:// hub address.'
-
-/** The typed address as the stored account will actually record it. Parsed
- * exactly once and shared by the warning and the trust decision, so the two can
- * never disagree: `http:/hub.local` — one slash — is a hub reached in the
- * clear, and a scheme test on the raw text would call it HTTPS and store that. */
-function parseAddress(raw: string): { url: string } | { error: string } | null {
+function parseAddress(raw: string): { url: string } | { errorKey: MessageKey } | null {
   const trimmed = raw.trim()
   if (trimmed === '') return null
   try {
@@ -33,7 +29,7 @@ function parseAddress(raw: string): { url: string } | { error: string } | null {
   } catch (err) {
     // `new URL` raises TypeError on garbage; a parsed URL with a scheme we do
     // not speak is normalizeHubUrl's own Error.
-    return { error: err instanceof TypeError ? BAD_URL_ERROR : BAD_SCHEME_ERROR }
+    return { errorKey: err instanceof TypeError ? 'addHub.badUrl' : 'addHub.badScheme' }
   }
 }
 
@@ -45,9 +41,9 @@ function groupFingerprint(sha256: string): string {
 }
 
 /** What to put on screen for a probe that failed. */
-function errorText(err: unknown): string {
-  if (isUnauthorized(err)) return REJECTED_TOKEN_ERROR
-  return err instanceof Error && err.message ? err.message : 'Could not reach that hub.'
+function errorMessage(err: unknown): UiMessage {
+  if (isUnauthorized(err)) return { raw: REJECTED_TOKEN_ERROR }
+  return err instanceof Error && err.message ? { raw: err.message } : { key: 'addHub.unreachable' }
 }
 
 /** A candidate account is not live state yet, so its failed token probe must
@@ -88,6 +84,7 @@ export function AddHubView({
   repairMode?: 'repin' | 'token'
   compact?: boolean
 }) {
+  const { locale, t, setLanguage } = useI18n()
   const initial = parseInviteLink(initialLink)
   const lockedOrigin = repairMode && initialUrl ? normalizeHubUrl(initialUrl) : null
   const [link, setLink] = useState('')
@@ -98,7 +95,7 @@ export function AddHubView({
   const [acknowledged, setAcknowledged] = useState(false)
   const [confirmOverwrite, setConfirmOverwrite] = useState(false)
   const [retryingBoot, setRetryingBoot] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<UiMessage | null>(null)
   const [busy, setBusy] = useState(false)
   // The hub the probe found an untrusted certificate on, built from the same
   // parse the form judged — waiting on the one question only the user can
@@ -161,7 +158,7 @@ export function AddHubView({
       return
     }
     if (lockedOrigin && normalizeHubUrl(invite.url) !== lockedOrigin) {
-      setError(`This repair flow is locked to ${lockedOrigin}. Paste a link for that hub.`)
+      setError({ key: 'addHub.lockedOrigin', vars: { origin: lockedOrigin } })
       return
     }
     setLink('')
@@ -178,8 +175,8 @@ export function AddHubView({
     if (pin) return
     // Nothing is asked of an address we could not parse: no request leaves the
     // machine, and no record is written for a hub we cannot name.
-    if (address === null || 'error' in address) {
-      setError(address?.error ?? BAD_URL_ERROR)
+    if (address === null || 'errorKey' in address) {
+      setError({ key: address?.errorKey ?? 'addHub.badUrl' })
       return
     }
     setBusy(true)
@@ -199,7 +196,7 @@ export function AddHubView({
         // bearer token before confirmation.
         if (repairMode === 'repin') {
           if (!report.fingerprint) {
-            setError('Could not read a replacement TLS certificate fingerprint from this hub.')
+            setError({ key: 'addHub.repinNoFingerprint' })
             return
           }
           setPin({
@@ -261,7 +258,7 @@ export function AddHubView({
       onAdded?.(saved)
     } catch (err) {
       if (!mountedRef.current) return
-      setError(errorText(err))
+      setError(errorMessage(err))
     } finally {
       if (mountedRef.current) setBusy(false)
     }
@@ -308,25 +305,27 @@ export function AddHubView({
       // The form behind is where an error is read, so the sheet gets out of
       // the way rather than holding a message the user cannot act on.
       setPin(null)
-      setError(errorText(err))
+      setError(errorMessage(err))
     } finally {
       if (mountedRef.current) setBusy(false)
     }
   }
 
+  const displayError = renderUiMessage(error, locale) ?? translateKnownNotice(bootError, locale)
+
   return (
     <div className={`login-screen${compact ? ' is-compact' : ''}`}>
       <div className="login-head">
         {!compact && <Logo className="login-mark" />}
-        <h1>Add a chamber</h1>
-        <p className="login-tagline">Paste an admin or invite link to add the chambers it can access.</p>
+        <h1>{t('addHub.title')}</h1>
+        <p className="login-tagline">{t('addHub.tagline')}</p>
       </div>
 
-      {(error ?? bootError) && (
+      {displayError && (
         <div className="alert login-notice" role="alert">
           <AlertCircle size={18} />
           <div className="alert-body">
-            <p>{error ?? bootError}</p>
+            <p>{displayError}</p>
             {hubLoadFailed && !error && (
               <>
                 <button
@@ -335,7 +334,7 @@ export function AddHubView({
                   disabled={retryingBoot}
                   onClick={() => void retryLoadHubs()}
                 >
-                  {retryingBoot ? 'Retrying…' : 'Retry unlocking saved hubs'}
+                  {retryingBoot ? t('addHub.retrying') : t('addHub.retryUnlock')}
                 </button>
                 <label className="check-field">
                   <input
@@ -343,7 +342,7 @@ export function AddHubView({
                     checked={confirmOverwrite}
                     onChange={(e) => setConfirmOverwrite(e.target.checked)}
                   />
-                  Replace unreadable saved hubs when adding below
+                  {t('addHub.confirmOverwrite')}
                 </label>
               </>
             )}
@@ -354,21 +353,21 @@ export function AddHubView({
       <form className="login" onSubmit={submit}>
         {repairMode !== 'repin' && (
           <label className="field">
-            <span>Admin or invite link</span>
+            <span>{t('addHub.linkLabel')}</span>
             <input
               type="text"
               autoComplete="off"
               autoCapitalize="none"
               autoCorrect="off"
               spellCheck={false}
-              placeholder="Paste a link to fill in both fields"
+              placeholder={t('addHub.linkPlaceholder')}
               value={link}
               onChange={(e) => takeLink(e.target.value)}
             />
           </label>
         )}
         <label className="field">
-          <span>Hub address</span>
+          <span>{t('addHub.addressLabel')}</span>
           <input
             type="text"
             inputMode="url"
@@ -384,7 +383,7 @@ export function AddHubView({
         </label>
         {repairMode !== 'repin' && (
           <label className="field">
-            <span>Access token</span>
+            <span>{t('addHub.tokenLabel')}</span>
             <span className="token-field">
               <input
                 type={showToken ? 'text' : 'password'}
@@ -401,17 +400,17 @@ export function AddHubView({
                 aria-pressed={showToken}
                 onClick={() => setShowToken((shown) => !shown)}
               >
-                {showToken ? 'Hide' : 'Show'}
+                {showToken ? t('common.hide') : t('common.show')}
               </button>
             </span>
           </label>
         )}
         <label className="field">
-          <span>Label (optional)</span>
+          <span>{t('addHub.labelField')}</span>
           <input
             type="text"
             autoComplete="off"
-            placeholder="What to call this hub"
+            placeholder={t('addHub.labelPlaceholder')}
             value={label}
             onChange={(e) => setLabel(e.target.value)}
           />
@@ -421,52 +420,60 @@ export function AddHubView({
           <div className="alert">
             <AlertCircle size={18} />
             <span className="alert-body">
-              <strong>This hub is plain HTTP.</strong> The token and every message you send it
-              travel unencrypted, readable by anything on the way.
+              <strong>{t('addHub.plainHttpTitle')}</strong> {t('addHub.plainHttpBody')}
               <label className="check-field">
                 <input
                   type="checkbox"
                   checked={acknowledged}
                   onChange={(e) => setAcknowledged(e.target.checked)}
                 />
-                I understand traffic to this hub is unencrypted
+                {t('addHub.plainHttpAck')}
               </label>
             </span>
           </div>
         )}
 
         <button className="btn-primary" type="submit" disabled={!ready || busy}>
-          {busy ? 'Connecting…' : 'Add chamber'}
+          {busy ? t('addHub.connecting') : t('addHub.submit')}
         </button>
       </form>
       <p className="login-hint">
-        The hub operator can print a token with <code>cryohub token owner</code>.
+        {t('login.hintPrefix')} <code>cryohub token owner</code>
+        {t('login.hintSuffix')}
       </p>
+      {!compact && (
+        <button
+          type="button"
+          className="login-lang-toggle"
+          onClick={() => setLanguage(locale === 'zh' ? 'en' : 'zh')}
+        >
+          {locale === 'zh' ? 'English' : '中文'}
+        </button>
+      )}
 
       {pin && (
         <Sheet
-          title="Untrusted certificate"
-          label="Untrusted certificate"
+          title={t('addHub.pinTitle')}
+          label={t('addHub.pinTitle')}
           onClose={() => setPin(null)}
         >
           <div className="pin-sheet">
             <p className="alert" role="alert">
               <AlertCircle size={18} />
               <span className="alert-body">
-                <strong>This hub’s certificate is not trusted by your system.</strong> Only continue
-                if this fingerprint matches the one shown by the hub’s operator.
+                <strong>{t('addHub.pinStrong')}</strong> {t('addHub.pinBody')}
               </span>
             </p>
             <p className="pin-host">{pin.account.url}</p>
             <p className="pin-fingerprint">{groupFingerprint(pin.sha256)}</p>
             <p className="login-hint">
-              The operator can print it with{' '}
-              <code>openssl x509 -fingerprint -sha256 -noout</code>. If it does not match, someone
-              else is answering for this hub.
+              {t('addHub.pinHintPrefix')}{' '}
+              <code>openssl x509 -fingerprint -sha256 -noout</code>
+              {t('addHub.pinHintSuffix')}
             </p>
             <div className="pin-actions">
               <button className="btn-primary" type="button" onClick={confirmPin} disabled={busy}>
-                {busy ? 'Adding…' : 'Add chamber anyway'}
+                {busy ? t('addHub.pinAdding') : t('addHub.pinConfirm')}
               </button>
               <button
                 className="btn-quiet"
@@ -474,7 +481,7 @@ export function AddHubView({
                 onClick={() => setPin(null)}
                 disabled={busy}
               >
-                Cancel
+                {t('common.cancel')}
               </button>
             </div>
           </div>

@@ -1,13 +1,15 @@
+import { getLocale, t, type Locale } from './i18n'
+
 /**
  * Date and text formatting shared by the conversation and project list.
  *
- * Month and weekday names are spelled out here rather than taken from
- * `toLocaleDateString` so a label reads identically on every device — the app
- * is English-only, and a separator that silently changes shape with the host
- * locale is a bug waiting to be filed against the day-grouping logic.
+ * Month and weekday names are spelled out explicitly per supported locale
+ * rather than taken from `toLocaleDateString` so separators render identically
+ * across browsers and OSes and stay deterministic in tests.
  */
-const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
-const MONTHS = [
+const DAYS_EN = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+const DAYS_ZH = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
+const MONTHS_EN = [
   'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
   'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
 ]
@@ -38,16 +40,26 @@ export function separatorLabel(
   timestamp: number,
   now: Date = new Date(),
   previous?: number,
+  locale: Locale = getLocale(),
 ): string {
   const d = new Date(timestamp * 1000)
   const time = hhmm(d)
   if (previous !== undefined && daysAgo(d, new Date(previous * 1000)) === 0) return time
   const days = daysAgo(d, now)
-  if (days === 0) return `Today ${time}`
-  if (days === 1) return `Yesterday ${time}`
-  if (days > 1 && days < 7) return `${DAYS[d.getDay()]} ${time}`
-  if (d.getFullYear() === now.getFullYear()) return `${d.getDate()} ${MONTHS[d.getMonth()]} ${time}`
-  return `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()} ${time}`
+  if (days === 0) return `${t('time.today', undefined, locale)} ${time}`
+  if (days === 1) return `${t('time.yesterday', undefined, locale)} ${time}`
+  if (days > 1 && days < 7) {
+    const dayName = locale === 'zh' ? DAYS_ZH[d.getDay()] : DAYS_EN[d.getDay()]
+    return `${dayName} ${time}`
+  }
+  if (locale === 'zh') {
+    const md = `${d.getMonth() + 1}月${d.getDate()}日`
+    return d.getFullYear() === now.getFullYear()
+      ? `${md} ${time}`
+      : `${d.getFullYear()}年${md} ${time}`
+  }
+  if (d.getFullYear() === now.getFullYear()) return `${d.getDate()} ${MONTHS_EN[d.getMonth()]} ${time}`
+  return `${d.getDate()} ${MONTHS_EN[d.getMonth()]} ${d.getFullYear()} ${time}`
 }
 
 /** Exact local minute attached to a message bubble for mouse users. */
@@ -60,13 +72,21 @@ export function exactTimestamp(m: { timestamp: string }): string {
 }
 
 /** The compact right-hand timestamp on a project row. */
-export function listTimeLabel(timestamp: number, now: Date = new Date()): string {
+export function listTimeLabel(
+  timestamp: number,
+  now: Date = new Date(),
+  locale: Locale = getLocale(),
+): string {
   const d = new Date(timestamp * 1000)
   const days = daysAgo(d, now)
   if (days === 0) return hhmm(d)
-  if (days === 1) return 'Yesterday'
-  if (days > 1 && days < 7) return DAYS[d.getDay()]
-  if (d.getFullYear() === now.getFullYear()) return `${d.getDate()} ${MONTHS[d.getMonth()]}`
+  if (days === 1) return t('time.yesterday', undefined, locale)
+  if (days > 1 && days < 7) return locale === 'zh' ? DAYS_ZH[d.getDay()] : DAYS_EN[d.getDay()]
+  if (locale === 'zh') {
+    if (d.getFullYear() === now.getFullYear()) return `${d.getMonth() + 1}月${d.getDate()}日`
+    return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`
+  }
+  if (d.getFullYear() === now.getFullYear()) return `${d.getDate()} ${MONTHS_EN[d.getMonth()]}`
   return `${d.getDate()}/${d.getMonth() + 1}/${String(d.getFullYear()).slice(2)}`
 }
 
@@ -76,17 +96,20 @@ export function listTimeLabel(timestamp: number, now: Date = new Date()): string
  * scripts and loads no resources), then common Markdown formatting tokens are
  * stripped so list previews read as clean prose.
  */
-export function previewText(source: string): string {
+export function previewText(source: string, locale: Locale = getLocale()): string {
   const doc = new DOMParser().parseFromString(source, 'text/html')
   // Script and style bodies are text nodes too; they are code, not a preview.
   for (const el of Array.from(doc.querySelectorAll('script, style'))) el.remove()
   let text = doc.body.textContent ?? ''
+  const imageFallback = t('format.imageFallback', undefined, locale)
   // Strip Markdown syntax that appears when messages are raw Markdown.
   text = text
     .replace(/```[\s\S]*?```/g, (block) =>
       block.replace(/^```[^\n]*\n?/, '').replace(/```$/, ' '),
     )
-    .replace(/!\[([^\]]*)\]\([^)]*\)/g, (_m, alt: string) => (alt.trim() ? `[${alt.trim()}]` : '[image]'))
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, (_m, alt: string) =>
+      alt.trim() ? `[${alt.trim()}]` : imageFallback,
+    )
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
     .replace(/`([^`]+)`/g, '$1')
     .replace(/^\s{0,3}#{1,6}\s+/gm, '')
@@ -125,17 +148,21 @@ export function initial(name: string, fallback = ''): string {
  * is what the reader is actually asking; past that a date is more useful than
  * "47d ago". An unparseable string is shown verbatim rather than as `NaN`.
  */
-export function relativeTimeLabel(iso: string, now: Date = new Date()): string {
+export function relativeTimeLabel(
+  iso: string,
+  now: Date = new Date(),
+  locale: Locale = getLocale(),
+): string {
   const ms = Date.parse(iso)
   if (Number.isNaN(ms)) return iso
   const minutes = Math.floor((now.getTime() - ms) / 60000)
-  if (minutes < 1) return 'just now'
-  if (minutes < 60) return `${minutes}m ago`
+  if (minutes < 1) return t('time.justNow', undefined, locale)
+  if (minutes < 60) return t('time.minutesAgo', { n: minutes }, locale)
   const hours = Math.floor(minutes / 60)
-  if (hours < 24) return `${hours}h ago`
+  if (hours < 24) return t('time.hoursAgo', { n: hours }, locale)
   const days = Math.floor(hours / 24)
-  if (days < 30) return `${days}d ago`
-  return listTimeLabel(Math.floor(ms / 1000), now)
+  if (days < 30) return t('time.daysAgo', { n: days }, locale)
+  return listTimeLabel(Math.floor(ms / 1000), now, locale)
 }
 
 /** The numeric fields of a version, or null if any field is not a plain

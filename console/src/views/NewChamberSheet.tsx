@@ -8,6 +8,7 @@ import { isUnauthorized } from '../api/types'
 import { AgentSelect } from '../components/AgentSelect'
 import { Sheet } from '../components/Sheet'
 import { AlertCircle } from '../components/Icon'
+import { renderUiMessage, t as tr, useI18n, type MessageKey, type UiMessage } from '../lib/i18n'
 
 /** Derive a clean default chamber name from a remote Git URL, e.g.
  * `https://github.com/org/fugu.git` → `fugu`, `git@github.com:org/my-repo` → `my-repo`. */
@@ -24,22 +25,20 @@ export function chamberNameFromGitUrl(raw: string): string {
     .slice(0, 64)
 }
 
-/** Validate an optional Git remote URL before posting to the hub. Mirrors the
- * hub's `validate_git_url` guard so mistakes report immediately on the phone. */
-export function validateGitUrlClient(raw: string): string | null {
+function validateGitUrlKey(raw: string): MessageKey | null {
   const url = raw.trim()
   if (!url) return null
-  if (url.length > 2048) return 'git URL is too long'
-  if (url.startsWith('-')) return 'git URL contains illegal characters'
-  if (/[\s\p{Cc}]/u.test(url)) return 'git URL must not contain whitespace or control characters'
+  if (url.length > 2048) return 'newChamber.errGitTooLong'
+  if (url.startsWith('-')) return 'newChamber.errGitIllegal'
+  if (/[\s\p{Cc}]/u.test(url)) return 'newChamber.errGitWhitespace'
 
   const schemeMatch = /^(https|http|ssh):\/\/([^/]+)\/(.+)$/.exec(url)
   if (schemeMatch) {
-    if (schemeMatch[2].startsWith('-')) return 'git URL must include a host and repository path'
+    if (schemeMatch[2].startsWith('-')) return 'newChamber.errGitHostPath'
     return null
   }
   if (url.includes('://') || url.includes('::')) {
-    return 'git URL must use https://, http://, ssh://, or git@host:owner/repo format'
+    return 'newChamber.errGitFormat'
   }
   const scpMatch = /^([A-Za-z0-9._-]+)@([A-Za-z0-9.-]+):(.+)$/.exec(url)
   if (
@@ -53,7 +52,33 @@ export function validateGitUrlClient(raw: string): string | null {
   ) {
     return null
   }
-  return 'git URL must use https://, http://, ssh://, or git@host:owner/repo format'
+  return 'newChamber.errGitFormat'
+}
+
+/** Validate an optional Git remote URL before posting to the hub. Mirrors the
+ * hub's `validate_git_url` guard so mistakes report immediately on the phone. */
+export function validateGitUrlClient(raw: string): string | null {
+  const key = validateGitUrlKey(raw)
+  return key ? tr(key) : null
+}
+
+function validateNewChamberPayload(fields: {
+  name: string
+  agent?: string
+  gitUrl?: string
+}): NewChamberPayload | { key: MessageKey } {
+  const name = fields.name.trim()
+  const agent = (fields.agent ?? '').trim()
+  const gitUrl = (fields.gitUrl ?? '').trim()
+  if (!name) return { key: 'newChamber.errNameEmpty' }
+  const gitErrKey = validateGitUrlKey(gitUrl)
+  if (gitErrKey) return { key: gitErrKey }
+  return {
+    name,
+    start: true,
+    ...(agent ? { agent } : {}),
+    ...(gitUrl ? { git_url: gitUrl } : {}),
+  }
 }
 
 /** Validate the form and shape the request body, or return the message to show. */
@@ -62,18 +87,8 @@ export function buildNewChamberPayload(fields: {
   agent?: string
   gitUrl?: string
 }): NewChamberPayload | string {
-  const name = fields.name.trim()
-  const agent = (fields.agent ?? '').trim()
-  const gitUrl = (fields.gitUrl ?? '').trim()
-  if (!name) return 'name is empty'
-  const gitErr = validateGitUrlClient(gitUrl)
-  if (gitErr) return gitErr
-  return {
-    name,
-    start: true,
-    ...(agent ? { agent } : {}),
-    ...(gitUrl ? { git_url: gitUrl } : {}),
-  }
+  const result = validateNewChamberPayload(fields)
+  return 'key' in result ? tr(result.key) : result
 }
 
 /** Create a chamber from the phone: name, optional Git remote link to clone
@@ -86,6 +101,7 @@ export function NewChamberSheet({
   onClose: () => void
   initialHubId?: string
 }) {
+  const { locale, t } = useI18n()
   const client = useAppStore((s) => s.client)
   const navigate = useAppStore((s) => s.navigate)
   const { ownedHubs, ownerHubId, ownerHub, chooseHub } = useOwnerHub(initialHubId)
@@ -93,7 +109,7 @@ export function NewChamberSheet({
   const [name, setName] = useState('')
   const [agent, setAgent] = useState('')
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<UiMessage | null>(null)
   const lastAutoNameRef = useRef('')
   const userPickedAgentRef = useRef(false)
   const hub = ownerHub
@@ -140,8 +156,8 @@ export function NewChamberSheet({
 
   async function create() {
     if (!hub || busy) return
-    const payload = buildNewChamberPayload({ name, agent, gitUrl })
-    if (typeof payload === 'string') {
+    const payload = validateNewChamberPayload({ name, agent, gitUrl })
+    if ('key' in payload) {
       setError(payload)
       return
     }
@@ -169,28 +185,28 @@ export function NewChamberSheet({
     } catch (e) {
       if (stale()) return
       if (isUnauthorized(e)) return
-      setError(e instanceof Error ? e.message : String(e))
+      setError({ raw: e instanceof Error ? e.message : String(e) })
     } finally {
       setBusy(false)
     }
   }
 
   return (
-    <Sheet title="New chamber" label="New chamber" onClose={guardedClose}>
+    <Sheet title={t('newChamber.title')} label={t('newChamber.title')} onClose={guardedClose}>
       {error && (
         <p className="alert" role="alert">
           <AlertCircle size={18} />
-          <span className="alert-body">{error}</span>
+          <span className="alert-body">{renderUiMessage(error, locale)}</span>
         </p>
       )}
 
       <div className="group">
         {ownedHubs.length > 1 && (
           <label className="row">
-            Hub
+            {t('newChamber.hub')}
             <select
               className="row-input is-select"
-              aria-label="Hub"
+              aria-label={t('newChamber.hub')}
               value={ownerHubId}
               disabled={busy}
               onChange={(e) => chooseHub(e.target.value)}
@@ -204,7 +220,7 @@ export function NewChamberSheet({
           </label>
         )}
         <label className="row">
-          Git repo
+          {t('newChamber.gitRepo')}
           <input
             className="row-input"
             type="url"
@@ -218,7 +234,7 @@ export function NewChamberSheet({
           />
         </label>
         <label className="row">
-          Name
+          {t('newChamber.name')}
           <input
             className="row-input"
             value={name}
@@ -231,7 +247,7 @@ export function NewChamberSheet({
           />
         </label>
         <AgentSelect
-          label="Agent"
+          label={t('newChamber.agent')}
           value={agent}
           disabled={busy}
           onChange={(next) => {
@@ -240,18 +256,15 @@ export function NewChamberSheet({
           }}
         />
       </div>
-      <p className="group-hint">
-        Optional Git remote link: clones the repository into the chamber so the voice and chamber
-        agents can inspect it.
-      </p>
+      <p className="group-hint">{t('newChamber.gitHint')}</p>
 
       <div className="sheet-action">
         <button className="btn-primary" onClick={create} disabled={busy}>
           {busy
             ? gitUrl.trim()
-              ? 'Cloning and starting…'
-              : 'Creating and starting…'
-            : 'Create and start'}
+              ? t('newChamber.cloning')
+              : t('newChamber.creating')
+            : t('newChamber.submit')}
         </button>
       </div>
     </Sheet>

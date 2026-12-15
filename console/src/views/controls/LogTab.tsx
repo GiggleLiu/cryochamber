@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { DailyDigest } from '../../api/hubClient'
 import { subscribeChamberEvents } from '../../store/chamberEvents'
+import { useI18n } from '../../lib/i18n'
 
 /** Client-side ceiling on the buffer. A long-running session emits far more
  * than this, and an unbounded <pre> is how a phone tab gets killed. */
@@ -22,6 +23,7 @@ const PIN_SLACK_PX = 30
  * reports one.
  */
 function SessionHead({ session, summary }: { session: number; summary: string | null }) {
+  const { t } = useI18n()
   const [expanded, setExpanded] = useState(false)
   const [clamped, setClamped] = useState(false)
   const body = useRef<HTMLParagraphElement>(null)
@@ -38,7 +40,7 @@ function SessionHead({ session, summary }: { session: number; summary: string | 
 
   return (
     <div className="last-session">
-      <p className="last-session-caption">Session #{session}</p>
+      <p className="last-session-caption">{t('log.session', { session })}</p>
       {summary && (
         <>
           <p ref={body} className={`last-session-body${expanded ? ' is-expanded' : ''}`}>
@@ -50,7 +52,7 @@ function SessionHead({ session, summary }: { session: number; summary: string | 
               aria-expanded={expanded}
               onClick={() => setExpanded((v) => !v)}
             >
-              {expanded ? 'Show less' : 'Show more'}
+              {expanded ? t('log.showLess') : t('log.showMore')}
             </button>
           )}
         </>
@@ -65,13 +67,14 @@ function SessionHead({ session, summary }: { session: number; summary: string | 
  * scrolls below, which is why they live in this sheet and not the controls.
  */
 function RecentDays({ digests }: { digests: DailyDigest[] }) {
+  const { t } = useI18n()
   return (
-    <table className="digest-table" aria-label="Recent days">
+    <table className="digest-table" aria-label={t('log.recentDays')}>
       <thead>
         <tr>
-          <th scope="col">Day</th>
-          <th scope="col">Sessions</th>
-          <th scope="col">Failed</th>
+          <th scope="col">{t('log.day')}</th>
+          <th scope="col">{t('log.sessions')}</th>
+          <th scope="col">{t('log.failed')}</th>
         </tr>
       </thead>
       <tbody>
@@ -104,6 +107,7 @@ export function LogTab({
   digests?: DailyDigest[]
   logTail: string
 }) {
+  const { t } = useI18n()
   const [lines, setLines] = useState<string[]>(() => (logTail ? logTail.split('\n') : []))
   const preRef = useRef<HTMLPreElement>(null)
   const pinnedRef = useRef(true)
@@ -142,13 +146,13 @@ export function LogTab({
       <SessionHead session={session} summary={sessionSummary} />
       {digests.length > 0 && (
         <>
-          <p className="group-label">Recent days</p>
+          <p className="group-label">{t('log.recentDays')}</p>
           <RecentDays digests={digests} />
         </>
       )}
-      <p className="group-label">Log</p>
+      <p className="group-label">{t('log.heading')}</p>
       {lines.length === 0 ? (
-        <p className="tab-empty">No log yet.</p>
+        <p className="tab-empty">{t('log.empty')}</p>
       ) : (
         <pre className="log-pre" role="log" ref={preRef} onScroll={onScroll}>
           {lines.join('\n')}

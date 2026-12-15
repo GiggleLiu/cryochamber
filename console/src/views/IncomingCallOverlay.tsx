@@ -6,6 +6,7 @@ import { isMacosTauri } from '../lib/env'
 import { splitChamberKey } from '../lib/hubKeys'
 import { isNativeRingPlayingFor, useAppStore } from '../store/appStore'
 import { Phone, PhoneOff } from '../components/Icon'
+import { useI18n } from '../lib/i18n'
 
 /** Play a soft, non-jarring two-tone Web Audio ring pulse. Silently no-ops if
  * the browser has not unlocked audio yet (autoplay policy before user gesture). */
@@ -45,6 +46,7 @@ function playRingPulse(ctxRef: { current: AudioContext | null }): void {
 }
 
 export function IncomingCallOverlay({ call }: { call: IncomingCall }) {
+  const { t } = useI18n()
   const client = useAppStore((s) => s.client)
   const startCall = useAppStore((s) => s.startCall)
   const clearIncomingCall = useAppStore((s) => s.clearIncomingCall)
@@ -165,7 +167,7 @@ export function IncomingCallOverlay({ call }: { call: IncomingCall }) {
     <dialog
       ref={dialogRef}
       className="incoming-call-overlay"
-      aria-label={`Incoming call from ${call.chamberName}`}
+      aria-label={t('incoming.aria', { name: call.chamberName })}
       onCancel={(e) => {
         e.preventDefault()
         handleDecline()
@@ -182,7 +184,7 @@ export function IncomingCallOverlay({ call }: { call: IncomingCall }) {
           <span
             className={`call-urgency-pill${call.urgency === 'urgent' ? ' is-urgent' : ''}`}
           >
-            {call.urgency === 'urgent' ? 'Urgent call' : 'Incoming call'}
+            {call.urgency === 'urgent' ? t('incoming.urgent') : t('incoming.normal')}
           </span>
         </div>
 
@@ -191,7 +193,7 @@ export function IncomingCallOverlay({ call }: { call: IncomingCall }) {
         {call.brief && <p className="incoming-call-brief">{call.brief}</p>}
 
         {call.files.length > 0 && (
-          <div className="incoming-call-files" aria-label="Referenced files">
+          <div className="incoming-call-files" aria-label={t('incoming.filesAria')}>
             {call.files.slice(0, 4).map((f) => (
               <span key={f} className="incoming-call-file-chip">
                 {f}
@@ -208,7 +210,7 @@ export function IncomingCallOverlay({ call }: { call: IncomingCall }) {
             disabled={declining}
           >
             <PhoneOff size={22} />
-            <span>Decline</span>
+            <span>{t('incoming.decline')}</span>
           </button>
           <button
             type="button"
@@ -216,7 +218,7 @@ export function IncomingCallOverlay({ call }: { call: IncomingCall }) {
             onClick={handleAnswer}
           >
             <Phone size={22} />
-            <span>Answer</span>
+            <span>{t('incoming.answer')}</span>
           </button>
         </div>
       </div>

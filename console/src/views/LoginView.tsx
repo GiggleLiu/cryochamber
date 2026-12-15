@@ -3,10 +3,12 @@ import { isUnauthorized } from '../api/types'
 import { signInWithHubToken } from '../lib/hubSignIn'
 import { useAppStore } from '../store/appStore'
 import { AlertCircle, Logo } from '../components/Icon'
+import { renderUiMessage, translateKnownNotice, useI18n, type UiMessage } from '../lib/i18n'
 
 export function LoginView() {
+  const { locale, t, setLanguage } = useI18n()
   const [hubToken, setHubToken] = useState('')
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<UiMessage | null>(null)
   const [busy, setBusy] = useState(false)
   const [showToken, setShowToken] = useState(false)
   const loginReason = useAppStore((s) => s.loginReason)
@@ -21,23 +23,23 @@ export function LoginView() {
       await signInWithHubToken(hubToken.trim())
     } catch (err) {
       if (isUnauthorized(err)) {
-        setError('That access token was not accepted. Check it and try again.')
+        setError({ key: 'login.tokenRejected' })
       } else {
-        setError('Could not reach the hub. Check your connection and try again.')
+        setError({ key: 'login.hubUnreachable' })
       }
     } finally {
       setBusy(false)
     }
   }
 
-  const notice = loginReason ?? error
+  const notice = translateKnownNotice(loginReason, locale) ?? renderUiMessage(error, locale)
 
   return (
     <div className="login-screen">
       <div className="login-head">
         <Logo className="login-mark" />
-        <h1>Agent Console</h1>
-        <p className="login-tagline">Every project is one conversation with its agent.</p>
+        <h1>{t('login.title')}</h1>
+        <p className="login-tagline">{t('login.tagline')}</p>
       </div>
 
       {notice && (
@@ -49,7 +51,7 @@ export function LoginView() {
 
       <form className="login" onSubmit={submit}>
         <label className="field">
-          <span>Access token</span>
+          <span>{t('login.accessToken')}</span>
           <span className="token-field">
             <input
               type={showToken ? 'text' : 'password'}
@@ -67,17 +69,25 @@ export function LoginView() {
               aria-pressed={showToken}
               onClick={() => setShowToken((shown) => !shown)}
             >
-              {showToken ? 'Hide' : 'Show'}
+              {showToken ? t('common.hide') : t('common.show')}
             </button>
           </span>
         </label>
         <button className="btn-primary" type="submit" disabled={busy}>
-          {busy ? 'Signing in…' : 'Sign in'}
+          {busy ? t('login.signingIn') : t('login.signIn')}
         </button>
       </form>
       <p className="login-hint">
-        The hub operator can print a token with <code>cryohub token owner</code>.
+        {t('login.hintPrefix')} <code>cryohub token owner</code>
+        {t('login.hintSuffix')}
       </p>
+      <button
+        type="button"
+        className="login-lang-toggle"
+        onClick={() => setLanguage(locale === 'zh' ? 'en' : 'zh')}
+      >
+        {locale === 'zh' ? 'English' : '中文'}
+      </button>
     </div>
   )
 }
