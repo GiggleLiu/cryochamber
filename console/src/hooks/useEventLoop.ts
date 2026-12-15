@@ -123,11 +123,12 @@ export function useEventLoop(): void {
           store.getState().setConnectionForHub(hubId, 'connecting')
           const chambers = await chambersFor(hubId, client, storeClient)
           if (stopped) return
-          // Paint the refreshed chamber list immediately while SSE connects;
-          // `sseReadyByHub[hubId]` stays false until `/api/events` responds 200
-          // (after server subscription), preventing pre-SSE history fetches from
-          // being cached as permanently current.
+          // Paint the refreshed chamber list and clear the connecting banner as
+          // soon as the index responds; `sseReadyByHub[hubId]` stays false until
+          // `/api/events` opens HTTP 200 (after server subscription), preventing
+          // pre-SSE history fetches from being cached as permanently current.
           store.getState().setChambersForHub(hubId, chambers)
+          store.getState().setConnectionForHub(hubId, 'live')
           // A successful index read says nothing about the stream that follows:
           // resetting the backoff here made a connection that dies instantly
           // retry forever at one second. The reset waits for proof — a first
@@ -147,7 +148,6 @@ export function useEventLoop(): void {
             if (sseOpened || stopped || streamAbort.signal.aborted) return
             sseOpened = true
             store.getState().markHubSseReady(hubId)
-            store.getState().setConnectionForHub(hubId, 'live')
             // Reconcile locally ringing calls against the server only once this
             // stream is subscribed, guarding by per-stream abort, hub epoch,
             // and live call sequence so delayed responses from an earlier stream

@@ -777,9 +777,9 @@ test('history fetched before SSE opens is invalidated once /api/events subscribe
   useAppStore.setState({ client: new HubClient({ token: creds.token }) })
   const { unmount } = renderHook(() => useEventLoop())
   await waitFor(() => expect(useAppStore.getState().chambers).toHaveLength(1))
-  // SSE has not responded 200 yet: connection is not live, and a pre-SSE fetch
-  // renders messages without marking the chamber permanently cached.
-  expect(useAppStore.getState().connection).toBe('connecting')
+  // SSE has not responded 200 yet: the chamber index is live, while sseReady
+  // stays false so a pre-SSE fetch renders without entering the 0-RTT cache.
+  expect(useAppStore.getState().connection).toBe('live')
   expect(useAppStore.getState().sseReadyByHub['']).toBe(false)
   const epochBeforeOpen = useAppStore.getState().hubEpochByHub[''] ?? 0
   useAppStore.getState().setMessages('cham-a', [
@@ -800,8 +800,7 @@ test('history fetched before SSE opens is invalidated once /api/events subscribe
   // Once /api/events returns 200 (after server subscribe), sseReady flips true
   // and hubEpoch advances so an open view reconciles any gap messages.
   openSse(liveStream([]))
-  await waitFor(() => expect(useAppStore.getState().connection).toBe('live'))
-  expect(useAppStore.getState().sseReadyByHub['']).toBe(true)
+  await waitFor(() => expect(useAppStore.getState().sseReadyByHub['']).toBe(true))
   expect(useAppStore.getState().hubEpochByHub['']).toBeGreaterThan(epochBeforeOpen)
   unmount()
 })
