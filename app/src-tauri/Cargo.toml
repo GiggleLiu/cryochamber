@@ -32,6 +32,8 @@ serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = [
   "rustls-tls-native-roots",
   "stream",
+  "http2",
+  "gzip",
 ] }
 # Bodies cross the IPC bridge as base64: it speaks JSON, and a hub answers with
 # images as readily as with text.

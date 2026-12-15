@@ -25,7 +25,7 @@ use tauri::async_runtime::JoinHandle;
 use tauri::Emitter;
 
 #[cfg(any(target_os = "android", target_os = "macos"))]
-use crate::pinned::{pinned_client, require_https};
+use crate::pinned::{pinned_client, pinned_sse_client, require_https};
 use crate::shell::CallNotificationPayload;
 #[cfg(target_os = "android")]
 use crate::shell::{cancel_android_call_notification, show_android_call_notification};
@@ -511,7 +511,29 @@ fn build_api_url(base_url: &str, path: &str) -> Result<String, String> {
 }
 
 #[cfg(any(target_os = "android", target_os = "macos"))]
-fn build_client(target: &MonitorHubTarget, url: &str) -> Result<reqwest::Client, String> {
+fn build_sse_client(target: &MonitorHubTarget, url: &str) -> Result<reqwest::Client, String> {
+    if let Some(pin) = target
+        .pin_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        require_https(url)?;
+        pinned_sse_client(pin)
+    } else {
+        // Disable redirects and gzip on unpinned SSE clients so bearer tokens
+        // never cross scheme downgrades and proxies never buffer SSE frames.
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .no_gzip()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| format!("Failed to build SSE HTTP client: {e}"))
+    }
+}
+
+#[cfg(any(target_os = "android", target_os = "macos"))]
+fn build_reconcile_client(target: &MonitorHubTarget, url: &str) -> Result<reqwest::Client, String> {
     if let Some(pin) = target
         .pin_sha256
         .as_deref()
@@ -697,7 +719,10 @@ async fn run_hub_monitor(
     let Ok(events_url) = build_api_url(&target.base_url, "/api/events") else {
         return;
     };
-    let Ok(client) = build_client(&target, &events_url) else {
+    let Ok(sse_client) = build_sse_client(&target, &events_url) else {
+        return;
+    };
+    let Ok(reconcile_client) = build_reconcile_client(&target, &events_url) else {
         return;
     };
     let auth_header = format!("Bearer {}", target.token);
@@ -708,10 +733,11 @@ async fn run_hub_monitor(
         if current_rev.load(Ordering::Acquire) != revision {
             return;
         }
-        let req = client
+        let req = sse_client
             .get(&events_url)
             .header("Authorization", &auth_header)
-            .header("Accept", "text/event-stream");
+            .header("Accept", "text/event-stream")
+            .header(reqwest::header::ACCEPT_ENCODING, "identity");
         match tokio::time::timeout(HEADER_TIMEOUT, req.send()).await {
             Ok(Ok(resp)) if resp.status().is_success() => {
                 let connected_at = Instant::now();
@@ -719,7 +745,7 @@ async fn run_hub_monitor(
                 if had_prior_connection {
                     reconcile_ringing_calls(
                         &app,
-                        &client,
+                        &reconcile_client,
                         &target,
                         &auth_header,
                         revision,
@@ -773,7 +799,7 @@ async fn run_hub_monitor(
                             Some(BgCallEvent::Resync) => {
                                 reconcile_ringing_calls(
                                     &app,
-                                    &client,
+                                    &reconcile_client,
                                     &target,
                                     &auth_header,
                                     revision,
@@ -843,7 +869,7 @@ async fn run_native_decline_worker(
                 let Ok(url) = build_api_url(&target.base_url, &path) else {
                     continue;
                 };
-                let Ok(client) = build_client(target, &url) else {
+                let Ok(client) = build_reconcile_client(target, &url) else {
                     continue;
                 };
                 let req = client

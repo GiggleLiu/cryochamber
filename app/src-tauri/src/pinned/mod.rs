@@ -12,7 +12,7 @@ pub mod ws;
 pub use sse::SseStreams;
 pub use ws::PinnedWsSessions;
 
-use crate::probe::{client_with_verifier_timeout, CapturingVerifier};
+use crate::probe::{client_with_verifier_options, client_with_verifier_timeout, CapturingVerifier};
 
 /// rustls reports the pin refusal several layers down, and `Display` on a
 /// reqwest error shows only the top one ("error sending request").
@@ -63,11 +63,70 @@ pub(crate) fn require_https(url: &str) -> Result<(), String> {
     }
 }
 
-/// A client pinned to this fingerprint. No whole-request deadline: an upload
-/// and an event stream both outlive any number the shell could pick.
+const MAX_CACHED_PINNED_CLIENTS: usize = 32;
+
+#[derive(Default)]
+struct PinnedClientPool {
+    clients: std::collections::HashMap<String, reqwest::Client>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl PinnedClientPool {
+    fn get_and_touch(&mut self, sha256: &str) -> Option<reqwest::Client> {
+        let client = self.clients.get(sha256)?.clone();
+        if let Some(pos) = self.order.iter().position(|k| k == sha256) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(sha256.to_string());
+        Some(client)
+    }
+
+    fn insert_or_existing(&mut self, sha256: &str, client: reqwest::Client) -> reqwest::Client {
+        // Recheck under the lock so concurrent cache misses converge on the
+        // exact same pooled client instead of keeping duplicate pools.
+        if let Some(existing) = self.get_and_touch(sha256) {
+            return existing;
+        }
+        while self.clients.len() >= MAX_CACHED_PINNED_CLIENTS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.clients.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.clients.insert(sha256.to_string(), client.clone());
+        self.order.push_back(sha256.to_string());
+        client
+    }
+}
+
+static PINNED_CLIENTS: std::sync::OnceLock<std::sync::Mutex<PinnedClientPool>> =
+    std::sync::OnceLock::new();
+
+/// A pooled HTTP/2 + gzip client pinned to `sha256` for buffered REST requests.
+/// Reuses warm TCP/TLS connections across `pinned_fetch` and background call
+/// reconciliation instead of paying a fresh handshake on every request.
 pub(crate) fn pinned_client(sha256: &str) -> Result<reqwest::Client, String> {
+    let pool = PINNED_CLIENTS.get_or_init(|| std::sync::Mutex::new(PinnedClientPool::default()));
+    {
+        let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(client) = guard.get_and_touch(sha256) {
+            return Ok(client);
+        }
+    }
     let verifier = std::sync::Arc::new(CapturingVerifier::new(Some(sha256.to_string())));
-    client_with_verifier_timeout(verifier, None)
+    let candidate = client_with_verifier_timeout(verifier, None)?;
+    let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(guard.insert_or_existing(sha256, candidate))
+}
+
+/// Dedicated streaming client pinned to `sha256` for long-lived `/api/events`
+/// SSE connections. Kept separate from the buffered REST pool (so a low-stream
+/// HTTP/2 peer cannot let SSE starve API calls) and disables gzip decoding so
+/// proxies never buffer SSE chunks.
+pub(crate) fn pinned_sse_client(sha256: &str) -> Result<reqwest::Client, String> {
+    let verifier = std::sync::Arc::new(CapturingVerifier::new(Some(sha256.to_string())));
+    client_with_verifier_options(verifier, None, true)
 }
 
 pub(crate) fn header_pairs(headers: &reqwest::header::HeaderMap) -> Vec<(String, String)> {
@@ -106,5 +165,29 @@ mod tests {
             transport_message("connection refused"),
             "connection refused"
         );
+    }
+
+    #[test]
+    fn pinned_client_pools_and_evicts_lru_without_clearing_all() {
+        let mut pool = PinnedClientPool::default();
+        let dummy = || reqwest::Client::new();
+        let first = dummy();
+        let _ = pool.insert_or_existing("fp-0", first);
+        for i in 1..MAX_CACHED_PINNED_CLIENTS {
+            let _ = pool.insert_or_existing(&format!("fp-{i}"), dummy());
+        }
+        // Touch fp-0 so fp-1 becomes the least recently used entry.
+        assert!(pool.get_and_touch("fp-0").is_some());
+        let _ = pool.insert_or_existing("fp-new", dummy());
+        assert_eq!(pool.clients.len(), MAX_CACHED_PINNED_CLIENTS);
+        assert!(pool.clients.contains_key("fp-0"));
+        assert!(!pool.clients.contains_key("fp-1"));
+        assert!(pool.clients.contains_key("fp-new"));
+
+        // Smoke-test public pooled and dedicated SSE builders.
+        let fp = "a".repeat(64);
+        assert!(pinned_client(&fp).is_ok());
+        assert!(pinned_client(&fp).is_ok());
+        assert!(pinned_sse_client(&fp).is_ok());
     }
 }

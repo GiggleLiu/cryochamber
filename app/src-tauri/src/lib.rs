@@ -59,6 +59,7 @@ pub fn run() {
             probe::probe_hub,
             pinned::http::pinned_fetch,
             pinned::sse::pinned_sse,
+            pinned::sse::native_sse,
             pinned::sse::pinned_sse_cancel,
             pinned::ws::pinned_ws_connect,
             pinned::ws::pinned_ws_send_bin,

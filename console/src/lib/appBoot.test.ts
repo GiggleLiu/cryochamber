@@ -183,4 +183,36 @@ describe('makeClientFactory', () => {
       }),
     )
   })
+
+  it('ignores a delayed 401 after a hub certificate pin is replaced', async () => {
+    const oldHub = makeHubAccount({
+      url: 'https://a.local:8443',
+      token: 'ta',
+      trust: { kind: 'pinned', sha256: '1'.repeat(64) },
+    })
+    const repinnedHub = {
+      ...oldHub,
+      trust: { kind: 'pinned' as const, sha256: '2'.repeat(64) },
+    }
+    let rejectOld!: (res: Response) => void
+    const oldClient = makeClientFactory({
+      backend: new MemoryHubsBackend(),
+      transportFor: () =>
+        (() =>
+          new Promise<Response>((resolve) => {
+            rejectOld = resolve
+          })) as unknown as typeof fetch,
+    })(oldHub)
+    useAppStore.setState({
+      hubs: [repinnedHub],
+      connectionByHub: { [repinnedHub.id]: 'live' },
+      authFailedHubs: [],
+    })
+    const inflight = oldClient.whoami().catch(() => {})
+    rejectOld(new Response('', { status: 401 }))
+    await inflight
+
+    expect(useAppStore.getState().authFailedHubs).toEqual([])
+    expect(useAppStore.getState().connectionByHub[repinnedHub.id]).toBe('live')
+  })
 })

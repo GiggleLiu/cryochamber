@@ -348,6 +348,37 @@ export interface AppState {
   lastReadByChamber: Record<string, string>
   /** Chambers whose full history has been fetched this connection; cleared on every setChambers. */
   loadedChambers: string[]
+  /** Pagination cursor for older message pages per chamber (session-local). */
+  nextPageByChamber: Record<string, string | null>
+  /** Chambers where the user already loaded at least one older history page this session. */
+  loadedOlderChambers: string[]
+  /** Per-hub monotonic registration generation incremented on every `setChambersForHub`,
+   * invalidating in-flight pagination/history requests from an earlier connection. */
+  hubEpochByHub: Record<string, number>
+  /** Hub epoch at which this chamber's first page was last fetched from REST,
+   * enabling pagination even when SSE is unavailable while blocking stale pre-reconnect clicks. */
+  fetchedEpochByChamber: Record<string, number>
+  /** True once `/api/events` for a hub has opened HTTP 200 (after server
+   * broadcast subscription); false while connecting/reconnecting so pre-SSE
+   * history snapshots are never cached as permanently current. */
+  sseReadyByHub: Record<string, boolean>
+  /** Message IDs confirmed by authoritative REST fetches (never live SSE pushes),
+   * so reconnect overlap checks cannot be fooled by a single post-reconnect SSE event. */
+  verifiedHistoryIdsByChamber: Record<string, string[]>
+  /** Monotonic sequence counter for live SSE `applyMessage` arrivals. */
+  liveMessageSeq: number
+  /** Per-chamber map of message ID → live arrival sequence for raced-event tracking. */
+  liveMsgSeqByChamber: Record<string, Record<string, number>>
+  /** Monotonic sequence counter for accepted `POST /send` acknowledgements so
+   * overlapping sends schedule a trailing reconciliation instead of letting an
+   * older in-flight GET mark the chamber loaded without the newer message. */
+  sendAckSeq: number
+  unconfirmedSentSeqByChamber: Record<string, Record<string, number>>
+  /** Monotonic sequence counter for live SSE `call_ring` / `call_claimed`
+   * transitions so delayed `/api/calls/ringing` snapshots never suppress a newer
+   * ring OR resurrect a provisionally answered call. */
+  liveCallSeq: number
+  liveCallSeqByKey: Record<string, number>
   /** The name the hub stamps on this token's messages: what makes a bubble "mine". */
   selfName: string
   hubRole: HubRole | null
@@ -425,6 +456,7 @@ export interface AppState {
    * and local cache go with it. */
   removeHub(hubId: string): Promise<void>
   setChambersForHub(hubId: string, list: Chamber[]): void
+  markHubSseReady(hubId: string): void
   setConnectionForHub(hubId: string, c: Connection): void
   setHubIdentity(
     hubId: string,
@@ -447,7 +479,7 @@ export interface AppState {
   setNativeRingPlaying(requestId: string, playing: boolean, hubId?: string): void
   setBgRingPref(enabled: boolean): void
   clearIncomingCall(requestId?: string, opts?: { hubId?: string; chamberId?: string; reason?: string }): void
-  reconcileHubCalls(hubId: string, liveCalls: IncomingCall[]): void
+  reconcileHubCalls(hubId: string, liveCalls: IncomingCall[], opts?: { startedSeq?: number }): void
   markHubAuthFailed(hubId: string): void
   markHubPinFailed(hubId: string): void
   navigate(v: View, options?: { replace?: boolean }): void
@@ -457,7 +489,25 @@ export interface AppState {
   /** Merge fresh liveness into the chambers already on screen. */
   updateChamberStatus(list: Chamber[]): void
   /** Returns `true` when older loaded pages overlapped and were preserved. */
-  setMessages(chamberId: string, msgs: ChamberMessage[], options?: { preserveOlder?: boolean }): boolean
+  setMessages(
+    chamberId: string,
+    msgs: ChamberMessage[],
+    options?: {
+      preserveOlder?: boolean
+      nextPage?: string | null
+      fetchStartedSeq?: number
+      fetchStartedSendSeq?: number
+    },
+  ): boolean
+  /** Commit an older paginated page without touching `loadedChambers` (so an
+   * older page can never cancel an in-flight reconnect first-page refresh).
+   * Returns `false` if the hub generation, loaded state, or cursor moved on. */
+  prependOlderMessages(
+    chamberId: string,
+    msgs: ChamberMessage[],
+    nextPage: string | null,
+    expected: { hubEpoch: number; cursor: string },
+  ): boolean
   applyMessage(m: ChamberMessage): void
   markRead(chamberId: string): void
   /** Forget a chamber we no longer have access to: it leaves the list, its
@@ -505,6 +555,18 @@ const initialData = {
   messagesByChamber: {} as Record<string, ChamberMessage[]>,
   lastReadByChamber: {} as Record<string, string>,
   loadedChambers: [] as string[],
+  nextPageByChamber: {} as Record<string, string | null>,
+  loadedOlderChambers: [] as string[],
+  hubEpochByHub: {} as Record<string, number>,
+  fetchedEpochByChamber: {} as Record<string, number>,
+  sseReadyByHub: {} as Record<string, boolean>,
+  verifiedHistoryIdsByChamber: {} as Record<string, string[]>,
+  liveMessageSeq: 0,
+  liveMsgSeqByChamber: {} as Record<string, Record<string, number>>,
+  sendAckSeq: 0,
+  unconfirmedSentSeqByChamber: {} as Record<string, Record<string, number>>,
+  liveCallSeq: 0,
+  liveCallSeqByKey: {} as Record<string, number>,
   selfName: '',
   hubRole: null as HubRole | null,
   hubAccess: null as AccessLevel | null,
@@ -578,6 +640,32 @@ function loadAppShowCompleted(): boolean {
   }
 }
 
+/** Match the hub's `MessageStore::page` cursor ordering (`"{filename}|{mailbox}"`)
+ * for pagination boundary checks, while keeping `messageKey` for display sorting. */
+function serverCursorKey(id: string): string {
+  const slash = id.indexOf('/')
+  if (slash <= 0) return id
+  return `${id.slice(slash + 1)}|${id.slice(0, slash)}`
+}
+
+/** Retire any `sent` outbox items whose server IDs now appear in `merged`. */
+function retireConfirmedOutbox(
+  outboxByChamber: Record<string, OutboxItem[]>,
+  chamberId: string,
+  merged: ChamberMessage[],
+): Record<string, OutboxItem[]> {
+  const pending = outboxByChamber[chamberId]
+  if (!pending?.length) return outboxByChamber
+  const ids = new Set(merged.map((m) => m.id))
+  if (!pending.some((o) => o.serverId !== null && ids.has(o.serverId))) {
+    return outboxByChamber
+  }
+  return {
+    ...outboxByChamber,
+    [chamberId]: pending.filter((o) => o.serverId === null || !ids.has(o.serverId)),
+  }
+}
+
 export const useAppStore = create<AppState>()((set, get) => {
   /** Mirror the list, messages and watermarks to the per-account cache so the
    * next boot paints instantly and unread counts survive a reload. */
@@ -626,19 +714,32 @@ export const useAppStore = create<AppState>()((set, get) => {
       // messages render immediately, and the network refresh merges on top
       // (loadedChambers stays empty so every opened conversation re-fetches).
       const cached = loadCachedState(c)
+      // The client owns the only 401 path in the app: guard by client identity
+      // so a delayed 401 from an earlier account never signs out the new one.
+      const nextClient = new HubClient({
+        token: c.token,
+        onAuthFailure: () => {
+          if (get().client === nextClient) get().logout(AUTH_LOGOUT_REASON)
+        },
+      })
       set({
         creds: c,
-        // The client owns the only 401 path in the app: whatever call sees the
-        // revoked token, the app signs out exactly once.
-        client: new HubClient({
-          token: c.token,
-          onAuthFailure: () => get().logout(AUTH_LOGOUT_REASON),
-        }),
+        client: nextClient,
         selfName: c.name,
         hubRole: c.role,
         hubAccess: c.role === 'owner' ? 'owner' : 'collaborator',
         view: { name: 'projects' },
         chambersLoaded: false,
+        loadedChambers: [],
+        nextPageByChamber: {},
+        loadedOlderChambers: [],
+        hubEpochByHub: {},
+        fetchedEpochByChamber: {},
+        sseReadyByHub: {},
+        verifiedHistoryIdsByChamber: {},
+        liveMsgSeqByChamber: {},
+        unconfirmedSentSeqByChamber: {},
+        liveCallSeqByKey: {},
         loginReason: null,
         accessNotice: null,
         activeCallChamberId: null,
@@ -709,6 +810,15 @@ export const useAppStore = create<AppState>()((set, get) => {
         // A cached tail is not a fetched history: every conversation opened
         // this session still refetches its own.
         loadedChambers: [],
+        nextPageByChamber: {},
+        loadedOlderChambers: [],
+        hubEpochByHub: {},
+        fetchedEpochByChamber: {},
+        sseReadyByHub: {},
+        verifiedHistoryIdsByChamber: {},
+        liveMsgSeqByChamber: {},
+        unconfirmedSentSeqByChamber: {},
+        liveCallSeqByKey: {},
         hubs,
         hubsBackend: backend,
         client: routerOver(hubs),
@@ -817,6 +927,21 @@ export const useAppStore = create<AppState>()((set, get) => {
         lastReadByChamber: withoutHub(state.lastReadByChamber, hubId),
         outboxByChamber: withoutHub(state.outboxByChamber, hubId),
         loadedChambers: state.loadedChambers.filter((id) => !onThisHub(id)),
+        nextPageByChamber: withoutHub(state.nextPageByChamber, hubId),
+        loadedOlderChambers: state.loadedOlderChambers.filter((id) => !onThisHub(id)),
+        hubEpochByHub: Object.fromEntries(
+          Object.entries(state.hubEpochByHub).filter(([id]) => id !== hubId),
+        ),
+        fetchedEpochByChamber: withoutHub(state.fetchedEpochByChamber, hubId),
+        sseReadyByHub: Object.fromEntries(
+          Object.entries(state.sseReadyByHub).filter(([id]) => id !== hubId),
+        ),
+        verifiedHistoryIdsByChamber: withoutHub(state.verifiedHistoryIdsByChamber, hubId),
+        liveMsgSeqByChamber: withoutHub(state.liveMsgSeqByChamber, hubId),
+        unconfirmedSentSeqByChamber: withoutHub(state.unconfirmedSentSeqByChamber, hubId),
+        liveCallSeqByKey: Object.fromEntries(
+          Object.entries(state.liveCallSeqByKey).filter(([key]) => !key.startsWith(`${hubId}::`)),
+        ),
         roleByHub,
         accessByHub,
         voiceEnabledByHub,
@@ -981,11 +1106,17 @@ export const useAppStore = create<AppState>()((set, get) => {
           (c) => scopedCallKey(callHubId(c), c.requestId) !== key,
         )
         const nextCalls = sortIncomingCalls([...filtered, call])
+        const nextLiveCallSeq = opts?.live ? state.liveCallSeq + 1 : state.liveCallSeq
+        const liveCallSeqByKey = opts?.live
+          ? { ...state.liveCallSeqByKey, [key]: nextLiveCallSeq }
+          : state.liveCallSeqByKey
         return {
           incomingCalls: nextCalls,
           incomingCall: nextCalls[0] ?? null,
           resolvedCallIds: resolved,
           provisionalCallIds: provisional,
+          liveCallSeq: nextLiveCallSeq,
+          liveCallSeqByKey,
         }
       }),
     setNativeRingPlaying: (requestId, playing, hubId) =>
@@ -1019,6 +1150,7 @@ export const useAppStore = create<AppState>()((set, get) => {
             resolvedCallIds: resolved,
             provisionalCallIds: provisional,
             nativeRingingCallKeys: {},
+            liveCallSeqByKey: {},
           }
         }
         const targetHub =
@@ -1042,11 +1174,14 @@ export const useAppStore = create<AppState>()((set, get) => {
         const isProvisional = opts?.reason === 'answered'
         const targetMap = isProvisional ? provisional : resolved
         const nativeRingingCallKeys = { ...state.nativeRingingCallKeys }
+        const liveCallSeqByKey = { ...state.liveCallSeqByKey }
+        const nextLiveCallSeq = state.liveCallSeq + 1
         if (targetHub !== undefined) {
           const key = scopedCallKey(targetHub, requestId)
           targetMap[key] = now
           if (!isProvisional) delete provisional[key]
           delete nativeRingingCallKeys[key]
+          liveCallSeqByKey[key] = nextLiveCallSeq
           cancelAndroidCallNotification(requestId, targetHub)
         } else {
           for (const m of matching) {
@@ -1054,12 +1189,14 @@ export const useAppStore = create<AppState>()((set, get) => {
             targetMap[key] = now
             if (!isProvisional) delete provisional[key]
             delete nativeRingingCallKeys[key]
+            liveCallSeqByKey[key] = nextLiveCallSeq
             cancelAndroidCallNotification(m.requestId, callHubId(m))
           }
           const fallbackKey = scopedCallKey('', requestId)
           targetMap[fallbackKey] = now
           if (!isProvisional) delete provisional[fallbackKey]
           delete nativeRingingCallKeys[fallbackKey]
+          liveCallSeqByKey[fallbackKey] = nextLiveCallSeq
           if (matching.length === 0) {
             cancelAndroidCallNotification(requestId)
           }
@@ -1086,25 +1223,41 @@ export const useAppStore = create<AppState>()((set, get) => {
           resolvedCallIds: resolved,
           provisionalCallIds: provisional,
           nativeRingingCallKeys,
+          liveCallSeq: nextLiveCallSeq,
+          liveCallSeqByKey,
           callRequestStatusById: nextStatusMap,
           messagesByChamber,
         }
       }),
-    reconcileHubCalls: (hubId, liveCalls) =>
+    reconcileHubCalls: (hubId, liveCalls, opts) =>
       set((state) => {
         const now = Date.now()
         const resolved = pruneResolvedCallIds(state.resolvedCallIds, now)
         const provisional = pruneResolvedCallIds(state.provisionalCallIds, now)
         const nativeRingingCallKeys = { ...state.nativeRingingCallKeys }
+        const liveCallSeqByKey = { ...state.liveCallSeqByKey }
         const liveKeys = new Set(liveCalls.map((c) => scopedCallKey(callHubId(c), c.requestId)))
         const keptOtherHubs = state.incomingCalls.filter((c) => callHubId(c) !== hubId)
+        const preservedRacedLive: IncomingCall[] = []
         for (const existing of state.incomingCalls) {
           if (callHubId(existing) !== hubId) continue
           const k = scopedCallKey(hubId, existing.requestId)
           if (!liveKeys.has(k)) {
+            // Preserve live SSE calls that arrived *after* this snapshot began
+            // so a delayed `/api/calls/ringing` response can never suppress them.
+            if (
+              opts?.startedSeq !== undefined &&
+              (state.liveCallSeqByKey[k] ?? 0) > opts.startedSeq
+            ) {
+              if (typeof existing.expiresAtMs !== 'number' || existing.expiresAtMs > now) {
+                preservedRacedLive.push(existing)
+                continue
+              }
+            }
             resolved[k] = now
             delete provisional[k]
             delete nativeRingingCallKeys[k]
+            delete liveCallSeqByKey[k]
             cancelAndroidCallNotification(existing.requestId, hubId)
             closeSwCallNotifications(existing.requestId)
           }
@@ -1112,18 +1265,29 @@ export const useAppStore = create<AppState>()((set, get) => {
         const liveValid = liveCalls.filter((c) => {
           const k = scopedCallKey(callHubId(c), c.requestId)
           if (resolved[k]) return false
-          // Authoritative `/api/calls/ringing` clears provisional reservations.
-          if (provisional[k]) delete provisional[k]
+          // Authoritative `/api/calls/ringing` clears older provisional
+          // reservations (e.g. restored after a failed WS upgrade), EXCEPT when
+          // the claim/answer occurred *after* this snapshot request started.
+          if (provisional[k]) {
+            if (
+              opts?.startedSeq !== undefined &&
+              (state.liveCallSeqByKey[k] ?? 0) > opts.startedSeq
+            ) {
+              return false
+            }
+            delete provisional[k]
+          }
           if (typeof c.expiresAtMs === 'number' && c.expiresAtMs <= now) return false
           return true
         })
-        const nextCalls = sortIncomingCalls([...keptOtherHubs, ...liveValid])
+        const nextCalls = sortIncomingCalls([...keptOtherHubs, ...preservedRacedLive, ...liveValid])
         return {
           incomingCalls: nextCalls,
           incomingCall: nextCalls[0] ?? null,
           resolvedCallIds: resolved,
           provisionalCallIds: provisional,
           nativeRingingCallKeys,
+          liveCallSeqByKey,
         }
       }),
 
@@ -1163,9 +1327,28 @@ export const useAppStore = create<AppState>()((set, get) => {
         // re-fetch histories over whatever the stream left behind — but only
         // for the hub that re-registered, since no other hub was interrupted.
         loadedChambers: state.loadedChambers.filter((id) => splitChamberKey(id).hubId !== hubId),
+        hubEpochByHub: {
+          ...state.hubEpochByHub,
+          [hubId]: (state.hubEpochByHub[hubId] ?? 0) + 1,
+        },
       }))
       persist()
     },
+
+    markHubSseReady: (hubId) =>
+      set((state) => ({
+        sseReadyByHub: { ...state.sseReadyByHub, [hubId]: true },
+        // Any history fetched before `/api/events` subscribed on the server
+        // could have missed messages arriving in that gap; clear loadedChambers
+        // and bump this hub's epoch so open/subsequent views reconcile once.
+        loadedChambers: state.loadedChambers.filter(
+          (id) => splitChamberKey(id).hubId !== hubId,
+        ),
+        hubEpochByHub: {
+          ...state.hubEpochByHub,
+          [hubId]: (state.hubEpochByHub[hubId] ?? 0) + 1,
+        },
+      })),
 
     updateChamberStatus: (list) => {
       const byId = new Map(list.map((c) => [c.id, c]))
@@ -1209,46 +1392,210 @@ export const useAppStore = create<AppState>()((set, get) => {
      * pages the user already scrolled back into. */
     setMessages: (chamberId, msgs, options) => {
       let preservedOlder = false
+      const hubId = splitChamberKey(chamberId).hubId
       set((state) => {
         const existing = state.messagesByChamber[chamberId] ?? []
-        const oldest = msgs.length ? messageKey(msgs[0]) : ''
+        const liveSeqMap = state.liveMsgSeqByChamber[chamberId] ?? {}
         const newest = msgs.length ? messageKey(msgs[msgs.length - 1]) : ''
-        const raced = existing.filter((m) => messageKey(m) > newest)
+        const fetchedIds = new Set(msgs.map((m) => m.id))
+        let oldestCursor = ''
+        for (const m of msgs) {
+          const c = serverCursorKey(m.id)
+          if (oldestCursor === '' || c < oldestCursor) oldestCursor = c
+        }
+        // Preserve live SSE arrivals recorded *after* this fetch began even
+        // when they share the same second as the newest REST message (where
+        // cross-direction `messageKey` tie-breaking would otherwise sort them
+        // earlier and drop them), while keeping empty-history resets clean.
+        const raced = existing.filter((m) => {
+          if (fetchedIds.has(m.id)) return false
+          if (
+            options?.fetchStartedSeq !== undefined &&
+            (liveSeqMap[m.id] ?? 0) > options.fetchStartedSeq
+          ) {
+            return true
+          }
+          return msgs.length > 0 && messageKey(m) > newest
+        })
         // Preserve already-paginated older history ONLY when the refreshed page
-        // actually overlaps previously loaded messages. If >1 full page arrived
-        // while disconnected, preserving non-overlapping older messages would
-        // permanently hide the intervening block behind the stale cursor.
-        const existingIds = new Set(existing.map((m) => m.id))
-        const overlaps = msgs.some((m) => existingIds.has(m.id))
+        // overlaps previously *REST-verified* history IDs (never live SSE pushes),
+        // comparing against the server's `filename|mailbox` pagination order.
+        // Once overlap is verified, retain every existing older message (including
+        // prior live SSE arrivals before `oldestCursor`) so none become unreachable.
+        const verifiedIds = new Set(state.verifiedHistoryIdsByChamber[chamberId] ?? [])
+        const overlaps = msgs.some((m) => verifiedIds.has(m.id))
         const older =
           options?.preserveOlder && msgs.length > 0 && overlaps
-            ? existing.filter((m) => messageKey(m) < oldest)
+            ? existing.filter(
+                (m) => !fetchedIds.has(m.id) && serverCursorKey(m.id) < oldestCursor,
+              )
             : []
         preservedOlder = older.length > 0
+        const hasNextPageOption = options !== undefined && 'nextPage' in options
+        let nextPageByChamber = state.nextPageByChamber
+        let loadedOlderChambers = state.loadedOlderChambers
+        if (!options?.preserveOlder || !preservedOlder) {
+          if (hasNextPageOption) {
+            nextPageByChamber = {
+              ...state.nextPageByChamber,
+              [chamberId]: options.nextPage ?? null,
+            }
+          }
+          if (state.loadedOlderChambers.includes(chamberId)) {
+            loadedOlderChambers = state.loadedOlderChambers.filter((id) => id !== chamberId)
+          }
+        }
+        const merged = reconcileCallRequestStatuses(
+          chamberId,
+          mergeMessages(older, msgs, raced),
+          state.callRequestStatusById,
+        )
+        const mergedIds = new Set(merged.map((m) => m.id))
+        const mergedVerifiedIds = Array.from(
+          new Set([
+            ...older.filter((m) => verifiedIds.has(m.id)).map((m) => m.id),
+            ...msgs.map((m) => m.id),
+          ]),
+        )
+        const nextLiveSeqMap: Record<string, number> = {}
+        for (const m of raced) {
+          const seq = liveSeqMap[m.id]
+          if (seq !== undefined) nextLiveSeqMap[m.id] = seq
+        }
+        // Reconcile unconfirmed accepted sends: drop anything confirmed in
+        // `merged` (or accepted before this fetch began), while keeping any
+        // newer send accepted *after* `fetchStartedSendSeq` so a trailing
+        // reconciliation runs and this older snapshot cannot mark the room loaded.
+        const prevUnconfirmed = state.unconfirmedSentSeqByChamber[chamberId]
+        let unconfirmedSentSeqByChamber = state.unconfirmedSentSeqByChamber
+        let hasNewerUnconfirmed = false
+        if (prevUnconfirmed) {
+          const remainingUnconfirmed: Record<string, number> = {}
+          for (const [ackId, seq] of Object.entries(prevUnconfirmed)) {
+            if (mergedIds.has(ackId)) continue
+            if (
+              options?.fetchStartedSendSeq !== undefined &&
+              seq <= options.fetchStartedSendSeq
+            ) {
+              continue
+            }
+            remainingUnconfirmed[ackId] = seq
+          }
+          hasNewerUnconfirmed = Object.keys(remainingUnconfirmed).length > 0
+          unconfirmedSentSeqByChamber = { ...state.unconfirmedSentSeqByChamber }
+          if (hasNewerUnconfirmed) {
+            unconfirmedSentSeqByChamber[chamberId] = remainingUnconfirmed
+          } else {
+            delete unconfirmedSentSeqByChamber[chamberId]
+          }
+        }
+        // Only mark the chamber 0-RTT cached once this hub's SSE connection is
+        // subscribed AND no newer unconfirmed send postdates this snapshot.
+        const canMarkLoaded = state.sseReadyByHub[hubId] !== false && !hasNewerUnconfirmed
+        const loadedChambers =
+          canMarkLoaded && !state.loadedChambers.includes(chamberId)
+            ? [...state.loadedChambers, chamberId]
+            : !canMarkLoaded && state.loadedChambers.includes(chamberId)
+              ? state.loadedChambers.filter((id) => id !== chamberId)
+              : state.loadedChambers
+        const currentEpoch = state.hubEpochByHub[hubId] ?? 0
         return {
           messagesByChamber: {
             ...state.messagesByChamber,
-            [chamberId]: reconcileCallRequestStatuses(
-              chamberId,
-              mergeMessages(older, msgs, raced),
-              state.callRequestStatusById,
-            ),
+            [chamberId]: merged,
           },
-          loadedChambers: state.loadedChambers.includes(chamberId)
-            ? state.loadedChambers
-            : [...state.loadedChambers, chamberId],
+          outboxByChamber: retireConfirmedOutbox(state.outboxByChamber, chamberId, merged),
+          loadedChambers,
+          fetchedEpochByChamber: {
+            ...state.fetchedEpochByChamber,
+            [chamberId]: currentEpoch,
+          },
+          nextPageByChamber,
+          loadedOlderChambers,
+          verifiedHistoryIdsByChamber: {
+            ...state.verifiedHistoryIdsByChamber,
+            [chamberId]: mergedVerifiedIds,
+          },
+          liveMsgSeqByChamber: {
+            ...state.liveMsgSeqByChamber,
+            [chamberId]: nextLiveSeqMap,
+          },
+          unconfirmedSentSeqByChamber,
         }
       })
       persist()
       return preservedOlder
     },
 
+    prependOlderMessages: (chamberId, msgs, nextPage, expected) => {
+      let committed = false
+      const hubId = splitChamberKey(chamberId).hubId
+      set((state) => {
+        if ((state.hubEpochByHub[hubId] ?? 0) !== expected.hubEpoch) return state
+        if (state.fetchedEpochByChamber[chamberId] !== expected.hubEpoch) return state
+        if ((state.nextPageByChamber[chamberId] ?? null) !== expected.cursor) return state
+        committed = true
+        const existing = state.messagesByChamber[chamberId] ?? []
+        const merged = reconcileCallRequestStatuses(
+          chamberId,
+          mergeMessages(msgs, existing),
+          state.callRequestStatusById,
+        )
+        const mergedIds = new Set(merged.map((m) => m.id))
+        const prevVerified = state.verifiedHistoryIdsByChamber[chamberId] ?? []
+        const nextVerified = Array.from(new Set([...msgs.map((m) => m.id), ...prevVerified]))
+        const prevUnconfirmed = state.unconfirmedSentSeqByChamber[chamberId]
+        let unconfirmedSentSeqByChamber = state.unconfirmedSentSeqByChamber
+        if (prevUnconfirmed && Object.keys(prevUnconfirmed).some((id) => mergedIds.has(id))) {
+          const remaining: Record<string, number> = {}
+          for (const [id, seq] of Object.entries(prevUnconfirmed)) {
+            if (!mergedIds.has(id)) remaining[id] = seq
+          }
+          unconfirmedSentSeqByChamber = { ...state.unconfirmedSentSeqByChamber }
+          if (Object.keys(remaining).length > 0) unconfirmedSentSeqByChamber[chamberId] = remaining
+          else delete unconfirmedSentSeqByChamber[chamberId]
+        }
+        return {
+          messagesByChamber: {
+            ...state.messagesByChamber,
+            [chamberId]: merged,
+          },
+          outboxByChamber: retireConfirmedOutbox(state.outboxByChamber, chamberId, merged),
+          unconfirmedSentSeqByChamber,
+          nextPageByChamber: {
+            ...state.nextPageByChamber,
+            [chamberId]: nextPage,
+          },
+          loadedOlderChambers: state.loadedOlderChambers.includes(chamberId)
+            ? state.loadedOlderChambers
+            : [...state.loadedOlderChambers, chamberId],
+          verifiedHistoryIdsByChamber: {
+            ...state.verifiedHistoryIdsByChamber,
+            [chamberId]: nextVerified,
+          },
+        }
+      })
+      if (committed) persist()
+      return committed
+    },
+
     applyMessage: (m) => {
       set((state) => {
         const list = state.messagesByChamber[m.chamberId] ?? []
-        const messagesByChamber = list.some((x) => x.id === m.id)
+        const alreadyPresent = list.some((x) => x.id === m.id)
+        const nextSeq = alreadyPresent ? state.liveMessageSeq : state.liveMessageSeq + 1
+        const messagesByChamber = alreadyPresent
           ? state.messagesByChamber
           : { ...state.messagesByChamber, [m.chamberId]: mergeMessages(list, [m]) }
+        const liveMsgSeqByChamber = alreadyPresent
+          ? state.liveMsgSeqByChamber
+          : {
+              ...state.liveMsgSeqByChamber,
+              [m.chamberId]: {
+                ...(state.liveMsgSeqByChamber[m.chamberId] ?? {}),
+                [m.id]: nextSeq,
+              },
+            }
         // The id the hub minted is the only correlation there is: someone else
         // posting the same text can no longer retire our pending bubble.
         const pending = state.outboxByChamber[m.chamberId]
@@ -1258,7 +1605,22 @@ export const useAppStore = create<AppState>()((set, get) => {
               [m.chamberId]: pending.filter((o) => o.serverId !== m.id),
             }
           : state.outboxByChamber
-        return { messagesByChamber, outboxByChamber }
+        const prevUnconfirmed = state.unconfirmedSentSeqByChamber[m.chamberId]
+        let unconfirmedSentSeqByChamber = state.unconfirmedSentSeqByChamber
+        if (prevUnconfirmed && m.id in prevUnconfirmed) {
+          const remaining = { ...prevUnconfirmed }
+          delete remaining[m.id]
+          unconfirmedSentSeqByChamber = { ...state.unconfirmedSentSeqByChamber }
+          if (Object.keys(remaining).length > 0) unconfirmedSentSeqByChamber[m.chamberId] = remaining
+          else delete unconfirmedSentSeqByChamber[m.chamberId]
+        }
+        return {
+          messagesByChamber,
+          outboxByChamber,
+          liveMessageSeq: nextSeq,
+          liveMsgSeqByChamber,
+          unconfirmedSentSeqByChamber,
+        }
       })
       persist()
     },
@@ -1281,9 +1643,19 @@ export const useAppStore = create<AppState>()((set, get) => {
         const messagesByChamber = { ...state.messagesByChamber }
         const lastReadByChamber = { ...state.lastReadByChamber }
         const outboxByChamber = { ...state.outboxByChamber }
+        const nextPageByChamber = { ...state.nextPageByChamber }
+        const fetchedEpochByChamber = { ...state.fetchedEpochByChamber }
+        const verifiedHistoryIdsByChamber = { ...state.verifiedHistoryIdsByChamber }
+        const liveMsgSeqByChamber = { ...state.liveMsgSeqByChamber }
+        const unconfirmedSentSeqByChamber = { ...state.unconfirmedSentSeqByChamber }
         delete messagesByChamber[chamberId]
         delete lastReadByChamber[chamberId]
         delete outboxByChamber[chamberId]
+        delete nextPageByChamber[chamberId]
+        delete fetchedEpochByChamber[chamberId]
+        delete verifiedHistoryIdsByChamber[chamberId]
+        delete liveMsgSeqByChamber[chamberId]
+        delete unconfirmedSentSeqByChamber[chamberId]
         redirected = state.view.name === 'conversation' && state.view.chamberId === chamberId
         return {
           chambers: state.chambers.filter((c) => c.id !== chamberId),
@@ -1291,6 +1663,12 @@ export const useAppStore = create<AppState>()((set, get) => {
           lastReadByChamber,
           outboxByChamber,
           loadedChambers: state.loadedChambers.filter((id) => id !== chamberId),
+          fetchedEpochByChamber,
+          nextPageByChamber,
+          loadedOlderChambers: state.loadedOlderChambers.filter((id) => id !== chamberId),
+          verifiedHistoryIdsByChamber,
+          liveMsgSeqByChamber,
+          unconfirmedSentSeqByChamber,
           view:
             state.view.name === 'conversation' && state.view.chamberId === chamberId
               ? { name: 'projects' as const }
@@ -1329,7 +1707,14 @@ export const useAppStore = create<AppState>()((set, get) => {
         const connectionByHub = { ...state.connectionByHub, [hubId]: c }
         const pinFailedHubs =
           c === 'live' ? state.pinFailedHubs.filter((id) => id !== hubId) : state.pinFailedHubs
-        return { connectionByHub, pinFailedHubs, connection: aggregateConnection(connectionByHub) }
+        const sseReadyByHub =
+          c === 'live' ? state.sseReadyByHub : { ...state.sseReadyByHub, [hubId]: false }
+        return {
+          connectionByHub,
+          pinFailedHubs,
+          sseReadyByHub,
+          connection: aggregateConnection(connectionByHub),
+        }
       }),
 
     setHubRole: (role) => set({ hubRole: role }),
@@ -1358,14 +1743,30 @@ export const useAppStore = create<AppState>()((set, get) => {
       set((state) => {
         const already = (state.messagesByChamber[chamberId] ?? []).some((m) => m.id === serverId)
         const items = state.outboxByChamber[chamberId] ?? []
+        if (already) {
+          return {
+            outboxByChamber: {
+              ...state.outboxByChamber,
+              [chamberId]: items.filter((o) => o.clientId !== clientId),
+            },
+          }
+        }
+        const nextSendAckSeq = state.sendAckSeq + 1
+        const ackKey = serverId || `#client-${clientId}`
         return {
           outboxByChamber: {
             ...state.outboxByChamber,
-            [chamberId]: already
-              ? items.filter((o) => o.clientId !== clientId)
-              : items.map((o) =>
-                  o.clientId === clientId ? { ...o, state: 'sent' as const, serverId } : o,
-                ),
+            [chamberId]: items.map((o) =>
+              o.clientId === clientId ? { ...o, state: 'sent' as const, serverId } : o,
+            ),
+          },
+          sendAckSeq: nextSendAckSeq,
+          unconfirmedSentSeqByChamber: {
+            ...state.unconfirmedSentSeqByChamber,
+            [chamberId]: {
+              ...(state.unconfirmedSentSeqByChamber[chamberId] ?? {}),
+              [ackKey]: nextSendAckSeq,
+            },
           },
         }
       }),
@@ -1376,14 +1777,26 @@ export const useAppStore = create<AppState>()((set, get) => {
       set(setOutboxState(chamberId, clientId, 'sending', null)),
 
     resolveOutbox: (chamberId, clientId) =>
-      set((state) => ({
-        outboxByChamber: {
-          ...state.outboxByChamber,
-          [chamberId]: (state.outboxByChamber[chamberId] ?? []).filter(
-            (o) => o.clientId !== clientId,
-          ),
-        },
-      })),
+      set((state) => {
+        const items = state.outboxByChamber[chamberId] ?? []
+        const target = items.find((o) => o.clientId === clientId)
+        const unconfirmedSend =
+          target?.state === 'sent' &&
+          target.serverId !== null &&
+          !(state.messagesByChamber[chamberId] ?? []).some((m) => m.id === target.serverId)
+        return {
+          outboxByChamber: {
+            ...state.outboxByChamber,
+            [chamberId]: items.filter((o) => o.clientId !== clientId),
+          },
+          // If the acknowledgement timeout retired a sent message before SSE or
+          // REST ever confirmed it, invalidate cached history so an open or
+          // subsequent visit reconciles from the server instead of losing it.
+          loadedChambers: unconfirmedSend
+            ? state.loadedChambers.filter((id) => id !== chamberId)
+            : state.loadedChambers,
+        }
+      }),
   }
 })
 

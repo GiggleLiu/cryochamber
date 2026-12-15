@@ -146,31 +146,89 @@ fn drop_watcher_allows_ensure_watching_to_rebuild() {
 }
 
 #[test]
-fn tail_log_delta_reads_only_appended_bytes_and_handles_rotation() {
+fn log_tailer_handles_appends_split_utf8_and_equal_size_replacement() {
     use std::io::Write;
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("cryo.log");
     std::fs::write(&log, "line 1\n").unwrap();
-    let mut offset = log.metadata().unwrap().len();
+    let mut tailer = LogTailer::from_existing(&log);
 
     // Unchanged file yields no rotation and no lines.
-    assert_eq!(tail_log_delta(&log, &mut offset), (false, Vec::new()));
+    assert_eq!(tailer.poll_delta(&log), (false, Vec::new()));
 
-    // Appending new lines returns only the delta and advances offset.
+    // Split multibyte UTF-8 character across two polls (no trailing newline yet).
+    let utf8_line = "你好世界\n".as_bytes();
     {
         let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
-        writeln!(f, "line 2\n   \nline 3").unwrap();
+        f.write_all(&utf8_line[..4]).unwrap();
+    }
+    assert_eq!(tailer.poll_delta(&log), (false, Vec::new()));
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        f.write_all(&utf8_line[4..]).unwrap();
     }
     assert_eq!(
-        tail_log_delta(&log, &mut offset),
-        (false, vec!["line 2".to_string(), "line 3".to_string()])
+        tailer.poll_delta(&log),
+        (false, vec!["你好世界".to_string()])
     );
-    assert_eq!(tail_log_delta(&log, &mut offset), (false, Vec::new()));
 
-    // Truncating / rotating reports rotated=true and reads from start.
+    // Truncating / shrinking reports rotated=true and reads from start.
     std::fs::write(&log, "fresh\n").unwrap();
+    assert_eq!(tailer.poll_delta(&log), (true, vec!["fresh".to_string()]));
+
+    // Atomic file replacement with equal or larger length is still detected via inode.
+    let tmp = dir.path().join("cryo.log.new");
+    std::fs::write(&tmp, "replacement line one\nreplacement line two\n").unwrap();
+    std::fs::rename(&tmp, &log).unwrap();
     assert_eq!(
-        tail_log_delta(&log, &mut offset),
-        (true, vec!["fresh".to_string()])
+        tailer.poll_delta(&log),
+        (
+            true,
+            vec![
+                "replacement line one".to_string(),
+                "replacement line two".to_string()
+            ]
+        )
     );
+}
+
+#[test]
+fn log_tailer_handles_large_batch_and_oversized_split_utf8() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("cryo.log");
+    std::fs::write(&log, "").unwrap();
+    let mut tailer = LogTailer::from_existing(&log);
+
+    // Large multi-line append is drained in a single linear pass.
+    let mut batch = String::new();
+    for i in 0..2000 {
+        batch.push_str(&format!("entry-{i}\r\n"));
+    }
+    std::fs::write(&log, &batch).unwrap();
+    let (_, lines) = tailer.poll_delta(&log);
+    assert_eq!(lines.len(), 2000);
+    assert_eq!(lines[0], "entry-0");
+    assert_eq!(lines[1999], "entry-1999");
+
+    // Oversized unterminated line ending mid-3-byte UTF-8 char preserves the
+    // trailing partial character instead of corrupting it with U+FFFD.
+    let mut oversized = vec![b'a'; MAX_PENDING_LOG_LINE_BYTES];
+    let cjk = "中".as_bytes(); // 3 bytes: E4 B8 AD
+    oversized.extend_from_slice(&cjk[..2]);
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        f.write_all(&oversized).unwrap();
+    }
+    let (_, flushed) = tailer.poll_delta(&log);
+    assert_eq!(flushed.len(), 1);
+    assert_eq!(flushed[0].len(), MAX_PENDING_LOG_LINE_BYTES);
+    assert!(!flushed[0].contains('\u{FFFD}'));
+
+    // Remaining byte plus newline completes the CJK character cleanly.
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        f.write_all(&[cjk[2], b'\n']).unwrap();
+    }
+    assert_eq!(tailer.poll_delta(&log), (false, vec!["中".to_string()]));
 }

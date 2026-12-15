@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use axum::{
     extract::State,
+    http::{header, HeaderName},
     response::sse::{Event, KeepAlive, Sse},
 };
 use serde_json::json;
@@ -124,7 +125,10 @@ pub async fn get_events(
     role: Option<axum::Extension<Role>>,
     ctx: Option<axum::Extension<Arc<AuthCtx>>>,
     token: Option<axum::Extension<BearerToken>>,
-) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+) -> (
+    [(HeaderName, &'static str); 2],
+    Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>>,
+) {
     let is_owner_stream = matches!(
         role.as_ref().map(|axum::Extension(r)| r),
         None | Some(Role::Owner)
@@ -276,7 +280,13 @@ pub async fn get_events(
             };
             Some(Ok(ev))
         });
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    (
+        [
+            (header::CACHE_CONTROL, "no-cache, no-transform"),
+            (HeaderName::from_static("x-accel-buffering"), "no"),
+        ],
+        Sse::new(stream).keep_alive(KeepAlive::default()),
+    )
 }
 
 /// Read-only snapshot of currently ringing outbound call requests across active

@@ -172,7 +172,7 @@ async function bodyBytes(body: BodyInit | null | undefined): Promise<Uint8Array 
  */
 function eventsRequest(
   url: string,
-  sha256: string,
+  sha256: string | null,
   headers: [string, string][],
   signal: AbortSignal | null | undefined,
 ): Promise<Response> {
@@ -235,7 +235,12 @@ function eventsRequest(
       }
     })
 
-    tauriInvoke<void>('pinned_sse', { streamId, url, sha256, headers, onEvent: channel })
+    const invokePromise =
+      sha256 !== null
+        ? tauriInvoke<void>('pinned_sse', { streamId, url, sha256, headers, onEvent: channel })
+        : tauriInvoke<void>('native_sse', { streamId, url, headers, onEvent: channel })
+
+    invokePromise
       .then(() => {
         // A clean return after `Done` is the ordinary case and has nothing
         // left to do; a clean return before it means the hub hung up.
@@ -246,6 +251,15 @@ function eventsRequest(
       })
       .catch((reason) => fail(asError(reason)))
   })
+}
+
+/** Stream `/api/events` for an unpinned (system-trusted HTTPS or plain HTTP)
+ * hub through Rust with gzip disabled, so proxies never buffer SSE frames. */
+export function nativeSseRequest(
+  input: RequestInfo | URL,
+  init: RequestInit = {},
+): Promise<Response> {
+  return eventsRequest(urlOf(input), null, headerPairs(init.headers), init.signal)
 }
 
 /**

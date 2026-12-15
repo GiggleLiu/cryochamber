@@ -692,3 +692,277 @@ describe('app mode (multi-hub)', () => {
     expect(useAppStore.getState().chambers.map((c) => c.name)).toEqual(['x'])
   })
 })
+
+describe('pagination consistency and reset semantics', () => {
+  test('a post-reconnect SSE message does not falsely satisfy overlap and hide a history gap', () => {
+    const s = useAppStore.getState()
+    s.setCreds(creds)
+    // Initial verified history: messages 1..2 with null cursor.
+    s.setMessages('a', [msg(1), msg(2)], { nextPage: null })
+    // Simulate disconnect/reregister; while offline 3..5 arrived.
+    s.setChambers([chamber('a', 'alpha')])
+    // After reconnect, SSE delivers msg(5) before the fresh page 1 ([msg(4), msg(5)]) lands.
+    s.applyMessage(msg(5))
+    const preserved = s.setMessages('a', [msg(4), msg(5)], {
+      preserveOlder: true,
+      nextPage: 'cursor-4',
+    })
+    expect(preserved).toBe(false)
+    expect(useAppStore.getState().messagesByChamber.a.map((m) => m.id)).toEqual([
+      'outbox/4.md',
+      'outbox/5.md',
+    ])
+    expect(useAppStore.getState().nextPageByChamber.a).toBe('cursor-4')
+  })
+
+  test('an empty authoritative history clears pre-reset messages while keeping SSE messages raced during fetch', () => {
+    const s = useAppStore.getState()
+    s.setCreds(creds)
+    s.setMessages('a', [msg(1), msg(2)], { nextPage: 'cursor-1' })
+
+    // Fetch starts after reset; msg(10) arrives via SSE while fetch is in flight.
+    const fetchStartedSeq = useAppStore.getState().liveMessageSeq
+    s.applyMessage(msg(10))
+    s.setMessages('a', [], { nextPage: null, fetchStartedSeq })
+
+    expect(useAppStore.getState().messagesByChamber.a.map((m) => m.id)).toEqual(['outbox/10.md'])
+    expect(useAppStore.getState().nextPageByChamber.a).toBeNull()
+  })
+
+  test('prependOlderMessages rejects stale epochs and never marks an unloaded chamber loaded', () => {
+    const s = useAppStore.getState()
+    s.setCreds(creds)
+    s.setChambers([chamber('a', 'alpha')])
+    const epoch1 = useAppStore.getState().hubEpochByHub[''] ?? 0
+    s.setMessages('a', [msg(3)], { nextPage: 'cursor-3' })
+
+    // Re-register bumps epoch and clears loadedChambers.
+    s.setChambers([chamber('a', 'alpha')])
+    const committed = s.prependOlderMessages('a', [msg(1), msg(2)], null, {
+      hubEpoch: epoch1,
+      cursor: 'cursor-3',
+    })
+    expect(committed).toBe(false)
+    expect(useAppStore.getState().loadedChambers).toEqual([])
+    expect(useAppStore.getState().messagesByChamber.a.map((m) => m.id)).toEqual(['outbox/3.md'])
+  })
+
+  test('nonempty setMessages preserves a same-second cross-direction SSE arrival raced during fetch', () => {
+    const s = useAppStore.getState()
+    s.setCreds(creds)
+    const fetchStartedSeq = useAppStore.getState().liveMessageSeq
+    const sameSecondInbox: ChamberMessage = {
+      id: 'inbox/2026-08-15T10-00-00_user.md',
+      chamberId: 'a',
+      direction: 'inbox',
+      sender: 'Alice',
+      subject: '',
+      body: 'sent during fetch',
+      timestamp: '2026-08-15T10:00:00',
+      session: 1,
+      isQuestion: false,
+    }
+    const sameSecondOutbox: ChamberMessage = {
+      id: 'outbox/2026-08-15T10-00-00_agent.md',
+      chamberId: 'a',
+      direction: 'outbox',
+      sender: 'agent',
+      subject: '',
+      body: 'already on server',
+      timestamp: '2026-08-15T10:00:00',
+      session: 1,
+      isQuestion: false,
+    }
+    // SSE delivers the inbox message while the REST snapshot (containing only the outbox) is in flight.
+    s.applyMessage(sameSecondInbox)
+    s.setMessages('a', [sameSecondOutbox], { nextPage: null, fetchStartedSeq })
+    expect(useAppStore.getState().messagesByChamber.a.map((m) => m.id)).toEqual([
+      'inbox/2026-08-15T10-00-00_user.md',
+      'outbox/2026-08-15T10-00-00_agent.md',
+    ])
+  })
+
+  test('preserveOlder follows server filename|mailbox cursor order across same-second directions', () => {
+    const s = useAppStore.getState()
+    s.setCreds(creds)
+    const olderOutbox: ChamberMessage = {
+      id: 'outbox/2026-08-15T10-00-00_001.md',
+      chamberId: 'a',
+      direction: 'outbox',
+      sender: 'agent',
+      subject: '',
+      body: 'page-2 outbox',
+      timestamp: '2026-08-15T10:00:00',
+      session: 1,
+      isQuestion: false,
+    }
+    const boundaryInbox: ChamberMessage = {
+      id: 'inbox/2026-08-15T10-00-00_002.md',
+      chamberId: 'a',
+      direction: 'inbox',
+      sender: 'Alice',
+      subject: '',
+      body: 'page-1 inbox',
+      timestamp: '2026-08-15T10:00:00',
+      session: 1,
+      isQuestion: false,
+    }
+    const newerOutbox = msg(5)
+    // User loaded page 1 ([boundaryInbox, newerOutbox]) and page 2 ([olderOutbox]).
+    s.setMessages('a', [boundaryInbox, newerOutbox], { nextPage: '2026-08-15T10-00-00_002.md|inbox' })
+    const epoch = useAppStore.getState().hubEpochByHub[''] ?? 0
+    s.prependOlderMessages('a', [olderOutbox], null, {
+      hubEpoch: epoch,
+      cursor: '2026-08-15T10-00-00_002.md|inbox',
+    })
+    // Reconnect refreshes page 1; olderOutbox sorts after boundaryInbox by messageKey
+    // but before it by server cursor (001.md|outbox < 002.md|inbox) and must be kept.
+    const preserved = s.setMessages('a', [boundaryInbox, newerOutbox], {
+      preserveOlder: true,
+      nextPage: '2026-08-15T10-00-00_002.md|inbox',
+    })
+    expect(preserved).toBe(true)
+    expect(useAppStore.getState().messagesByChamber.a.map((m) => m.id)).toContain(
+      'outbox/2026-08-15T10-00-00_001.md',
+    )
+    expect(useAppStore.getState().nextPageByChamber.a).toBeNull()
+  })
+
+  test('setMessages retires confirmed sent outbox items and resolveOutbox invalidates unconfirmed sends', () => {
+    const s = useAppStore.getState()
+    s.setCreds(creds)
+    s.setMessages('a', [msg(1)], { nextPage: null })
+    expect(useAppStore.getState().loadedChambers).toContain('a')
+
+    // Confirmed via REST setMessages: outbox entry is atomically removed.
+    const confirmedClientId = s.enqueueOutbox('a', 'rest confirmed')
+    s.markOutboxSent('a', confirmedClientId, 'outbox/2.md')
+    s.setMessages('a', [msg(1), msg(2)], { nextPage: null })
+    expect(useAppStore.getState().outboxByChamber.a).toEqual([])
+
+    // Unconfirmed timeout via resolveOutbox: removes bubble AND invalidates loadedChambers.
+    const timedOutClientId = s.enqueueOutbox('a', 'missed echo')
+    s.markOutboxSent('a', timedOutClientId, 'inbox/99.md')
+    s.resolveOutbox('a', timedOutClientId)
+    expect(useAppStore.getState().outboxByChamber.a).toEqual([])
+    expect(useAppStore.getState().loadedChambers).not.toContain('a')
+  })
+
+  test('reconcileHubCalls preserves live SSE calls that arrived after snapshot start', () => {
+    const s = useAppStore.getState()
+    s.setCreds(creds)
+    const startedSeq = useAppStore.getState().liveCallSeq
+    s.setIncomingCall(
+      {
+        requestId: 'req-live',
+        chamberId: 'a',
+        chamberName: 'alpha',
+        subject: 'Urgent',
+        brief: 'Needs input',
+        files: [],
+        urgency: 'urgent',
+        createdAt: '2026-08-15T10:00:00',
+        expiresAt: '2099-01-01T00:00:00Z',
+        expiresAtMs: Date.now() + 60_000,
+      },
+      { live: true },
+    )
+    // Snapshot taken before req-live arrived returns empty; req-live must survive.
+    s.reconcileHubCalls('', [], { startedSeq })
+    expect(useAppStore.getState().incomingCalls.map((c) => c.requestId)).toEqual(['req-live'])
+    expect(useAppStore.getState().resolvedCallIds['::req-live']).toBeUndefined()
+  })
+
+  test('reconcileHubCalls with stale snapshot does not resurrect a call answered after snapshot start', () => {
+    const s = useAppStore.getState()
+    s.setCreds(creds)
+    const call = {
+      requestId: 'req-ans',
+      chamberId: 'a',
+      chamberName: 'alpha',
+      subject: 'Urgent',
+      brief: 'Needs input',
+      files: [],
+      urgency: 'urgent' as const,
+      createdAt: '2026-08-15T10:00:00',
+      expiresAt: '2099-01-01T00:00:00Z',
+      expiresAtMs: Date.now() + 60_000,
+    }
+    s.setIncomingCall(call, { live: true })
+    const startedSeq = useAppStore.getState().liveCallSeq
+    // Call is answered (provisional claim) AFTER snapshot started.
+    s.clearIncomingCall('req-ans', { hubId: '', reason: 'answered' })
+    expect(useAppStore.getState().incomingCalls).toEqual([])
+    // Stale snapshot still containing req-ans must NOT resurrect it.
+    s.reconcileHubCalls('', [call], { startedSeq })
+    expect(useAppStore.getState().incomingCalls).toEqual([])
+  })
+
+  test('preserveOlder keeps an earlier SSE message when another verified message establishes overlap', () => {
+    const s = useAppStore.getState()
+    s.setCreds(creds)
+    const sseEarlier: ChamberMessage = {
+      id: 'outbox/2026-08-15T10-00-00_001.md',
+      chamberId: 'a',
+      direction: 'outbox',
+      sender: 'agent',
+      subject: '',
+      body: 'earlier via sse',
+      timestamp: '2026-08-15T10:00:00',
+      session: 1,
+      isQuestion: false,
+    }
+    const page1Boundary: ChamberMessage = {
+      id: 'inbox/2026-08-15T10-00-00_002.md',
+      chamberId: 'a',
+      direction: 'inbox',
+      sender: 'Alice',
+      subject: '',
+      body: 'boundary verified',
+      timestamp: '2026-08-15T10:00:00',
+      session: 1,
+      isQuestion: false,
+    }
+    s.setMessages('a', [page1Boundary, msg(5)], { nextPage: null })
+    // Live SSE pushed sseEarlier (same-second, older server cursor) before reconnect.
+    s.applyMessage(sseEarlier)
+    const preserved = s.setMessages('a', [page1Boundary, msg(5)], {
+      preserveOlder: true,
+      nextPage: null,
+    })
+    expect(preserved).toBe(true)
+    expect(useAppStore.getState().messagesByChamber.a.map((m) => m.id)).toContain(
+      'outbox/2026-08-15T10-00-00_001.md',
+    )
+  })
+
+  test('delayed 401 from an earlier account client does not sign out the current account', async () => {
+    let rejectFirstAuth!: (res: Response) => void
+    const origFetch = globalThis.fetch
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            rejectFirstAuth = resolve
+          }),
+      ),
+    )
+    try {
+      useAppStore.getState().setCreds(creds)
+      const firstClient = useAppStore.getState().client as HubClient
+      const inflight = firstClient.listChambers().catch(() => {})
+
+      // Switch to guest account before the owner request returns 401.
+      const guestCreds: Credentials = { token: 'guest-tok', name: 'Guest', role: 'invite' }
+      useAppStore.getState().setCreds(guestCreds)
+
+      rejectFirstAuth(new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 }))
+      await inflight
+
+      expect(useAppStore.getState().creds).toEqual(guestCreds)
+    } finally {
+      vi.stubGlobal('fetch', origFetch)
+    }
+  })
+})

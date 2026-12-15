@@ -922,7 +922,7 @@ describe('app mode', () => {
     await waitFor(() => expect(container.querySelector('img')).not.toBeNull())
     const img = container.querySelector('img')!
     await waitFor(() => expect(img.getAttribute('src')).toBe('blob:mock-1'))
-    expect(calls).toContain('http://a.local:1/api/chambers/cham-a/messages?limit=100')
+    expect(calls).toContain('http://a.local:1/api/chambers/cham-a/messages?limit=40')
     expect(calls).toContain(
       'http://a.local:1/api/chambers/cham-a/file?path=artwork%2Fplot.png',
     )
@@ -973,7 +973,7 @@ test('loads older pages on demand without duplicating live messages', async () =
   expect(screen.queryByRole('button', { name: 'Earlier messages' })).toBeNull()
 })
 
-test('returning from a pending chamber fetch preserves access to earlier pages', async () => {
+test('returning from a pending chamber fetch preserves access to earlier pages without refetching', async () => {
   const getMessagePage = vi.fn((id: string) => id === 'cham-b'
     ? new Promise<{ messages: ChamberMessage[]; next: string | null }>(() => {})
     : Promise.resolve({ messages: [makeMsg(3)], next: 'cursor-3' }))
@@ -984,5 +984,325 @@ test('returning from a pending chamber fetch preserves access to earlier pages',
   await waitFor(() => expect(getMessagePage).toHaveBeenCalledWith('cham-b'))
   rerender(<ConversationView chamberId="cham-a" />)
   await screen.findByRole('button', { name: 'Earlier messages' })
-  expect(getMessagePage.mock.calls.filter(([id]) => id === 'cham-a')).toHaveLength(2)
+  // Store remembers both loaded history and pagination cursor across navigation,
+  // avoiding a redundant network round-trip on every room switch.
+  expect(getMessagePage.mock.calls.filter(([id]) => id === 'cham-a')).toHaveLength(1)
+})
+
+test('a delayed older-page response after logout and guest login never leaks owner messages', async () => {
+  let resolveOwnerOlder!: (page: { messages: ChamberMessage[]; next: string | null }) => void
+  const ownerClient = fakeClient({
+    getMessagePage: vi.fn((_id: string, before?: string) => {
+      if (!before) return Promise.resolve({ messages: [makeMsg(2)], next: 'cursor-2' })
+      return new Promise((r) => {
+        resolveOwnerOlder = r
+      })
+    }),
+  })
+  useAppStore.setState({ client: ownerClient, chambers: [chamber()] })
+  const view = render(<ConversationView chamberId="cham-a" />)
+  await screen.findByText('msg-2')
+  await userEvent.click(screen.getByRole('button', { name: 'Earlier messages' }))
+
+  // Owner logs out (unmounts ConversationView) and guest signs in with a new client.
+  view.unmount()
+  const guestClient = fakeClient({
+    getMessagePage: vi.fn(async () => ({ messages: [makeMsg(2)], next: null })),
+  })
+  act(() => {
+    useAppStore.getState().logout()
+    useAppStore.setState({
+      creds: { token: 'guest-tok', name: 'Guest', role: 'invite' },
+      client: guestClient,
+      chambers: [chamber()],
+    })
+  })
+
+  // Owner's delayed older page containing a private card finally resolves.
+  await act(async () => {
+    resolveOwnerOlder({
+      messages: [
+        makeMsg(1, {
+          body: 'PRIVATE OWNER BRIEF',
+          kind: 'call_request',
+          callRequest: { request_id: 'req-secret', subject: 'Secret', urgency: 'urgent' },
+        }),
+      ],
+      next: null,
+    })
+    await Promise.resolve()
+  })
+
+  // Guest store stayed completely clean and still fetches its own authoritative history.
+  expect(useAppStore.getState().loadedChambers).toEqual([])
+  expect(useAppStore.getState().messagesByChamber['cham-a']).toBeUndefined()
+
+  render(<ConversationView chamberId="cham-a" />)
+  await screen.findByText('msg-2')
+  expect(screen.queryByText('PRIVATE OWNER BRIEF')).toBeNull()
+  expect(guestClient.getMessagePage).toHaveBeenCalledTimes(1)
+})
+
+test('Try again retries a failed earlier-page fetch', async () => {
+  let olderAttempts = 0
+  const getMessagePage = vi.fn(async (_id: string, before?: string) => {
+    if (!before) return { messages: [makeMsg(3)], next: 'cursor-3' }
+    olderAttempts += 1
+    if (olderAttempts === 1) throw new Error('network hiccup')
+    return { messages: [makeMsg(1), makeMsg(2)], next: null }
+  })
+  useAppStore.setState({ client: fakeClient({ getMessagePage }) })
+  render(<ConversationView chamberId="cham-a" />)
+  await screen.findByText('msg-3')
+
+  await userEvent.click(screen.getByRole('button', { name: 'Earlier messages' }))
+  await screen.findByText(/could not load earlier messages/i)
+  await userEvent.click(screen.getByRole('button', { name: /try again/i }))
+  await screen.findByText('msg-1')
+  expect(olderAttempts).toBe(2)
+})
+
+test('a stale 404 from an earlier-page fetch after reconnect does not prune the reloaded chamber', async () => {
+  let rejectOlder!: (err: Error) => void
+  let initialCalls = 0
+  const getMessagePage = vi.fn((_id: string, before?: string) => {
+    if (!before) {
+      initialCalls += 1
+      return Promise.resolve({ messages: [makeMsg(initialCalls + 1)], next: `cursor-${initialCalls}` })
+    }
+    return new Promise<{ messages: ChamberMessage[]; next: string | null }>((_, reject) => {
+      rejectOlder = reject
+    })
+  })
+  useAppStore.setState({ client: fakeClient({ getMessagePage }), chambers: [chamber()] })
+  render(<ConversationView chamberId="cham-a" />)
+  await screen.findByText('msg-2')
+
+  await userEvent.click(screen.getByRole('button', { name: 'Earlier messages' }))
+  // Reconnect bumps hubEpoch and reloads fresh history before the stale older-page 404 lands.
+  act(() => {
+    useAppStore.getState().setChambers([chamber()])
+  })
+  await screen.findByText('msg-3')
+
+  await act(async () => {
+    rejectOlder(new ApiError(404, 'Not found'))
+    await Promise.resolve()
+  })
+
+  expect(useAppStore.getState().chambers.map((c) => c.id)).toEqual(['cham-a'])
+  expect(screen.getByText('msg-3')).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Earlier messages' })).toBeEnabled()
+})
+
+test('same-sized history replacement advances the unread watermark to the newest message', async () => {
+  let calls = 0
+  const getMessagePage = vi.fn(async () => {
+    calls += 1
+    return calls === 1
+      ? { messages: [makeMsg(1), makeMsg(2)], next: null }
+      : { messages: [makeMsg(2), makeMsg(3)], next: null }
+  })
+  useAppStore.setState({ client: fakeClient({ getMessagePage }), chambers: [chamber()] })
+  render(<ConversationView chamberId="cham-a" />)
+  await screen.findByText('msg-2')
+  expect(useAppStore.getState().lastReadByChamber['cham-a']).toContain('outbox/2.md')
+
+  // Replace with a same-length (2-item) newer page on reconnect.
+  act(() => {
+    useAppStore.getState().setChambers([chamber()])
+  })
+  await screen.findByText('msg-3')
+  await waitFor(() =>
+    expect(useAppStore.getState().lastReadByChamber['cham-a']).toContain('outbox/3.md'),
+  )
+})
+
+test('slow send reconciliation survives outbox timeout and clears failed error once SSE confirms', async () => {
+  let resolveReconcile!: (page: { messages: ChamberMessage[]; next: string | null }) => void
+  let pageCalls = 0
+  const getMessagePage = vi.fn(() => {
+    pageCalls += 1
+    if (pageCalls === 1) return Promise.resolve({ messages: [makeMsg(1)], next: null })
+    if (pageCalls === 2) {
+      return new Promise<{ messages: ChamberMessage[]; next: string | null }>((resolve) => {
+        resolveReconcile = resolve
+      })
+    }
+    return Promise.reject(new Error('temporary offline'))
+  })
+  useAppStore.setState({ client: fakeClient({ getMessagePage }), chambers: [chamber()] })
+  render(<ConversationView chamberId="cham-a" />)
+  await screen.findByText('msg-1')
+
+  // Start a slow reconciliation GET after an accepted send; the 10s outbox timer expires mid-flight.
+  let cid = 0
+  act(() => {
+    cid = useAppStore.getState().enqueueOutbox('cham-a', 'slow send')
+    useAppStore.getState().markOutboxSent('cham-a', cid, 'outbox/2.md')
+  })
+  await waitFor(() => expect(pageCalls).toBe(2))
+  act(() => {
+    useAppStore.getState().resolveOutbox('cham-a', cid)
+  })
+  // The in-flight GET was not cancelled by resolveOutbox and still commits msg-2.
+  await act(async () => {
+    resolveReconcile({ messages: [makeMsg(1), makeMsg(2)], next: null })
+    await Promise.resolve()
+  })
+  await screen.findByText('msg-2')
+
+  // Next send reconciliation fails, then SSE confirms the message: error banner clears cleanly.
+  act(() => {
+    const cid2 = useAppStore.getState().enqueueOutbox('cham-a', 'sse heals')
+    useAppStore.getState().markOutboxSent('cham-a', cid2, 'outbox/3.md')
+  })
+  await screen.findByText(/check your connection/i)
+  act(() => {
+    useAppStore.getState().applyMessage(makeMsg(3))
+  })
+  await waitFor(() => expect(screen.queryByText(/check your connection/i)).toBeNull())
+})
+
+test('overlapping sends during a slow reconciliation GET trigger a trailing fetch and never hide the second message', async () => {
+  let resolveFirstReconcile!: (page: { messages: ChamberMessage[]; next: string | null }) => void
+  let pageCalls = 0
+  const getMessagePage = vi.fn(() => {
+    pageCalls += 1
+    if (pageCalls === 1) return Promise.resolve({ messages: [makeMsg(1)], next: null })
+    if (pageCalls === 2) {
+      return new Promise<{ messages: ChamberMessage[]; next: string | null }>((resolve) => {
+        resolveFirstReconcile = resolve
+      })
+    }
+    return Promise.resolve({ messages: [makeMsg(1), makeMsg(2), makeMsg(3)], next: null })
+  })
+  useAppStore.setState({ client: fakeClient({ getMessagePage }), chambers: [chamber()] })
+  render(<ConversationView chamberId="cham-a" />)
+  await screen.findByText('msg-1')
+
+  // First send starts reconciliation GET #2; second send is accepted while GET #2 is still in flight.
+  let c1 = 0
+  let c2 = 0
+  act(() => {
+    c1 = useAppStore.getState().enqueueOutbox('cham-a', 'send 1')
+    useAppStore.getState().markOutboxSent('cham-a', c1, 'outbox/2.md')
+  })
+  await waitFor(() => expect(pageCalls).toBe(2))
+  act(() => {
+    c2 = useAppStore.getState().enqueueOutbox('cham-a', 'send 2')
+    useAppStore.getState().markOutboxSent('cham-a', c2, 'outbox/3.md')
+    // Both 10s outbox timers expire before GET #2 returns.
+    useAppStore.getState().resolveOutbox('cham-a', c1)
+    useAppStore.getState().resolveOutbox('cham-a', c2)
+  })
+
+  // GET #2 resolves with only msg-2; trailing GET #3 must automatically run and fetch msg-3.
+  await act(async () => {
+    resolveFirstReconcile({ messages: [makeMsg(1), makeMsg(2)], next: null })
+    await Promise.resolve()
+  })
+  await screen.findByText('msg-3')
+  expect(pageCalls).toBe(3)
+  expect(useAppStore.getState().loadedChambers).toContain('cham-a')
+})
+
+test('Earlier messages stays available when REST succeeds even while SSE is still connecting', async () => {
+  const getMessagePage = vi.fn(async (_id: string, before?: string) =>
+    before
+      ? { messages: [makeMsg(1)], next: null }
+      : { messages: [makeMsg(2)], next: 'cursor-2' },
+  )
+  useAppStore.setState({
+    client: fakeClient({ getMessagePage }),
+    chambers: [chamber()],
+    sseReadyByHub: { '': false },
+  })
+  render(<ConversationView chamberId="cham-a" />)
+  await screen.findByText('msg-2')
+  // Not cached for 0-RTT room switches yet, but pagination still works for the current epoch.
+  expect(useAppStore.getState().loadedChambers).toEqual([])
+  await userEvent.click(screen.getByRole('button', { name: 'Earlier messages' }))
+  await screen.findByText('msg-1')
+  expect(getMessagePage).toHaveBeenCalledWith('cham-a', 'cursor-2')
+})
+
+test('accepted send still reconciles via REST when SSE is connecting and after a transient prior fetch failure', async () => {
+  let pageCalls = 0
+  let rejectFailedReconcile!: (err: Error) => void
+  const getMessagePage = vi.fn(() => {
+    pageCalls += 1
+    if (pageCalls === 1) return Promise.resolve({ messages: [makeMsg(1)], next: null })
+    if (pageCalls === 2) return Promise.resolve({ messages: [makeMsg(1), makeMsg(2)], next: null })
+    if (pageCalls === 3) {
+      return new Promise<{ messages: ChamberMessage[]; next: string | null }>((_, reject) => {
+        rejectFailedReconcile = reject
+      })
+    }
+    return Promise.resolve({ messages: [makeMsg(1), makeMsg(2), makeMsg(3), makeMsg(4)], next: null })
+  })
+  // SSE is still connecting, so loadedChambers stays empty after initial GET #1.
+  useAppStore.setState({
+    client: fakeClient({ getMessagePage }),
+    chambers: [chamber()],
+    sseReadyByHub: { '': false },
+  })
+  render(<ConversationView chamberId="cham-a" />)
+  await screen.findByText('msg-1')
+  expect(pageCalls).toBe(1)
+
+  // Case 1: Accepted send while SSE is still connecting must still trigger reconciliation GET #2.
+  act(() => {
+    const c1 = useAppStore.getState().enqueueOutbox('cham-a', 'sent during sse connect')
+    useAppStore.getState().markOutboxSent('cham-a', c1, 'outbox/2.md')
+  })
+  await screen.findByText('msg-2')
+  expect(pageCalls).toBe(2)
+
+  // Case 2: Send #3 triggers GET #3; Send #4 is accepted mid-flight; GET #3 fails transiently;
+  // trailing GET #4 must still run and recover both messages without stranding Send #4.
+  act(() => {
+    const c3 = useAppStore.getState().enqueueOutbox('cham-a', 'send 3')
+    useAppStore.getState().markOutboxSent('cham-a', c3, 'outbox/3.md')
+  })
+  await waitFor(() => expect(pageCalls).toBe(3))
+  act(() => {
+    const c4 = useAppStore.getState().enqueueOutbox('cham-a', 'send 4')
+    useAppStore.getState().markOutboxSent('cham-a', c4, 'outbox/4.md')
+  })
+  await act(async () => {
+    rejectFailedReconcile(new Error('transient hiccup'))
+    await Promise.resolve()
+  })
+  await screen.findByText('msg-4')
+  expect(pageCalls).toBe(4)
+})
+
+test('chamber status updates do not cancel an in-flight history fetch', async () => {
+  let resolveFetch!: (page: { messages: ChamberMessage[]; next: string | null }) => void
+  const getMessagePage = vi.fn(
+    () =>
+      new Promise<{ messages: ChamberMessage[]; next: string | null }>((resolve) => {
+        resolveFetch = resolve
+      }),
+  )
+  useAppStore.setState({
+    client: fakeClient({ getMessagePage }),
+    chambers: [chamber({ agentRunning: false })],
+  })
+  render(<ConversationView chamberId="cham-a" />)
+  await waitFor(() => expect(getMessagePage).toHaveBeenCalledTimes(1))
+
+  // Background SSE status refresh replaces the chamber object reference mid-fetch.
+  act(() => {
+    useAppStore.getState().updateChamberStatus([chamber({ agentRunning: true })])
+  })
+  expect(getMessagePage).toHaveBeenCalledTimes(1)
+
+  await act(async () => {
+    resolveFetch({ messages: [makeMsg(1)], next: null })
+    await Promise.resolve()
+  })
+  await screen.findByText('msg-1')
+  expect(getMessagePage).toHaveBeenCalledTimes(1)
 })

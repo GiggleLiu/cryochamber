@@ -121,12 +121,23 @@ pub fn client_with_verifier(verifier: Arc<CapturingVerifier>) -> Result<reqwest:
 /// for as long as the console is watching, and a fixed cap would cut every
 /// stream — and every slow upload — at the same arbitrary moment. Connecting
 /// still has a deadline, so an unreachable hub never hangs forever.
-#[allow(deprecated)]
 pub fn client_with_verifier_timeout(
     verifier: Arc<CapturingVerifier>,
     timeout: Option<Duration>,
 ) -> Result<reqwest::Client, String> {
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+    client_with_verifier_options(verifier, timeout, false)
+}
+
+/// Build a TLS-pinned `reqwest::Client` with optional whole-request timeout and
+/// gzip toggle. Streaming SSE clients pass `no_gzip = true` so intermediaries
+/// never buffer event streams behind response compression.
+#[allow(deprecated)]
+pub fn client_with_verifier_options(
+    verifier: Arc<CapturingVerifier>,
+    timeout: Option<Duration>,
+    no_gzip: bool,
+) -> Result<reqwest::Client, String> {
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
     .with_safe_default_protocol_versions()
@@ -134,9 +145,17 @@ pub fn client_with_verifier_timeout(
     .dangerous()
     .with_custom_certificate_verifier(verifier)
     .with_no_client_auth();
+    // Advertise HTTP/2 via ALPN so pooled pinned clients multiplex concurrent
+    // API calls over a single TLS connection while falling back cleanly to 1.1.
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let mut builder = reqwest::Client::builder()
         .use_preconfigured_tls(config)
-        .connect_timeout(PROBE_TIMEOUT);
+        .connect_timeout(PROBE_TIMEOUT)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_keepalive(Duration::from_secs(30));
+    if no_gzip {
+        builder = builder.no_gzip();
+    }
     if let Some(timeout) = timeout {
         builder = builder.timeout(timeout);
     }

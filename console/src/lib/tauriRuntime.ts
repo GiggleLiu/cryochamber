@@ -1,5 +1,5 @@
 import type { AppRuntime } from './appBoot'
-import { pinnedFetch } from './pinnedFetch'
+import { nativeSseRequest, pinnedFetch } from './pinnedFetch'
 import { tauriFetch, tauriInvoke, tauriLoadStore, type TauriStore } from './tauri'
 import { parseHubAccounts, type HubAccount, type HubsBackend } from '../store/hubs'
 
@@ -123,7 +123,18 @@ export function makeTauriRuntime(): AppRuntime {
       // fetch cannot reach it at all: its requests go out through Rust, where
       // the pinned fingerprint is what decides the handshake.
       if (hub.trust.kind === 'pinned') return pinnedFetch(hub)
-      return tauriFetch()
+      const plugin = tauriFetch()
+      return (input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        // Route unpinned `/api/events` through Rust's dedicated no-gzip SSE
+        // command so Cargo's shared `reqwest/gzip` feature never causes proxies
+        // to buffer foreground event streams.
+        if (new URL(url, 'http://hub.invalid').pathname.endsWith('/api/events')) {
+          return nativeSseRequest(url, init)
+        }
+        return plugin(input, init)
+      }
     },
   }
 }

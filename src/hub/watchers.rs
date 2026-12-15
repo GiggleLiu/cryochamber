@@ -161,50 +161,149 @@ impl WatcherRegistry {
     }
 }
 
-/// Read only newly appended lines from `log_path` since `last_size`.
+/// Stateful incremental log tailer that tracks file identity (dev/ino on Unix),
+/// byte offset, and an incomplete trailing line buffer.
 ///
-/// Uses `metadata().len()` first so idle 500ms ticks perform zero file opens,
-/// zero reads, and zero allocations, then seeks directly to `last_size` when
-/// the file has grown. Returns `(rotated, new_lines)`.
-fn tail_log_delta(log_path: &Path, last_size: &mut u64) -> (bool, Vec<String>) {
-    use std::io::{Read, Seek, SeekFrom};
+/// - Idle polls check `metadata()` only (zero opens/reads/allocations).
+/// - Active reads inspect metadata on the *opened* file descriptor to avoid
+///   stat/open races and detect equal-or-larger file replacements by identity.
+/// - Only complete `\n`-terminated records are decoded so writes split across
+///   500ms polls never fragment lines or corrupt multibyte UTF-8 characters.
+#[derive(Default)]
+struct LogTailer {
+    #[cfg(unix)]
+    identity: Option<(u64, u64)>,
+    offset: u64,
+    pending: Vec<u8>,
+}
 
-    let Ok(meta) = std::fs::metadata(log_path) else {
-        return (false, Vec::new());
-    };
-    let size = meta.len();
-    let mut rotated = false;
-    // Detect truncation / rotation (e.g. `cryo clean` or archive step replaced
-    // the file with a smaller one). Without this branch the tailer would be
-    // stuck forever waiting for the old length to be re-reached.
-    if size < *last_size {
-        rotated = true;
-        *last_size = 0;
+const MAX_PENDING_LOG_LINE_BYTES: usize = 256 * 1024;
+
+#[cfg(unix)]
+fn file_identity(meta: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+impl LogTailer {
+    fn from_existing(log_path: &Path) -> Self {
+        match std::fs::metadata(log_path) {
+            Ok(meta) => Self {
+                #[cfg(unix)]
+                identity: Some(file_identity(&meta)),
+                offset: meta.len(),
+                pending: Vec::new(),
+            },
+            Err(_) => Self::default(),
+        }
     }
-    if size <= *last_size {
-        return (rotated, Vec::new());
+
+    fn poll_delta(&mut self, log_path: &Path) -> (bool, Vec<String>) {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let Ok(stat) = std::fs::metadata(log_path) else {
+            return (false, Vec::new());
+        };
+        #[cfg(unix)]
+        let same_identity = self
+            .identity
+            .is_some_and(|prev| prev == file_identity(&stat));
+        #[cfg(not(unix))]
+        let same_identity = true;
+
+        if same_identity && stat.len() == self.offset {
+            return (false, Vec::new());
+        }
+
+        let Ok(mut file) = std::fs::File::open(log_path) else {
+            return (false, Vec::new());
+        };
+        let Ok(meta) = file.metadata() else {
+            return (false, Vec::new());
+        };
+        let size = meta.len();
+        #[cfg(unix)]
+        let replaced = self
+            .identity
+            .is_some_and(|prev| prev != file_identity(&meta));
+        #[cfg(not(unix))]
+        let replaced = false;
+
+        let mut rotated = false;
+        // Detect both truncation and atomic file replacement (even when the
+        // replacement file has equal or greater length).
+        if replaced || size < self.offset {
+            rotated = true;
+            self.offset = 0;
+            self.pending.clear();
+        }
+        #[cfg(unix)]
+        {
+            self.identity = Some(file_identity(&meta));
+        }
+
+        if size <= self.offset {
+            return (rotated, Vec::new());
+        }
+        if file.seek(SeekFrom::Start(self.offset)).is_err() {
+            return (rotated, Vec::new());
+        }
+        let mut chunk = Vec::new();
+        if file.read_to_end(&mut chunk).is_err() || chunk.is_empty() {
+            return (rotated, Vec::new());
+        }
+        self.offset = self.offset.saturating_add(chunk.len() as u64);
+        self.pending.extend_from_slice(&chunk);
+
+        let mut lines = Vec::new();
+        let mut pos = 0;
+        while let Some(rel) = self.pending[pos..].iter().position(|&b| b == b'\n') {
+            let end = pos + rel;
+            let line_end = if end > pos && self.pending[end - 1] == b'\r' {
+                end - 1
+            } else {
+                end
+            };
+            if line_end > pos {
+                let text = String::from_utf8_lossy(&self.pending[pos..line_end]);
+                if !text.trim().is_empty() {
+                    lines.push(text.into_owned());
+                }
+            }
+            pos = end + 1;
+        }
+        if pos > 0 {
+            self.pending.drain(..pos);
+        }
+        // Cap unbounded unterminated lines so pending memory stays bounded,
+        // flushing on a UTF-8 boundary so trailing multibyte characters are not split.
+        if self.pending.len() > MAX_PENDING_LOG_LINE_BYTES {
+            let flush_len = utf8_safe_flush_len(&self.pending);
+            if flush_len > 0 {
+                let text = String::from_utf8_lossy(&self.pending[..flush_len]);
+                if !text.trim().is_empty() {
+                    lines.push(text.into_owned());
+                }
+                self.pending.drain(..flush_len);
+            }
+        }
+        (rotated, lines)
     }
-    let Ok(mut file) = std::fs::File::open(log_path) else {
-        return (rotated, Vec::new());
-    };
-    if file.seek(SeekFrom::Start(*last_size)).is_err() {
-        return (rotated, Vec::new());
-    }
-    let mut new_bytes = Vec::new();
-    if file.read_to_end(&mut new_bytes).is_err() || new_bytes.is_empty() {
-        return (rotated, Vec::new());
-    }
-    *last_size = last_size.saturating_add(new_bytes.len() as u64);
-    let mut lines = Vec::new();
-    for line in new_bytes.split(|b| *b == b'\n') {
-        if !line.is_empty() {
-            let text = String::from_utf8_lossy(line).into_owned();
-            if !text.trim().is_empty() {
-                lines.push(text);
+}
+
+/// Return the longest prefix length of `buf` that does not cut a valid
+/// trailing multi-byte UTF-8 sequence in half.
+fn utf8_safe_flush_len(buf: &[u8]) -> usize {
+    let max_back = buf.len().min(3);
+    for back in 1..=max_back {
+        let start = buf.len() - back;
+        if let Err(err) = std::str::from_utf8(&buf[start..]) {
+            if err.valid_up_to() == 0 && err.error_len().is_none() {
+                return start;
             }
         }
     }
-    (rotated, lines)
+    buf.len()
 }
 
 fn spawn_watcher(
@@ -277,7 +376,7 @@ fn spawn_watcher(
     let id_state = chamber_id.clone();
     let id_calls = chamber_id;
     std::thread::spawn(move || {
-        let mut last_size = log_path.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut log_tailer = LogTailer::from_existing(&log_path);
         let mut last_state = std::fs::read_to_string(&state_path).unwrap_or_default();
         let mut known_ringing: HashSet<String> = HashSet::new();
         loop {
@@ -285,7 +384,7 @@ fn spawn_watcher(
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
-            let (rotated, new_lines) = tail_log_delta(&log_path, &mut last_size);
+            let (rotated, new_lines) = log_tailer.poll_delta(&log_path);
             if rotated {
                 let _ = tx_log.send(SseEvent::LogLine {
                     chamber_id: id_log.clone(),

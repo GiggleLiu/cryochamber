@@ -392,3 +392,22 @@ test('upload posts to this chamber so hub uploads reach the right mailbox', asyn
     expect(client.uploadFile).toHaveBeenCalledWith(expect.any(File), 'cham-a'),
   )
 })
+
+test('sending an attachment-only message does not erase another tab draft on unmount', async () => {
+  const client = fakeClient({ uploadFile: vi.fn(async () => '/api/chambers/cham-a/files/a.txt') })
+  useAppStore.setState({ client })
+  const view = render(<Composer chamberId="cham-a" />)
+  await userEvent.upload(
+    screen.getByLabelText('Attach file', { selector: 'input' }) as HTMLInputElement,
+    new File(['x'], 'a.txt', { type: 'text/plain' }),
+  )
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled())
+  await userEvent.click(screen.getByRole('button', { name: 'Send' }))
+  await waitFor(() => expect(client.sendMessage).toHaveBeenCalledTimes(1))
+
+  // Simulate another tab writing a text draft after this tab sent an attachment-only message.
+  const textDraftKey = 'agent-console.draft.hub|ee0c38ea156277d1.cham-a'
+  localStorage.setItem(textDraftKey, 'draft from tab 2')
+  view.unmount()
+  expect(localStorage.getItem(textDraftKey)).toBe('draft from tab 2')
+})

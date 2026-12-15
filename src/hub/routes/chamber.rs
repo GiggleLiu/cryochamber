@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use axum::{
     extract::{Path as AxumPath, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Json, Response},
 };
 use serde::Deserialize;
@@ -76,6 +76,17 @@ pub async fn get_status(
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// HTTP wrapper around [`get_status`] with `ETag` / `304 Not Modified` support
+/// so unchanged status polls skip resending `plan_html`/`notes_html`/`log_tail`.
+pub async fn get_status_http(
+    state: State<Arc<AppState>>,
+    id: AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    let Json(value) = get_status(state, id).await?;
+    Ok(crate::hub::routes::json_with_etag(&value, &headers))
 }
 
 #[derive(Deserialize)]

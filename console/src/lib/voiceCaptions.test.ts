@@ -145,4 +145,72 @@ describe('voiceCaptions reducer', () => {
       { id: 'cap-5', speaker: 'user', text: '停', final: true },
     ])
   })
+
+  it('does not let an unrelated English barge-in word overwrite a preceding user sentence', () => {
+    const id = seqIds()
+    let caps: VoiceCaption[] = []
+
+    caps = applyVoiceCaption(caps, 'user', 'please explain the project', false, id)
+    caps = applyVoicePhaseToCaptions(caps, 'speaking')
+    caps = applyVoiceCaption(caps, 'agent', 'let me start', false, id)
+    caps = applyVoiceCaption(caps, 'user', 'stop', false, id)
+    caps = applyVoiceBargeIn(caps)
+    caps = applyVoicePhaseToCaptions(caps, 'listening')
+    caps = applyVoiceCaption(caps, 'user', 'stop now', true, id)
+
+    expect(caps).toEqual([
+      { id: 'cap-1', speaker: 'user', text: 'please explain the project', final: true },
+      { id: 'cap-2', speaker: 'agent', text: 'let me start', final: true, interrupted: true },
+      { id: 'cap-3', speaker: 'user', text: 'stop now', final: true },
+    ])
+  })
+
+  it('keeps an open agent bubble unified across multiple pasted notes', () => {
+    const id = seqIds()
+    let caps: VoiceCaption[] = []
+
+    caps = applyVoiceCaption(caps, 'agent', 'First part', false, id)
+    caps = applyVoiceCaption(caps, 'user', 'note-1.md', true, id)
+    caps = applyVoiceCaption(caps, 'user', 'note-2.md', true, id)
+    caps = applyVoiceCaption(caps, 'agent', ' and second part.', false, id)
+    caps = applyVoiceCaption(caps, 'agent', 'First part and second part.', true, id)
+
+    expect(caps).toEqual([
+      { id: 'cap-1', speaker: 'agent', text: 'First part and second part.', final: true },
+      { id: 'cap-2', speaker: 'user', text: 'note-1.md', final: true },
+      { id: 'cap-3', speaker: 'user', text: 'note-2.md', final: true },
+    ])
+  })
+
+  it('closes an open user turn after a speaking->listening cycle even without agent text', () => {
+    const id = seqIds()
+    let caps: VoiceCaption[] = []
+
+    caps = applyVoiceCaption(caps, 'user', 'first question', false, id)
+    caps = applyVoicePhaseToCaptions(caps, 'speaking')
+    caps = applyVoicePhaseToCaptions(caps, 'listening')
+    caps = applyVoiceCaption(caps, 'user', 'second question', true, id)
+
+    expect(caps).toEqual([
+      { id: 'cap-1', speaker: 'user', text: 'first question', final: true },
+      { id: 'cap-2', speaker: 'user', text: 'second question', final: true },
+    ])
+  })
+
+  it('does not let a user barge-in overwrite an open user caption during audio-only agent speech', () => {
+    const id = seqIds()
+    let caps: VoiceCaption[] = []
+
+    caps = applyVoiceCaption(caps, 'user', 'tell me about this', false, id)
+    caps = applyVoicePhaseToCaptions(caps, 'speaking')
+    caps = applyVoiceCaption(caps, 'user', 'stop', false, id)
+    caps = applyVoiceBargeIn(caps)
+    caps = applyVoicePhaseToCaptions(caps, 'listening')
+    caps = applyVoiceCaption(caps, 'user', 'stop now', true, id)
+
+    expect(caps).toEqual([
+      { id: 'cap-1', speaker: 'user', text: 'tell me about this', final: true },
+      { id: 'cap-2', speaker: 'user', text: 'stop now', final: true },
+    ])
+  })
 })

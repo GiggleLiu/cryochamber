@@ -106,6 +106,7 @@ function DraftComposer({
   const previews = useRef(new Set<string>())
   const textRef = useRef(text)
   textRef.current = text
+  const draftDirtyRef = useRef(false)
   const draftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const pending = files.some(f => f.state !== 'ready')
   const voiceActive = Boolean(voiceDock?.active)
@@ -126,18 +127,22 @@ function DraftComposer({
   }, [voiceActive])
   // Debounce non-empty draft writes so fast typing avoids synchronous
   // localStorage flushes on every keystroke, while clears and unmounts flush
-  // immediately so no draft is ever lost or left stale after send.
+  // ONLY when this composer actually has dirty edits (never clobbering another
+  // tab's newer draft on unmount of an untouched empty composer).
   useEffect(() => {
+    if (!draftDirtyRef.current) return
     if (draftTimerRef.current !== null) {
       clearTimeout(draftTimerRef.current)
       draftTimerRef.current = null
     }
     if (!text) {
+      draftDirtyRef.current = false
       try { localStorage.removeItem(storageKey) } catch { /* storage unavailable */ }
       return
     }
     draftTimerRef.current = setTimeout(() => {
       draftTimerRef.current = null
+      draftDirtyRef.current = false
       try { localStorage.setItem(storageKey, text) } catch { /* storage unavailable */ }
     }, 150)
   }, [text, storageKey])
@@ -147,6 +152,8 @@ function DraftComposer({
         clearTimeout(draftTimerRef.current)
         draftTimerRef.current = null
       }
+      if (!draftDirtyRef.current) return
+      draftDirtyRef.current = false
       try {
         if (textRef.current) localStorage.setItem(storageKey, textRef.current)
         else localStorage.removeItem(storageKey)
@@ -214,7 +221,13 @@ function DraftComposer({
     if (!client || pending || (!text.trim() && !files.length)) return
     const body = [text.trim(), ...files.map(f => attachmentMarkdown(f.name, f.url!, f.size))].filter(Boolean).join('\n\n')
     sendViaOutbox(chamberId, body)
-    setText('')
+    // Only mark the text draft dirty when text actually changes; clearing an
+    // already-empty textarea during an attachment-only send would skip the
+    // effect and leave `draftDirtyRef` armed to erase another tab's draft later.
+    if (text) {
+      draftDirtyRef.current = true
+      setText('')
+    }
     setFiles([])
     previews.current.forEach(url => URL.revokeObjectURL(url))
     previews.current.clear()
@@ -307,7 +320,7 @@ function DraftComposer({
         )}
         <textarea ref={ta} rows={1} value={text} aria-label="Message" placeholder="Message the agent…"
           onFocus={() => onUserActivity?.()}
-          onChange={e => { onUserActivity?.(); setText(e.target.value) }}
+          onChange={e => { onUserActivity?.(); draftDirtyRef.current = true; setText(e.target.value) }}
           onPaste={e => { onUserActivity?.(); const pasted = Array.from(e.clipboardData.files); if (pasted.length) { e.preventDefault(); addFiles(pasted) } }}
           onKeyDown={e => { if (!e.nativeEvent.isComposing && e.key === 'Enter' && !e.shiftKey && hasHardwareKeyboard()) { e.preventDefault(); send() } }} />
         {voiceDock && (
