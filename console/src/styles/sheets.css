@@ -300,6 +300,26 @@
 .sheet-action { padding: var(--sp-4); }
 .sheet-action .btn-primary { width: 100%; }
 
+.guide-body {
+  padding: var(--sp-3) var(--sp-4);
+  font-size: var(--fs-sm);
+  line-height: var(--lh);
+  color: var(--ink-2);
+}
+.guide-body p { margin: 0; }
+.guide-body code {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--ink);
+}
+.guide-steps {
+  margin: 0;
+  padding-left: var(--sp-5);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
 /* A bar carrying an action cluster gives up its fixed side tracks: two 44px
    buttons do not fit a 44px column, and the fixed track let them paint over
    the centred title. Both outer tracks become 1fr — equal, so the title stays

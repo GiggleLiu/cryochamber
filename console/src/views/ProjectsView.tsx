@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import type { Chamber, ChamberMessage } from '../api/types'
 import {
   hubIdOf,
@@ -11,7 +11,9 @@ import { useOwnerHub } from '../hooks/useOwnerHub'
 import { Gear, Inbox, Phone, Plus } from '../components/Icon'
 import { initial, listTimeLabel, messageSeconds, previewText, tileColor } from '../lib/format'
 import { splitChamberKey } from '../lib/hubKeys'
+import { AddHubView } from './AddHubView'
 import { NewChamberSheet } from './NewChamberSheet'
+import { Sheet } from '../components/Sheet'
 import { StatusDot } from '../components/StatusDot'
 
 function formatCallDurationShort(secs?: number): string {
@@ -144,10 +146,45 @@ export function ProjectsView() {
       },
       c.id,
     )
-  // Creating a chamber is a hub-level act: owning *any* hub is what puts the +
-  // button there, which is also what gates the fold switch in Settings.
+  // Creating a chamber is a hub-level act: owning *any* hub opens the creation
+  // form directly. When the session only holds guest invite link(s), keep the
+  // `+` button visible so tapping it explains why and guides the user straight
+  // to connecting an Owner hub/token instead of leaving them guessing.
   const canCreate = useOwnerHub().isOwner
+  const isGuestOnly =
+    !canCreate &&
+    (mode === 'app'
+      ? hubs.some((h) => roleByHub[h.id] === 'invite')
+      : hubRole === 'invite')
+  const showCreateButton = canCreate || isGuestOnly
   const [newChamberOpen, setNewChamberOpen] = useState(false)
+  const [newChamberInitialHubId, setNewChamberInitialHubId] = useState<string | undefined>(undefined)
+  const [guestGuideOpen, setGuestGuideOpen] = useState(false)
+  const [guestAddAttempt, setGuestAddAttempt] = useState<number | null>(null)
+  const [guestAddCommitting, setGuestAddCommitting] = useState(false)
+  const [guestAddNotice, setGuestAddNotice] = useState<string | null>(null)
+  const guestAddAttemptRef = useRef(0)
+
+  function openGuestAddHub() {
+    const attempt = ++guestAddAttemptRef.current
+    setGuestAddNotice(null)
+    setGuestAddCommitting(false)
+    setGuestAddAttempt(attempt)
+  }
+
+  function closeGuestAddHub() {
+    if (guestAddCommitting) return
+    guestAddAttemptRef.current += 1
+    setGuestAddAttempt(null)
+  }
+
+  function closeGuestGuide() {
+    if (guestAddCommitting) return
+    guestAddAttemptRef.current += 1
+    setGuestGuideOpen(false)
+    setGuestAddAttempt(null)
+    setGuestAddNotice(null)
+  }
   const showCompletedArchived = useAppStore((s) => s.showCompletedArchived)
   const setShowCompletedArchived = useAppStore((s) => s.setShowCompletedArchived)
   // Every chamber this token can reach. The Completed/Archived fold below is
@@ -303,11 +340,19 @@ export function ProjectsView() {
       <header className="topbar">
         <h1>Chambers</h1>
         <div className="topbar-actions">
-          {canCreate && (
+          {showCreateButton && (
             <button
               className="icon-btn"
               aria-label="New chamber"
-              onClick={() => setNewChamberOpen(true)}
+              onClick={() => {
+                if (canCreate) {
+                  setNewChamberInitialHubId(undefined)
+                  setNewChamberOpen(true)
+                } else {
+                  setGuestAddNotice(null)
+                  setGuestGuideOpen(true)
+                }
+              }}
             >
               <Plus />
             </button>
@@ -471,7 +516,130 @@ export function ProjectsView() {
         )}
       </div>
 
-      {newChamberOpen && <NewChamberSheet onClose={() => setNewChamberOpen(false)} />}
+      {newChamberOpen && canCreate && (
+        <NewChamberSheet
+          initialHubId={newChamberInitialHubId}
+          onClose={() => {
+            setNewChamberOpen(false)
+            setNewChamberInitialHubId(undefined)
+          }}
+        />
+      )}
+
+      {guestGuideOpen && !canCreate && (
+        <Sheet
+          title="Create a chamber"
+          label="How to create a chamber"
+          onClose={closeGuestGuide}
+        >
+          <p className="group-label">Current access</p>
+          <div className="group">
+            <div className="guide-body">
+              <p>
+                {mode === 'app'
+                  ? 'You joined through a chamber invite link, which only grants access to the shared chamber. Creating new chambers requires an Owner connection to a cryohub.'
+                  : 'This session is signed in with a chamber invite link, which only grants access to shared chambers. Creating new chambers requires an Owner token for this hub.'}
+              </p>
+            </div>
+          </div>
+
+          <p className="group-label">How to connect as Owner</p>
+          <div className="group">
+            <div className="guide-body">
+              {mode === 'app' ? (
+                <ol className="guide-steps">
+                  <li>
+                    Copy the admin link from an owner device (Settings → Advanced → Copy admin
+                    link), or get the hub address (<code>cryohub status</code>) and owner token (
+                    <code>cryohub token owner</code>) on the host running <code>cryohub</code>.
+                  </li>
+                  <li>
+                    Add that Owner hub below. Your joined chambers stay right where they are.
+                  </li>
+                </ol>
+              ) : (
+                <ol className="guide-steps">
+                  <li>
+                    On the host running <code>cryohub</code>, run <code>cryohub token owner</code>{' '}
+                    to print the owner access token.
+                  </li>
+                  <li>
+                    Open Settings, log out of this invite session, and sign in with your owner
+                    access token.
+                  </li>
+                </ol>
+              )}
+            </div>
+          </div>
+
+          {guestAddNotice && (
+            <p className="group-hint" role="status">
+              {guestAddNotice}
+            </p>
+          )}
+
+          <div className="sheet-action">
+            {mode === 'app' ? (
+              <button type="button" className="btn-primary" onClick={openGuestAddHub}>
+                Add owner hub
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => {
+                  closeGuestGuide()
+                  setSettingsOpen(true)
+                }}
+              >
+                Open Settings
+              </button>
+            )}
+          </div>
+
+          {mode === 'app' && (
+            <div className="group">
+              <button
+                type="button"
+                className="row"
+                onClick={() => {
+                  closeGuestGuide()
+                  setSettingsOpen(true)
+                }}
+              >
+                Open Settings
+              </button>
+            </div>
+          )}
+        </Sheet>
+      )}
+
+      {guestAddAttempt !== null && (
+        <Sheet title="Add hub" label="Add hub" onClose={closeGuestAddHub}>
+          <AddHubView
+            key={guestAddAttempt}
+            compact
+            onCommittingChange={setGuestAddCommitting}
+            onAdded={(added) => {
+              // Ignore late completions from a dismissed or superseded Add Hub sheet.
+              if (guestAddAttemptRef.current !== guestAddAttempt) return
+              guestAddAttemptRef.current += 1
+              setGuestAddCommitting(false)
+              setGuestAddAttempt(null)
+              if (added.role === 'owner') {
+                setGuestGuideOpen(false)
+                setGuestAddNotice(null)
+                setNewChamberInitialHubId(added.id)
+                setNewChamberOpen(true)
+              } else {
+                setGuestAddNotice(
+                  'That link is also an invite link. Paste an Owner link or token to create chambers.',
+                )
+              }
+            }}
+          />
+        </Sheet>
+      )}
     </div>
   )
 }

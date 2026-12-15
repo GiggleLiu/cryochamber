@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { HubClient } from '../api/hubClient'
 import { appRuntime, bootApp, parseInviteLink } from '../lib/appBoot'
 import { makeHubAccount, type HubAccount, type HubTrust } from '../store/hubs'
@@ -66,6 +66,7 @@ function verificationClient(account: HubAccount): HubClient {
  * between here and it travels in the clear. */
 export function AddHubView({
   onAdded,
+  onCommittingChange,
   initialLink = '',
   initialUrl = '',
   initialToken = '',
@@ -74,6 +75,9 @@ export function AddHubView({
   compact = false,
 }: {
   onAdded?: (account: HubAccount) => void
+  /** Notifies a hosting Sheet while verified hub state is being persisted so
+   * closing mid-save waits for the outcome instead of stranding a dismissed write. */
+  onCommittingChange?: (committing: boolean) => void
   initialLink?: string
   initialUrl?: string
   initialToken?: string
@@ -100,6 +104,13 @@ export function AddHubView({
   // parse the form judged — waiting on the one question only the user can
   // answer: is this the certificate the operator read out?
   const [pin, setPin] = useState<{ sha256: string; account: HubAccount } | null>(null)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
   // Why this screen is up at all, when it is not a first run: a hub store the
   // boot could not read. What the form itself says wins — that is about the
   // address in front of the user, not about the boot.
@@ -181,6 +192,7 @@ export function AddHubView({
       // a bad certificate still surfaces as the whoami's own failure.
       if (isTauri() && !plainHttp) {
         const report = await probeHub(address.url)
+        if (!mountedRef.current) return
         // On explicit certificate re-pin, ALWAYS require confirming the
         // replacement fingerprint — even if the new cert passes system trust —
         // so re-pinning never silently drops pinning or leaks the existing
@@ -226,22 +238,32 @@ export function AddHubView({
         trust,
       })
       const who = await verificationClient(account).whoami()
+      if (!mountedRef.current) return
       const saved: HubAccount = { ...account, role: who.role, name: who.name ?? account.name }
-      await useAppStore
-        .getState()
-        .addHub(
-          saved,
-          {
-            access: who.access ?? (who.role === 'owner' ? 'owner' : 'collaborator'),
-            voiceEnabled: who.voice_enabled === true,
-            version: who.hub_version ?? null,
-          },
-        )
+      onCommittingChange?.(true)
+      try {
+        await useAppStore
+          .getState()
+          .addHub(
+            saved,
+            {
+              access: who.access ?? (who.role === 'owner' ? 'owner' : 'collaborator'),
+              voiceEnabled: who.voice_enabled === true,
+              version: who.hub_version ?? null,
+            },
+          )
+      } finally {
+        onCommittingChange?.(false)
+      }
+      // Do NOT gate `onAdded` on `mountedRef`: adding the very first hub
+      // unmounts the onboarding `AddHubView`, and callers still rely on
+      // `onAdded` (e.g. clearing `openedLink` in `App.tsx`).
       onAdded?.(saved)
     } catch (err) {
+      if (!mountedRef.current) return
       setError(errorText(err))
     } finally {
-      setBusy(false)
+      if (mountedRef.current) setBusy(false)
     }
   }
 
@@ -258,30 +280,37 @@ export function AddHubView({
       // decides the handshake. A hub that will not answer — or will not take
       // this token — is not stored, exactly as on the unpinned path.
       const who = await verificationClient(pin.account).whoami()
+      if (!mountedRef.current) return
       const saved: HubAccount = {
         ...pin.account,
         role: who.role,
         name: who.name ?? pin.account.name,
       }
-      await useAppStore
-        .getState()
-        .addHub(
-          saved,
-          {
-            access: who.access ?? (who.role === 'owner' ? 'owner' : 'collaborator'),
-            voiceEnabled: who.voice_enabled === true,
-            version: who.hub_version ?? null,
-          },
-        )
-      setPin(null)
+      onCommittingChange?.(true)
+      try {
+        await useAppStore
+          .getState()
+          .addHub(
+            saved,
+            {
+              access: who.access ?? (who.role === 'owner' ? 'owner' : 'collaborator'),
+              voiceEnabled: who.voice_enabled === true,
+              version: who.hub_version ?? null,
+            },
+          )
+      } finally {
+        onCommittingChange?.(false)
+      }
+      if (mountedRef.current) setPin(null)
       onAdded?.(saved)
     } catch (err) {
+      if (!mountedRef.current) return
       // The form behind is where an error is read, so the sheet gets out of
       // the way rather than holding a message the user cannot act on.
       setPin(null)
       setError(errorText(err))
     } finally {
-      setBusy(false)
+      if (mountedRef.current) setBusy(false)
     }
   }
 

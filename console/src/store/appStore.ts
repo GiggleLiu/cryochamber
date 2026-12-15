@@ -456,6 +456,7 @@ export interface AppState {
    * and local cache go with it. */
   removeHub(hubId: string): Promise<void>
   setChambersForHub(hubId: string, list: Chamber[]): void
+  markHubSsePending(hubId: string): void
   markHubSseReady(hubId: string): void
   setConnectionForHub(hubId: string, c: Connection): void
   setHubIdentity(
@@ -1334,6 +1335,13 @@ export const useAppStore = create<AppState>()((set, get) => {
       }))
       persist()
     },
+
+    markHubSsePending: (hubId) =>
+      set((state) =>
+        state.sseReadyByHub[hubId] === false
+          ? state
+          : { sseReadyByHub: { ...state.sseReadyByHub, [hubId]: false } },
+      ),
 
     markHubSseReady: (hubId) =>
       set((state) => ({

@@ -1,6 +1,13 @@
 import { renderHook } from '@testing-library/react'
 import { waitFor } from '@testing-library/react'
-import { useEventLoop, sleep } from './useEventLoop'
+import {
+  useEventLoop,
+  sleep,
+  foregroundReconnectMs,
+  DESKTOP_FOREGROUND_RECONNECT_MS,
+  MOBILE_FOREGROUND_RECONNECT_MS,
+  SILENT_RECONNECT_GRACE_MS,
+} from './useEventLoop'
 import { useAppStore, resetAppStore } from '../store/appStore'
 import { HubClient } from '../api/hubClient'
 import { makeHubAccount, MemoryHubsBackend } from '../store/hubs'
@@ -882,4 +889,296 @@ test('a delayed ringing-call reconciliation from a replaced stream cannot suppre
   expect(useAppStore.getState().incomingCalls.some((c) => c.requestId === 'req-new')).toBe(true)
   expect(useAppStore.getState().resolvedCallIds['::req-new']).toBeUndefined()
   unmount()
+})
+
+describe('silent foreground reconnect on macOS / desktop vs mobile', () => {
+  const originalVisDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState')
+  const originalUaDesc = Object.getOwnPropertyDescriptor(Navigator.prototype, 'userAgent')
+  const originalPlatformDesc = Object.getOwnPropertyDescriptor(Navigator.prototype, 'platform')
+  const originalTouchDesc = Object.getOwnPropertyDescriptor(Navigator.prototype, 'maxTouchPoints')
+
+  function setVisibility(state: 'visible' | 'hidden') {
+    Object.defineProperty(document, 'visibilityState', { value: state, configurable: true })
+    document.dispatchEvent(new Event('visibilitychange'))
+  }
+
+  function setUserAgent(ua: string, opts?: { platform?: string; maxTouchPoints?: number }) {
+    Object.defineProperty(navigator, 'userAgent', { value: ua, configurable: true })
+    if (opts?.platform !== undefined) {
+      Object.defineProperty(navigator, 'platform', { value: opts.platform, configurable: true })
+    }
+    if (opts?.maxTouchPoints !== undefined) {
+      Object.defineProperty(navigator, 'maxTouchPoints', {
+        value: opts.maxTouchPoints,
+        configurable: true,
+      })
+    }
+  }
+
+  afterEach(() => {
+    delete (document as { visibilityState?: string }).visibilityState
+    if (originalVisDesc) Object.defineProperty(Document.prototype, 'visibilityState', originalVisDesc)
+    delete (navigator as { userAgent?: string }).userAgent
+    if (originalUaDesc) Object.defineProperty(Navigator.prototype, 'userAgent', originalUaDesc)
+    delete (navigator as { platform?: string }).platform
+    if (originalPlatformDesc) Object.defineProperty(Navigator.prototype, 'platform', originalPlatformDesc)
+    delete (navigator as { maxTouchPoints?: number }).maxTouchPoints
+    if (originalTouchDesc) {
+      Object.defineProperty(Navigator.prototype, 'maxTouchPoints', originalTouchDesc)
+    }
+    vi.restoreAllMocks()
+    vi.useRealTimers()
+  })
+
+  test('short desktop Space/window switch (< 30 s) keeps SSE open with zero reconnects', async () => {
+    setUserAgent('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15')
+    let now = 1_000_000
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+
+    let eventStreams = 0
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url).includes('/api/events')) {
+        eventStreams += 1
+        const body = new ReadableStream({
+          start(c) {
+            init?.signal?.addEventListener('abort', () =>
+              c.error(new DOMException('The operation was aborted.', 'AbortError')),
+            )
+          },
+        })
+        return new Response(body, { status: 200 })
+      }
+      return new Response(JSON.stringify([{ id: 'cham-a', name: 'alpha' }]), { status: 200 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    useAppStore.setState({ client: new HubClient({ token: creds.token }) })
+    const { unmount } = renderHook(() => useEventLoop())
+    await waitFor(() => expect(useAppStore.getState().sseReadyByHub['']).toBe(true))
+    expect(eventStreams).toBe(1)
+
+    // Switch away for 10 s (< DESKTOP_FOREGROUND_RECONNECT_MS = 30 s) and return.
+    setVisibility('hidden')
+    now += 10_000
+    setVisibility('visible')
+    await new Promise((r) => setTimeout(r, 30))
+
+    expect(eventStreams).toBe(1)
+    expect(useAppStore.getState().connection).toBe('live')
+    unmount()
+  })
+
+  test('longer desktop return (>= 30 s) refreshes silently even when WebKit throws AbortError', async () => {
+    setUserAgent('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15')
+    let now = 2_000_000
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+
+    let eventStreams = 0
+    let chambersCalls = 0
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url).includes('/api/events')) {
+        eventStreams += 1
+        const body = new ReadableStream({
+          start(c) {
+            // Simulate Safari / macOS WKWebView throwing generic AbortError
+            // instead of the custom WakeReconnectSignal AbortSignal.reason.
+            init?.signal?.addEventListener('abort', () =>
+              c.error(new DOMException('The operation was aborted.', 'AbortError')),
+            )
+          },
+        })
+        return new Response(body, { status: 200 })
+      }
+      chambersCalls += 1
+      return new Response(JSON.stringify([{ id: 'cham-a', name: 'alpha' }]), { status: 200 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    useAppStore.setState({ client: new HubClient({ token: creds.token }) })
+    const { unmount } = renderHook(() => useEventLoop())
+    await waitFor(() => expect(useAppStore.getState().sseReadyByHub['']).toBe(true))
+
+    const seenConnections: string[] = []
+    const unsub = useAppStore.subscribe((s) => seenConnections.push(s.connection))
+
+    setVisibility('hidden')
+    now += DESKTOP_FOREGROUND_RECONNECT_MS + 500
+    setVisibility('visible')
+
+    await waitFor(() => expect(eventStreams).toBe(2))
+    await waitFor(() => expect(useAppStore.getState().sseReadyByHub['']).toBe(true))
+    expect(chambersCalls).toBe(2)
+    // Never flashed 'connecting' or 'offline' across the proactive refresh.
+    expect(seenConnections.every((c) => c === 'live')).toBe(true)
+    unsub()
+    unmount()
+  })
+
+  test('mobile foreground return (>= 3 s) triggers silent wake refresh promptly', async () => {
+    setUserAgent('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15')
+    let now = 3_000_000
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+
+    let eventStreams = 0
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url).includes('/api/events')) {
+        eventStreams += 1
+        const body = new ReadableStream({
+          start(c) {
+            init?.signal?.addEventListener('abort', () =>
+              c.error(new DOMException('The operation was aborted.', 'AbortError')),
+            )
+          },
+        })
+        return new Response(body, { status: 200 })
+      }
+      return new Response(JSON.stringify([{ id: 'cham-a', name: 'alpha' }]), { status: 200 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    useAppStore.setState({ client: new HubClient({ token: creds.token }) })
+    const { unmount } = renderHook(() => useEventLoop())
+    await waitFor(() => expect(useAppStore.getState().sseReadyByHub['']).toBe(true))
+
+    const seenConnections: string[] = []
+    const unsub = useAppStore.subscribe((s) => seenConnections.push(s.connection))
+
+    setVisibility('hidden')
+    now += MOBILE_FOREGROUND_RECONNECT_MS + 100
+    setVisibility('visible')
+
+    await waitFor(() => expect(eventStreams).toBe(2))
+    expect(seenConnections.every((c) => c === 'live')).toBe(true)
+    unsub()
+    unmount()
+  })
+
+  test('a silent wake refresh that stalls past the grace window or fails still shows Reconnecting', async () => {
+    vi.useFakeTimers()
+    setUserAgent('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15')
+    let now = 4_000_000
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+
+    let chambersCalls = 0
+    let rejectSecond!: (err: unknown) => void
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url).includes('/api/events')) {
+        const body = new ReadableStream({
+          start(c) {
+            init?.signal?.addEventListener('abort', () =>
+              c.error(new DOMException('The operation was aborted.', 'AbortError')),
+            )
+          },
+        })
+        return new Response(body, { status: 200 })
+      }
+      chambersCalls += 1
+      if (chambersCalls === 1) {
+        return new Response(JSON.stringify([{ id: 'cham-a', name: 'alpha' }]), { status: 200 })
+      }
+      return new Promise<Response>((_, reject) => {
+        rejectSecond = reject
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    useAppStore.setState({ client: new HubClient({ token: creds.token }) })
+    const { unmount } = renderHook(() => useEventLoop())
+    await vi.waitFor(() => expect(useAppStore.getState().sseReadyByHub['']).toBe(true))
+
+    setVisibility('hidden')
+    now += DESKTOP_FOREGROUND_RECONNECT_MS + 100
+    setVisibility('visible')
+
+    await vi.waitFor(() => expect(chambersCalls).toBe(2))
+    // Before the grace window expires, connection stays 'live' while SSE is pending.
+    expect(useAppStore.getState().connection).toBe('live')
+    expect(useAppStore.getState().sseReadyByHub['']).toBe(false)
+
+    // Once the probe stalls past SILENT_RECONNECT_GRACE_MS, surface 'connecting'.
+    await vi.advanceTimersByTimeAsync(SILENT_RECONNECT_GRACE_MS + 10)
+    expect(useAppStore.getState().connection).toBe('connecting')
+
+    // When the stalled probe fails, transition to 'offline'.
+    rejectSecond(new TypeError('Failed to fetch'))
+    await vi.waitFor(() => expect(useAppStore.getState().connection).toBe('offline'))
+    unmount()
+  })
+
+  test('desktop-class iPadOS Safari (MacIntel + maxTouchPoints > 1) uses the mobile 3 s threshold', () => {
+    setUserAgent('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15', {
+      platform: 'MacIntel',
+      maxTouchPoints: 5,
+    })
+    expect(foregroundReconnectMs()).toBe(MOBILE_FOREGROUND_RECONNECT_MS)
+
+    setUserAgent('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15', {
+      platform: 'MacIntel',
+      maxTouchPoints: 0,
+    })
+    expect(foregroundReconnectMs()).toBe(DESKTOP_FOREGROUND_RECONNECT_MS)
+  })
+
+  test('hidden time accrued while /api/chambers is in flight is preserved when returning to foreground', async () => {
+    setUserAgent('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15')
+    let now = 5_000_000
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+
+    let chambersCalls = 0
+    let resolveFirstChambers!: (res: Response) => void
+    let eventStreams = 0
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url).includes('/api/events')) {
+        eventStreams += 1
+        const body = new ReadableStream({
+          start(c) {
+            init?.signal?.addEventListener('abort', () =>
+              c.error(new DOMException('The operation was aborted.', 'AbortError')),
+            )
+          },
+        })
+        return new Response(body, { status: 200 })
+      }
+      chambersCalls += 1
+      if (chambersCalls === 1) {
+        return new Promise<Response>((resolve) => {
+          resolveFirstChambers = resolve
+        })
+      }
+      return new Response(JSON.stringify([{ id: 'cham-fresh', name: 'fresh' }]), { status: 200 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    useAppStore.setState({ client: new HubClient({ token: creds.token }) })
+    const { unmount } = renderHook(() => useEventLoop())
+    await waitFor(() => expect(chambersCalls).toBe(1))
+
+    // User backgrounds phone while initial /api/chambers is still in flight;
+    // response lands 11 s later, and user returns at 12 s.
+    setVisibility('hidden')
+    now += 11_000
+    resolveFirstChambers(new Response(JSON.stringify([{ id: 'cham-stale', name: 'stale' }]), { status: 200 }))
+    await waitFor(() => expect(eventStreams).toBe(1))
+
+    now += 1_000
+    setVisibility('visible')
+    await waitFor(() => expect(chambersCalls).toBe(2))
+    await waitFor(() =>
+      expect(useAppStore.getState().chambers.map((c) => c.id)).toEqual(['cham-fresh']),
+    )
+    unmount()
+  })
+
+  test('unmounting while /api/chambers is still pending removes the visibility listener immediately', async () => {
+    const addSpy = vi.spyOn(document, 'addEventListener')
+    const removeSpy = vi.spyOn(document, 'removeEventListener')
+    const fetchMock = vi.fn(() => new Promise<Response>(() => {}))
+    vi.stubGlobal('fetch', fetchMock)
+    useAppStore.setState({ client: new HubClient({ token: creds.token }) })
+
+    const { unmount } = renderHook(() => useEventLoop())
+    const visAdded = addSpy.mock.calls.filter(([type]) => type === 'visibilitychange')
+    expect(visAdded.length).toBeGreaterThan(0)
+
+    unmount()
+    const visRemoved = removeSpy.mock.calls.filter(([type]) => type === 'visibilitychange')
+    for (const [, handler] of visAdded) {
+      expect(visRemoved.some(([, removed]) => removed === handler)).toBe(true)
+    }
+  })
 })
