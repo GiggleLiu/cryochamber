@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>跳转中 — Cryochamber</title>
+  <meta http-equiv="refresh" content="0; url=./guide/getting-started.html">
+  <link rel="canonical" href="./guide/getting-started.html">
+  <script>
+    (function () {
+      var raw = location.hash || '';
+      var hash = raw;
+      try { hash = decodeURIComponent(raw); } catch (e) {}
+      if (hash === '#2-set-up-an-agent-runner' || hash.indexOf('#2-') === 0) {
+        location.replace('./guide/getting-started.html#set-up-an-agent-runner');
+      } else {
+        location.replace('./guide/getting-started.html' + raw);
+      }
+    })();
+  </script>
+</head>
+<body>
+  <p>正在跳转到 <a href="./guide/getting-started.html">快速开始</a>…</p>
+</body>
+</html>

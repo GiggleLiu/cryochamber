@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Redirecting — Cryochamber</title>
+  <meta http-equiv="refresh" content="0; url=./deploy/apps.html">
+  <link rel="canonical" href="./deploy/apps.html">
+  <script>
+    (function () {
+      var hash = location.hash || '';
+      if (hash.indexOf('#trust') === 0) hash = '#tls-trust-and-certificate-pinning';
+      location.replace('./deploy/apps.html' + hash);
+    })();
+  </script>
+</head>
+<body>
+  <p>Redirecting to <a href="./deploy/apps.html">Apps &amp; browser</a>…</p>
+</body>
+</html>

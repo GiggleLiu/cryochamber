@@ -3,7 +3,7 @@
 Developer guidance for Claude Code (claude.ai/code) when working on this repository.
 For project overview and usage, see `README.md`.
 
-> **Scope note:** Most of this document's normative content is duplicated where its real audiences can see it: `templates/protocol.md` (for in-chamber agents — injected into every wake prompt) and `docs/src/explanation/` (for end users). What lives only here is maintainer-facing design rationale — *why* a rule exists, not *how* to follow it. When changing an operational contract, land the change in those user-visible surfaces first, then mirror it here.
+> **Scope note:** Most of this document's normative content is duplicated where its real audiences can see it: `templates/protocol.md` (for in-chamber agents — injected into every wake prompt) and `docs/` (the VitePress documentation site for end users). What lives only here is maintainer-facing design rationale — *why* a rule exists, not *how* to follow it. When changing an operational contract, land the change in those user-visible surfaces first, then mirror it here.
 
 ## Build & Test
 
@@ -43,10 +43,9 @@ make check-agent    # quick agent smoke test (AGENT=pi|opencode|claude)
 make check-round-trip # full round-trip test with mr-lazy
 make check-service  # verify OS service install/uninstall lifecycle (launchd/systemd)
 make check-mock     # run mock agent integration tests (no external agent required)
-make book           # build mdbook documentation (English + Chinese)
-make book-serve     # serve the built book (both languages) at :3000
-make book-serve-live # mdbook serve with live reload (English only)
-make book-deploy    # deploy mdbook to GitHub Pages (gh-pages branch)
+make docs           # build VitePress documentation (English + Chinese)
+make docs-dev       # run VitePress dev server with live reload (en + zh)
+make docs-preview   # build and preview the production VitePress site locally
 make copilot-review # request Copilot code review on current PR
 make release V=x.y.z # tag and push a release (triggers CI publish to crates.io)
 ```
@@ -246,10 +245,11 @@ and needs an explicit justification.
 
 ## Documentation
 
-Main documentation lives in the mdbook at `docs/src/` (published to [giggleliu.github.io/cryochamber](https://giggleliu.github.io/cryochamber/)). Keep `README.md` lean — detailed guides belong in the mdbook.
+Main documentation lives in the VitePress site at `docs/` (published to [giggleliu.github.io/cryochamber](https://giggleliu.github.io/cryochamber/)). Keep `README.md` lean — detailed guides belong in `docs/`.
 
 - `README.md` — Project overview and quickstart only
-- `docs/src/` — mdbook source: introduction (pitch + quickstart), CLI reference, configuration
+- `CONTRIBUTING.md` — Maintainer release checks, signing secrets, and dependency audit notes
+- `docs/` — VitePress source (EN at root, ZH under `docs/zh/`): guide, deployment & clients, CLI/config reference
 - `Makefile` — Dev targets (`check`, `build`, `test`, `run-plan`, `check-round-trip`, etc.)
 - `templates/` — Single source of truth for agent protocol, template plan, and cryo.toml config template
 - `docs/plans/` — Design documents (key design decisions only)

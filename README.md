@@ -1,6 +1,6 @@
 [![Crates.io](https://img.shields.io/crates/v/cryochamber)](https://crates.io/crates/cryochamber)
 [![CI](https://github.com/GiggleLiu/cryochamber/actions/workflows/ci.yml/badge.svg)](https://github.com/GiggleLiu/cryochamber/actions/workflows/ci.yml)
-[![Docs](https://img.shields.io/badge/docs-mdbook-blue)](https://giggleliu.github.io/cryochamber/)
+[![Docs](https://img.shields.io/badge/docs-vitepress-blue)](https://giggleliu.github.io/cryochamber/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 <p align="center">
@@ -25,7 +25,7 @@ Install Cryochamber (CLI + embedded Agent Console):
 cargo install cryochamber
 ```
 
-Install and authenticate an agent runner before starting a chamber (`pi` is the built-in default; `claude`, `opencode`, `codex`, `kimi`, and `agy` are also built in). See [runner setup](https://giggleliu.github.io/cryochamber/getting-started.html#2-set-up-an-agent-runner). The runner must be on `PATH` and able to run without interactive login.
+Install and authenticate an agent runner before starting a chamber (`pi` is the built-in default; `claude`, `opencode`, `codex`, `kimi`, and `agy` are also built in). See [runner setup](https://giggleliu.github.io/cryochamber/guide/getting-started.html#set-up-an-agent-runner). The runner must be on `PATH` and able to run without interactive login.
 
 Create a chamber, edit its plan, then start it:
 
@@ -59,7 +59,7 @@ The Agent Console is what `cryohub` serves — usable directly in a browser, ins
 - **Voice-first rooms**: switch between live 1-on-1 voice calls (Doubao-Seed-Realtime via `cryohub-voice.toml`) and text chat from a single bottom dock. The voice assistant acts as a live front desk with read-only access to the chamber, linked `project_dirs`, Git status, and web search, can record follow-up TODOs (`add_todo`) or hand heavy engineering tasks to the chamber agent (`delegate_to_agent`), and posts a shared call summary with **New TODOs** back to the room stream.
 - **Agent-initiated calls (`cryo-agent call`)**: when a chamber agent gets blocked or needs a fast decision, it can ring you directly. Receive rings in an open browser, via **Web Push** in a browser/iOS PWA, or via native **background call ringing** in the Android app (even while minimized or locked), with automatic missed-call text summaries if you cannot pick up.
 - **Scoped invites**: share a single chamber with a **Discuss** (read-only voice/chat) or **Collaborate** (voice + agent actions) invite link, and revoke access instantly.
-- **Multi-hub native app**: hold multiple owner and invite links across hubs, pin self-signed TLS certificates, store tokens in OS-protected storage (Android Keystore / macOS Keychain), and receive native background call rings on Android — see [Installing the app](https://giggleliu.github.io/cryochamber/install-app.html).
+- **Multi-hub native app**: hold multiple owner and invite links across hubs, pin self-signed TLS certificates, store tokens in OS-protected storage (Android Keystore / macOS Keychain), and receive native background call rings on Android — see [Apps & browser](https://giggleliu.github.io/cryochamber/deploy/apps.html).
 
 To reach your hub beyond loopback, put a TLS reverse proxy (such as Caddy) in front — auth is already enforced:
 
@@ -68,7 +68,7 @@ cryohub start           # prints the owner token on first run — this is your l
 cryohub token owner     # reprints it any time
 ```
 
-Public mode puts every `/api` route behind a bearer token; the console's own pages stay public because they are the login screen. Sign-in, Voice Rooms, agent-initiated calls, invites, PWA install, and Caddy deployment are covered in the [Agent Console guide](https://giggleliu.github.io/cryochamber/agent-console.html); developer notes live in [`console/README.md`](console/README.md).
+Public mode puts every `/api` route behind a bearer token; the console's own pages stay public because they are the login screen. Sign-in, Voice Rooms, agent-initiated calls, invites, PWA install, and Tailscale / Caddy deployment are covered in the [documentation](https://giggleliu.github.io/cryochamber/deploy/self-hosting.html); developer notes live in [`console/README.md`](console/README.md).
 
 ## Features
 

@@ -16,6 +16,9 @@ import { NewChamberSheet } from './NewChamberSheet'
 import { Sheet } from '../components/Sheet'
 import { StatusDot } from '../components/StatusDot'
 
+export const SETUP_GUIDE_URL =
+  'https://giggleliu.github.io/cryochamber/guide/getting-started.html'
+
 function formatCallDurationShort(secs?: number): string {
   if (!secs || secs <= 0) return ''
   const m = Math.floor(secs / 60)
@@ -597,8 +600,19 @@ export function ProjectsView() {
             )}
           </div>
 
-          {mode === 'app' && (
-            <div className="group">
+          <div className="group">
+            <a
+              className="row row-link"
+              href={SETUP_GUIDE_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Set up your own Cryohub
+              <span className="row-value" aria-hidden="true">
+                Docs ↗
+              </span>
+            </a>
+            {mode === 'app' && (
               <button
                 type="button"
                 className="row"
@@ -609,8 +623,8 @@ export function ProjectsView() {
               >
                 Open Settings
               </button>
-            </div>
-          )}
+            )}
+          </div>
         </Sheet>
       )}
 

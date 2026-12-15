@@ -144,6 +144,13 @@ describe('new chamber', () => {
     expect(guide).toBeInTheDocument()
     expect(guide).toHaveTextContent(/chamber invite link/i)
     expect(guide).toHaveTextContent(/cryohub token owner/i)
+    const setupLink = screen.getByRole('link', { name: /Set up your own Cryohub/i })
+    expect(setupLink).toHaveAttribute(
+      'href',
+      'https://giggleliu.github.io/cryochamber/guide/getting-started.html',
+    )
+    expect(setupLink).toHaveAttribute('target', '_blank')
+    expect(setupLink).toHaveAttribute('rel', 'noopener noreferrer')
     await userEvent.click(screen.getByRole('button', { name: 'Open Settings' }))
     expect(useAppStore.getState().settingsOpen).toBe(true)
     expect(screen.queryByRole('dialog', { name: 'How to create a chamber' })).toBeNull()
@@ -180,6 +187,13 @@ describe('new chamber', () => {
     await userEvent.click(screen.getByRole('button', { name: 'New chamber' }))
     expect(screen.queryByRole('dialog', { name: 'New chamber' })).toBeNull()
     expect(await screen.findByRole('dialog', { name: 'How to create a chamber' })).toBeInTheDocument()
+    const setupLink = screen.getByRole('link', { name: /Set up your own Cryohub/i })
+    expect(setupLink).toHaveAttribute(
+      'href',
+      'https://giggleliu.github.io/cryochamber/guide/getting-started.html',
+    )
+    expect(setupLink).toHaveAttribute('target', '_blank')
+    expect(setupLink).toHaveAttribute('rel', 'noopener noreferrer')
     await userEvent.click(screen.getByRole('button', { name: 'Add owner hub' }))
     expect(await screen.findByRole('dialog', { name: 'Add hub' })).toBeInTheDocument()
   })

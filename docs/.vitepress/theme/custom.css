@@ -1,0 +1,52 @@
+/* Cryochamber palette derived from docs/logo/mark.svg */
+:root {
+  --vp-c-brand-1: #255284;
+  --vp-c-brand-2: #2d5a8e;
+  --vp-c-brand-3: #1a3b63;
+  --vp-c-brand-soft: rgba(45, 90, 142, 0.12);
+
+  --vp-home-hero-name-color: transparent;
+  --vp-home-hero-name-background: linear-gradient(120deg, #1a2744 20%, #2d5a8e 60%, #5ba3d9 100%);
+  --vp-home-hero-image-background-image: radial-gradient(circle, rgba(91, 163, 217, 0.28) 0%, rgba(45, 90, 142, 0.06) 65%, transparent 100%);
+  --vp-home-hero-image-filter: blur(44px);
+}
+
+.dark {
+  --vp-c-brand-1: #6bb6e8;
+  --vp-c-brand-2: #5ba3d9;
+  --vp-c-brand-3: #458cc2;
+  --vp-c-brand-soft: rgba(91, 163, 217, 0.16);
+
+  --vp-home-hero-name-background: linear-gradient(120deg, #e0f0f8 10%, #a8d8ea 50%, #5ba3d9 100%);
+}
+
+.vp-doc img {
+  border-radius: 8px;
+  border: 1px solid var(--vp-c-divider);
+}
+
+.VPHero .VPImage {
+  max-width: 260px;
+}
+
+.home-section {
+  max-width: 960px;
+  margin: 48px auto 0;
+  padding: 0 24px;
+}
+
+.home-section h2 {
+  font-size: 1.5rem;
+  font-weight: 600;
+  margin: 0 0 16px;
+  border-top: 1px solid var(--vp-c-divider);
+  padding-top: 32px;
+}
+
+.home-section img {
+  display: block;
+  width: 100%;
+  border-radius: 10px;
+  border: 1px solid var(--vp-c-divider);
+  margin: 20px 0;
+}

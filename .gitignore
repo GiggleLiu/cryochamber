@@ -9,6 +9,9 @@ __pycache__/
 NOTES.md
 
 # Generated docs
+docs/node_modules/
+docs/.vitepress/cache/
+docs/.vitepress/dist/
 docs/reports/
 docs/plans/
 docs/superpowers/

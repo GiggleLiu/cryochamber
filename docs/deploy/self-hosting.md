@@ -1,0 +1,141 @@
+# Deploy Cryohub
+
+`cryohub` binds to loopback (`127.0.0.1:8765`) and enforces bearer-token authentication by default. Choose the access pattern that fits your machine:
+
+- **Local only** — use `http://127.0.0.1:8765` directly on the same machine.
+- **Tailscale Serve** — zero-domain HTTPS for your own devices (ideal for a lab workstation, Linux box, or Mac Mini).
+- **Caddy + your domain** — standard public HTTPS when you also want to share invite links with collaborators.
+
+## Option 1: Tailscale Serve (zero domain)
+
+If your workstation and phone/laptop are on the same [Tailscale](https://tailscale.com) tailnet, `tailscale serve` terminates a trusted HTTPS certificate automatically with no domain registration, no Caddyfile, and no open firewall ports:
+
+1. Start Cryohub explicitly in authenticated public mode (a prior `--no-public` run persists `public = false`, so always pass `--public` before exposing it) and verify that unauthenticated API calls are rejected with `401`:
+
+```bash
+cryohub start --public
+cryohub token owner
+test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8765/api/chambers)" = 401 \
+  && echo "Auth verified (401)"
+```
+
+2. Only after confirming `Auth verified (401)`, expose port `8765` over HTTPS inside your tailnet:
+
+```bash
+tailscale serve --bg 8765
+```
+
+Tailscale prints your HTTPS address (for example `https://lab-box.tail1234.ts.net`). Allow that hostname in `~/.config/cryo/cryohub.toml` so Cryohub's DNS-rebinding guard accepts it:
+
+```toml
+public_hosts = ["lab-box.tail1234.ts.net"]
+```
+
+Restart the hub:
+
+```bash
+cryohub restart
+```
+
+Open `https://lab-box.tail1234.ts.net` on your phone or add it in the [native app](/deploy/apps).
+
+## Option 2: Caddy + your own domain (public & sharing)
+
+To share chamber invite links with people outside your private network, put a TLS-terminating reverse proxy in front of `127.0.0.1:8765`.
+
+1. Ensure bearer authentication is explicitly enabled (a local reverse proxy connects over loopback, so an open `--no-public` hub would be exposed without auth):
+
+```bash
+cryohub start --public
+cryohub token owner
+curl -i http://127.0.0.1:8765/api/chambers   # confirm HTTP 401 Unauthorized
+```
+
+2. Point an `A` or `AAAA` DNS record (e.g. `agents.example.com`) at your server **before** reloading Caddy so ACME can issue the certificate.
+3. Add the site block to `/etc/caddy/Caddyfile`:
+
+```text
+agents.example.com {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:8765
+}
+```
+
+4. Allow the public hostname in `~/.config/cryo/cryohub.toml` (otherwise Cryohub rejects unknown `Host` headers to prevent DNS rebinding):
+
+```toml
+public_hosts = ["agents.example.com"]
+```
+
+*(Alternative: rewrite the upstream host inside Caddy with `header_up Host 127.0.0.1`.)*
+
+5. Reload Caddy and restart Cryohub:
+
+```bash
+sudo systemctl reload caddy
+cryohub restart
+```
+
+Caddy proxies both Server-Sent Events (`/api/events`) and Voice Room WebSockets automatically.
+
+::: tip DNS & latency tip
+If you manage DNS with Cloudflare, **DNS-only** (grey cloud) gives direct TLS to your Caddy server and typically lowers WebSocket/SSE latency compared to routing realtime audio through an extra CDN hop. If you expose Cryohub over a private IP with a self-signed certificate instead, the [native app](/deploy/apps#tls-trust-and-certificate-pinning) supports explicit SHA-256 certificate pinning.
+:::
+
+## Security model & rate limits
+
+- **Default-authenticated `/api`:** In public mode (the default), REST and SSE `/api/*` routes require `Authorization: Bearer <token>`; browser Voice Room WebSocket upgrades authenticate with a 30-second single-use ticket minted over the bearer-authenticated API (so do not configure your proxy to reject WebSocket upgrades lacking an `Authorization` header). The Console's HTML/JS assets stay unauthenticated because they render the login screen.
+- **Open loopback mode:** `cryohub start --no-public` disables auth on loopback only (non-loopback binds are refused and invite links are disabled).
+- **Rate limits:** In public mode, every credential (owner and guests alike) is rate-limited on sends and uploads to a burst of 5 and 10 requests per minute (`429` with `Retry-After`) so a leaked invite link cannot run up unbounded agent sessions or disk usage.
+- **Host header guard:** Requests whose `Host` header is neither loopback, the bind `host`, nor in `public_hosts` are rejected.
+
+## Upgrading Cryohub
+
+```bash
+cargo install cryochamber
+cryohub restart
+```
+
+Because the Agent Console is embedded inside `cryohub`, upgrading the binary upgrades the web UI automatically. Open browser tabs detect the new Service Worker build and display an **Update available · Reload** banner.
+
+## Backup and restore {#backup-and-restore}
+
+Back up a **stopped** system so mailbox moves and config writes cannot race the archive:
+
+```bash
+# 1. Stop Cryohub and each running chamber (plus Zulip sync if used)
+cryohub stop
+cd /path/to/my-chamber && cryo cancel
+# cryo-zulip unsync   # if configured
+
+# 2. Archive the chamber (excluding the runtime Unix socket)
+cd /path/to
+umask 077
+tar --exclude='./my-chamber/.cryo/cryo.sock' -czf chamber-backup.tar.gz ./my-chamber
+```
+
+Also back up host configuration (`${XDG_CONFIG_HOME:-$HOME/.config}/cryo`) and the chamber registry (`${XDG_STATE_HOME:-$HOME/.cryo}/chambers`, or `$XDG_STATE_HOME/cryo/chambers` when `XDG_STATE_HOME` is set). Because backups contain API keys and bearer tokens, store them encrypted with restricted permissions.
+
+### Restoring
+
+1. Extract into a clean directory with all services stopped, and confirm no original instance is still running against external services.
+2. Remove any restored `.cryo/cryo.sock`. If `timer.json` is present (for example from a crash or uncleanly stopped backup — `cryo cancel` removes `timer.json`), clear only its old process identity while preserving `todo.json` and `.cryo/reply-obligation.json`:
+
+```python
+import json
+from pathlib import Path
+
+path = Path("timer.json")
+if path.exists():
+    state = json.loads(path.read_text())
+    state["pid"] = None
+    state["instance_id"] = None
+    path.write_text(json.dumps(state, indent=2))
+Path(".cryo/cryo.sock").unlink(missing_ok=True)
+```
+
+3. Start the restored chamber (`cryo start` — note that starting a chamber initializes a fresh session counter in `timer.json`, while preserving mailbox history, `plan.md`, `NOTES.md`, `todo.json`, and any pending interruption notice), verify history and a test `cryo send`, then run `cryohub start --public`.
+
+::: warning Native app credentials
+Device-bound credentials (macOS Keychain / Android Keystore) are intentionally not portable backups. On a new device, reconnect with `cryohub token owner` or newly minted invite links.
+:::
