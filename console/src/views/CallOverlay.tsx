@@ -78,6 +78,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   const [endedElapsed, setEndedElapsed] = useState<number | null>(null)
   const [maxSecs, setMaxSecs] = useState<number | null>(null)
   const [canAct, setCanAct] = useState(false)
+  const [audioPlaying, setAudioPlaying] = useState(false)
   const [showCaptions, setShowCaptions] = useState(true)
   const [captions, setCaptions] = useState<VoiceCaption[]>([])
   const [cards, setCards] = useState<VoiceCard[]>([])
@@ -213,6 +214,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
     setError(null)
     setNeedsAudioActivation(false)
     setConfirmEnd(false)
+    setAudioPlaying(false)
 
     const session = new VoiceSession({
       onPhase: (nextPhase, nextDetail) => {
@@ -221,6 +223,9 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
         setDetail(nextDetail)
         setCaptions((prev) => applyVoicePhaseToCaptions(prev, nextPhase))
       },
+      onPlaybackChange: (playing) => {
+        if (!cancelled) setAudioPlaying(playing)
+      },
       onReady: (info) => {
         if (cancelled) return
         setCanAct(info.canAct)
@@ -228,9 +233,11 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
         callStartedAt = Date.now()
         setStartedAtMs(callStartedAt)
       },
-      onCaption: (speaker, text, isFinal) => {
+      onCaption: (speaker, text, isFinal, isNote, utteranceId) => {
         if (cancelled) return
-        setCaptions((prev) => applyVoiceCaption(prev, speaker, text, isFinal))
+        setCaptions((prev) =>
+          applyVoiceCaption(prev, speaker, text, isFinal, undefined, isNote, utteranceId),
+        )
       },
       onBargeIn: () => {
         if (cancelled) return
@@ -426,7 +433,18 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
 
   const latestCard = cards[0] ?? null
   const roleBadge = isOwner ? 'Owner' : canAct ? 'Collaborator' : 'Discuss'
-  const statusText = muted && phase === 'listening' ? 'Muted' : phaseLabel(phase, detail)
+  const orbPhase: VoicePhase = phase === 'listening' && audioPlaying ? 'speaking' : phase
+  const canInterrupt =
+    (phase === 'speaking' || audioPlaying) &&
+    phase !== 'connecting' &&
+    phase !== 'ending' &&
+    phase !== 'ended'
+  const statusText =
+    muted && phase === 'listening' && !audioPlaying
+      ? 'Muted'
+      : phase === 'listening' && audioPlaying
+        ? phaseLabel('speaking')
+        : phaseLabel(phase, detail)
   const canMinimize = !needsAudioActivation && !error && !notice && phase !== 'ended'
 
   const barActionsRef = useRef({ toggleMute, handleHangup })
@@ -580,7 +598,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
       )}
 
       <main className="call-stage">
-        <div className={`call-orb-wrap is-${phase}`}>
+        <div className={`call-orb-wrap is-${orbPhase}`}>
           <div ref={haloRef} className="call-orb-halo" />
           <div ref={orbRef} className="call-orb" />
         </div>
@@ -722,7 +740,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
           className="call-ctrl-btn"
           aria-label="Interrupt agent"
           onClick={() => sessionRef.current?.interrupt()}
-          disabled={phase !== 'speaking'}
+          disabled={!canInterrupt}
         >
           <StopCircle size={20} />
           <span>Interrupt</span>

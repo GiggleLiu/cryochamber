@@ -15,11 +15,28 @@ export interface VoiceCaption {
   text: string
   final: boolean
   interrupted?: boolean
+  /** Provider-assigned utterance/item ID linking deltas and final revisions. */
+  utteranceId?: string
+  /** True when the caption came from an explicit caller-pasted text note
+   * rather than live ASR (never eligible for ASR revision merging). */
+  isNote?: boolean
   /** Internal lifecycle marker: set when `speaking` begins so returning to
    * `listening` finalizes this user utterance even if the response emitted no
    * agent text (e.g. audio-only or cancelled response), without closing a
    * newer barge-in partial started during speech. */
   closeOnListen?: boolean
+  /** Internal lifecycle marker: set when a user partial was closed solely by
+   * a `listening` phase transition (never finalized by the provider), allowing
+   * a delayed `input_audio_transcription.completed` event for that same
+   * utterance to refine it in place instead of appending a duplicate bubble. */
+  autoClosed?: boolean
+  /** Wall-clock timestamp (ms) when `autoClosed` was set, bounding unidentified
+   * cross-turn revision matching to a short window. */
+  autoClosedAtMs?: number
+  /** Immutable baseline text captured when the turn was locked on `speaking` or
+   * `autoClosed`, preventing multi-step partial updates from drifting into a
+   * distinct instruction. */
+  strictBaseline?: string
 }
 
 export interface VoiceCard {
@@ -32,8 +49,19 @@ export interface VoiceCard {
 
 export interface VoiceCallbacks {
   onPhase(phase: VoicePhase, detail?: string): void
+  /** Reports whether audible downlink speech playback is currently active
+   * (independent of server `phase` so caption turn boundaries are never masked
+   * while bursty audio drains and Interrupt stays available across `listening`
+   * and `thinking`). */
+  onPlaybackChange?(playing: boolean): void
   onReady(info: { callId: string; canAct: boolean; maxSecs: number | null; provider: string }): void
-  onCaption(speaker: 'user' | 'agent', text: string, isFinal: boolean): void
+  onCaption(
+    speaker: 'user' | 'agent',
+    text: string,
+    isFinal: boolean,
+    isNote?: boolean,
+    utteranceId?: string,
+  ): void
   onBargeIn?(): void
   onCard(card: VoiceCard): void
   onLevel(source: 'mic' | 'agent', level: number): void
@@ -460,8 +488,26 @@ export class VoiceSession {
   private hangupTimer: ReturnType<typeof setTimeout> | null = null
   private connectAbort: AbortController | null = null
   private disposed = false
+  private ending = false
   private terminalDelivered = false
   private muted = false
+  private sessionReady = false
+  private readyAtMs = 0
+  private captureGen = 0
+  private serverSupportsAudioEnd = false
+  /** Generation of the PCM frames currently arriving on the ordered audio wire
+   * (updated ONLY by ordered `audio_start` / `barge_in`, never preempted by
+   * priority `state: speaking` controls). */
+  private activeWireAudioGen = 0
+  /** Highest generation announced on `state: speaking` / `barge_in`. */
+  private latestSpeakingGen = 0
+  private suppressedAudioGen = -1
+  private serverPhase: VoicePhase = 'connecting'
+  private workletSupportsPlaybackEvents = false
+  private legacyPlaybackTimer: ReturnType<typeof setTimeout> | null = null
+  private playbackActive = false
+  private audioStreamOpen = false
+  private lastEmittedPlaying = false
 
   constructor(
     private readonly cb: VoiceCallbacks,
@@ -549,7 +595,9 @@ export class VoiceSession {
       }
 
       const source = ctx.createMediaStreamSource(stream)
-      const captureNode = new AudioWorkletNode(ctx, 'pcm-capture-processor')
+      const captureNode = new AudioWorkletNode(ctx, 'pcm-capture-processor', {
+        processorOptions: { waitForActivate: true },
+      })
       const playbackNode = new AudioWorkletNode(ctx, 'pcm-playback-processor')
       this.captureNode = captureNode
       this.playbackNode = playbackNode
@@ -563,19 +611,9 @@ export class VoiceSession {
 
       playbackNode.connect(ctx.destination)
 
-      captureNode.port.onmessage = (event) => {
-        const msg = event.data as { type?: string; buffer?: ArrayBuffer; level?: number }
-        if (!msg || msg.type !== 'pcm' || !msg.buffer) return
-        if (typeof msg.level === 'number') this.cb.onLevel('mic', msg.level)
-        if (!this.muted) this.transport?.sendBinary(msg.buffer)
-      }
+      captureNode.port.onmessage = (event) => this.handleCaptureMessage(event.data)
 
-      playbackNode.port.onmessage = (event) => {
-        const msg = event.data as { type?: string; level?: number }
-        if (msg?.type === 'level' && typeof msg.level === 'number') {
-          this.cb.onLevel('agent', msg.level)
-        }
-      }
+      playbackNode.port.onmessage = (event) => this.handlePlaybackMessage(event.data)
 
       // Best-effort screen wake lock so phones don't dim/suspend audio mid-call.
       try {
@@ -615,12 +653,13 @@ export class VoiceSession {
         hub,
         {
           onOpen: () => {
-            if (!this.disposed) this.cb.onPhase('connecting', 'Starting voice session…')
+            if (!this.disposed && !this.ending) {
+              this.serverPhase = 'connecting'
+              this.cb.onPhase('connecting', 'Starting voice session…')
+            }
           },
           onText: (raw) => this.handleServerText(raw),
-          onBinary: (buf) => {
-            this.playbackNode?.port.postMessage({ type: 'pcm', buffer: buf }, [buf])
-          },
+          onBinary: (buf) => this.handleServerBinary(buf),
           onError: (msg) => {
             if (!this.disposed) this.cb.onError(msg)
           },
@@ -657,6 +696,85 @@ export class VoiceSession {
     }
   }
 
+  private handleCaptureMessage(data: unknown): void {
+    const msg = data as {
+      type?: string
+      buffer?: ArrayBuffer
+      level?: number
+      gen?: number
+    } | null
+    if (!msg || msg.type !== 'pcm' || !msg.buffer) return
+    if (this.ending || !this.sessionReady || this.muted) return
+    if (msg.gen !== undefined) {
+      if (msg.gen !== this.captureGen) return
+    } else if (Date.now() - this.readyAtMs < 25) {
+      // Legacy cached worklet without `gen`: drop any frame assembled across
+      // the pre-ready boundary right after `ready` (20 ms capture packet).
+      return
+    }
+    if (typeof msg.level === 'number') this.cb.onLevel('mic', msg.level)
+    this.transport?.sendBinary(msg.buffer)
+  }
+
+  private handlePlaybackMessage(data: unknown): void {
+    const msg = data as { type?: string; level?: number; playing?: boolean } | null
+    if (msg?.type === 'playback' && typeof msg.playing === 'boolean') {
+      this.workletSupportsPlaybackEvents = true
+      this.clearLegacyPlaybackTimer()
+      this.playbackActive = msg.playing
+      this.emitPlaybackState()
+    } else if (msg?.type === 'level' && typeof msg.level === 'number') {
+      this.cb.onLevel('agent', msg.level)
+      // Fallback for older cached worklets that emit `level` without `playback`
+      // events: keep Interrupt enabled while audible output level is non-zero.
+      if (!this.workletSupportsPlaybackEvents && !this.ending) {
+        if (msg.level > 0.002) {
+          this.playbackActive = true
+          this.emitPlaybackState()
+          this.clearLegacyPlaybackTimer()
+          this.legacyPlaybackTimer = setTimeout(() => {
+            this.legacyPlaybackTimer = null
+            if (!this.workletSupportsPlaybackEvents && !this.disposed) {
+              this.playbackActive = false
+              this.emitPlaybackState()
+            }
+          }, 350)
+        }
+      }
+    }
+  }
+
+  private handleServerBinary(buf: ArrayBuffer): void {
+    if (this.disposed || this.ending || this.activeWireAudioGen <= this.suppressedAudioGen) return
+    const lateLegacyTail = !this.serverSupportsAudioEnd && this.serverPhase === 'listening'
+    if (!lateLegacyTail) {
+      this.audioStreamOpen = true
+    }
+    this.playbackNode?.port.postMessage({ type: 'pcm', buffer: buf }, [buf])
+    // On older hubs without `audio_end`, `state: listening` can arrive ahead of
+    // a short <80 ms clip; flush immediately without stranding `audioStreamOpen`.
+    if (lateLegacyTail) {
+      this.playbackNode?.port.postMessage({ type: 'flush' })
+    }
+    this.emitPlaybackState()
+  }
+
+  private clearLegacyPlaybackTimer(): void {
+    if (this.legacyPlaybackTimer !== null) {
+      clearTimeout(this.legacyPlaybackTimer)
+      this.legacyPlaybackTimer = null
+    }
+  }
+
+  private emitPlaybackState(): void {
+    if (this.disposed) return
+    const nextPlaying = !this.ending && (this.playbackActive || this.audioStreamOpen)
+    if (nextPlaying !== this.lastEmittedPlaying) {
+      this.lastEmittedPlaying = nextPlaying
+      this.cb.onPlaybackChange?.(nextPlaying)
+    }
+  }
+
   private handleServerText(raw: string): void {
     let msg: Record<string, unknown>
     try {
@@ -665,8 +783,24 @@ export class VoiceSession {
       return
     }
     const type = typeof msg.type === 'string' ? msg.type : ''
+    if (this.ending && type !== 'summary_ready' && type !== 'error') {
+      return
+    }
     switch (type) {
       case 'ready':
+        this.sessionReady = true
+        this.readyAtMs = Date.now()
+        this.serverSupportsAudioEnd = msg.audio_end_supported === true
+        this.captureGen += 1
+        // Reset legacy cached worklet's partial capture frame before unmuting,
+        // and explicitly activate updated worklets with the new generation token.
+        this.captureNode?.port.postMessage({ type: 'mute', muted: true })
+        this.captureNode?.port.postMessage({ type: 'mute', muted: this.muted })
+        this.captureNode?.port.postMessage({
+          type: 'activate',
+          active: true,
+          gen: this.captureGen,
+        })
         this.cb.onReady({
           callId: String(msg.call_id ?? ''),
           canAct: msg.can_act === true,
@@ -677,17 +811,65 @@ export class VoiceSession {
       case 'state': {
         const st = String(msg.state ?? 'listening') as VoicePhase
         const detail = typeof msg.detail === 'string' ? msg.detail : undefined
+        this.serverPhase = st
+        if (st === 'speaking') {
+          const gen = typeof msg.gen === 'number' ? msg.gen : this.latestSpeakingGen + 1
+          this.latestSpeakingGen = Math.max(this.latestSpeakingGen, gen)
+          // For older hubs that do not send ordered `audio_start`, advance wire
+          // generation on `speaking` so post-interrupt responses play cleanly.
+          if (!this.serverSupportsAudioEnd) {
+            this.activeWireAudioGen = Math.max(this.activeWireAudioGen, gen)
+          }
+        } else if (st === 'listening' && !this.serverSupportsAudioEnd) {
+          // Compatibility fallback for older hubs that do not emit `audio_end`.
+          this.audioStreamOpen = false
+          this.playbackNode?.port.postMessage({ type: 'flush' })
+          this.emitPlaybackState()
+        }
         this.cb.onPhase(st, detail)
         break
       }
-      case 'barge_in':
+      case 'audio_start': {
+        this.serverSupportsAudioEnd = true
+        const gen = typeof msg.gen === 'number' ? msg.gen : this.activeWireAudioGen + 1
+        this.activeWireAudioGen = Math.max(this.activeWireAudioGen, gen)
+        this.latestSpeakingGen = Math.max(this.latestSpeakingGen, gen)
+        break
+      }
+      case 'audio_end': {
+        this.serverSupportsAudioEnd = true
+        const gen = typeof msg.gen === 'number' ? msg.gen : this.activeWireAudioGen
+        // Ignore stale `audio_end` markers from an earlier response so they can
+        // never flush or clear state for a newer response.
+        if (gen < this.activeWireAudioGen) break
+        this.audioStreamOpen = false
+        if (gen > this.suppressedAudioGen) {
+          this.playbackNode?.port.postMessage({ type: 'flush' })
+        }
+        this.emitPlaybackState()
+        break
+      }
+      case 'barge_in': {
+        const gen = typeof msg.gen === 'number' ? msg.gen : this.latestSpeakingGen
+        this.activeWireAudioGen = Math.max(this.activeWireAudioGen, gen)
+        this.latestSpeakingGen = Math.max(this.latestSpeakingGen, gen)
+        this.clearLegacyPlaybackTimer()
+        this.audioStreamOpen = false
+        this.playbackActive = false
         this.playbackNode?.port.postMessage({ type: 'clear' })
         this.cb.onBargeIn?.()
+        this.emitPlaybackState()
         break
+      }
       case 'caption': {
         const speaker = msg.speaker === 'user' ? 'user' : 'agent'
         const text = typeof msg.text === 'string' ? msg.text : ''
-        if (text) this.cb.onCaption(speaker, text, msg.final === true)
+        const isNote = msg.source === 'note'
+        const utteranceId =
+          typeof msg.utterance_id === 'string' && msg.utterance_id.trim()
+            ? msg.utterance_id
+            : undefined
+        if (text) this.cb.onCaption(speaker, text, msg.final === true, isNote, utteranceId)
         break
       }
       case 'card':
@@ -723,17 +905,32 @@ export class VoiceSession {
   setMuted(muted: boolean): void {
     this.muted = muted
     this.captureNode?.port.postMessage({ type: 'mute', muted })
-    this.transport?.sendText(JSON.stringify({ type: muted ? 'mute' : 'unmute' }))
+    if (!this.ending) {
+      this.transport?.sendText(JSON.stringify({ type: muted ? 'mute' : 'unmute' }))
+    }
   }
 
   interrupt(): void {
+    if (this.disposed || this.ending) return
+    const hadActiveStream = this.audioStreamOpen || this.serverPhase === 'speaking'
+    this.clearLegacyPlaybackTimer()
     this.playbackNode?.port.postMessage({ type: 'clear' })
-    this.transport?.sendText(JSON.stringify({ type: 'interrupt' }))
+    this.playbackActive = false
+    this.audioStreamOpen = false
+    if (hadActiveStream) {
+      this.suppressedAudioGen = Math.max(
+        this.suppressedAudioGen,
+        this.activeWireAudioGen,
+        this.latestSpeakingGen,
+      )
+      this.transport?.sendText(JSON.stringify({ type: 'interrupt' }))
+    }
+    this.emitPlaybackState()
   }
 
   async sendNote(text: string): Promise<boolean> {
     const trimmed = text.trim()
-    if (!trimmed || !this.transport || this.disposed) return false
+    if (!trimmed || !this.transport || this.disposed || this.ending) return false
     const payload = JSON.stringify({ type: 'note', text: trimmed })
     if (this.transport.sendTextChecked) {
       return this.transport.sendTextChecked(payload)
@@ -755,9 +952,22 @@ export class VoiceSession {
       this.deliverClosedOnce()
       return
     }
+    if (this.ending) return
+    this.ending = true
+    this.sessionReady = false
+    this.captureGen += 1
+    this.playbackActive = false
+    this.audioStreamOpen = false
+    this.suppressedAudioGen = Number.MAX_SAFE_INTEGER
+    this.emitPlaybackState()
     this.cb.onPhase('ending', 'Saving call summary…')
     this.playbackNode?.port.postMessage({ type: 'clear' })
+    this.captureNode?.port.postMessage({ type: 'activate', active: false, gen: this.captureGen })
     this.captureNode?.port.postMessage({ type: 'mute', muted: true })
+    if (this.stream) {
+      this.stream.getTracks().forEach((t) => t.stop())
+      this.stream = null
+    }
     this.transport.sendText(JSON.stringify({ type: 'hangup' }))
     if (this.hangupTimer === null) {
       this.hangupTimer = setTimeout(() => {
@@ -793,6 +1003,12 @@ export class VoiceSession {
   }
 
   private cleanupAudio(): void {
+    this.clearLegacyPlaybackTimer()
+    this.sessionReady = false
+    this.playbackActive = false
+    this.audioStreamOpen = false
+    this.lastEmittedPlaying = false
+    this.captureGen += 1
     if (this.keepaliveTimer !== null) {
       clearInterval(this.keepaliveTimer)
       this.keepaliveTimer = null
