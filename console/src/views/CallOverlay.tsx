@@ -23,6 +23,7 @@ import {
 } from '../lib/voiceSession'
 import { useAppStore, useIsOwner } from '../store/appStore'
 import { MessageBody } from '../components/MessageBody'
+import { renderUiMessage, t as tr, useI18n, type Locale, type UiMessage } from '../lib/i18n'
 import {
   AlertCircle,
   ChevronDown,
@@ -35,21 +36,22 @@ import {
   StopCircle,
 } from '../components/Icon'
 
-function phaseLabel(phase: VoicePhase, detail?: string): string {
-  if (detail) return detail
+function phaseLabel(phase: VoicePhase, detail: UiMessage | null | undefined, locale: Locale): string {
+  const detailText = renderUiMessage(detail, locale)
+  if (detailText) return detailText
   switch (phase) {
     case 'connecting':
-      return 'Connecting…'
+      return tr('call.phase.connecting', undefined, locale)
     case 'listening':
-      return 'Listening'
+      return tr('call.phase.listening', undefined, locale)
     case 'thinking':
-      return 'Looking it up…'
+      return tr('call.phase.thinking', undefined, locale)
     case 'speaking':
-      return 'Speaking'
+      return tr('call.phase.speaking', undefined, locale)
     case 'ending':
-      return 'Saving call summary…'
+      return tr('call.phase.ending', undefined, locale)
     case 'ended':
-      return 'Call ended'
+      return tr('call.phase.ended', undefined, locale)
   }
 }
 
@@ -58,6 +60,7 @@ function isDurationLimitReason(reason?: string): boolean {
 }
 
 export function CallOverlay({ chamberId }: { chamberId: string }) {
+  const { locale, t } = useI18n()
   const chamber = useAppStore((s) => s.chambers.find((c) => c.id === chamberId))
   const client = useAppStore((s) => s.client)
   const mode = useAppStore((s) => s.mode)
@@ -72,7 +75,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
 
   const [attempt, setAttempt] = useState(0)
   const [phase, setPhase] = useState<VoicePhase>('connecting')
-  const [detail, setDetail] = useState<string | undefined>('Preparing microphone…')
+  const [detail, setDetail] = useState<UiMessage | null>({ key: 'call.preparingMic' })
   const [muted, setMuted] = useState(false)
   const [startedAtMs, setStartedAtMs] = useState<number | null>(null)
   const [endedElapsed, setEndedElapsed] = useState<number | null>(null)
@@ -86,10 +89,10 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   const [unreadCards, setUnreadCards] = useState(0)
   const [noteOpen, setNoteOpen] = useState(false)
   const [noteText, setNoteText] = useState('')
-  const [warning, setWarning] = useState<string | null>(null)
-  const [notice, setNotice] = useState<string | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const [handoffNote, setHandoffNote] = useState<string | null>(null)
+  const [warning, setWarning] = useState<UiMessage | null>(null)
+  const [notice, setNotice] = useState<UiMessage | null>(null)
+  const [error, setError] = useState<UiMessage | null>(null)
+  const [handoffNote, setHandoffNote] = useState<UiMessage | null>(null)
   const [needsAudioActivation, setNeedsAudioActivation] = useState(false)
   const [confirmEnd, setConfirmEnd] = useState(false)
   const clientRef = useRef(client)
@@ -190,7 +193,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   useEffect(() => {
     const activeClient = clientRef.current
     if (!activeClient?.createVoiceTicket) {
-      setError('This hub client does not support voice calls.')
+      setError({ key: 'call.unsupported' })
       setPhase('ended')
       return
     }
@@ -206,7 +209,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
     hasErrorRef.current = false
     setMuted(false)
     setPhase('connecting')
-    setDetail('Preparing microphone…')
+    setDetail({ key: 'call.preparingMic' })
     setStartedAtMs(null)
     setEndedElapsed(null)
     setWarning(null)
@@ -220,7 +223,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
       onPhase: (nextPhase, nextDetail) => {
         if (cancelled) return
         setPhase(nextPhase)
-        setDetail(nextDetail)
+        setDetail(nextDetail ? { raw: nextDetail } : null)
         setCaptions((prev) => applyVoicePhaseToCaptions(prev, nextPhase))
       },
       onPlaybackChange: (playing) => {
@@ -248,7 +251,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
         setCards((prev) => [card, ...prev])
         if (!cardsOpenRef.current) setUnreadCards((n) => n + 1)
         if (card.kind === 'delegated' || card.kind === 'delegation') {
-          setHandoffNote(card.title || 'Handed off to chamber agent')
+          setHandoffNote(card.title ? { raw: card.title } : { key: 'call.handedOff' })
         }
       },
       // Animate audio-reactive orb scales directly on the DOM refs instead of
@@ -264,12 +267,12 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
         }
       },
       onWarning: (msg) => {
-        if (!cancelled) setWarning(msg)
+        if (!cancelled) setWarning({ raw: msg })
       },
       onError: (msg) => {
         if (cancelled) return
         hasErrorRef.current = true
-        setError(msg)
+        setError({ raw: msg })
       },
       onSummaryReady: (_messageId, reason) => {
         if (cancelled) return
@@ -281,7 +284,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
         }
         setPhase('ended')
         if (isDurationLimitReason(reason) && !hasErrorRef.current) {
-          setNotice('Call reached the session time limit. Summary saved to the room.')
+          setNotice({ key: 'call.timeLimitNotice' })
           return
         }
         // Unexpected server/provider disconnect: keep the overlay up with the
@@ -290,8 +293,8 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
           hasErrorRef.current = true
           setError(
             reason && reason !== 'client hangup'
-              ? `Call disconnected (${reason}). Summary saved to the room.`
-              : 'Call disconnected unexpectedly. Summary saved to the room.',
+              ? { key: 'call.disconnectedWithReason', vars: { reason } }
+              : { key: 'call.disconnectedUnexpected' },
           )
         }
       },
@@ -305,7 +308,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
         }
         if (!hasErrorRef.current) {
           hasErrorRef.current = true
-          setError('Voice connection dropped unexpectedly.')
+          setError({ key: 'call.connectionDropped' })
         }
       },
     })
@@ -345,11 +348,11 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
         if (err instanceof AudioActivationRequiredError) {
           setNeedsAudioActivation(true)
           setPhase('connecting')
-          setDetail('Tap Connect to enable call audio')
+          setDetail({ key: 'call.tapToConnectDetail' })
           return
         }
         hasErrorRef.current = true
-        setError(err instanceof Error ? err.message : 'Could not start voice call.')
+        setError(err instanceof Error ? { raw: err.message } : { key: 'call.startFailed' })
         setPhase('ended')
       }
     })()
@@ -393,12 +396,12 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
     const text = noteText.trim()
     if (!text) return
     if (phase === 'connecting' || phase === 'ending' || phase === 'ended') {
-      setWarning('Wait until the voice call is connected before sending a note.')
+      setWarning({ key: 'call.noteWaitConnect' })
       return
     }
     const ok = await sessionRef.current?.sendNote(text)
     if (!ok) {
-      setWarning('Could not send note — voice connection is not ready.')
+      setWarning({ key: 'call.noteNotReady' })
       return
     }
     setNoteText('')
@@ -432,19 +435,23 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   }
 
   const latestCard = cards[0] ?? null
-  const roleBadge = isOwner ? 'Owner' : canAct ? 'Collaborator' : 'Discuss'
+  const roleBadge = isOwner ? t('role.owner') : canAct ? t('role.collaborator') : t('role.discuss')
   const orbPhase: VoicePhase = phase === 'listening' && audioPlaying ? 'speaking' : phase
   const canInterrupt =
     (phase === 'speaking' || audioPlaying) &&
     phase !== 'connecting' &&
     phase !== 'ending' &&
     phase !== 'ended'
+  const renderedWarning = renderUiMessage(warning, locale)
+  const renderedNotice = renderUiMessage(notice, locale)
+  const renderedError = renderUiMessage(error, locale)
+  const renderedHandoffNote = renderUiMessage(handoffNote, locale)
   const statusText =
     muted && phase === 'listening' && !audioPlaying
-      ? 'Muted'
+      ? t('call.phase.muted')
       : phase === 'listening' && audioPlaying
-        ? phaseLabel('speaking')
-        : phaseLabel(phase, detail)
+        ? phaseLabel('speaking', null, locale)
+        : phaseLabel(phase, detail, locale)
   const canMinimize = !needsAudioActivation && !error && !notice && phase !== 'ended'
 
   const barActionsRef = useRef({ toggleMute, handleHangup })
@@ -460,15 +467,15 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   useEffect(() => {
     setActiveCallBarState({
       chamberId,
-      chamberName: chamber?.name ?? 'Project call',
+      chamberName: chamber?.name ?? t('call.projectCall'),
       hubLabel,
       phase,
       statusText,
       startedAtMs,
       endedElapsed,
       muted,
-      warning,
-      handoffNote,
+      warning: renderedWarning,
+      handoffNote: renderedHandoffNote,
     })
   }, [
     chamberId,
@@ -479,9 +486,10 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
     startedAtMs,
     endedElapsed,
     muted,
-    warning,
-    handoffNote,
+    renderedWarning,
+    renderedHandoffNote,
     setActiveCallBarState,
+    t,
   ])
 
   useEffect(() => {
@@ -497,7 +505,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
         className="call-overlay"
         role="dialog"
         aria-modal="true"
-        aria-label="Voice call"
+        aria-label={t('call.dialogLabel')}
         onCancel={(e) => {
           e.preventDefault()
           e.stopPropagation()
@@ -508,14 +516,14 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
           <button
             type="button"
             className="call-header-icon-btn"
-            aria-label="Minimize call"
+            aria-label={t('call.minimize')}
             onClick={() => setMinimized(true)}
             disabled={!canMinimize}
           >
             <ChevronDown size={22} />
           </button>
           <div className="call-title-block">
-            <strong className="call-room-name">{chamber?.name ?? 'Project call'}</strong>
+            <strong className="call-room-name">{chamber?.name ?? t('call.projectCall')}</strong>
             <div className="call-meta">
               <CallTimer className="call-timer" startedAtMs={startedAtMs} frozenSecs={endedElapsed} />
               {maxSecs !== null && (
@@ -536,62 +544,62 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
 
       {confirmEnd && phase !== 'ended' && !error && !notice && (
         <div className="call-banner call-banner-info" role="status">
-          <span>End this voice call?</span>
+          <span>{t('call.confirmEnd')}</span>
           <div className="call-banner-actions">
             <button type="button" className="call-chip-btn" onClick={() => setConfirmEnd(false)}>
-              Stay
+              {t('call.stay')}
             </button>
             <button type="button" className="call-chip-btn is-danger" onClick={handleHangup}>
-              End call
+              {t('call.endCall')}
             </button>
           </div>
         </div>
       )}
 
-      {warning && (
+      {renderedWarning && (
         <div className="call-banner call-banner-warn" role="status">
-          <span>{warning}</span>
+          <span>{renderedWarning}</span>
         </div>
       )}
 
       {needsAudioActivation && !error && (
         <div className="call-banner call-banner-info" role="status">
-          <span>Your browser paused audio until you tap to connect.</span>
+          <span>{t('call.autoplayBanner')}</span>
           <div className="call-banner-actions">
             <button type="button" className="call-chip-btn is-on" onClick={retryCall}>
-              Tap to connect
+              {t('call.tapToConnect')}
             </button>
             <button type="button" className="call-chip-btn" onClick={handleHangup}>
-              Cancel
+              {t('common.cancel')}
             </button>
           </div>
         </div>
       )}
 
-      {notice && !error && (
+      {renderedNotice && !renderedError && (
         <div className="call-banner call-banner-info" role="status">
-          <span>{notice}</span>
+          <span>{renderedNotice}</span>
           <div className="call-banner-actions">
             <button type="button" className="call-chip-btn is-on" onClick={retryCall}>
-              Call again
+              {t('call.callAgain')}
             </button>
             <button type="button" className="call-chip-btn" onClick={handleHangup}>
-              Done
+              {t('common.done')}
             </button>
           </div>
         </div>
       )}
 
-      {error && (
+      {renderedError && (
         <div className="call-banner call-banner-error" role="alert">
           <AlertCircle size={18} />
-          <span className="call-banner-text">{error}</span>
+          <span className="call-banner-text">{renderedError}</span>
           <div className="call-banner-actions">
             <button type="button" className="call-chip-btn is-on" onClick={retryCall}>
-              Try again
+              {t('common.retry')}
             </button>
             <button type="button" className="call-chip-btn" onClick={handleHangup}>
-              Close
+              {t('common.close')}
             </button>
           </div>
         </div>
@@ -607,10 +615,10 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
           {statusText}
         </p>
 
-        {handoffNote && (
+        {renderedHandoffNote && (
           <div className="call-handoff-chip" role="status">
             <span className="voice-live-dot" aria-hidden="true" />
-            <span>Handed off to chamber agent · {handoffNote}</span>
+            <span>{t('call.handedOffChip', { note: renderedHandoffNote })}</span>
           </div>
         )}
 
@@ -623,9 +631,11 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
           >
             {captions.map((c) => (
               <p key={c.id} className={`call-caption is-${c.speaker}`}>
-                <span className="call-caption-who">{c.speaker === 'user' ? 'You' : 'Agent'}:</span>{' '}
+                <span className="call-caption-who">
+                  {c.speaker === 'user' ? t('call.speakerYou') : t('call.speakerAgent')}:
+                </span>{' '}
                 {c.text}
-                {c.interrupted && <span className="call-caption-cut"> [interrupted]</span>}
+                {c.interrupted && <span className="call-caption-cut">{t('call.interrupted')}</span>}
               </p>
             ))}
           </div>
@@ -636,19 +646,19 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
             <Layers size={16} />
             <span className="call-card-peek-title">{latestCard.title}</span>
             <span className="call-card-peek-count">
-              {cards.length === 1 ? 'View' : `${cards.length} cards`}
+              {cards.length === 1 ? t('call.viewCard') : t('call.cardCount', { count: cards.length })}
             </span>
           </button>
         )}
 
         {cardsOpen && (
-          <section className="call-drawer" aria-label="Shared technical cards">
+          <section className="call-drawer" aria-label={t('call.cardsDrawerLabel')}>
             <div className="call-drawer-head">
-              <strong>Shared during call ({cards.length})</strong>
+              <strong>{t('call.cardsDrawerTitle', { count: cards.length })}</strong>
               <button
                 type="button"
                 className="icon-btn"
-                aria-label="Close cards"
+                aria-label={t('call.closeCards')}
                 onClick={toggleCards}
               >
                 <Close size={20} />
@@ -656,9 +666,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
             </div>
             <div className="call-drawer-body">
               {cards.length === 0 ? (
-                <p className="call-drawer-empty">
-                  Code snippets, web citations, and delegated tasks appear here while you talk.
-                </p>
+                <p className="call-drawer-empty">{t('call.cardsEmpty')}</p>
               ) : (
                 cards.map((card) => (
                   <article key={card.id} className={`call-card is-${card.kind}`}>
@@ -683,7 +691,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
           <input
             type="text"
             className="call-note-input"
-            placeholder="Paste a URL, filename, or note into the call…"
+            placeholder={t('call.notePlaceholder')}
             value={noteText}
             onChange={(e) => setNoteText(e.target.value)}
             onKeyDown={(e) => {
@@ -699,12 +707,12 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
               !noteText.trim() || phase === 'connecting' || phase === 'ending' || phase === 'ended'
             }
           >
-            Send
+            {t('common.send')}
           </button>
           <button
             type="button"
             className="icon-btn"
-            aria-label="Cancel note"
+            aria-label={t('call.cancelNote')}
             onClick={() => setNoteOpen(false)}
           >
             <Close size={18} />
@@ -716,50 +724,50 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
         <button
           type="button"
           className={`call-ctrl-btn${muted ? ' is-active' : ''}`}
-          aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
+          aria-label={muted ? t('call.unmuteAria') : t('call.muteAria')}
           onClick={toggleMute}
           disabled={phase === 'ending' || phase === 'ended'}
         >
           {muted ? <MicOff size={20} /> : <Mic size={20} />}
-          <span>{muted ? 'Unmute' : 'Mute'}</span>
+          <span>{muted ? t('call.unmute') : t('call.mute')}</span>
         </button>
 
         <button
           type="button"
           className={`call-ctrl-btn${noteOpen ? ' is-active' : ''}`}
-          aria-label="Paste note or link"
+          aria-label={t('call.noteAria')}
           onClick={() => setNoteOpen((v) => !v)}
           disabled={phase === 'connecting' || phase === 'ending' || phase === 'ended'}
         >
           <Message size={20} />
-          <span>Note</span>
+          <span>{t('call.note')}</span>
         </button>
 
         <button
           type="button"
           className="call-ctrl-btn"
-          aria-label="Interrupt agent"
+          aria-label={t('call.interruptAria')}
           onClick={() => sessionRef.current?.interrupt()}
           disabled={!canInterrupt}
         >
           <StopCircle size={20} />
-          <span>Interrupt</span>
+          <span>{t('call.interrupt')}</span>
         </button>
 
         <button
           type="button"
           className={`call-ctrl-btn${cardsOpen ? ' is-active' : ''}`}
-          aria-label="Toggle visual cards"
+          aria-label={t('call.cardsAria')}
           onClick={toggleCards}
         >
           <Layers size={20} />
-          <span>Cards{unreadCards > 0 ? ` (${unreadCards})` : ''}</span>
+          <span>{unreadCards > 0 ? t('call.cardsUnread', { count: unreadCards }) : t('call.cards')}</span>
         </button>
 
         <button
           type="button"
           className="call-hangup-btn"
-          aria-label="End call"
+          aria-label={t('call.endCall')}
           onClick={handleHangup}
         >
           <PhoneOff size={22} />

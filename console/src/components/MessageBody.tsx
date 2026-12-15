@@ -12,6 +12,7 @@ import {
 } from '../lib/download'
 import { IMAGE_EXT_RE, deferHubImages, inlineImageLinks } from '../lib/images'
 import { isUnauthorized } from '../api/types'
+import { renderUiMessage, t as tr, useI18n, type UiMessage } from '../lib/i18n'
 
 export { sanitizeHtml } from './sanitize'
 export { chamberFileUrl, filenameFromHref, isChamberRelativePath } from '../lib/download'
@@ -104,6 +105,7 @@ export const MessageBody = memo(function MessageBody({
    * sites), relative links keep their default navigation. */
   chamberId?: string
 }) {
+  const { locale, t } = useI18n()
   const ref = useRef<HTMLDivElement>(null)
   // Upload path -> live object URL. Cached so innerHTML replacements and the
   // lightbox never refetch; revoked only on unmount.
@@ -116,7 +118,7 @@ export const MessageBody = memo(function MessageBody({
   const lightboxRestoreRef = useRef<HTMLElement | null>(null)
   // One inline alert slot for anything the body itself could not do: an
   // attachment that would not load, a clipboard that refused.
-  const [notice, setNotice] = useState<string | null>(null)
+  const [notice, setNotice] = useState<UiMessage | { loadImageAlt: string } | null>(null)
   const [filePreview, setFilePreview] = useState<{ href: string; name: string } | null>(null)
   // Re-render once the lazily-imported renderer lands.
   const [, setMarkdownLoaded] = useState(markdownModule !== null)
@@ -187,7 +189,14 @@ export const MessageBody = memo(function MessageBody({
       // top of the code. Idempotent via a data flag, since the observer re-runs
       // after each innerHTML replacement — including the one this makes.
       for (const pre of Array.from(root.querySelectorAll('pre'))) {
-        if (pre.dataset.copyWired === '1') continue
+        if (pre.dataset.copyWired === '1') {
+          const btn = pre.parentElement?.querySelector<HTMLButtonElement>('button.code-copy')
+          if (btn) {
+            const label = btn.dataset.copied === '1' ? t('common.copied') : t('common.copy')
+            if (btn.textContent !== label) btn.textContent = label
+          }
+          continue
+        }
         pre.dataset.copyWired = '1'
         const wrap = document.createElement('div')
         wrap.className = 'code-block'
@@ -203,30 +212,44 @@ export const MessageBody = memo(function MessageBody({
         const btn = document.createElement('button')
         btn.className = 'code-copy'
         btn.type = 'button'
-        btn.textContent = 'Copy'
+        btn.textContent = t('common.copy')
         wrap.appendChild(btn)
       }
       // File cards keep the original anchor as the authenticated download action.
       for (const link of Array.from(root.querySelectorAll<HTMLAnchorElement>('a'))) {
         const href = link.getAttribute('href') ?? ''
-        if (!HUB_FILES_RE.test(href) || link.querySelector('img') || link.dataset.fileWired || IMAGE_EXT_RE.test(href)) continue
-        link.dataset.fileWired = '1'
+        if (!HUB_FILES_RE.test(href) || link.querySelector('img') || IMAGE_EXT_RE.test(href)) continue
         const name = link.textContent || filenameFromHref(href)
+        const bytes = /^attachment:(\d+)$/.exec(link.getAttribute('title') ?? '')?.[1]
+        const detailText = [name.split('.').pop()?.toUpperCase(), bytes ? fileSize(Number(bytes)) : '', t('messageBody.download')].filter(Boolean).join(' · ')
+        if (link.dataset.fileWired === '1') {
+          const card = link.parentElement
+          const detail = card?.querySelector('small')
+          if (detail && detail.textContent !== detailText) detail.textContent = detailText
+          const preview = card?.querySelector<HTMLButtonElement>('button[data-file-preview]')
+          if (preview) {
+            const pText = t('messageBody.preview')
+            const pAria = t('preview.label', { name })
+            if (preview.textContent !== pText) preview.textContent = pText
+            if (preview.getAttribute('aria-label') !== pAria) preview.setAttribute('aria-label', pAria)
+          }
+          continue
+        }
+        link.dataset.fileWired = '1'
         const wrap = document.createElement('span')
         wrap.className = 'attachment-card'
         link.parentNode?.insertBefore(wrap, link)
         wrap.appendChild(link)
         link.classList.add('attachment-name')
-        const bytes = /^attachment:(\d+)$/.exec(link.getAttribute('title') ?? '')?.[1]
         const detail = document.createElement('small')
-        detail.textContent = [name.split('.').pop()?.toUpperCase(), bytes ? fileSize(Number(bytes)) : '', 'Download'].filter(Boolean).join(' · ')
+        detail.textContent = detailText
         wrap.appendChild(detail)
         if (fetchBlob && /\.(pdf|txt|md|csv|json|log|py|rs|ts|tsx|js|css|toml|yaml|yml)$/i.test(name)) {
           const preview = document.createElement('button')
           preview.type = 'button'
           preview.className = 'message-action'
-          preview.textContent = 'Preview'
-          preview.setAttribute('aria-label', `Preview ${name}`)
+          preview.textContent = t('messageBody.preview')
+          preview.setAttribute('aria-label', t('preview.label', { name }))
           preview.dataset.filePreview = href
           preview.dataset.fileName = name
           wrap.appendChild(preview)
@@ -285,7 +308,7 @@ export const MessageBody = memo(function MessageBody({
     const observer = new MutationObserver(decorate)
     observer.observe(root, { childList: true, subtree: true })
     return () => observer.disconnect()
-  }, [fetchBlob, sanitized, needsDecoration])
+  }, [fetchBlob, sanitized, needsDecoration, locale, t])
 
   // Revoke cached object URLs only when the component goes away for good.
   useEffect(() => {
@@ -361,7 +384,7 @@ export const MessageBody = memo(function MessageBody({
       .catch((e) => {
         // A 401 here is not a broken image, it is a revoked session.
         if (isUnauthorized(e)) return
-        setNotice(`Could not load ${alt || 'image'}. Check your connection and try again.`)
+        setNotice({ loadImageAlt: alt })
       })
   }
 
@@ -375,7 +398,7 @@ export const MessageBody = memo(function MessageBody({
       if (isUnauthorized(e)) return
       // A plain navigation would just hit the server without auth — surface
       // the failure instead of silently doing nothing.
-      setNotice(`Could not download ${name}. Check your connection and try again.`)
+      setNotice({ key: 'app.downloadFailed', vars: { name } })
     }
   }
 
@@ -424,13 +447,16 @@ export const MessageBody = memo(function MessageBody({
         if (!ok) {
           // The label stays "Copy" — claiming otherwise would send the user off
           // to paste something that is not on their clipboard.
-          setNotice('Could not copy to the clipboard. Select the code and copy it manually.')
+          setNotice({ key: 'messageBody.copyFailed' })
           return
         }
         setNotice(null)
-        copyBtn.textContent = 'Copied'
+        const btnEl = copyBtn as HTMLElement
+        btnEl.dataset.copied = '1'
+        copyBtn.textContent = tr('common.copied')
         setTimeout(() => {
-          copyBtn.textContent = 'Copy'
+          delete btnEl.dataset.copied
+          copyBtn.textContent = tr('common.copy')
         }, 1500)
       })
       return
@@ -489,7 +515,9 @@ export const MessageBody = memo(function MessageBody({
       {filePreview && fetchBlob && <FilePreview {...filePreview} fetchBlob={fetchBlob} onClose={closeFilePreview} />}
       {notice && (
         <p className="body-alert" role="alert">
-          {notice}
+          {'loadImageAlt' in notice
+            ? t('messageBody.loadImageFailed', { name: notice.loadImageAlt || t('common.image') })
+            : renderUiMessage(notice, locale)}
         </p>
       )}
       {lightbox && (
@@ -498,7 +526,7 @@ export const MessageBody = memo(function MessageBody({
           ref={lightboxRef}
           role="dialog"
           aria-modal="true"
-          aria-label={lightbox.alt || 'Image'}
+          aria-label={lightbox.alt || t('common.image')}
           tabIndex={-1}
           onCancel={(e) => {
             e.preventDefault()

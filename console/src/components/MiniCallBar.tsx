@@ -3,6 +3,7 @@ import {
   triggerActiveCallHangup,
   triggerActiveCallMuteToggle,
 } from '../lib/activeCallBar'
+import { useI18n } from '../lib/i18n'
 import { CallTimer } from './CallTimer'
 import { Mic, MicOff, PhoneOff } from './Icon'
 
@@ -13,6 +14,7 @@ import { Mic, MicOff, PhoneOff } from './Icon'
  * browsing transcripts, plans, or settings.
  */
 export function MiniCallBar() {
+  const { t } = useI18n()
   const bar = useAppStore((s) => s.activeCallBarState)
   const minimized = useAppStore((s) => s.callMinimized)
   const setCallMinimized = useAppStore((s) => s.setCallMinimized)
@@ -25,12 +27,12 @@ export function MiniCallBar() {
     <div
       className={`call-mini-bar is-${bar.phase}${bar.muted ? ' is-muted' : ''}${bar.warning ? ' is-warning' : ''}`}
       role="region"
-      aria-label="Active voice call"
+      aria-label={t('call.miniRegion')}
     >
       <button
         type="button"
         className="call-mini-main"
-        aria-label={`Return to call with ${title}`}
+        aria-label={t('call.miniReturn', { title })}
         onClick={() => setCallMinimized(false)}
       >
         <span className="call-mini-dot" aria-hidden="true" />
@@ -45,7 +47,7 @@ export function MiniCallBar() {
               bar.warning
             ) : (
               <>
-                {bar.handoffNote ? 'Delegated' : bar.statusText} ·{' '}
+                {bar.handoffNote ? t('call.delegated') : bar.statusText} ·{' '}
                 <CallTimer startedAtMs={bar.startedAtMs} frozenSecs={bar.endedElapsed} />
               </>
             )}
@@ -56,7 +58,7 @@ export function MiniCallBar() {
         <button
           type="button"
           className={`call-mini-btn${bar.muted ? ' is-active' : ''}`}
-          aria-label={bar.muted ? 'Unmute microphone' : 'Mute microphone'}
+          aria-label={bar.muted ? t('call.unmuteAria') : t('call.muteAria')}
           onClick={triggerActiveCallMuteToggle}
           disabled={bar.phase === 'ending' || bar.phase === 'ended'}
         >
@@ -65,7 +67,7 @@ export function MiniCallBar() {
         <button
           type="button"
           className="call-mini-btn is-danger"
-          aria-label="End call"
+          aria-label={t('call.endCall')}
           onClick={triggerActiveCallHangup}
         >
           <PhoneOff size={18} />

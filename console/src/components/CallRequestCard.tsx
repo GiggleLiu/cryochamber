@@ -1,24 +1,16 @@
 import { memo } from 'react'
 import type { ChamberMessage } from '../api/types'
 import { exactTimestamp } from '../lib/format'
+import { useI18n, type MessageKey } from '../lib/i18n'
 import { MessageBody } from './MessageBody'
 import { Phone } from './Icon'
 
-function statusLabel(status?: string): string | null {
-  switch (status) {
-    case 'ringing':
-      return 'Ringing'
-    case 'claimed':
-      return 'In call'
-    case 'completed':
-      return 'Answered'
-    case 'declined':
-      return 'Declined'
-    case 'missed':
-      return 'Missed'
-    default:
-      return null
-  }
+const STATUS_KEY: Record<string, MessageKey> = {
+  ringing: 'callCard.status.ringing',
+  claimed: 'callCard.status.claimed',
+  completed: 'callCard.status.completed',
+  declined: 'callCard.status.declined',
+  missed: 'callCard.status.missed',
 }
 
 export const CallRequestCard = memo(function CallRequestCard({
@@ -36,8 +28,10 @@ export const CallRequestCard = memo(function CallRequestCard({
   onCallBack: (requestId: string, callback: boolean) => void
   onDismiss?: (requestId: string) => void
 }) {
+  const { t } = useI18n()
   const meta = message.callRequest
-  const status = statusLabel(meta?.status)
+  const statusKey = meta?.status ? STATUS_KEY[meta.status] : undefined
+  const status = statusKey ? t(statusKey) : null
   const isRinging = meta?.status === 'ringing'
   const isClaimed = meta?.status === 'claimed'
   const showDismiss = Boolean(
@@ -54,9 +48,9 @@ export const CallRequestCard = memo(function CallRequestCard({
           <Phone size={15} />
         </span>
         <div className="call-summary-meta">
-          <strong>{meta?.subject || message.subject || 'Agent call request'}</strong>
+          <strong>{meta?.subject || message.subject || t('callCard.defaultSubject')}</strong>
           {meta?.urgency === 'urgent' && (
-            <span className="call-urgency-pill is-urgent">Urgent</span>
+            <span className="call-urgency-pill is-urgent">{t('callCard.urgent')}</span>
           )}
           {status && <span className="call-request-status">{status}</span>}
         </div>
@@ -68,7 +62,7 @@ export const CallRequestCard = memo(function CallRequestCard({
                 className="call-request-dismiss-btn"
                 onClick={() => onDismiss!(meta.request_id)}
               >
-                Dismiss
+                {t('common.dismiss')}
               </button>
             )}
             <button
@@ -77,7 +71,7 @@ export const CallRequestCard = memo(function CallRequestCard({
               disabled={isClaimed}
               onClick={() => onCallBack(meta.request_id, !isRinging)}
             >
-              {isClaimed ? 'In call' : isRinging ? 'Answer' : 'Call back'}
+              {isClaimed ? t('callCard.status.claimed') : isRinging ? t('conv.answer') : t('conv.callBack')}
             </button>
           </div>
         )}

@@ -1,11 +1,13 @@
+import { renderUiMessage, useI18n, type UiMessage } from '../lib/i18n'
 import { AlertCircle } from './Icon'
 import { MessageBody } from './MessageBody'
 import { Sheet } from './Sheet'
 
 export interface TranscriptState {
-  title: string
+  caller?: string
+  title?: string
   body: string | null
-  error: string | null
+  error: UiMessage | null
 }
 
 export function TranscriptSheet({
@@ -19,15 +21,21 @@ export function TranscriptSheet({
   hubChamberId: string
   onClose: () => void
 }) {
+  const { locale, t } = useI18n()
+  const title =
+    transcript.caller !== undefined
+      ? t('callCard.callWith', { caller: transcript.caller })
+      : (transcript.title ?? t('transcript.label'))
+  const errorText = renderUiMessage(transcript.error, locale)
   return (
-    <Sheet title={transcript.title} label="Call transcript" onClose={onClose}>
-      {transcript.error ? (
+    <Sheet title={title} label={t('transcript.label')} onClose={onClose}>
+      {errorText ? (
         <p className="alert" role="alert">
           <AlertCircle size={18} />
-          <span className="alert-body">{transcript.error}</span>
+          <span className="alert-body">{errorText}</span>
         </p>
       ) : transcript.body === null ? (
-        <p className="tab-empty">Loading transcript…</p>
+        <p className="tab-empty">{t('transcript.loading')}</p>
       ) : (
         <div className="transcript-sheet-body">
           <MessageBody source={transcript.body} fetchBlob={fetchBlob} chamberId={hubChamberId} />

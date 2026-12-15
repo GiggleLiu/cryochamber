@@ -9,6 +9,7 @@ import { splitChamberKey } from '../lib/hubKeys'
 import { relativeTimeLabel } from '../lib/format'
 import { Sheet } from '../components/Sheet'
 import { AlertCircle } from '../components/Icon'
+import { renderUiMessage, useI18n, type UiMessage } from '../lib/i18n'
 
 /** First unused `guest-<N>`, so an unnamed link still gets a name the owner can
  * recognise in the list — and one the hub will accept. It refuses a duplicate
@@ -39,15 +40,13 @@ function isOpenMode(e: unknown): boolean {
   return e instanceof ApiError && e.status === 503
 }
 
-function mintErrorMessage(e: unknown): string {
-  if (isOpenMode(e)) return OPEN_MODE_MESSAGE
+function mintErrorMessage(e: unknown): UiMessage {
+  if (isOpenMode(e)) return { raw: OPEN_MODE_MESSAGE }
   if (e instanceof ApiError && e.status >= 400 && e.status < 500) {
-    if (e.hubSaid) return e.message
-    return e.status === 400
-      ? 'That label is already in use — pick another.'
-      : 'The hub refused to create this invite link.'
+    if (e.hubSaid) return { raw: e.message }
+    return e.status === 400 ? { key: 'invite.errLabelInUse' } : { key: 'invite.errRefused' }
   }
-  return 'Could not create the invite link. Check your connection and try again.'
+  return { key: 'invite.errCreate' }
 }
 
 /**
@@ -108,12 +107,13 @@ export function InviteSheet({
   inviteBase: string
   onClose: () => void
 }) {
+  const { locale, t } = useI18n()
   const mode = useAppStore((s) => s.mode)
   const chambers = useAppStore((s) => s.chambers)
   // Every active invite, not just this chamber's: the name of one scoped
   // elsewhere is still a name this hub will refuse.
   const [active, setActive] = useState<Invite[] | null>(null)
-  const [listError, setListError] = useState<string | null>(null)
+  const [listError, setListError] = useState<UiMessage | null>(null)
   const [label, setLabel] = useState('')
   const [access, setAccess] = useState<InviteAccess>('visitor')
   const [link, setLink] = useState<string | null>(null)
@@ -123,7 +123,7 @@ export function InviteSheet({
   const qrCanvasRef = useRef<HTMLCanvasElement>(null)
   const [busy, setBusy] = useState(false)
   const [confirming, setConfirming] = useState<string | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<UiMessage | null>(null)
   // Chamber ids are the hub's own words: unique per hub, and never carrying the
   // `{hubId}:` prefix the console keys its rows by. Asked only in app mode —
   // a browser-mode id beginning `{8 hex}:` would otherwise be truncated.
@@ -143,9 +143,7 @@ export function InviteSheet({
       .catch((e) => {
         if (isUnauthorized(e)) return
         setListError(
-          isOpenMode(e)
-            ? OPEN_MODE_MESSAGE
-            : 'Could not load who has access. Check your connection and try again.',
+          isOpenMode(e) ? { raw: OPEN_MODE_MESSAGE } : { key: 'invite.errList' },
         )
       })
   }, [hub])
@@ -201,9 +199,7 @@ export function InviteSheet({
         void hub.revokeInvite(name).catch(() => {})
         setLink(null)
         refresh()
-        setError(
-          'This hub is running an older version that does not support read-only Discuss links. Update cryohub or choose Collaborator.',
-        )
+        setError({ key: 'invite.olderHubDiscuss' })
         return
       }
       const minted = `${inviteBase}/#invite=${token}`
@@ -238,7 +234,7 @@ export function InviteSheet({
       .then(refresh)
       .catch((e) => {
         if (isUnauthorized(e)) return
-        setError(`Could not remove ${invite.name}. Check your connection and try again.`)
+        setError({ key: 'invite.errRemove', vars: { name: invite.name } })
       })
   }
 
@@ -262,21 +258,21 @@ export function InviteSheet({
   }, [link])
 
   return (
-    <Sheet title={`Invite to ${chamberName}`} label="Invite" onClose={onClose}>
+    <Sheet title={t('invite.title', { name: chamberName })} label={t('invite.label')} onClose={onClose}>
       {error && (
         <p className="alert" role="alert">
           <AlertCircle size={18} />
-          <span className="alert-body">{error}</span>
+          <span className="alert-body">{renderUiMessage(error, locale)}</span>
         </p>
       )}
 
       <div className="group">
         <label className="row">
-          Who is this for?
+          {t('invite.whoFor')}
           <input
             className="row-input"
             value={label}
-            placeholder="e.g. mei-chen"
+            placeholder={t('invite.whoPlaceholder')}
             autoCapitalize="words"
             autoCorrect="off"
             spellCheck={false}
@@ -284,8 +280,8 @@ export function InviteSheet({
           />
         </label>
         <div className="row access-picker-row">
-          <span>Link type</span>
-          <div className="access-picker" role="radiogroup" aria-label="Link type">
+          <span>{t('invite.linkType')}</span>
+          <div className="access-picker" role="radiogroup" aria-label={t('invite.linkType')}>
             <button
               type="button"
               role="radio"
@@ -294,7 +290,7 @@ export function InviteSheet({
               className={`access-opt${access === 'visitor' ? ' is-selected' : ''}`}
               onClick={() => selectAccess('visitor')}
             >
-              Discuss
+              {t('role.discuss')}
             </button>
             <button
               type="button"
@@ -304,19 +300,17 @@ export function InviteSheet({
               className={`access-opt${access === 'collaborator' ? ' is-selected' : ''}`}
               onClick={() => selectAccess('collaborator')}
             >
-              Collaborator
+              {t('role.collaborator')}
             </button>
           </div>
         </div>
       </div>
       <p className="group-hint">
-        {access === 'visitor'
-          ? 'Discuss link: friend can call the voice agent to explore the project and view shared summaries (read-only).'
-          : 'Collaborator link: can also send text instructions and let the voice agent queue tasks for the chamber agent.'}
+        {access === 'visitor' ? t('invite.hintDiscuss') : t('invite.hintCollaborator')}
       </p>
       <div className="sheet-action">
         <button className="btn-primary" onClick={copyLink} disabled={busy || listPending}>
-          {busy ? 'Creating…' : 'Copy invite link'}
+          {busy ? t('invite.creating') : t('invite.copyLink')}
         </button>
       </div>
 
@@ -326,7 +320,7 @@ export function InviteSheet({
             <div className="row">
               <input
                 className="link-field"
-                aria-label="Invite link"
+                aria-label={t('invite.linkAria')}
                 readOnly
                 value={link}
                 onFocus={(e) => e.currentTarget.select()}
@@ -334,10 +328,10 @@ export function InviteSheet({
             </div>
           </div>
           <p className="group-hint" role="status">
-            {copied ? 'Copied' : copyFailed ? 'Copy failed — select and copy' : ''}
+            {copied ? t('common.copied') : copyFailed ? t('invite.copyFailed') : ''}
           </p>
           {qrFailed ? (
-            <p className="group-hint">Could not render the QR code — the link above still works.</p>
+            <p className="group-hint">{t('invite.qrFailed')}</p>
           ) : (
             <figure className="invite-qr">
               {/* keyed by link: a re-mint remounts the canvas, so a slow
@@ -346,29 +340,28 @@ export function InviteSheet({
                 key={link}
                 ref={qrCanvasRef}
                 role="img"
-                aria-label="QR code for the invite link"
+                aria-label={t('invite.qrAria')}
               />
-              <figcaption className="group-hint">Scan to open on your phone</figcaption>
+              <figcaption className="group-hint">{t('invite.qrCaption')}</figcaption>
             </figure>
           )}
-          <p className="group-hint">
-            Shown once — the hub keeps only a hash, so it cannot be shown again. Lost
-            link, new link.
-          </p>
+          <p className="group-hint">{t('invite.shownOnce')}</p>
         </div>
       )}
 
-      <p className="group-label">People with access</p>
+      <p className="group-label">{t('invite.peopleLabel')}</p>
       {listError ? (
         // The list failed, so say that here rather than leaving "Loading…" to
         // spin for ever over a list that is never coming.
         <div className="group">
-          <p className="row row-muted" role="alert">{listError}</p>
+          <p className="row row-muted" role="alert">
+            {renderUiMessage(listError, locale)}
+          </p>
         </div>
       ) : people === null || people.length === 0 ? (
         <div className="group">
           <p className="row row-muted">
-            {people === null ? 'Loading…' : 'Nobody else has access. Copy a link to invite someone.'}
+            {people === null ? t('common.loading') : t('invite.nobodyElse')}
           </p>
         </div>
       ) : (
@@ -382,36 +375,38 @@ export function InviteSheet({
                     <span className="invite-name">
                       {invite.name}
                       <span className="invite-access-pill">
-                        {invite.access === 'visitor' ? 'Discuss' : 'Collaborator'}
+                        {invite.access === 'visitor' ? t('role.discuss') : t('role.collaborator')}
                       </span>
                     </span>
                     <span className="invite-meta">
-                      added {relativeTimeLabel(invite.created_at)}
+                      {t('invite.added', { when: relativeTimeLabel(invite.created_at, undefined, locale) })}
                     </span>
                     {also.length > 0 && (
-                      <span className="invite-scope">also: {also.join(', ')}</span>
+                      <span className="invite-scope">
+                        {t('invite.also', { names: also.join(', ') })}
+                      </span>
                     )}
                   </div>
                   <button
                     className="row-action row-action-danger"
                     onClick={() => setConfirming(invite.name)}
                   >
-                    Remove
+                    {t('common.remove')}
                   </button>
                 </div>
                 {confirming === invite.name && (
                   <div className="row confirm-row">
                     <span className="confirm-question">
-                      Remove {invite.name}? Their link stops working immediately.
+                      {t('invite.confirmRemove', { name: invite.name })}
                     </span>
                     <button className="row-action" onClick={() => setConfirming(null)}>
-                      Cancel
+                      {t('common.cancel')}
                     </button>
                     <button
                       className="row-action row-action-danger"
                       onClick={() => remove(invite)}
                     >
-                      Remove {invite.name}
+                      {t('invite.removeNamed', { name: invite.name })}
                     </button>
                   </div>
                 )}

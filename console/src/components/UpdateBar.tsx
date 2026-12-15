@@ -1,5 +1,6 @@
 import { useAppStore } from '../store/appStore'
 import { applyUpdate } from '../lib/swUpdate'
+import { useI18n } from '../lib/i18n'
 
 /**
  * "Update available · Reload". Shown only when a newer build's service worker
@@ -8,13 +9,14 @@ import { applyUpdate } from '../lib/swUpdate'
  * reflows the conversation.
  */
 export function UpdateBar() {
+  const { t } = useI18n()
   const updateAvailable = useAppStore((s) => s.updateAvailable)
   if (!updateAvailable) return null
   return (
     <div className="banner banner-update" role="status">
-      Update available
+      {t('app.updateAvailable')}
       <button type="button" className="banner-action" onClick={() => applyUpdate()}>
-        Reload
+        {t('common.reload')}
       </button>
     </div>
   )

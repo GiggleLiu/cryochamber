@@ -1,4 +1,5 @@
 import '@testing-library/jest-dom/vitest'
+import { resetLanguage } from '../lib/i18n'
 
 // JSDOM has no native dialog implementation. Real focus containment is
 // checked in e2e/smoke.spec.ts; unit tests only need its open/close state.
@@ -35,4 +36,5 @@ afterAll(() => {
 
 afterEach(() => {
   localStorage.clear()
+  resetLanguage()
 })

@@ -3,6 +3,7 @@ import type { ChamberStatus } from '../../api/hubClient'
 import { useAppStore } from '../../store/appStore'
 import { isUnauthorized } from '../../api/types'
 import { HtmlTab } from './HtmlTab'
+import { renderUiMessage, useI18n, type UiMessage } from '../../lib/i18n'
 
 /**
  * `plan.md` — read as rendered markdown, edited as its source.
@@ -34,13 +35,14 @@ export function PlanTab({
   closeAttempt?: number
   onDiscardAndClose?: () => void
 }) {
+  const { locale, t } = useI18n()
   const client = useAppStore((s) => s.client)
   const [draft, setDraft] = useState<string | null>(null)
   const [editingChamberId, setEditingChamberId] = useState<string | null>(null)
   const [confirmDiscard, setConfirmDiscard] = useState(false)
   const [closeAfterDiscard, setCloseAfterDiscard] = useState(false)
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<UiMessage | null>(null)
   const lastCloseAttemptRef = useRef(closeAttempt)
 
   const dirty = draft !== null && draft !== status.plan_content
@@ -89,7 +91,7 @@ export function PlanTab({
     } catch (e) {
       if (stale()) return
       if (isUnauthorized(e)) return
-      setError(e instanceof Error ? e.message : 'Could not save the plan.')
+      setError(e instanceof Error ? { raw: e.message } : { key: 'plan.saveError' })
     } finally {
       setBusy(false)
     }
@@ -119,14 +121,14 @@ export function PlanTab({
                 setDraft(status.plan_content)
               }}
             >
-              Edit plan
+              {t('plan.edit')}
               <span className="row-value" aria-hidden="true">
-                markdown
+                {t('plan.markdown')}
               </span>
             </button>
           </div>
         )}
-        <HtmlTab html={status.plan_html} empty="No plan.md in this chamber." />
+        <HtmlTab html={status.plan_html} empty={t('plan.empty')} />
       </>
     )
   }
@@ -135,7 +137,7 @@ export function PlanTab({
     <>
       <textarea
         className="tab-editor"
-        aria-label="Plan markdown"
+        aria-label={t('plan.editorLabel')}
         value={draft}
         disabled={busy}
         spellCheck={false}
@@ -146,16 +148,16 @@ export function PlanTab({
       />
       <div className="group">
         <button className="row" onClick={save} disabled={busy}>
-          Save plan
+          {t('plan.save')}
           <span className="row-value" aria-hidden="true">
-            {busy ? 'Saving…' : 'Applies on the next wake'}
+            {busy ? t('plan.saving') : t('plan.appliesNextWake')}
           </span>
         </button>
         {confirmDiscard ? (
           <div className="row confirm-row">
-            <span className="confirm-question">Discard unsaved changes to plan.md?</span>
+            <span className="confirm-question">{t('plan.confirmDiscard')}</span>
             <button className="row-action" onClick={() => setConfirmDiscard(false)}>
-              Keep editing
+              {t('plan.keepEditing')}
             </button>
             <button
               className="row-action row-action-danger"
@@ -168,18 +170,18 @@ export function PlanTab({
                 if (shouldClose) onDiscardAndClose?.()
               }}
             >
-              Discard
+              {t('plan.discard')}
             </button>
           </div>
         ) : (
           <button className="row" onClick={handleCancel} disabled={busy}>
-            Cancel
+            {t('common.cancel')}
           </button>
         )}
       </div>
       {error && (
         <p className="group-hint" role="alert">
-          {error}
+          {renderUiMessage(error, locale)}
         </p>
       )}
     </>

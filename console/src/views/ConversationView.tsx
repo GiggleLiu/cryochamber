@@ -39,6 +39,7 @@ import { exactTimestamp, initial, messageSeconds, separatorLabel, tileColor } fr
 import { retryOutboxItem } from '../lib/outbox'
 import { InviteSheet, inviteScopeFor } from './InviteSheet'
 import { ControlsSheet } from './ControlsSheet'
+import { renderUiMessage, useI18n, type UiMessage } from '../lib/i18n'
 
 /** Messages this far apart start a new time-stamped block. */
 const GAP_SECONDS = 300
@@ -91,6 +92,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
   hubChamberId: string
   onCopy: (id: string, body: string) => void
 }) {
+  const { t } = useI18n()
   const rich = useMemo(() => isRichMessage(message.body), [message.body])
   const title = useMemo(() => exactTimestamp(message), [message])
   const bg = useMemo(() => tileColor(message.sender), [message.sender])
@@ -121,7 +123,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
               className="bubble-copy"
               onClick={() => onCopy(message.id, message.body)}
             >
-              {isCopied ? 'Copied' : 'Copy'}
+              {isCopied ? t('common.copied') : t('common.copy')}
             </button>
           )}
           <MessageBody source={message.body} fetchBlob={fetchBlob} chamberId={hubChamberId} />
@@ -149,6 +151,7 @@ function SkeletonThread() {
 }
 
 export function ConversationView({ chamberId }: { chamberId: string }) {
+  const { locale, t } = useI18n()
   const chamber = useAppStore((s) => s.chambers.find((c) => c.id === chamberId))
   const messages = useAppStore((s) => s.messagesByChamber[chamberId])
   const outbox = useAppStore((s) => s.outboxByChamber[chamberId])
@@ -184,7 +187,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
     () => inviteScopeFor({ mode, client, hubs }, chamberId),
     [mode, client, hubs, chamberId],
   )
-  const [loadError, setLoadError] = useState<string | null>(null)
+  const [loadError, setLoadError] = useState<UiMessage | null>(null)
   const [failedLoadKind, setFailedLoadKind] = useState<'initial' | 'earlier' | null>(null)
   const [retryToken, setRetryToken] = useState(0)
   const [reconcileToken, setReconcileToken] = useState(0)
@@ -398,7 +401,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
         useAppStore.getState().pruneChamber(reqChamberId, ACCESS_REVOKED_NOTICE)
       } else if (!isUnauthorized(error)) {
         setFailedLoadKind('earlier')
-        setLoadError('Could not load earlier messages. Check your connection and try again.')
+        setLoadError({ key: 'conv.loadEarlierError' })
       }
     } finally {
       if (mountedRef.current && earlierReqIdRef.current === reqId) setLoadingEarlier(false)
@@ -411,25 +414,25 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
   }
 
   const openTranscript = useCallback(
-    async (title: string, relPath: string) => {
+    async (caller: string, relPath: string) => {
       const activeClient = clientRef.current
       if (!activeClient) return
       const reqId = ++transcriptReqRef.current
-      setTranscriptSheet({ title, body: null, error: null })
+      setTranscriptSheet({ caller, body: null, error: null })
       const url = `/api/chambers/${encodeURIComponent(hubChamberId)}/file?path=${encodeURIComponent(relPath)}`
       try {
         const text = activeClient.fetchTextFor
           ? await activeClient.fetchTextFor(chamberId, url)
           : await (await activeClient.fetchBlobFor(chamberId, url)).text()
         if (transcriptReqRef.current !== reqId || activeChamber.current !== chamberId) return
-        setTranscriptSheet({ title, body: text, error: null })
+        setTranscriptSheet({ caller, body: text, error: null })
       } catch (err) {
         if (transcriptReqRef.current !== reqId || activeChamber.current !== chamberId) return
         if (isUnauthorized(err)) return
         setTranscriptSheet({
-          title,
+          caller,
           body: null,
-          error: 'Could not load the call transcript. Check your connection and try again.',
+          error: { key: 'conv.loadTranscriptError' },
         })
       }
     },
@@ -437,8 +440,8 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
   )
 
   const handleOpenTranscript = useCallback(
-    (title: string, relPath: string) => {
-      void openTranscript(title, relPath)
+    (caller: string, relPath: string) => {
+      void openTranscript(caller, relPath)
     },
     [openTranscript],
   )
@@ -671,8 +674,8 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
         setFailedLoadKind('initial')
         setLoadError(
           e instanceof ApiError && e.hubSaid
-            ? e.message
-            : 'Check your connection and try again.',
+            ? { raw: e.message }
+            : { key: 'conv.loadErrorDetail' },
         )
       })
     return () => {
@@ -719,19 +722,19 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
     ? {
         active: !composerOpen,
         label: activeCallHere
-          ? 'Return to call'
+          ? t('conv.returnToCall')
           : activeRingHere && isOwner
-            ? 'Answer'
+            ? t('conv.answer')
             : latestMissedCall && isOwner
-              ? 'Call back'
-              : 'Call',
+              ? t('conv.callBack')
+              : t('conv.call'),
         ariaLabel: activeCallHere
-          ? 'Return to call'
+          ? t('conv.returnToCall')
           : activeRingHere && isOwner
-            ? `Answer ${chamber.name}`
+            ? t('conv.answerChamber', { name: chamber.name })
             : latestMissedCall && isOwner
-              ? `Call back ${chamber.name}`
-              : `Call ${chamber.name}`,
+              ? t('conv.callBackChamber', { name: chamber.name })
+              : t('conv.callChamber', { name: chamber.name }),
         variant: activeCallHere
           ? 'live'
           : (activeRingHere || latestMissedCall) && isOwner
@@ -748,7 +751,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
       <header className="topbar">
         <button
           className="icon-btn bar-start"
-          aria-label="Back"
+          aria-label={t('common.back')}
           onClick={() => navigate({ name: 'projects' })}
         >
           <ChevronLeft />
@@ -761,24 +764,24 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
           {voiceEnabled && (
             <span className="topbar-sub">
               {activeCallHere
-                ? 'Live call in progress'
+                ? t('conv.voiceInProgress')
                 : !voiceCallable
-                  ? 'Offline — voice unavailable'
+                  ? t('conv.voiceOffline')
                   : chamber.agentRunning
-                    ? 'Agent working · Voice ready'
-                    : 'Voice ready 24/7'}
+                    ? t('conv.voiceAgentWorking')
+                    : t('conv.voiceReady')}
             </span>
           )}
         </div>
         <div className="topbar-actions">
           {isOwner && (
             <>
-              <button className="icon-btn" aria-label="Invite" onClick={() => setSheet('invite')}>
+              <button className="icon-btn" aria-label={t('conv.invite')} onClick={() => setSheet('invite')}>
                 <UserPlus />
               </button>
               <button
                 className="icon-btn"
-                aria-label="Chamber controls"
+                aria-label={t('conv.controls')}
                 onClick={() => setSheet('controls')}
               >
                 <Dots />
@@ -794,8 +797,8 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
             <div className="alert" role="alert">
               <AlertCircle size={18} />
               <div className="alert-body">
-                <strong>Couldn’t load this conversation.</strong>
-                <p className="alert-detail">{loadError}</p>
+                <strong>{t('conv.loadErrorTitle')}</strong>
+                <p className="alert-detail">{renderUiMessage(loadError, locale)}</p>
                 <button
                   className="alert-action"
                   onClick={() => {
@@ -806,7 +809,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
                     }
                   }}
                 >
-                  Try again
+                  {t('common.retry')}
                 </button>
               </div>
             </div>
@@ -817,13 +820,13 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
           {loaded && messages.length === 0 && !loadError && (
             <div className="empty-state">
               {voiceEnabled ? <Phone size={40} /> : <Message size={40} />}
-              <h2>{voiceEnabled ? 'Ready to talk' : 'No messages yet'}</h2>
+              <h2>{voiceEnabled ? t('conv.readyToTalk') : t('conv.noMessagesYet')}</h2>
               <p>
                 {voiceEnabled
                   ? canAct
-                    ? 'Tap Call below to talk about this project, or switch to the keyboard to send a note.'
-                    : 'Tap Call below to start a live voice call about this project.'
-                  : 'Send the first instruction and this project’s agent picks it up.'}
+                    ? t('conv.emptyVoiceCanAct')
+                    : t('conv.emptyVoiceReadOnly')
+                  : t('conv.emptyTextOnly')}
               </p>
             </div>
           )}
@@ -836,10 +839,10 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
               disabled={loadingEarlier}
             >
               {loadingEarlier
-                ? 'Loading earlier messages…'
+                ? t('conv.loadingEarlier')
                 : firstVisible > 0
-                  ? `Earlier messages (${firstVisible})`
-                  : 'Earlier messages'}
+                  ? t('conv.earlierCount', { count: firstVisible })
+                  : t('conv.earlier')}
             </button>
           )}
 
@@ -862,7 +865,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
               <Fragment key={m.id}>
                 {gap && (
                   <div className="time-pill">
-                    {separatorLabel(seconds, undefined, prev ? messageSeconds(prev) : undefined)}
+                    {separatorLabel(seconds, undefined, prev ? messageSeconds(prev) : undefined, locale)}
                   </div>
                 )}
                 {isCallSummary ? (
@@ -908,15 +911,16 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
                   <MessageBody source={o.body} chamberId={hubChamberId} />
                 </div>
                 {o.state === 'sending' ? (
-                  <div className="send-state">Sending…</div>
+                  <div className="send-state">{t('conv.sending')}</div>
                 ) : o.state === 'sent' ? (
-                  <div className="send-state">Sent</div>
+                  <div className="send-state">{t('conv.sent')}</div>
                 ) : (
                   <button
                     className="send-state send-failed"
                     onClick={() => retryOutboxItem(o)}
                   >
-                    Failed — tap to retry{o.error ? ` · ${o.error}` : ''}
+                    {t('conv.failedRetry')}
+                    {o.error ? ` · ${o.error}` : ''}
                   </button>
                 )}
               </div>
@@ -930,7 +934,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
             onClick={() => scrollToLatest()}
           >
             <ArrowDown size={16} />
-            {hasNew ? 'New messages' : 'Latest'}
+            {hasNew ? t('conv.newMessages') : t('conv.latest')}
           </button>
         )}
       </div>
@@ -940,11 +944,11 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
           {(!voiceEnabled || composerOpen) &&
             (chamber.running === false ? (
               <p className="asleep-note is-stopped" role="status">
-                Chamber is not running — messages will wait in its inbox until it is started
+                {t('conv.chamberStopped')}
               </p>
             ) : !chamber.agentRunning ? (
               <p className="asleep-note" role="status">
-                {`Agent is asleep — messages will be read at the next wake${
+                {`${t('conv.agentAsleep')}${
                   chamber.nextWakeDisplay ? ` · ${chamber.nextWakeDisplay}` : ''
                 }`}
               </p>
@@ -961,25 +965,29 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
             <button
               type="button"
               className={`visitor-call-hero${activeCallHere ? ' is-live' : ''}`}
-              aria-label={activeCallHere ? 'Return to call' : `Call ${chamber.name}`}
+              aria-label={
+                activeCallHere
+                  ? t('conv.returnToCall')
+                  : t('conv.callChamber', { name: chamber.name })
+              }
               disabled={!activeCallHere && !voiceCallable}
               onClick={handlePrimaryTalk}
             >
               {activeCallHere ? (
                 <>
                   <span className="voice-live-dot" aria-hidden="true" />
-                  <span className="voice-talk-label">Return to call</span>
+                  <span className="voice-talk-label">{t('conv.returnToCall')}</span>
                 </>
               ) : (
                 <>
                   <Phone size={20} />
-                  <span className="voice-talk-label">Call</span>
+                  <span className="voice-talk-label">{t('conv.call')}</span>
                 </>
               )}
             </button>
           ) : (
             <p className="visitor-readonly-note" role="status">
-              Discuss-only link — voice calls are not enabled on this hub yet.
+              {t('conv.visitorNoVoice')}
             </p>
           )}
         </div>

@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react'
+import { t } from '../lib/i18n'
 import { AlertCircle } from './Icon'
 
 export class ErrorBoundary extends Component<
@@ -20,10 +21,10 @@ export class ErrorBoundary extends Component<
       return (
         <div className="empty-state" role="alert">
           <AlertCircle size={40} />
-          <h2>Something went wrong</h2>
-          <p>The console hit an unexpected error.</p>
+          <h2>{t('app.errorTitle')}</h2>
+          <p>{t('app.errorBody')}</p>
           <button type="button" className="btn-primary" onClick={() => window.location.reload()}>
-            Reload
+            {t('common.reload')}
           </button>
         </div>
       )

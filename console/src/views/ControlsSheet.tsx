@@ -10,20 +10,81 @@ import { HtmlTab } from './controls/HtmlTab'
 import { PlanTab } from './controls/PlanTab'
 import { SettingsTab } from './controls/SettingsTab'
 import { LogTab } from './controls/LogTab'
+import {
+  renderUiMessage,
+  t as tr,
+  useI18n,
+  type Locale,
+  type MessageKey,
+  type UiMessage,
+} from '../lib/i18n'
 
 const WORKSPACE_TABS = ['Plan', 'Notes', 'Todos', 'Log'] as const
 export type WorkspaceTab = (typeof WORKSPACE_TABS)[number]
 export type ControlsSection = 'Workspace' | 'Settings'
 
 /** What the hub said, when it said nothing: the panel's status words. */
-const FALLBACK_MESSAGE: Record<LifecycleAction, string> = {
-  start: 'started',
-  stop: 'stopped',
-  restart: 'restarted',
-  reset: 'reset',
-  archive: 'archived',
-  unarchive: 'unarchived',
-  delete: 'deleted',
+const FALLBACK_KEY: Record<LifecycleAction, MessageKey> = {
+  start: 'controls.fallback.start',
+  stop: 'controls.fallback.stop',
+  restart: 'controls.fallback.restart',
+  reset: 'controls.fallback.reset',
+  archive: 'controls.fallback.archive',
+  unarchive: 'controls.fallback.unarchive',
+  delete: 'controls.fallback.delete',
+}
+
+const ACTION_VERB_KEY: Record<LifecycleAction, MessageKey> = {
+  start: 'controls.actionVerb.start',
+  stop: 'controls.actionVerb.stop',
+  restart: 'controls.actionVerb.restart',
+  reset: 'controls.actionVerb.reset',
+  archive: 'controls.actionVerb.archive',
+  unarchive: 'controls.actionVerb.unarchive',
+  delete: 'controls.actionVerb.delete',
+}
+
+const BARE_LIFECYCLE_RESULT = new Map<string, MessageKey>([
+  ['started', 'controls.fallback.start'],
+  ['stopped', 'controls.fallback.stop'],
+  ['restarted', 'controls.fallback.restart'],
+  ['reset', 'controls.fallback.reset'],
+  ['archived', 'controls.fallback.archive'],
+  ['unarchived', 'controls.fallback.unarchive'],
+  ['deleted', 'controls.fallback.delete'],
+])
+
+function lifecycleNoticeMessage(action: LifecycleAction, rawMessage?: string): UiMessage {
+  const trimmed = rawMessage?.trim() ?? ''
+  if (!trimmed) return { key: FALLBACK_KEY[action] }
+  return { raw: trimmed }
+}
+
+function renderLifecycleNotice(notice: UiMessage | null, locale: Locale): string | null {
+  if (!notice) return null
+  if ('key' in notice) return renderUiMessage(notice, locale)
+  if (locale === 'en') return notice.raw
+  const bareKey = BARE_LIFECYCLE_RESULT.get(notice.raw.toLowerCase())
+  if (bareKey) return tr(bareKey, undefined, locale)
+  const resetMatch = /^Reset: logs archived to (.+)$/.exec(notice.raw)
+  if (resetMatch) return tr('controls.resetArchivedTo', { path: resetMatch[1] }, locale)
+  return renderUiMessage(notice, locale)
+}
+
+type ActionErrorState = UiMessage | { lifecycleAction: LifecycleAction; name: string }
+
+const STATE_KEY: Record<'Working' | 'Asleep' | 'Stopped' | 'Archived', MessageKey> = {
+  Working: 'controls.state.Working',
+  Asleep: 'controls.state.Asleep',
+  Stopped: 'controls.state.Stopped',
+  Archived: 'controls.state.Archived',
+}
+
+const TAB_KEY: Record<WorkspaceTab, MessageKey> = {
+  Plan: 'controls.tab.Plan',
+  Notes: 'controls.tab.Notes',
+  Todos: 'controls.tab.Todos',
+  Log: 'controls.tab.Log',
 }
 
 export function statePillLabel(
@@ -58,16 +119,17 @@ export function ControlsSheet({
   archived: boolean
   onClose: () => void
 }) {
+  const { locale, t } = useI18n()
   const client = useAppStore((s) => s.client)
   const activeCallChamberId = useAppStore((s) => s.activeCallChamberId)
   const [status, setStatus] = useState<ChamberStatus | null>(null)
-  const [notice, setNotice] = useState<string | null>(null)
+  const [notice, setNotice] = useState<UiMessage | null>(null)
   // Two error slots, not one. The hub emits `status` every few seconds while a
   // session runs, and each one refetches; a shared slot let a successful
   // refetch wipe the refusal an action had just reported, seconds after the
   // operator pressed the button and without them touching anything.
-  const [loadError, setLoadError] = useState<string | null>(null)
-  const [actionError, setActionError] = useState<string | null>(null)
+  const [loadError, setLoadError] = useState<UiMessage | null>(null)
+  const [actionError, setActionError] = useState<ActionErrorState | null>(null)
   const [pending, setPending] = useState(false)
   const [confirmAction, setConfirmAction] = useState<'reset' | 'stop' | 'delete' | null>(null)
   // The detail sheet on top of this one, if any. `Workspace` unifies Plan,
@@ -88,7 +150,7 @@ export function ControlsSheet({
       setLoadError(null)
     } catch (e) {
       if (isUnauthorized(e)) return
-      setLoadError(`Could not load ${chamberName}. Check your connection and try again.`)
+      setLoadError({ key: 'controls.loadError', vars: { name: chamberName } })
     }
   }, [client, chamberId, chamberName])
 
@@ -122,7 +184,7 @@ export function ControlsSheet({
       // The refetch comes first and the verdict after it: no optimistic UI, so
       // the pill only moves once `GET /status` says it moved.
       await load()
-      setNotice(result.message || FALLBACK_MESSAGE[action])
+      setNotice(lifecycleNoticeMessage(action, result.message))
     } catch (e) {
       if (isUnauthorized(e)) return
       // A refusal reaches here too now (the client throws on `{ok:false}`), so
@@ -132,8 +194,8 @@ export function ControlsSheet({
       // `HTTP 502` tells the operator nothing they can act on.
       setActionError(
         e instanceof ApiError && e.hubSaid
-          ? e.message
-          : `Could not ${action} ${chamberName}. Check your connection and try again.`,
+          ? { raw: e.message }
+          : { lifecycleAction: action, name: chamberName },
       )
     } finally {
       setPending(false)
@@ -168,43 +230,55 @@ export function ControlsSheet({
 
   const pill = status ? statePillLabel(status, archived) : null
   // One alert line: what the operator just did outranks a stale load failure.
-  const alert = actionError ?? loadError
+  const renderedActionError = actionError
+    ? 'lifecycleAction' in actionError
+      ? t('controls.actionError', {
+          action: t(ACTION_VERB_KEY[actionError.lifecycleAction]),
+          name: actionError.name,
+        })
+      : renderUiMessage(actionError, locale)
+    : null
+  const alert = renderedActionError ?? renderUiMessage(loadError, locale)
+  const renderedNotice = renderLifecycleNotice(notice, locale)
   const inActiveCall = activeCallChamberId === chamberId
 
+  const sectionTitle =
+    section === 'Workspace' ? t('controls.workspace') : section === 'Settings' ? t('controls.settings') : ''
+
   return (
-    <Sheet title={chamberName} label="Chamber controls" onClose={onClose}>
+    <Sheet title={chamberName} label={t('controls.label')} onClose={onClose}>
       {alert && (
         <p className="alert" role="alert">
           <AlertCircle size={18} />
           <span className="alert-body">{alert}</span>
         </p>
       )}
-      {notice && (
+      {renderedNotice && (
         <p className="sheet-toast" role="status">
-          {notice}
+          {renderedNotice}
         </p>
       )}
 
       {status === null ? (
         // Nothing to say twice: a failed load has already said it in the alert.
-        loadError ? null : <p className="tab-empty">Loading…</p>
+        loadError ? null : <p className="tab-empty">{t('common.loading')}</p>
       ) : (
         <>
           <div className="group">
             <div className="row">
-              State
-              <span className={`row-value state-${pill!.toLowerCase()}`}>{pill}</span>
+              {t('controls.state')}
+              <span className={`row-value state-${pill!.toLowerCase()}`}>{t(STATE_KEY[pill!])}</span>
             </div>
             {status.running && status.next_wake && (
               <div className="row">
-                Next wake
+                {t('controls.nextWake')}
                 <span className="row-value">{status.next_wake}</span>
               </div>
             )}
             {status.completed && (
               <div className="row">
-                Plan
-                <span className="row-value">✓ complete</span>
+                {t('controls.plan')}
+                <span className="row-value">{t('controls.planComplete')}</span>
               </div>
             )}
             <div className="action-strip">
@@ -215,7 +289,7 @@ export function ControlsSheet({
                   disabled={pending}
                   onClick={() => act('unarchive')}
                 >
-                  Unarchive
+                  {t('controls.unarchive')}
                 </button>
               ) : (
                 <>
@@ -229,7 +303,7 @@ export function ControlsSheet({
                           status.agent_running ? setConfirmAction('stop') : void act('stop')
                         }
                       >
-                        Stop
+                        {t('controls.stop')}
                       </button>
                       <button
                         type="button"
@@ -237,7 +311,7 @@ export function ControlsSheet({
                         disabled={pending}
                         onClick={() => act('restart')}
                       >
-                        Restart
+                        {t('controls.restart')}
                       </button>
                     </>
                   ) : (
@@ -248,7 +322,7 @@ export function ControlsSheet({
                         disabled={pending}
                         onClick={() => act('start')}
                       >
-                        Start
+                        {t('controls.start')}
                       </button>
                       <button
                         type="button"
@@ -256,7 +330,7 @@ export function ControlsSheet({
                         disabled={pending}
                         onClick={() => act('archive')}
                       >
-                        Archive
+                        {t('controls.archive')}
                       </button>
                     </>
                   )}
@@ -269,35 +343,35 @@ export function ControlsSheet({
             <div className="group">
               <div className="row confirm-row">
                 <span className="confirm-question">
-                  Stop {chamberName} while the agent is working? The active session will be interrupted.
+                  {t('controls.confirmStop', { name: chamberName })}
                 </span>
                 <button className="row-action" onClick={() => setConfirmAction(null)}>
-                  Cancel
+                  {t('common.cancel')}
                 </button>
                 <button
                   className="row-action row-action-danger"
                   disabled={pending}
                   onClick={() => act('stop')}
                 >
-                  Stop {chamberName}
+                  {t('controls.stopNamed', { name: chamberName })}
                 </button>
               </div>
             </div>
           )}
 
-          <p className="group-label">Detail</p>
+          <p className="group-label">{t('controls.detail')}</p>
           <div className="group">
             <button className="row row-nav" onClick={openWorkspace}>
-              Workspace
+              {t('controls.workspace')}
               <span className="row-value" aria-hidden="true">
-                Plan · Notes · Todos · Log
+                {t('controls.workspaceSub')}
               </span>
               <span className="row-chevron" aria-hidden="true">
                 ›
               </span>
             </button>
             <button className="row row-nav" onClick={() => setSection('Settings')}>
-              Settings
+              {t('controls.settings')}
               <span className="row-chevron" aria-hidden="true">
                 ›
               </span>
@@ -305,24 +379,22 @@ export function ControlsSheet({
           </div>
 
           <details className="group group-spaced settings-disclosure">
-            <summary className="row">Danger zone</summary>
+            <summary className="row">{t('controls.dangerZone')}</summary>
             {!archived &&
               (confirmAction === 'reset' ? (
                 <div className="row confirm-row">
                   <span className="confirm-question">
-                    Reset {chamberName}? Stops the chamber and archives all messages, call history,
-                    notes, todos, and logs to history/ (cryo.toml and plan.md are kept). It stays
-                    stopped until you start it again.
+                    {t('controls.confirmReset', { name: chamberName })}
                   </span>
                   <button className="row-action" onClick={() => setConfirmAction(null)}>
-                    Cancel
+                    {t('common.cancel')}
                   </button>
                   <button
                     className="row-action row-action-danger"
                     disabled={pending}
                     onClick={() => act('reset')}
                   >
-                    Reset {chamberName}
+                    {t('controls.resetNamed', { name: chamberName })}
                   </button>
                 </div>
               ) : (
@@ -332,9 +404,9 @@ export function ControlsSheet({
                   disabled={pending}
                   onClick={() => setConfirmAction('reset')}
                 >
-                  Reset chamber…
+                  {t('controls.resetButton')}
                   <span className="row-value" aria-hidden="true">
-                    Clear history
+                    {t('controls.clearHistory')}
                   </span>
                 </button>
               ))}
@@ -342,18 +414,18 @@ export function ControlsSheet({
               <div className="row confirm-row">
                 <span className="confirm-question">
                   {status.managed_by_hub === false
-                    ? `Remove ${chamberName} from Cryohub? Stops the chamber and unregisters it. Files on disk are kept.`
-                    : `Delete ${chamberName} permanently? Stops the chamber and deletes its directory, messages, call history, notes, and any cloned repo. This cannot be undone.`}
+                    ? t('controls.confirmUnregister', { name: chamberName })
+                    : t('controls.confirmDelete', { name: chamberName })}
                 </span>
                 <button className="row-action" onClick={() => setConfirmAction(null)}>
-                  Cancel
+                  {t('common.cancel')}
                 </button>
                 <button
                   className="row-action row-action-danger"
                   disabled={pending}
                   onClick={() => act('delete')}
                 >
-                  Delete {chamberName}
+                  {t('controls.deleteNamed', { name: chamberName })}
                 </button>
               </div>
             ) : (
@@ -363,13 +435,13 @@ export function ControlsSheet({
                 disabled={pending || inActiveCall}
                 onClick={() => setConfirmAction('delete')}
               >
-                Delete chamber…
+                {t('controls.deleteButton')}
                 <span className="row-value" aria-hidden="true">
                   {inActiveCall
-                    ? 'End call first'
+                    ? t('controls.endCallFirst')
                     : status.managed_by_hub === false
-                      ? 'Unregister'
-                      : 'Remove permanently'}
+                      ? t('controls.unregister')
+                      : t('controls.removePermanently')}
                 </span>
               </button>
             )}
@@ -379,13 +451,13 @@ export function ControlsSheet({
 
       {section !== null && status !== null && (
         <Sheet
-          title={section}
-          label={`${chamberName} ${section}`}
+          title={sectionTitle}
+          label={`${chamberName} ${sectionTitle}`}
           onClose={closeDetailSheet}
         >
           {section === 'Workspace' && (
             <>
-              <div className="workspace-tabs" role="tablist" aria-label="Workspace sections">
+              <div className="workspace-tabs" role="tablist" aria-label={t('controls.workspaceSections')}>
                 {WORKSPACE_TABS.map((tab) => (
                   <button
                     key={tab}
@@ -395,11 +467,11 @@ export function ControlsSheet({
                     className={`workspace-tab${workspaceTab === tab ? ' is-active' : ''}`}
                     onClick={() => selectWorkspaceTab(tab)}
                   >
-                    {tab}
+                    {t(TAB_KEY[tab])}
                   </button>
                 ))}
               </div>
-              <div role="tabpanel" aria-label={workspaceTab}>
+              <div role="tabpanel" aria-label={t(TAB_KEY[workspaceTab])}>
                 {workspaceTab === 'Plan' && (
                   <PlanTab
                     key={chamberId}
@@ -421,7 +493,7 @@ export function ControlsSheet({
                   />
                 )}
                 {workspaceTab === 'Notes' && (
-                  <HtmlTab html={status.notes_html} empty="No NOTES.md in this chamber." />
+                  <HtmlTab html={status.notes_html} empty={t('controls.noNotes')} />
                 )}
                 {workspaceTab === 'Todos' && <TodosTab chamberId={chamberId} />}
                 {workspaceTab === 'Log' && (

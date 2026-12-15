@@ -4,6 +4,7 @@ import 'katex/dist/katex.min.css'
 import './styles.css'
 import App from './App'
 import { applyStoredTheme } from './lib/theme'
+import { applyStoredLanguage } from './lib/i18n'
 import { wireUpdateFlow } from './lib/swUpdate'
 import { isTauri } from './lib/env'
 import { setAppRuntime } from './lib/appBoot'
@@ -11,8 +12,10 @@ import { makeTauriRuntime } from './lib/tauriRuntime'
 import { useAppStore } from './store/appStore'
 import { flushCachedState } from './store/cache'
 
-// Before the first paint: a dark-mode user must never see a white flash.
+// Before the first paint: a dark-mode user must never see a white flash,
+// and the chosen/detected language is set on <html lang> immediately.
 applyStoredTheme()
+applyStoredLanguage()
 
 // Track the visual viewport height so mobile virtual keyboards (especially on
 // iOS Safari, where `100vh`/`100dvh` may not shrink while typing) keep the

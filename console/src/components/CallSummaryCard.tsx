@@ -1,6 +1,7 @@
 import { memo } from 'react'
 import type { ChamberMessage } from '../api/types'
 import { exactTimestamp } from '../lib/format'
+import { useI18n } from '../lib/i18n'
 import { MessageBody } from './MessageBody'
 import { Phone } from './Icon'
 
@@ -21,8 +22,10 @@ export const CallSummaryCard = memo(function CallSummaryCard({
   message: ChamberMessage
   fetchBlob?: (url: string) => Promise<Blob>
   hubChamberId: string
-  onOpenTranscript: (title: string, relPath: string) => void
+  onOpenTranscript: (caller: string, relPath: string) => void
 }) {
+  const { t } = useI18n()
+  const caller = message.callMeta?.caller ?? message.sender
   return (
     <article className="call-summary-card" title={exactTimestamp(message)}>
       <header className="call-summary-head">
@@ -30,7 +33,7 @@ export const CallSummaryCard = memo(function CallSummaryCard({
           <Phone size={15} />
         </span>
         <div className="call-summary-meta">
-          <strong>Voice call with {message.callMeta?.caller ?? message.sender}</strong>
+          <strong>{t('callCard.voiceCallWith', { caller })}</strong>
           {message.callMeta && (
             <span className="call-summary-duration">
               {formatCallDuration(message.callMeta.duration_secs)}
@@ -42,13 +45,10 @@ export const CallSummaryCard = memo(function CallSummaryCard({
             type="button"
             className="call-summary-transcript-btn"
             onClick={() =>
-              onOpenTranscript(
-                `Call with ${message.callMeta!.caller}`,
-                message.callMeta!.transcript!,
-              )
+              onOpenTranscript(message.callMeta!.caller, message.callMeta!.transcript!)
             }
           >
-            Transcript
+            {t('callCard.transcript')}
           </button>
         )}
       </header>
