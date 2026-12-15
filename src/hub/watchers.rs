@@ -161,6 +161,52 @@ impl WatcherRegistry {
     }
 }
 
+/// Read only newly appended lines from `log_path` since `last_size`.
+///
+/// Uses `metadata().len()` first so idle 500ms ticks perform zero file opens,
+/// zero reads, and zero allocations, then seeks directly to `last_size` when
+/// the file has grown. Returns `(rotated, new_lines)`.
+fn tail_log_delta(log_path: &Path, last_size: &mut u64) -> (bool, Vec<String>) {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let Ok(meta) = std::fs::metadata(log_path) else {
+        return (false, Vec::new());
+    };
+    let size = meta.len();
+    let mut rotated = false;
+    // Detect truncation / rotation (e.g. `cryo clean` or archive step replaced
+    // the file with a smaller one). Without this branch the tailer would be
+    // stuck forever waiting for the old length to be re-reached.
+    if size < *last_size {
+        rotated = true;
+        *last_size = 0;
+    }
+    if size <= *last_size {
+        return (rotated, Vec::new());
+    }
+    let Ok(mut file) = std::fs::File::open(log_path) else {
+        return (rotated, Vec::new());
+    };
+    if file.seek(SeekFrom::Start(*last_size)).is_err() {
+        return (rotated, Vec::new());
+    }
+    let mut new_bytes = Vec::new();
+    if file.read_to_end(&mut new_bytes).is_err() || new_bytes.is_empty() {
+        return (rotated, Vec::new());
+    }
+    *last_size = last_size.saturating_add(new_bytes.len() as u64);
+    let mut lines = Vec::new();
+    for line in new_bytes.split(|b| *b == b'\n') {
+        if !line.is_empty() {
+            let text = String::from_utf8_lossy(line).into_owned();
+            if !text.trim().is_empty() {
+                lines.push(text);
+            }
+        }
+    }
+    (rotated, lines)
+}
+
 fn spawn_watcher(
     chamber_id: String,
     chamber_name: String,
@@ -239,34 +285,18 @@ fn spawn_watcher(
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
-            if let Ok(bytes) = std::fs::read(&log_path) {
-                let size = bytes.len() as u64;
-                // Detect truncation / rotation (e.g. `cryo clean` or archive
-                // step replaced the file with a smaller one). Without this
-                // branch the tailer would be stuck forever waiting for the
-                // old length to be re-reached.
-                if size < last_size {
-                    let _ = tx_log.send(SseEvent::LogLine {
-                        chamber_id: id_log.clone(),
-                        line: "--- log rotated ---".to_string(),
-                    });
-                    last_size = 0;
-                }
-                if size > last_size {
-                    let new_bytes = &bytes[last_size as usize..];
-                    for line in new_bytes.split(|b| *b == b'\n') {
-                        if !line.is_empty() {
-                            let text = String::from_utf8_lossy(line).into_owned();
-                            if !text.trim().is_empty() {
-                                let _ = tx_log.send(SseEvent::LogLine {
-                                    chamber_id: id_log.clone(),
-                                    line: text,
-                                });
-                            }
-                        }
-                    }
-                    last_size = size;
-                }
+            let (rotated, new_lines) = tail_log_delta(&log_path, &mut last_size);
+            if rotated {
+                let _ = tx_log.send(SseEvent::LogLine {
+                    chamber_id: id_log.clone(),
+                    line: "--- log rotated ---".to_string(),
+                });
+            }
+            for text in new_lines {
+                let _ = tx_log.send(SseEvent::LogLine {
+                    chamber_id: id_log.clone(),
+                    line: text,
+                });
             }
             if let Ok(content) = std::fs::read_to_string(&state_path) {
                 if content != last_state {

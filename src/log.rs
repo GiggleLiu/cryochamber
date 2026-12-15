@@ -85,6 +85,47 @@ pub(crate) fn current_session(contents: &str) -> Option<&str> {
         .map(|&start| &contents[start..])
 }
 
+/// Read the current (most recent) session from `cryo.log` by scanning from the
+/// tail in growing chunks instead of loading the entire log history into memory.
+pub(crate) fn read_current_session_tail(log_path: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = fs::File::open(log_path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len == 0 {
+        return None;
+    }
+
+    let mut window: u64 = 64 * 1024;
+    loop {
+        let start = file_len.saturating_sub(window);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut buf = Vec::with_capacity((file_len - start) as usize);
+        file.read_to_end(&mut buf).ok()?;
+
+        // When reading mid-file (`start > 0`), advance past the first newline so
+        // we never split a multi-byte UTF-8 sequence and every matched delimiter
+        // is genuinely line-anchored.
+        let slice = if start > 0 {
+            match buf.iter().position(|&b| b == b'\n') {
+                Some(nl) => &buf[nl + 1..],
+                None => &[][..],
+            }
+        } else {
+            &buf[..]
+        };
+
+        let text = String::from_utf8_lossy(slice);
+        if let Some(session) = current_session(&text) {
+            return Some(session.to_owned());
+        }
+        if start == 0 {
+            return None;
+        }
+        window = window.saturating_mul(4);
+    }
+}
+
 /// Read the last `n` sessions from `cryo.log` as a single string, preserving
 /// their `--- CRYO SESSION … ---` / `--- CRYO END ---` delimiters. If fewer
 /// than `n` sessions exist, returns everything from the first session onwards.

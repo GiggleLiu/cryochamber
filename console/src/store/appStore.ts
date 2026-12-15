@@ -169,7 +169,8 @@ export interface ActiveCallBarSnapshot {
   hubLabel?: string
   phase: string
   statusText: string
-  elapsed: number
+  startedAtMs: number | null
+  endedElapsed: number | null
   muted: boolean
   warning: string | null
   handoffNote: string | null

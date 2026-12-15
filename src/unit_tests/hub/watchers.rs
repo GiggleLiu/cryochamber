@@ -144,3 +144,33 @@ fn drop_watcher_allows_ensure_watching_to_rebuild() {
     }
     assert_eq!(reg.inner.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn tail_log_delta_reads_only_appended_bytes_and_handles_rotation() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("cryo.log");
+    std::fs::write(&log, "line 1\n").unwrap();
+    let mut offset = log.metadata().unwrap().len();
+
+    // Unchanged file yields no rotation and no lines.
+    assert_eq!(tail_log_delta(&log, &mut offset), (false, Vec::new()));
+
+    // Appending new lines returns only the delta and advances offset.
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        writeln!(f, "line 2\n   \nline 3").unwrap();
+    }
+    assert_eq!(
+        tail_log_delta(&log, &mut offset),
+        (false, vec!["line 2".to_string(), "line 3".to_string()])
+    );
+    assert_eq!(tail_log_delta(&log, &mut offset), (false, Vec::new()));
+
+    // Truncating / rotating reports rotated=true and reads from start.
+    std::fs::write(&log, "fresh\n").unwrap();
+    assert_eq!(
+        tail_log_delta(&log, &mut offset),
+        (true, vec!["fresh".to_string()])
+    );
+}

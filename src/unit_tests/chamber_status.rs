@@ -648,3 +648,63 @@ fn session_lookup_handles_clock_rollback_and_equal_timestamps() {
         Some(3)
     );
 }
+
+#[test]
+fn overview_skips_old_corrupt_files_and_excludes_call_request_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = MessageStore::new(dir.path().to_path_buf());
+    store.ensure_dirs().unwrap();
+
+    // Plant an older corrupt standard-named inbox file: reverse-chronological
+    // early exit should stop after reading the newer valid human message and
+    // never fail or waste I/O on ancient files.
+    std::fs::write(
+        dir.path()
+            .join("messages/inbox/archive/2026-01-01T00-00-00_ancient_0001.md"),
+        [0xff, 0xfe],
+    )
+    .unwrap();
+    write_inbox_msg(
+        dir.path(),
+        "human",
+        "latest user note",
+        "2026-05-01T12:00:00",
+    );
+    write_outbox_msg(
+        dir.path(),
+        "agent",
+        "older agent question",
+        "2026-05-01T11:00:00",
+        true,
+    );
+    // Newer owner-only call_request must NOT leak into last_message_preview.
+    let mut call_req = test_message("agent", "private call brief", "2026-05-01T12:05:00");
+    call_req
+        .metadata
+        .insert("kind".into(), "call_request".into());
+    store.send_out(&call_req).unwrap();
+
+    let ov = overview(dir.path());
+    assert!(!ov.has_open_question);
+    assert_eq!(ov.last_message_preview.as_deref(), Some("latest user note"));
+}
+
+#[test]
+fn read_current_session_tail_handles_large_multi_session_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = crate::log::log_path(dir.path());
+    let mut text = String::from("--- CRYO SESSION 1 | 2026-04-20T10:00:00 ---\ntask: old task\n");
+    // Pad > 80 KiB so the 64 KiB tail window must seek mid-file.
+    for _ in 0..2000 {
+        text.push_str("[10:00:01] some verbose log event line padding 1234567890\n");
+    }
+    text.push_str("--- CRYO END ---\n");
+    text.push_str("--- CRYO SESSION 2 | 2026-04-20T12:00:00 ---\ntask: latest task\n");
+    text.push_str("[12:00:01] hibernate: plan complete, exit=0, summary=\"done\"\n");
+    text.push_str("--- CRYO END ---\n");
+    std::fs::write(&log, text).unwrap();
+
+    let ov = overview(dir.path());
+    assert_eq!(ov.task.as_deref(), Some("latest task"));
+    assert!(ov.completed);
+}

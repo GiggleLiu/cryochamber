@@ -104,6 +104,9 @@ function DraftComposer({
   const alive = useRef(true)
   const busy = useRef(false)
   const previews = useRef(new Set<string>())
+  const textRef = useRef(text)
+  textRef.current = text
+  const draftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const pending = files.some(f => f.state !== 'ready')
   const voiceActive = Boolean(voiceDock?.active)
 
@@ -121,17 +124,47 @@ function DraftComposer({
       modeBtn.current?.focus()
     }
   }, [voiceActive])
+  // Debounce non-empty draft writes so fast typing avoids synchronous
+  // localStorage flushes on every keystroke, while clears and unmounts flush
+  // immediately so no draft is ever lost or left stale after send.
   useEffect(() => {
-    if (text) localStorage.setItem(storageKey, text)
-    else localStorage.removeItem(storageKey)
+    if (draftTimerRef.current !== null) {
+      clearTimeout(draftTimerRef.current)
+      draftTimerRef.current = null
+    }
+    if (!text) {
+      try { localStorage.removeItem(storageKey) } catch { /* storage unavailable */ }
+      return
+    }
+    draftTimerRef.current = setTimeout(() => {
+      draftTimerRef.current = null
+      try { localStorage.setItem(storageKey, text) } catch { /* storage unavailable */ }
+    }, 150)
   }, [text, storageKey])
+  useEffect(() => {
+    const flushDraft = () => {
+      if (draftTimerRef.current !== null) {
+        clearTimeout(draftTimerRef.current)
+        draftTimerRef.current = null
+      }
+      try {
+        if (textRef.current) localStorage.setItem(storageKey, textRef.current)
+        else localStorage.removeItem(storageKey)
+      } catch { /* storage unavailable */ }
+    }
+    window.addEventListener('pagehide', flushDraft)
+    return () => {
+      window.removeEventListener('pagehide', flushDraft)
+      flushDraft()
+    }
+  }, [storageKey])
   useEffect(() => {
     const ready = files.filter(f => f.state === 'ready').map(({ id, name, size, url, state }) => ({ id, name, size, url, state }))
     if (ready.length) localStorage.setItem(`${storageKey}.files`, JSON.stringify(ready))
     else localStorage.removeItem(`${storageKey}.files`)
   }, [files, storageKey])
   useEffect(() => {
-    if (!ta.current) return
+    if (voiceActive || !ta.current) return
     ta.current.style.height = 'auto'
     ta.current.style.height = `${ta.current.scrollHeight + ta.current.offsetHeight - ta.current.clientHeight}px`
   }, [text, voiceActive])

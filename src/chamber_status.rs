@@ -514,19 +514,19 @@ pub fn todos(dir: &Path) -> Vec<crate::todo::TodoItem> {
 }
 
 pub fn overview(dir: &Path) -> ChamberOverview {
-    let store = MessageStore::new(dir.to_path_buf());
     let state = crate::state::load_state(&crate::state::state_path(dir))
         .ok()
         .flatten();
     let next_wake = next_wake(dir);
-    let log_text = std::fs::read_to_string(crate::log::log_path(dir)).unwrap_or_default();
-    let current = crate::log::current_session(&log_text).unwrap_or_default();
+    let current_session = crate::log::read_current_session_tail(&crate::log::log_path(dir));
+    let current = current_session.as_deref().unwrap_or_default();
 
     let (running, agent_running) = runtime_flags(state.as_ref());
 
+    let mailbox = scan_mailbox_overview(dir);
     let latest_missed_call = crate::call_request::latest_unhandled_missed_call(
         dir,
-        latest_human_inbox_timestamp(&store),
+        mailbox.last_human_reply,
         chrono::Local::now().naive_local(),
     );
 
@@ -537,11 +537,11 @@ pub fn overview(dir: &Path) -> ChamberOverview {
         next_wake_display: next_wake.clone(),
         wake_imminent: wake_imminent(next_wake.as_deref()),
         next_wake,
-        has_open_question: has_open_question_for(&store),
+        has_open_question: mailbox.has_open_question,
         has_missed_call: latest_missed_call.is_some(),
         latest_missed_call,
         task: crate::log::session_task(current),
-        last_message_preview: last_message_preview(dir),
+        last_message_preview: mailbox.last_message_preview,
         completed: crate::log::session_plan_complete(current).is_some(),
         sync: crate::sync_control::summarize_all(dir)
             .into_iter()
@@ -561,55 +561,190 @@ pub fn overview(dir: &Path) -> ChamberOverview {
 /// replies; they represent system actions (wake signals, fallback notices)
 /// rather than answers from the user.
 pub fn has_open_question(dir: &Path) -> bool {
-    has_open_question_for(&MessageStore::new(dir.to_path_buf()))
+    let (last_human_reply, _) = scan_inbox_overview(dir, false);
+    let (has_question, _) = scan_outbox_overview(dir, last_human_reply, None, false);
+    has_question
 }
 
-fn has_open_question_for(store: &MessageStore) -> bool {
-    let last_human_reply_ts = latest_human_inbox_timestamp(store);
-    let mut outbox: Vec<(String, Message)> = Vec::new();
-    if let Ok(messages) = store.read_outbox_named() {
-        outbox.extend(messages);
+struct MailboxOverview {
+    last_human_reply: Option<chrono::NaiveDateTime>,
+    has_open_question: bool,
+    last_message_preview: Option<String>,
+}
+
+type PreviewCandidate = (chrono::NaiveDateTime, String, Option<String>);
+
+/// Parse the `YYYY-MM-DDTHH-MM-SS_` timestamp prefix produced by
+/// [`crate::message::write_message`]. Legacy/custom filenames return `None` and
+/// are always inspected rather than skipped by reverse-chronological early exit.
+fn filename_timestamp_prefix(filename: &str) -> Option<chrono::NaiveDateTime> {
+    let prefix = filename.get(..19)?;
+    if filename.as_bytes().get(19) != Some(&b'_') {
+        return None;
     }
-    if let Ok(messages) = store.read_outbox_archive_named() {
-        outbox.extend(messages);
-    }
-    // Reverse-chrono walk: stop at the first message strictly older than the
-    // last human reply, and return true on the first question seen above that.
-    // Message timestamps only persist second precision, so equality is not
-    // enough to prove a human reply happened after an agent question.
-    outbox.sort_by(|left, right| {
-        right
-            .1
-            .timestamp
-            .cmp(&left.1.timestamp)
-            .then_with(|| right.0.cmp(&left.0))
-    });
-    for (_, msg) in outbox {
-        if let Some(reply_ts) = last_human_reply_ts {
-            if msg.timestamp < reply_ts {
-                return false;
+    chrono::NaiveDateTime::parse_from_str(prefix, "%Y-%m-%dT%H-%M-%S").ok()
+}
+
+fn collect_box_files(
+    dir: &Path,
+    subdirs: &[&str],
+) -> (
+    Vec<crate::message::MessageFile>,
+    Vec<(chrono::NaiveDateTime, crate::message::MessageFile)>,
+) {
+    let mut nonstandard = Vec::new();
+    let mut standard = Vec::new();
+    for subdir in subdirs {
+        let box_dir = dir.join("messages").join(subdir);
+        let Ok(files) = crate::message::list_message_files(&box_dir) else {
+            continue;
+        };
+        for file in files {
+            if let Some(ts) = filename_timestamp_prefix(&file.filename) {
+                standard.push((ts, file));
+            } else {
+                nonstandard.push(file);
             }
         }
-        if msg.is_question {
-            return true;
-        }
     }
-    false
+    standard.sort_by(|(ts_a, file_a), (ts_b, file_b)| {
+        ts_b.cmp(ts_a)
+            .then_with(|| file_b.filename.cmp(&file_a.filename))
+    });
+    (nonstandard, standard)
 }
 
-fn latest_human_inbox_timestamp(store: &MessageStore) -> Option<chrono::NaiveDateTime> {
-    let mut messages = Vec::new();
-    if let Ok(inbox) = store.read_inbox_readonly_named() {
-        messages.extend(inbox);
+fn consider_preview(best: &mut Option<PreviewCandidate>, filename: &str, msg: &Message) {
+    // Exclude owner-only call_request cards from the shared chamber preview so
+    // guests cannot read outbound call briefs via GET /api/chambers.
+    if msg.metadata.get("kind").map(String::as_str) == Some("call_request") {
+        return;
     }
-    if let Ok(archive) = store.read_inbox_archive_named() {
-        messages.extend(archive);
+    let replaces = match best {
+        None => true,
+        Some((best_ts, best_file, _)) => (msg.timestamp, filename) > (*best_ts, best_file.as_str()),
+    };
+    if replaces {
+        *best = Some((msg.timestamp, filename.to_string(), preview_body(&msg.body)));
     }
-    messages
-        .into_iter()
-        .filter(|(_, msg)| is_human_reply_sender(&msg.from))
-        .map(|(_, msg)| msg.timestamp)
-        .max()
+}
+
+/// Scan `inbox/` and `inbox/archive/` newest-first in a single pass to find
+/// the latest human reply timestamp and (optionally) the newest inbox preview
+/// candidate, stopping as soon as older timestamp-prefixed files cannot beat
+/// the best results already seen.
+fn scan_inbox_overview(
+    dir: &Path,
+    need_preview: bool,
+) -> (Option<chrono::NaiveDateTime>, Option<PreviewCandidate>) {
+    let (nonstandard, standard) = collect_box_files(dir, &["inbox", "inbox/archive"]);
+    let mut best_human_ts: Option<chrono::NaiveDateTime> = None;
+    let mut best_preview: Option<PreviewCandidate> = None;
+
+    for file in nonstandard {
+        let Ok(msg) = crate::message::parse_message_file(&file.path) else {
+            continue;
+        };
+        if is_human_reply_sender(&msg.from) {
+            best_human_ts = Some(match best_human_ts {
+                Some(prev) => prev.max(msg.timestamp),
+                None => msg.timestamp,
+            });
+        }
+        if need_preview {
+            consider_preview(&mut best_preview, &file.filename, &msg);
+        }
+    }
+
+    for (file_ts, file) in standard {
+        let human_settled = best_human_ts.is_some_and(|ts| file_ts < ts);
+        let preview_settled = !need_preview
+            || best_preview
+                .as_ref()
+                .is_some_and(|(best_ts, _, _)| file_ts < *best_ts);
+        if human_settled && preview_settled {
+            break;
+        }
+        let Ok(msg) = crate::message::parse_message_file(&file.path) else {
+            continue;
+        };
+        if is_human_reply_sender(&msg.from) {
+            best_human_ts = Some(match best_human_ts {
+                Some(prev) => prev.max(msg.timestamp),
+                None => msg.timestamp,
+            });
+        }
+        if need_preview {
+            consider_preview(&mut best_preview, &file.filename, &msg);
+        }
+    }
+
+    (best_human_ts, best_preview)
+}
+
+/// Scan `outbox/` and `outbox/archive/` newest-first in a single pass to check
+/// for open questions newer than (or at the same second as) `last_human_reply`
+/// and refine `best_preview`.
+fn scan_outbox_overview(
+    dir: &Path,
+    last_human_reply: Option<chrono::NaiveDateTime>,
+    mut best_preview: Option<PreviewCandidate>,
+    need_preview: bool,
+) -> (bool, Option<PreviewCandidate>) {
+    let (nonstandard, standard) = collect_box_files(dir, &["outbox", "outbox/archive"]);
+    let mut has_question = false;
+
+    for file in nonstandard {
+        let Ok(msg) = crate::message::parse_message_file(&file.path) else {
+            continue;
+        };
+        if !has_question
+            && msg.is_question
+            && last_human_reply.is_none_or(|reply_ts| msg.timestamp >= reply_ts)
+        {
+            has_question = true;
+        }
+        if need_preview {
+            consider_preview(&mut best_preview, &file.filename, &msg);
+        }
+    }
+
+    for (file_ts, file) in standard {
+        let question_settled =
+            has_question || last_human_reply.is_some_and(|reply_ts| file_ts < reply_ts);
+        let preview_settled = !need_preview
+            || best_preview
+                .as_ref()
+                .is_some_and(|(best_ts, _, _)| file_ts < *best_ts);
+        if question_settled && preview_settled {
+            break;
+        }
+        let Ok(msg) = crate::message::parse_message_file(&file.path) else {
+            continue;
+        };
+        if !has_question
+            && msg.is_question
+            && last_human_reply.is_none_or(|reply_ts| msg.timestamp >= reply_ts)
+        {
+            has_question = true;
+        }
+        if need_preview {
+            consider_preview(&mut best_preview, &file.filename, &msg);
+        }
+    }
+
+    (has_question, best_preview)
+}
+
+fn scan_mailbox_overview(dir: &Path) -> MailboxOverview {
+    let (last_human_reply, inbox_preview) = scan_inbox_overview(dir, true);
+    let (has_open_question, best_preview) =
+        scan_outbox_overview(dir, last_human_reply, inbox_preview, true);
+    MailboxOverview {
+        last_human_reply,
+        has_open_question,
+        last_message_preview: best_preview.and_then(|(_, _, preview)| preview),
+    }
 }
 
 fn is_human_reply_sender(from: &str) -> bool {
@@ -707,35 +842,6 @@ fn message_model(
         call_meta: call_summary_meta(msg),
         call_request: call_request_meta(msg, Some(dir)),
     }
-}
-
-fn last_message_preview(dir: &Path) -> Option<String> {
-    let store = MessageStore::new(dir.to_path_buf());
-    let mut messages = Vec::new();
-    if let Ok(archived) = store.read_inbox_archive_named() {
-        messages.extend(archived);
-    }
-    if let Ok(inbox) = store.read_inbox_readonly_named() {
-        messages.extend(inbox);
-    }
-    if let Ok(outbox) = store.read_outbox_named() {
-        messages.extend(outbox);
-    }
-    if let Ok(archived) = store.read_outbox_archive_named() {
-        messages.extend(archived);
-    }
-    // Exclude owner-only call_request cards from the shared chamber preview so
-    // guests cannot read outbound call briefs via GET /api/chambers.
-    messages.retain(|(_, m)| m.metadata.get("kind").map(String::as_str) != Some("call_request"));
-    messages
-        .into_iter()
-        .max_by(|(file_a, msg_a), (file_b, msg_b)| {
-            msg_a
-                .timestamp
-                .cmp(&msg_b.timestamp)
-                .then_with(|| file_a.cmp(file_b))
-        })
-        .and_then(|(_, msg)| preview_body(&msg.body))
 }
 
 fn preview_body(body: &str) -> Option<String> {

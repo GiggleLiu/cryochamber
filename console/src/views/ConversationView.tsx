@@ -1,5 +1,6 @@
 import {
   Fragment,
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -17,7 +18,7 @@ import {
   useVoiceEnabled,
 } from '../store/appStore'
 import { sortByKey } from '../api/hubClient'
-import { ApiError, isUnauthorized } from '../api/types'
+import { ApiError, isUnauthorized, messageKey, type ChamberMessage } from '../api/types'
 import { splitChamberKey } from '../lib/hubKeys'
 import { MessageBody } from '../components/MessageBody'
 import { CallRequestCard } from '../components/CallRequestCard'
@@ -68,6 +69,67 @@ export function isRichMessage(content: string): boolean {
     /^\s{0,3}\$\$/m.test(content)
   )
 }
+
+/** Memoized chat message bubble row so scrolling, sheet toggles, copy state,
+ * or unrelated chamber status updates never re-render untouched rows. */
+const ChatMessageRow = memo(function ChatMessageRow({
+  message,
+  isSelf,
+  grouped,
+  canCopy,
+  isCopied,
+  fetchBlob,
+  hubChamberId,
+  onCopy,
+}: {
+  message: ChamberMessage
+  isSelf: boolean
+  grouped: boolean
+  canCopy: boolean
+  isCopied: boolean
+  fetchBlob?: (url: string) => Promise<Blob>
+  hubChamberId: string
+  onCopy: (id: string, body: string) => void
+}) {
+  const rich = useMemo(() => isRichMessage(message.body), [message.body])
+  const title = useMemo(() => exactTimestamp(message), [message])
+  const bg = useMemo(() => tileColor(message.sender), [message.sender])
+  const avatarText = useMemo(() => initial(message.sender), [message.sender])
+
+  return (
+    <div
+      id={`thread-${message.id}`}
+      className={
+        `msg-row ${isSelf ? 'msg-self' : 'msg-other'}` +
+        (grouped ? ' msg-grouped' : '') +
+        (rich ? ' msg-rich' : '')
+      }
+    >
+      <div
+        className={`avatar${grouped ? ' avatar-hidden' : ''}`}
+        style={{ background: bg }}
+        aria-hidden="true"
+      >
+        {avatarText}
+      </div>
+      <div className="msg-col">
+        {!isSelf && !grouped && <div className="sender-label">{message.sender}</div>}
+        <div className="bubble" title={title}>
+          {canCopy && (
+            <button
+              type="button"
+              className="bubble-copy"
+              onClick={() => onCopy(message.id, message.body)}
+            >
+              {isCopied ? 'Copied' : 'Copy'}
+            </button>
+          )}
+          <MessageBody source={message.body} fetchBlob={fetchBlob} chamberId={hubChamberId} />
+        </div>
+      </div>
+    </div>
+  )
+})
 
 /** Mirrors the real message rows so nothing shifts when the stream arrives. */
 function SkeletonThread() {
@@ -135,6 +197,12 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
   const activeChamber = useRef(chamberId)
   activeChamber.current = chamberId
   const scrollRef = useRef<HTMLDivElement>(null)
+  const resizeObserverRef = useRef<ResizeObserver | null>(null)
+  const observedChildrenRef = useRef<WeakSet<Element>>(new WeakSet())
+  const chamberRef = useRef(chamber)
+  chamberRef.current = chamber
+  const clientRef = useRef(client)
+  clientRef.current = client
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const prependHeightRef = useRef<number | null>(null)
   const transcriptReqRef = useRef(0)
@@ -147,12 +215,23 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
   const messageCount = messages?.length ?? 0
   const outboxCount = outbox?.length ?? 0
 
-  // Flat room stream: sort messages chronologically; legacy thread replies (if
-  // any exist in older mailboxes) still appear inline in time order.
-  const streamMessages = useMemo(() => sortByKey([...(messages ?? [])]), [messages])
+  // Flat room stream: messages from appStore are already sorted by messageKey;
+  // check linearly before allocating/sorting so steady-state renders are O(n) zero-alloc.
+  const streamMessages = useMemo(() => {
+    const list = messages ?? []
+    for (let i = 1; i < list.length; i += 1) {
+      if (messageKey(list[i - 1]) > messageKey(list[i])) {
+        return sortByKey([...list])
+      }
+    }
+    return list
+  }, [messages])
   const newestMessageId = streamMessages.at(-1)?.id ?? null
   const firstVisible = Math.max(0, streamMessages.length - visibleCount)
-  const visibleMessages = streamMessages.slice(firstVisible)
+  const visibleMessages = useMemo(
+    () => (firstVisible === 0 ? streamMessages : streamMessages.slice(firstVisible)),
+    [streamMessages, firstVisible],
+  )
   const activeCallHere = activeCallChamberId === chamberId
 
   // Derive active Answer strictly from the live incoming-call queue so stale
@@ -233,6 +312,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
     if (!el) return
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight
     const pinned = distance <= PIN_SLACK_PX
+    if (pinned === pinnedRef.current) return
     pinnedRef.current = pinned
     setShowJump(!pinned)
     if (pinned) setHasNew(false)
@@ -275,27 +355,56 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
     setTranscriptSheet(null)
   }
 
-  async function openTranscript(title: string, relPath: string) {
-    if (!client) return
-    const reqId = ++transcriptReqRef.current
-    setTranscriptSheet({ title, body: null, error: null })
-    const url = `/api/chambers/${encodeURIComponent(hubChamberId)}/file?path=${encodeURIComponent(relPath)}`
-    try {
-      const text = client.fetchTextFor
-        ? await client.fetchTextFor(chamberId, url)
-        : await (await client.fetchBlobFor(chamberId, url)).text()
-      if (transcriptReqRef.current !== reqId || activeChamber.current !== chamberId) return
-      setTranscriptSheet({ title, body: text, error: null })
-    } catch (err) {
-      if (transcriptReqRef.current !== reqId || activeChamber.current !== chamberId) return
-      if (isUnauthorized(err)) return
-      setTranscriptSheet({
-        title,
-        body: null,
-        error: 'Could not load the call transcript. Check your connection and try again.',
-      })
-    }
-  }
+  const openTranscript = useCallback(
+    async (title: string, relPath: string) => {
+      const activeClient = clientRef.current
+      if (!activeClient) return
+      const reqId = ++transcriptReqRef.current
+      setTranscriptSheet({ title, body: null, error: null })
+      const url = `/api/chambers/${encodeURIComponent(hubChamberId)}/file?path=${encodeURIComponent(relPath)}`
+      try {
+        const text = activeClient.fetchTextFor
+          ? await activeClient.fetchTextFor(chamberId, url)
+          : await (await activeClient.fetchBlobFor(chamberId, url)).text()
+        if (transcriptReqRef.current !== reqId || activeChamber.current !== chamberId) return
+        setTranscriptSheet({ title, body: text, error: null })
+      } catch (err) {
+        if (transcriptReqRef.current !== reqId || activeChamber.current !== chamberId) return
+        if (isUnauthorized(err)) return
+        setTranscriptSheet({
+          title,
+          body: null,
+          error: 'Could not load the call transcript. Check your connection and try again.',
+        })
+      }
+    },
+    [chamberId, hubChamberId],
+  )
+
+  const handleOpenTranscript = useCallback(
+    (title: string, relPath: string) => {
+      void openTranscript(title, relPath)
+    },
+    [openTranscript],
+  )
+
+  const handleCallBack = useCallback(
+    (requestId: string, callback: boolean) => {
+      startCall(chamberId, { callRequestId: requestId, callback })
+    },
+    [chamberId, startCall],
+  )
+
+  const handleDismissMissed = useCallback(
+    (requestId: string) => {
+      const current = chamberRef.current
+      if (current) {
+        updateChamberStatus([{ ...current, hasMissedCall: false, latestMissedCall: null }])
+      }
+      void clientRef.current?.dismissCallRequest?.(chamberId, requestId).catch(() => {})
+    },
+    [chamberId, updateChamberStatus],
+  )
 
   useLayoutEffect(() => {
     const before = prependHeightRef.current
@@ -319,17 +428,19 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
     setComposerOpen(hasSavedDraft(useAppStore.getState().creds, chamberId))
   }, [chamberId])
 
-  async function copyMessage(id: string, body: string) {
+  const copyMessage = useCallback((id: string, body: string) => {
     if (!navigator.clipboard) return
-    try {
-      await navigator.clipboard.writeText(body)
-      setCopiedMessageId(id)
-      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current)
-      copyTimerRef.current = setTimeout(() => setCopiedMessageId(null), 1500)
-    } catch {
-      // Clipboard permission can be denied.
-    }
-  }
+    void navigator.clipboard
+      .writeText(body)
+      .then(() => {
+        setCopiedMessageId(id)
+        if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current)
+        copyTimerRef.current = setTimeout(() => setCopiedMessageId(null), 1500)
+      })
+      .catch(() => {
+        // Clipboard permission can be denied.
+      })
+  }, [])
 
   useEffect(
     () => () => {
@@ -373,10 +484,28 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
     const observer = new ResizeObserver(() => {
       if (pinnedRef.current) scrollToLatest('auto')
     })
+    resizeObserverRef.current = observer
+    observedChildrenRef.current = new WeakSet()
     observer.observe(el)
-    for (const child of Array.from(el.children)) observer.observe(child)
-    return () => observer.disconnect()
-  }, [messageCount, scrollToLatest])
+    return () => {
+      observer.disconnect()
+      resizeObserverRef.current = null
+      observedChildrenRef.current = new WeakSet()
+    }
+  }, [chamberId, scrollToLatest])
+
+  useEffect(() => {
+    const el = scrollRef.current
+    const observer = resizeObserverRef.current
+    if (!el || !observer) return
+    const seen = observedChildrenRef.current
+    for (const child of Array.from(el.children)) {
+      if (!seen.has(child)) {
+        seen.add(child)
+        observer.observe(child)
+      }
+    }
+  }, [messageCount, visibleCount, outboxCount])
 
   useEffect(() => {
     if (!client || !chamber || (historyLoaded && !client.getMessagePage)) return
@@ -565,7 +694,6 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
               prev.kind !== 'call_summary' &&
               prev.kind !== 'call_request' &&
               prev.sender === m.sender
-            const rich = isRichMessage(m.body)
             return (
               <Fragment key={m.id}>
                 {gap && (
@@ -578,7 +706,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
                     message={m}
                     fetchBlob={fetchBlob}
                     hubChamberId={hubChamberId}
-                    onOpenTranscript={(title, relPath) => void openTranscript(title, relPath)}
+                    onOpenTranscript={handleOpenTranscript}
                   />
                 ) : isCallRequest ? (
                   <CallRequestCard
@@ -586,52 +714,24 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
                     fetchBlob={fetchBlob}
                     hubChamberId={hubChamberId}
                     canCallBack={voiceCallable && isOwner}
-                    onCallBack={(requestId, callback) =>
-                      startCall(chamberId, { callRequestId: requestId, callback })
-                    }
+                    onCallBack={handleCallBack}
                     onDismiss={
                       chamber && latestMissedCall?.requestId === m.callRequest?.request_id
-                        ? (requestId) => {
-                            updateChamberStatus([
-                              { ...chamber, hasMissedCall: false, latestMissedCall: null },
-                            ])
-                            void client?.dismissCallRequest?.(chamberId, requestId).catch(() => {})
-                          }
+                        ? handleDismissMissed
                         : undefined
                     }
                   />
                 ) : (
-                  <div
-                    id={`thread-${m.id}`}
-                    className={
-                      `msg-row ${isSelf ? 'msg-self' : 'msg-other'}` +
-                      (grouped ? ' msg-grouped' : '') +
-                      (rich ? ' msg-rich' : '')
-                    }
-                  >
-                    <div
-                      className={`avatar${grouped ? ' avatar-hidden' : ''}`}
-                      style={{ background: tileColor(m.sender) }}
-                      aria-hidden="true"
-                    >
-                      {initial(m.sender)}
-                    </div>
-                    <div className="msg-col">
-                      {!isSelf && !grouped && <div className="sender-label">{m.sender}</div>}
-                      <div className="bubble" title={exactTimestamp(m)}>
-                        {canCopy && (
-                          <button
-                            type="button"
-                            className="bubble-copy"
-                            onClick={() => void copyMessage(m.id, m.body)}
-                          >
-                            {copiedMessageId === m.id ? 'Copied' : 'Copy'}
-                          </button>
-                        )}
-                        <MessageBody source={m.body} fetchBlob={fetchBlob} chamberId={hubChamberId} />
-                      </div>
-                    </div>
-                  </div>
+                  <ChatMessageRow
+                    message={m}
+                    isSelf={isSelf}
+                    grouped={grouped}
+                    canCopy={canCopy}
+                    isCopied={copiedMessageId === m.id}
+                    fetchBlob={fetchBlob}
+                    hubChamberId={hubChamberId}
+                    onCopy={copyMessage}
+                  />
                 )}
               </Fragment>
             )

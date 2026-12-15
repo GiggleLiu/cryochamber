@@ -1,6 +1,6 @@
 import { FilePreview } from './FilePreview'
 import { fileSize } from '../lib/attachments'
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { sanitizeHtml } from './sanitize'
 import { registerBackHandler } from '../lib/backStack'
 import {
@@ -39,6 +39,45 @@ function loadMarkdown(): Promise<MarkdownModule> {
   return markdownPending
 }
 
+/** Eagerly warm the markdown/KaTeX chunk during browser idle time so opening a
+ * conversation does not first paint plain-text fallbacks and then re-parse all
+ * 100 visible messages synchronously when the chunk lands. */
+export function preloadMarkdown(): void {
+  if (markdownModule || markdownPending) return
+  void loadMarkdown().catch(() => {})
+}
+
+/** Bounded LRU cache of already-sanitized, image-normalized HTML strings.
+ * Switching back and forth between rooms unmounts `ConversationView`; caching
+ * final sanitized output makes re-entering a room instantaneous without
+ * bypassing `sanitizeHtml` (every unique string still passes through it once). */
+const MAX_RENDER_CACHE = 500
+const renderCache = new Map<string, string>()
+
+function getCachedHtml(key: string): string | undefined {
+  const hit = renderCache.get(key)
+  if (hit === undefined) return undefined
+  renderCache.delete(key)
+  renderCache.set(key, hit)
+  return hit
+}
+
+function setCachedHtml(key: string, value: string): void {
+  if (renderCache.has(key)) {
+    renderCache.delete(key)
+  } else if (renderCache.size >= MAX_RENDER_CACHE) {
+    const oldest = renderCache.keys().next().value
+    if (oldest !== undefined) renderCache.delete(oldest)
+  }
+  renderCache.set(key, value)
+}
+
+/** Only bubbles containing `<pre>`, `<a>`, or `<img>` need DOM decoration
+ * (code copy buttons, file cards, or authenticated image blob swaps). Skipping
+ * `MutationObserver` on plain prose avoids keeping ~100 live observers active
+ * in every open conversation. */
+const NEEDS_DECORATION_RE = /<(?:pre|a|img)\b/i
+
 /** What a markdown message shows for the moment before the renderer arrives:
  * its own source, escaped. Never parsed — this is untrusted text. */
 export function plainTextFallback(source: string): string {
@@ -50,7 +89,7 @@ export function plainTextFallback(source: string): string {
   return `<p>${escaped}</p>`
 }
 
-export function MessageBody({
+export const MessageBody = memo(function MessageBody({
   source,
   fetchBlob,
   chamberId,
@@ -109,6 +148,11 @@ export function MessageBody({
   const renderer = markdownModule
   const hasFetcher = Boolean(fetchBlob)
   const sanitized = useMemo(() => {
+    const origin = typeof window !== 'undefined' ? window.location.origin : ''
+    const cacheKey = `${renderer ? 'm' : 'p'}\0${hasFetcher ? '1' : '0'}\0${origin}\0${chamberId ?? ''}\0${source}`
+    const cached = getCachedHtml(cacheKey)
+    if (cached !== undefined) return cached
+
     const rendered = renderer
       ? renderer.renderMarkdown(source)
       : plainTextFallback(source)
@@ -118,10 +162,13 @@ export function MessageBody({
     // they reach the DOM: the browser must not request them unauthenticated
     // (a 401 and a broken-image glyph until the swap below lands).
     const inlined = inlineImageLinks(sanitizeHtml(rendered), chamberId)
-    return hasFetcher ? deferHubImages(inlined, chamberId) : inlined
+    const out = hasFetcher ? deferHubImages(inlined, chamberId) : inlined
+    setCachedHtml(cacheKey, out)
+    return out
   }, [source, chamberId, hasFetcher, renderer])
 
   const html = useMemo(() => ({ __html: sanitized }), [sanitized])
+  const needsDecoration = useMemo(() => NEEDS_DECORATION_RE.test(sanitized), [sanitized])
 
   // Authenticated image loading. React re-sets this div's innerHTML whenever
   // the rendered HTML changes (and dev StrictMode/remounts can do it too);
@@ -130,6 +177,7 @@ export function MessageBody({
   // silently orphaned by innerHTML replacement (that bug shipped once; clicks
   // are handled by delegation on the container below).
   useEffect(() => {
+    if (!needsDecoration) return
     const root = ref.current
     if (!root) return
     const decorate = () => {
@@ -237,7 +285,7 @@ export function MessageBody({
     const observer = new MutationObserver(decorate)
     observer.observe(root, { childList: true, subtree: true })
     return () => observer.disconnect()
-  }, [fetchBlob, sanitized])
+  }, [fetchBlob, sanitized, needsDecoration])
 
   // Revoke cached object URLs only when the component goes away for good.
   useEffect(() => {
@@ -464,4 +512,4 @@ export function MessageBody({
       )}
     </>
   )
-}
+})
