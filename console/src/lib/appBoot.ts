@@ -39,6 +39,16 @@ export function makeClientFactory(rt: AppRuntime): (hub: HubAccount) => HubClien
       fetch: rt.transportFor(hub),
       onAuthFailure: () => {
         const store = useAppStore.getState()
+        // Ignore a delayed 401 from a removed, re-pinned, or superseded hub.
+        const current = store.hubs.find((h) => h.id === hub.id)
+        if (
+          !current ||
+          current.token !== hub.token ||
+          current.url !== hub.url ||
+          JSON.stringify(current.trust) !== JSON.stringify(hub.trust)
+        ) {
+          return
+        }
         store.markHubAuthFailed(hub.id)
         // Without this the row stays pinned at "connecting" forever: the event
         // loop's own reconnects also 401, and nothing else moves it.

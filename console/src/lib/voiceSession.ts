@@ -15,6 +15,11 @@ export interface VoiceCaption {
   text: string
   final: boolean
   interrupted?: boolean
+  /** Internal lifecycle marker: set when `speaking` begins so returning to
+   * `listening` finalizes this user utterance even if the response emitted no
+   * agent text (e.g. audio-only or cancelled response), without closing a
+   * newer barge-in partial started during speech. */
+  closeOnListen?: boolean
 }
 
 export interface VoiceCard {

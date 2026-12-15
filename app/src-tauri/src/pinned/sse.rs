@@ -9,7 +9,7 @@ use futures_util::StreamExt;
 use tauri::async_runtime::JoinHandle;
 use tauri::ipc::Channel;
 
-use super::{pinned_client, require_https, transport_error};
+use super::{pinned_sse_client, require_https, transport_error};
 
 /// What the console's `ReadableStream` is fed. Untagged, so each message is
 /// just its fields and the console tells them apart by which field is there.
@@ -118,27 +118,70 @@ pub fn cancel_stream(state: &SseStreams, stream_id: String) {
     }
 }
 
+fn require_http_or_https(url: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| format!("{url} is not a URL."))?;
+    if matches!(parsed.scheme(), "http" | "https") {
+        Ok(())
+    } else {
+        Err("Event streams require an http or https address.".to_string())
+    }
+}
+
+/// Dedicated streaming client using the system trust store for unpinned
+/// `/api/events` SSE connections. Explicitly disables gzip decoding so
+/// `tauri-plugin-http`'s unified `reqwest` gzip feature never causes proxies
+/// to buffer foreground SSE frames.
+pub(crate) fn unpinned_sse_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .tcp_keepalive(std::time::Duration::from_secs(30))
+        .no_gzip()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("Failed to build SSE HTTP client: {e}"))
+}
+
 /// The stream itself: connect, say what the hub answered, then forward bytes
 /// as they arrive. Every send failure ends the stream — a channel that no
 /// longer delivers means the console has gone.
 async fn run_stream(
     url: String,
-    sha256: String,
+    sha256: Option<String>,
     headers: Vec<(String, String)>,
     on_event: Channel<SseEvent>,
 ) -> Result<(), String> {
-    require_https(&url)?;
-    let client = pinned_client(&sha256)?;
+    let client = match sha256 {
+        Some(pin) => {
+            require_https(&url)?;
+            pinned_sse_client(&pin)?
+        }
+        None => {
+            require_http_or_https(&url)?;
+            unpinned_sse_client()?
+        }
+    };
     let mut request = client.get(&url);
     for (name, value) in &headers {
+        if name.eq_ignore_ascii_case("accept-encoding") {
+            continue;
+        }
         request = request.header(name, value);
     }
+    // Never invite intermediaries to buffer SSE chunks behind gzip.
+    request = request.header(reqwest::header::ACCEPT_ENCODING, "identity");
     let response = request.send().await.map_err(|e| transport_error(&e))?;
+    let status = response.status();
     on_event
         .send(SseEvent::Open {
-            status: response.status().as_u16(),
+            status: status.as_u16(),
         })
         .map_err(|_| "The console stopped listening to this stream.".to_string())?;
+    // Non-2xx responses (e.g. 401/503) are never read as SSE streams by the
+    // console; close promptly instead of keeping a background body stream open.
+    if !status.is_success() {
+        let _ = on_event.send(SseEvent::Done { done: true });
+        return Ok(());
+    }
     let mut body = response.bytes_stream();
     while let Some(chunk) = body.next().await {
         let chunk = chunk.map_err(|e| transport_error(&e))?;
@@ -154,16 +197,11 @@ async fn run_stream(
     Ok(())
 }
 
-/// Hold the console's `/api/events` connection open until it ends or is
-/// cancelled. The work runs in a task so `pinned_sse_cancel` has something to
-/// abort; the outcome comes back over a channel rather than by joining, because
-/// an aborted task has no outcome to report and cancellation is not a failure.
-#[tauri::command]
-pub async fn pinned_sse(
+async fn spawn_registered_stream(
     state: tauri::State<'_, SseStreams>,
     stream_id: String,
     url: String,
-    sha256: String,
+    sha256: Option<String>,
     headers: Vec<(String, String)>,
     on_event: Channel<SseEvent>,
 ) -> Result<(), String> {
@@ -186,6 +224,36 @@ pub async fn pinned_sse(
     let outcome = rx.recv().await.unwrap_or(Ok(()));
     state.with(|streams| streams.finish(&stream_id));
     outcome
+}
+
+/// Hold the console's pinned `/api/events` connection open until it ends or is
+/// cancelled. The work runs in a task so `pinned_sse_cancel` has something to
+/// abort; the outcome comes back over a channel rather than by joining, because
+/// an aborted task has no outcome to report and cancellation is not a failure.
+#[tauri::command]
+pub async fn pinned_sse(
+    state: tauri::State<'_, SseStreams>,
+    stream_id: String,
+    url: String,
+    sha256: String,
+    headers: Vec<(String, String)>,
+    on_event: Channel<SseEvent>,
+) -> Result<(), String> {
+    spawn_registered_stream(state, stream_id, url, Some(sha256), headers, on_event).await
+}
+
+/// Hold an unpinned (system-trusted HTTPS or plain HTTP) `/api/events`
+/// connection open with gzip explicitly disabled so proxies never buffer SSE
+/// frames even though the workspace enables `reqwest/gzip` for REST calls.
+#[tauri::command]
+pub async fn native_sse(
+    state: tauri::State<'_, SseStreams>,
+    stream_id: String,
+    url: String,
+    headers: Vec<(String, String)>,
+    on_event: Channel<SseEvent>,
+) -> Result<(), String> {
+    spawn_registered_stream(state, stream_id, url, None, headers, on_event).await
 }
 
 /// Stop a live stream. The console calls this when its reader is released or
@@ -214,13 +282,64 @@ mod tests {
         for url in PLAINTEXT_URLS {
             let err = tauri::async_runtime::block_on(run_stream(
                 url.into(),
-                "0".repeat(64),
+                Some("0".repeat(64)),
                 vec![("Authorization".into(), "Bearer secret".into())],
                 silent_channel(),
             ))
             .unwrap_err();
             assert!(err.contains("https"), "{url}: {err}");
         }
+    }
+
+    #[test]
+    fn unpinned_sse_refuses_non_http_schemes_and_omits_gzip_on_wire() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let bad = tauri::async_runtime::block_on(run_stream(
+            "ftp://127.0.0.1:1/api/events".into(),
+            None,
+            vec![],
+            silent_channel(),
+        ))
+        .unwrap_err();
+        assert!(bad.contains("http or https"), "{bad}");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+            let body = "event: status\ndata: {}\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            req
+        });
+
+        let url = format!("http://{addr}/api/events");
+        tauri::async_runtime::block_on(run_stream(
+            url,
+            None,
+            vec![("Accept-Encoding".into(), "gzip".into())],
+            silent_channel(),
+        ))
+        .unwrap();
+
+        let req = server.join().unwrap();
+        assert!(
+            req.contains("accept-encoding: identity"),
+            "SSE request must advertise identity: {req}"
+        );
+        assert!(
+            !req.contains("gzip"),
+            "SSE request must never advertise gzip: {req}"
+        );
     }
 
     #[test]

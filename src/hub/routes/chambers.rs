@@ -3,7 +3,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use axum::{extract::State, http::StatusCode, response::Json, Extension};
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::{Json, Response},
+    Extension,
+};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -251,6 +256,17 @@ pub async fn get_chambers(
         _ => value,
     };
     Json(value)
+}
+
+/// HTTP wrapper around [`get_chambers`] that emits content-derived `ETag`
+/// headers and answers `304 Not Modified` when `If-None-Match` matches.
+pub async fn get_chambers_http(
+    state: State<Arc<AppState>>,
+    role: Option<Extension<Role>>,
+    headers: HeaderMap,
+) -> Response {
+    let Json(value) = get_chambers(state, role).await;
+    crate::hub::routes::json_with_etag(&value, &headers)
 }
 
 pub async fn post_refresh(State(app): State<Arc<AppState>>) -> Json<Value> {

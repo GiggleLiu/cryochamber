@@ -573,6 +573,8 @@ struct MailboxOverview {
 }
 
 type PreviewCandidate = (chrono::NaiveDateTime, String, Option<String>);
+type NonstandardBoxFile = (String, crate::message::MessageFile);
+type StandardBoxFile = (chrono::NaiveDateTime, String, crate::message::MessageFile);
 
 /// Parse the `YYYY-MM-DDTHH-MM-SS_` timestamp prefix produced by
 /// [`crate::message::write_message`]. Legacy/custom filenames return `None` and
@@ -588,30 +590,53 @@ fn filename_timestamp_prefix(filename: &str) -> Option<chrono::NaiveDateTime> {
 fn collect_box_files(
     dir: &Path,
     subdirs: &[&str],
-) -> (
-    Vec<crate::message::MessageFile>,
-    Vec<(chrono::NaiveDateTime, crate::message::MessageFile)>,
-) {
+) -> (Vec<NonstandardBoxFile>, Vec<StandardBoxFile>) {
     let mut nonstandard = Vec::new();
     let mut standard = Vec::new();
+    let mut seen_filenames = std::collections::HashSet::new();
     for subdir in subdirs {
         let box_dir = dir.join("messages").join(subdir);
         let Ok(files) = crate::message::list_message_files(&box_dir) else {
             continue;
         };
         for file in files {
+            // A concurrent daemon archive move can leave a file visible in both
+            // live and archive listings across consecutive `read_dir` calls.
+            if !seen_filenames.insert(file.filename.clone()) {
+                continue;
+            }
             if let Some(ts) = filename_timestamp_prefix(&file.filename) {
-                standard.push((ts, file));
+                standard.push((ts, (*subdir).to_string(), file));
             } else {
-                nonstandard.push(file);
+                nonstandard.push(((*subdir).to_string(), file));
             }
         }
     }
-    standard.sort_by(|(ts_a, file_a), (ts_b, file_b)| {
+    standard.sort_by(|(ts_a, _, file_a), (ts_b, _, file_b)| {
         ts_b.cmp(ts_a)
             .then_with(|| file_b.filename.cmp(&file_a.filename))
     });
     (nonstandard, standard)
+}
+
+/// Parse a mailbox file tolerating an in-flight archive/failed move between
+/// directory enumeration and `open()`, matching `MessageStore::page`.
+fn parse_box_file_stable(
+    dir: &Path,
+    subdir: &str,
+    file: &crate::message::MessageFile,
+) -> Option<Message> {
+    crate::message::parse_message_file(&file.path)
+        .or_else(|err| {
+            if subdir.contains('/') {
+                return Err(err);
+            }
+            let base = dir.join("messages").join(subdir);
+            crate::message::parse_message_file(&base.join("archive").join(&file.filename)).or_else(
+                |_| crate::message::parse_message_file(&base.join("failed").join(&file.filename)),
+            )
+        })
+        .ok()
 }
 
 fn consider_preview(best: &mut Option<PreviewCandidate>, filename: &str, msg: &Message) {
@@ -641,8 +666,8 @@ fn scan_inbox_overview(
     let mut best_human_ts: Option<chrono::NaiveDateTime> = None;
     let mut best_preview: Option<PreviewCandidate> = None;
 
-    for file in nonstandard {
-        let Ok(msg) = crate::message::parse_message_file(&file.path) else {
+    for (subdir, file) in nonstandard {
+        let Some(msg) = parse_box_file_stable(dir, &subdir, &file) else {
             continue;
         };
         if is_human_reply_sender(&msg.from) {
@@ -656,7 +681,7 @@ fn scan_inbox_overview(
         }
     }
 
-    for (file_ts, file) in standard {
+    for (file_ts, subdir, file) in standard {
         let human_settled = best_human_ts.is_some_and(|ts| file_ts < ts);
         let preview_settled = !need_preview
             || best_preview
@@ -665,7 +690,7 @@ fn scan_inbox_overview(
         if human_settled && preview_settled {
             break;
         }
-        let Ok(msg) = crate::message::parse_message_file(&file.path) else {
+        let Some(msg) = parse_box_file_stable(dir, &subdir, &file) else {
             continue;
         };
         if is_human_reply_sender(&msg.from) {
@@ -694,8 +719,8 @@ fn scan_outbox_overview(
     let (nonstandard, standard) = collect_box_files(dir, &["outbox", "outbox/archive"]);
     let mut has_question = false;
 
-    for file in nonstandard {
-        let Ok(msg) = crate::message::parse_message_file(&file.path) else {
+    for (subdir, file) in nonstandard {
+        let Some(msg) = parse_box_file_stable(dir, &subdir, &file) else {
             continue;
         };
         if !has_question
@@ -709,7 +734,7 @@ fn scan_outbox_overview(
         }
     }
 
-    for (file_ts, file) in standard {
+    for (file_ts, subdir, file) in standard {
         let question_settled =
             has_question || last_human_reply.is_some_and(|reply_ts| file_ts < reply_ts);
         let preview_settled = !need_preview
@@ -719,7 +744,7 @@ fn scan_outbox_overview(
         if question_settled && preview_settled {
             break;
         }
-        let Ok(msg) = crate::message::parse_message_file(&file.path) else {
+        let Some(msg) = parse_box_file_stable(dir, &subdir, &file) else {
             continue;
         };
         if !has_question

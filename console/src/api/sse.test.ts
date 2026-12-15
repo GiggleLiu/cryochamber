@@ -187,3 +187,15 @@ test('a caller abort racing the stall watchdog surfaces as the abort, not a stal
   expect(isSseStall(err)).toBe(false)
   expect(err).toBeInstanceOf(DOMException)
 })
+
+test('cancels the response body stream on non-2xx responses', async () => {
+  const cancel = vi.fn()
+  const body = new ReadableStream({
+    cancel,
+  })
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(body, { status: 503 })))
+  await expect(
+    readSse('/api/events', { signal: noAbort(), headers: {}, onEvent: () => {} }),
+  ).rejects.toMatchObject({ status: 503 })
+  expect(cancel).toHaveBeenCalledTimes(1)
+})

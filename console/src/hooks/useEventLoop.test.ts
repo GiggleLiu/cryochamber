@@ -710,3 +710,176 @@ test('burst of status SSE events coalesces into at most one trailing chambers fe
   expect(chambersCalls).toBe(3)
   unmount()
 })
+
+test('a delayed status refresh from a prior SSE stream cannot overwrite a newer index registration', async () => {
+  let pushFirst!: (chunk: string) => void
+  const firstStream = new ReadableStream({
+    start(controller) {
+      pushFirst = (chunk) => controller.enqueue(new TextEncoder().encode(chunk))
+    },
+  })
+  const secondStream = new ReadableStream({
+    start() {
+      /* stays open */
+    },
+  })
+  let eventStreams = 0
+  let chambersCalls = 0
+  let releaseStaleStatus!: () => void
+  const staleGate = new Promise<void>((resolve) => {
+    releaseStaleStatus = resolve
+  })
+  const fetchMock = vi.fn(async (url: string) => {
+    if (String(url).includes('/api/events')) {
+      eventStreams += 1
+      return new Response(eventStreams === 1 ? firstStream : secondStream, { status: 200 })
+    }
+    chambersCalls += 1
+    if (chambersCalls === 1) {
+      return new Response(JSON.stringify([{ id: 'cham-a', name: 'alpha', running: false }]), { status: 200 })
+    }
+    if (chambersCalls === 2) {
+      // Delayed status refresh from stream #1 carrying stale `running: false`.
+      await staleGate
+      return new Response(JSON.stringify([{ id: 'cham-a', name: 'alpha', running: false }]), { status: 200 })
+    }
+    // Fresh index registration after `index` event carrying `running: true`.
+    return new Response(JSON.stringify([{ id: 'cham-a', name: 'alpha', running: true }]), { status: 200 })
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  useAppStore.setState({ client: new HubClient({ token: creds.token }) })
+  const { unmount } = renderHook(() => useEventLoop())
+  await waitFor(() => expect(eventStreams).toBe(1))
+
+  // Trigger a status refresh and immediately an `index` reregister.
+  pushFirst('event: status\ndata: {"chamber_id":"cham-a"}\n\nevent: index\ndata: changed\n\n')
+  await waitFor(() => expect(useAppStore.getState().chambers[0]?.running).toBe(true), { timeout: 2000 })
+  expect(eventStreams).toBe(2)
+
+  // Now resolve the stale status fetch from stream #1; it must be ignored.
+  releaseStaleStatus()
+  await new Promise((r) => setTimeout(r, 30))
+  expect(useAppStore.getState().chambers[0]?.running).toBe(true)
+  unmount()
+})
+
+test('history fetched before SSE opens is invalidated once /api/events subscribes', async () => {
+  let openSse!: (res: Response) => void
+  const fetchMock = vi.fn(async (url: string) => {
+    if (String(url).includes('/api/events')) {
+      return new Promise<Response>((resolve) => {
+        openSse = resolve
+      })
+    }
+    return new Response(JSON.stringify([{ id: 'cham-a', name: 'alpha' }]), { status: 200 })
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  useAppStore.setState({ client: new HubClient({ token: creds.token }) })
+  const { unmount } = renderHook(() => useEventLoop())
+  await waitFor(() => expect(useAppStore.getState().chambers).toHaveLength(1))
+  // SSE has not responded 200 yet: the chamber index is live, while sseReady
+  // stays false so a pre-SSE fetch renders without entering the 0-RTT cache.
+  expect(useAppStore.getState().connection).toBe('live')
+  expect(useAppStore.getState().sseReadyByHub['']).toBe(false)
+  const epochBeforeOpen = useAppStore.getState().hubEpochByHub[''] ?? 0
+  useAppStore.getState().setMessages('cham-a', [
+    {
+      id: 'outbox/1.md',
+      chamberId: 'cham-a',
+      direction: 'outbox',
+      sender: 'agent',
+      subject: '',
+      body: 'pre-sse',
+      timestamp: '2026-08-15T10:00:00',
+      session: 1,
+      isQuestion: false,
+    },
+  ])
+  expect(useAppStore.getState().loadedChambers).toEqual([])
+
+  // Once /api/events returns 200 (after server subscribe), sseReady flips true
+  // and hubEpoch advances so an open view reconciles any gap messages.
+  openSse(liveStream([]))
+  await waitFor(() => expect(useAppStore.getState().sseReadyByHub['']).toBe(true))
+  expect(useAppStore.getState().hubEpochByHub['']).toBeGreaterThan(epochBeforeOpen)
+  unmount()
+})
+
+test('a delayed ringing-call reconciliation from a replaced stream cannot suppress a new call', async () => {
+  let pushFirst!: (chunk: string) => void
+  let pushSecond!: (chunk: string) => void
+  const firstStream = new ReadableStream({
+    start(controller) {
+      pushFirst = (chunk) => controller.enqueue(new TextEncoder().encode(chunk))
+    },
+  })
+  const secondStream = new ReadableStream({
+    start(controller) {
+      pushSecond = (chunk) => controller.enqueue(new TextEncoder().encode(chunk))
+    },
+  })
+  let eventStreams = 0
+  const ringingResolvers: Array<(res: Response) => void> = []
+  const fetchMock = vi.fn(async (url: string) => {
+    if (String(url).includes('/api/events')) {
+      eventStreams += 1
+      return new Response(eventStreams === 1 ? firstStream : secondStream, { status: 200 })
+    }
+    if (String(url).includes('/api/calls/ringing')) {
+      return new Promise<Response>((resolve) => {
+        ringingResolvers.push(resolve)
+      })
+    }
+    return new Response(JSON.stringify([{ id: 'cham-a', name: 'alpha' }]), { status: 200 })
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  // Seed a prior locally ringing call so stream #1 starts `/api/calls/ringing`.
+  useAppStore.setState({
+    client: new HubClient({ token: creds.token }),
+    incomingCalls: [
+      {
+        requestId: 'req-old',
+        chamberId: 'cham-a',
+        chamberName: 'alpha',
+        subject: 'Old',
+        brief: 'old',
+        files: [],
+        urgency: 'normal',
+        createdAt: '2026-08-15T10:00:00',
+        expiresAt: '2099-01-01T00:00:00Z',
+        expiresAtMs: Date.now() + 60_000,
+      },
+    ],
+  })
+  const { unmount } = renderHook(() => useEventLoop())
+  await waitFor(() => expect(eventStreams).toBe(1))
+  await waitFor(() => expect(ringingResolvers.length).toBe(1))
+
+  // Stream #1 asks to reregister; stream #2 opens and receives a new live ring.
+  pushFirst('event: index\ndata: changed\n\n')
+  await waitFor(() => expect(eventStreams).toBe(2), { timeout: 2000 })
+  const newCallPayload = JSON.stringify({
+    request_id: 'req-new',
+    chamber_id: 'cham-a',
+    chamber_name: 'alpha',
+    subject: 'Fresh',
+    brief: 'fresh call',
+    files: [],
+    urgency: 'urgent',
+    created_at: '2026-08-15T10:01:00',
+    expires_at: '2099-01-01T00:00:00Z',
+    expires_at_ms: Date.now() + 60_000,
+  })
+  pushSecond(`event: call_ring\ndata: ${newCallPayload}\n\n`)
+  await waitFor(() =>
+    expect(useAppStore.getState().incomingCalls.some((c) => c.requestId === 'req-new')).toBe(true),
+  )
+
+  // Now stream #1's delayed empty `/api/calls/ringing` specifically resolves;
+  // it must NOT clear req-new (or req-old from stream #2).
+  ringingResolvers[0](new Response(JSON.stringify({ calls: [] }), { status: 200 }))
+  await new Promise((r) => setTimeout(r, 30))
+  expect(useAppStore.getState().incomingCalls.some((c) => c.requestId === 'req-new')).toBe(true)
+  expect(useAppStore.getState().resolvedCallIds['::req-new']).toBeUndefined()
+  unmount()
+})

@@ -19,6 +19,9 @@ export interface ReadSseOptions {
   headers: Record<string, string>
   /** Silence window before the connection is declared dead. */
   stallMs?: number
+  /** Called once the HTTP 200 SSE response headers arrive (after the hub has
+   * already subscribed this connection to its live broadcast channel). */
+  onOpen?: () => void
   onEvent: (event: string, data: string) => void
   /** The caller's fetch: a `HubClient` built with an injected one must reach
    * the hub through it here too, or the stream is the single call that escapes
@@ -58,7 +61,13 @@ export async function readSse(url: string, opts: ReadSseOptions): Promise<void> 
   try {
     arm() // a connect that never answers is a stall too
     const res = await fetchFn(url, { headers, signal: local.signal })
-    if (!res.ok || !res.body) throw new ApiError(res.status, `HTTP ${res.status}`)
+    if (!res.ok || !res.body) {
+      // Release any underlying streaming body (e.g. native Tauri SSE channel)
+      // immediately so a non-2xx error response never keeps streaming in Rust.
+      void res.body?.cancel().catch(() => {})
+      throw new ApiError(res.status, `HTTP ${res.status}`)
+    }
+    opts.onOpen?.()
     const reader = res.body.getReader()
     const decoder = new TextDecoder()
     let buffer = ''

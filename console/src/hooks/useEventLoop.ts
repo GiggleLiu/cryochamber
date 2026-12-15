@@ -123,29 +123,12 @@ export function useEventLoop(): void {
           store.getState().setConnectionForHub(hubId, 'connecting')
           const chambers = await chambersFor(hubId, client, storeClient)
           if (stopped) return
-          // Re-reading the index clears loadedChambers, so an open conversation
-          // re-fetches its history over whatever the events left behind.
+          // Paint the refreshed chamber list and clear the connecting banner as
+          // soon as the index responds; `sseReadyByHub[hubId]` stays false until
+          // `/api/events` opens HTTP 200 (after server subscription), preventing
+          // pre-SSE history fetches from being cached as permanently current.
           store.getState().setChambersForHub(hubId, chambers)
           store.getState().setConnectionForHub(hubId, 'live')
-          // If this hub still has any locally ringing calls from before a
-          // disconnect/resync, reconcile against the server so any call answered,
-          // declined, or expired while offline stops ringing immediately.
-          const hasLocalRingsForHub = store
-            .getState()
-            .incomingCalls.some((c) => splitChamberKey(c.chamberId).hubId === hubId)
-          if (hasLocalRingsForHub) {
-            const fetchRinging =
-              hubId !== '' && storeClient instanceof HubRouter
-                ? storeClient.listRingingCallsFor(hubId)
-                : client.listRingingCalls?.()
-            if (fetchRinging) {
-              void fetchRinging
-                .then((live) => {
-                  if (!stopped) store.getState().reconcileHubCalls(hubId, live)
-                })
-                .catch(() => {})
-            }
-          }
           // A successful index read says nothing about the stream that follows:
           // resetting the backoff here made a connection that dies instantly
           // retry forever at one second. The reset waits for proof — a first
@@ -160,6 +143,41 @@ export function useEventLoop(): void {
           // network cuts a half-open SSE socket immediately without tearing
           // down the outer loop.
           const streamAbort = new AbortController()
+          let sseOpened = false
+          const markSseOpen = () => {
+            if (sseOpened || stopped || streamAbort.signal.aborted) return
+            sseOpened = true
+            store.getState().markHubSseReady(hubId)
+            // Reconcile locally ringing calls against the server only once this
+            // stream is subscribed, guarding by per-stream abort, hub epoch,
+            // and live call sequence so delayed responses from an earlier stream
+            // can never clear or suppress a legitimate newer call.
+            const stateNow = store.getState()
+            const hasLocalRingsForHub = stateNow.incomingCalls.some(
+              (c) => splitChamberKey(c.chamberId).hubId === hubId,
+            )
+            if (hasLocalRingsForHub) {
+              const reqEpoch = stateNow.hubEpochByHub[hubId] ?? 0
+              const startedSeq = stateNow.liveCallSeq
+              const fetchRinging =
+                hubId !== '' && storeClient instanceof HubRouter
+                  ? storeClient.listRingingCallsFor(hubId)
+                  : client.listRingingCalls?.()
+              if (fetchRinging) {
+                void fetchRinging
+                  .then((live) => {
+                    if (
+                      !stopped &&
+                      !streamAbort.signal.aborted &&
+                      (store.getState().hubEpochByHub[hubId] ?? 0) === reqEpoch
+                    ) {
+                      store.getState().reconcileHubCalls(hubId, live, { startedSeq })
+                    }
+                  })
+                  .catch(() => {})
+              }
+            }
+          }
           let hiddenAt: number | null = null
           const onOuterAbort = () => streamAbort.abort(abort.signal.reason)
           const onOnline = () => streamAbort.abort(new WakeReconnectSignal())
@@ -206,97 +224,106 @@ export function useEventLoop(): void {
                 })
             }
 
-            await client.events((event, payload) => {
-              markHealthy()
-              // `resync` is the hub asking for the same thing `index` does:
-              // read the scope again from the top.
-              if (event === 'index' || event === 'resync') throw new ReregisterSignal()
-              if (event === 'status') {
-                // Two audiences: the projects list, refreshed from the index,
-                // and whatever sheet is open on this chamber, which re-reads
-                // its own detail. Parse first — a payload we cannot read
-                // still deserves the index refresh.
-                try {
-                  const { chamber_id } = JSON.parse(payload) as { chamber_id: string }
-                  // The sheet listens on the store's key, which names the hub.
-                  if (chamber_id) {
-                    emitChamberEvent({ type: 'status', chamberId: chamberKey(hubId, chamber_id) })
+            await client.events(
+              (event, payload) => {
+                markSseOpen()
+                markHealthy()
+                // `resync` is the hub asking for the same thing `index` does:
+                // read the scope again from the top.
+                if (event === 'index' || event === 'resync') throw new ReregisterSignal()
+                if (event === 'status') {
+                  // Two audiences: the projects list, refreshed from the index,
+                  // and whatever sheet is open on this chamber, which re-reads
+                  // its own detail. Parse first — a payload we cannot read
+                  // still deserves the index refresh.
+                  try {
+                    const { chamber_id } = JSON.parse(payload) as { chamber_id: string }
+                    // The sheet listens on the store's key, which names the hub.
+                    if (chamber_id) {
+                      emitChamberEvent({ type: 'status', chamberId: chamberKey(hubId, chamber_id) })
+                    }
+                  } catch {
+                    /* malformed payload: the index refresh below still runs */
                   }
-                } catch {
-                  /* malformed payload: the index refresh below still runs */
+                  // Fire and forget: a stale banner heals on the next status
+                  // event, and a 401 has already signed the app out inside the
+                  // client — there is nothing left for this catch to do.
+                  refreshStatus()
+                  return
                 }
-                // Fire and forget: a stale banner heals on the next status
-                // event, and a 401 has already signed the app out inside the
-                // client — there is nothing left for this catch to do.
-                refreshStatus()
-                return
-              }
-              if (event === 'log') {
-                try {
-                  const { chamber_id, line } = JSON.parse(payload) as {
-                    chamber_id: string
-                    line: string
+                if (event === 'log') {
+                  try {
+                    const { chamber_id, line } = JSON.parse(payload) as {
+                      chamber_id: string
+                      line: string
+                    }
+                    if (chamber_id) {
+                      emitChamberEvent({
+                        type: 'log',
+                        chamberId: chamberKey(hubId, chamber_id),
+                        line: line ?? '',
+                      })
+                    }
+                  } catch {
+                    /* malformed payload: skip the line, keep the stream */
                   }
-                  if (chamber_id) {
-                    emitChamberEvent({
-                      type: 'log',
-                      chamberId: chamberKey(hubId, chamber_id),
-                      line: line ?? '',
+                  return
+                }
+                if (event === 'call_ring') {
+                  try {
+                    const call = toIncomingCall(JSON.parse(payload))
+                    if (call) {
+                      store.getState().setIncomingCall(
+                        {
+                          ...call,
+                          chamberId: chamberKey(hubId, call.chamberId),
+                        },
+                        { live: true },
+                      )
+                    }
+                  } catch {
+                    /* malformed payload */
+                  }
+                  return
+                }
+                if (event === 'call_claimed') {
+                  try {
+                    const { chamber_id, request_id, reason } = JSON.parse(payload) as {
+                      chamber_id?: string
+                      request_id?: string
+                      reason?: string
+                    }
+                    store.getState().clearIncomingCall(request_id, {
+                      hubId,
+                      chamberId: chamber_id ? chamberKey(hubId, chamber_id) : undefined,
+                      reason,
                     })
+                  } catch {
+                    /* malformed payload */
                   }
-                } catch {
-                  /* malformed payload: skip the line, keep the stream */
+                  return
                 }
-                return
-              }
-              if (event === 'call_ring') {
+                if (event !== 'message') return
                 try {
-                  const call = toIncomingCall(JSON.parse(payload))
-                  if (call) {
-                    store.getState().setIncomingCall(
-                      {
-                        ...call,
-                        chamberId: chamberKey(hubId, call.chamberId),
-                      },
-                      { live: true },
-                    )
+                  const msg = eventMessageFor(hubId, client, storeClient, JSON.parse(payload))
+                  // A message for a chamber outside our scope has no row to land
+                  // in; dropping it keeps the store's keys and the list agreeing.
+                  if (msg && store.getState().chambers.some((c) => c.id === msg.chamberId)) {
+                    store.getState().applyMessage(msg)
                   }
                 } catch {
-                  /* malformed payload */
+                  // malformed payload: skip (the index signal is thrown above,
+                  // outside this try, so it is never swallowed here)
                 }
-                return
-              }
-              if (event === 'call_claimed') {
-                try {
-                  const { chamber_id, request_id, reason } = JSON.parse(payload) as {
-                    chamber_id?: string
-                    request_id?: string
-                    reason?: string
-                  }
-                  store.getState().clearIncomingCall(request_id, {
-                    hubId,
-                    chamberId: chamber_id ? chamberKey(hubId, chamber_id) : undefined,
-                    reason,
-                  })
-                } catch {
-                  /* malformed payload */
-                }
-                return
-              }
-              if (event !== 'message') return
-              try {
-                const msg = eventMessageFor(hubId, client, storeClient, JSON.parse(payload))
-                // A message for a chamber outside our scope has no row to land
-                // in; dropping it keeps the store's keys and the list agreeing.
-                if (msg && store.getState().chambers.some((c) => c.id === msg.chamberId)) {
-                  store.getState().applyMessage(msg)
-                }
-              } catch {
-                // malformed payload: skip (the index signal is thrown above,
-                // outside this try, so it is never swallowed here)
-              }
-            }, streamAbort.signal)
+              },
+              streamAbort.signal,
+              markSseOpen,
+            )
           } finally {
+            // Always abort the per-stream controller on exit (normal EOF,
+            // `index`/`resync` reregister, or error) so any delayed `status`
+            // response from this stream can never overwrite a newer registration.
+            streamAbort.abort()
             clearTimeout(healthTimer)
             abort.signal.removeEventListener('abort', onOuterAbort)
             window.removeEventListener('online', onOnline)

@@ -307,11 +307,22 @@ export interface WhoAmI {
  * keys on, so there is no name→id map to register, go stale, or disagree with
  * the cache after a reload.
  */
+/** Initial message page size fetched on cold open — ~5–8 mobile screenfuls,
+ * cutting cold-open JSON transfer by 2.5× compared to fetching 100 at once,
+ * while paging deeper history ("Earlier messages") uses the full 100-item window. */
+export const INITIAL_MESSAGE_PAGE_LIMIT = 40
+export const OLDER_MESSAGE_PAGE_LIMIT = 100
+
+/** Bounded per-client ETag cache for conditional GETs (`If-None-Match` → 304).
+ * Scoped to one `HubClient` (one token), so logout/re-auth drops it cleanly. */
+const MAX_ETAG_ENTRIES = 64
+
 export class HubClient {
   private readonly token: string
   private readonly base: string
   private readonly onAuthFailure: (() => void) | undefined
   private readonly fetchFn: typeof fetch
+  private readonly etagCache = new Map<string, { etag: string; body: unknown }>()
   private authFailed = false
 
   constructor(opts: HubClientOptions) {
@@ -359,14 +370,57 @@ export class HubClient {
 
   /** Every JSON call goes through here. Two failure shapes exist on the hub —
    * a non-2xx `{error}` and a 200 `{ok:false, message}` — and both become one
-   * `ApiError` carrying the hub's own words, so no caller reads a body twice. */
+   * `ApiError` carrying the hub's own words, so no caller reads a body twice.
+   * Conditional GETs reuse `ETag`/`If-None-Match` so unchanged polls answer 304
+   * with zero body transfer across both browsers and native Tauri shells. */
   private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
-    const res = await this.send(path, init)
-    const body: unknown = await res.json().catch(() => null)
+    const isGet = !init.method || init.method.toUpperCase() === 'GET'
+    const cached = isGet ? this.etagCache.get(path) : undefined
+    const reqInit: RequestInit =
+      cached !== undefined
+        ? {
+            ...init,
+            headers: {
+              ...((init.headers as Record<string, string>) ?? {}),
+              'If-None-Match': cached.etag,
+            },
+          }
+        : init
+    let res = await this.send(path, reqInit)
+    if (isGet && res.status === 304) {
+      if (cached !== undefined) return cached.body as T
+      // Spurious 304 on a GET without a local representation: refetch unconditionally.
+      res = await this.send(path, init)
+    }
+    let body: unknown = null
+    let decodedOk = false
+    try {
+      body = await res.json()
+      decodedOk = true
+    } catch {
+      body = null
+    }
     const said = apiMessage(body)
     if (!res.ok) throw new ApiError(res.status, said ?? `HTTP ${res.status}`, said !== undefined)
+    if (!decodedOk) {
+      // Never poison the ETag cache (or callers expecting JSON) with a null
+      // placeholder from a truncated/corrupt 2xx body.
+      throw new ApiError(res.status, 'Invalid response from hub')
+    }
     if (isRefusal(body)) {
       throw new ApiError(res.status, said ?? 'Request refused', said !== undefined)
+    }
+    if (isGet && body !== null && body !== undefined) {
+      const etag = res.headers?.get?.('etag')
+      if (etag) {
+        if (this.etagCache.has(path)) {
+          this.etagCache.delete(path)
+        } else if (this.etagCache.size >= MAX_ETAG_ENTRIES) {
+          const oldest = this.etagCache.keys().next().value
+          if (oldest !== undefined) this.etagCache.delete(oldest)
+        }
+        this.etagCache.set(path, { etag, body })
+      }
     }
     return body as T
   }
@@ -499,11 +553,13 @@ export class HubClient {
   async events(
     onEvent: (event: string, data: string) => void,
     signal: AbortSignal,
+    onOpen?: () => void,
   ): Promise<void> {
     try {
       await readSse(this.base + '/api/events', {
         signal,
         headers: { Authorization: this.authHeaderValue() },
+        onOpen,
         onEvent,
         fetch: this.fetchFn,
       })
@@ -528,7 +584,8 @@ export class HubClient {
   }
 
   async getMessagePage(chamberId: string, before?: string): Promise<{ messages: ChamberMessage[]; next: string | null }> {
-    const query = new URLSearchParams({ limit: '100' })
+    const limit = before ? OLDER_MESSAGE_PAGE_LIMIT : INITIAL_MESSAGE_PAGE_LIMIT
+    const query = new URLSearchParams({ limit: String(limit) })
     if (before) query.set('before', before)
     const raw = await this.request<{ messages: Record<string, unknown>[]; next: string | null } | Record<string, unknown>[]>(
       `/api/chambers/${encodeURIComponent(chamberId)}/messages?${query}`,

@@ -68,7 +68,7 @@ pub fn build_router_with_config(
     let router = Router::new()
         .route(
             "/api/chambers",
-            get(crate::hub::routes::chambers::get_chambers),
+            get(crate::hub::routes::chambers::get_chambers_http),
         )
         .route(
             "/api/chambers/refresh",
@@ -85,7 +85,7 @@ pub fn build_router_with_config(
         )
         .route(
             "/api/chambers/{id}/status",
-            get(crate::hub::routes::chamber::get_status),
+            get(crate::hub::routes::chamber::get_status_http),
         )
         .route(
             "/api/chambers/{id}/messages",

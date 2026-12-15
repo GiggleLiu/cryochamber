@@ -436,4 +436,88 @@ describe('baseUrl', () => {
     await c.whoami()
     expect(calls).toEqual(['/api/whoami'])
   })
+
+  it('reuses cached GET JSON on 304 Not Modified via ETag / If-None-Match', async () => {
+    const seenHeaders: Array<Record<string, string>> = []
+    let step = 0
+    const fakeFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      seenHeaders.push((init?.headers as Record<string, string>) ?? {})
+      step += 1
+      if (step === 1) {
+        return new Response(JSON.stringify([{ id: 'cham-a', name: 'alpha', running: true }]), {
+          status: 200,
+          headers: { ETag: '"tag-v1"' },
+        })
+      }
+      if (step === 2) {
+        return new Response(null, { status: 304, headers: { ETag: '"tag-v1"' } })
+      }
+      return new Response(JSON.stringify([{ id: 'cham-a', name: 'alpha', running: false }]), {
+        status: 200,
+        headers: { ETag: '"tag-v2"' },
+      })
+    }) as typeof fetch
+
+    const c = new HubClient({ token: 't', fetch: fakeFetch })
+    const first = await c.listChambers()
+    expect(first[0].running).toBe(true)
+    expect(seenHeaders[0]['If-None-Match']).toBeUndefined()
+
+    const second = await c.listChambers()
+    expect(second[0].running).toBe(true)
+    expect(seenHeaders[1]['If-None-Match']).toBe('"tag-v1"')
+
+    const third = await c.listChambers()
+    expect(third[0].running).toBe(false)
+    expect(seenHeaders[2]['If-None-Match']).toBe('"tag-v1"')
+  })
+
+  it('does not poison the ETag cache when a 200 JSON response fails to decode', async () => {
+    let step = 0
+    const fakeFetch = (async () => {
+      step += 1
+      if (step === 1) {
+        return new Response(JSON.stringify([{ id: 'cham-a', name: 'alpha', running: true }]), {
+          status: 200,
+          headers: { ETag: '"good-1"' },
+        })
+      }
+      if (step === 2) {
+        // Truncated/invalid JSON with a fresh ETag must fail and preserve the prior valid cache entry.
+        return new Response('{"truncated":', {
+          status: 200,
+          headers: { ETag: '"bad-2"' },
+        })
+      }
+      return new Response(null, { status: 304, headers: { ETag: '"good-1"' } })
+    }) as typeof fetch
+
+    const c = new HubClient({ token: 't', fetch: fakeFetch })
+    expect((await c.listChambers())[0].id).toBe('cham-a')
+    await expect(c.listChambers()).rejects.toThrow(/invalid response/i)
+    // Prior valid cache entry survived the failed decode.
+    expect((await c.listChambers())[0].id).toBe('cham-a')
+  })
+
+  it('uses 40-item limit for initial page and 100-item limit for older pages', async () => {
+    const urls: string[] = []
+    const fakeFetch = (async (input: RequestInfo | URL) => {
+      urls.push(String(input))
+      return new Response(JSON.stringify({ messages: [], next: null }), { status: 200 })
+    }) as typeof fetch
+    const c = new HubClient({ token: 't', fetch: fakeFetch })
+    await c.getMessagePage('cham-a')
+    await c.getMessagePage('cham-a', 'cursor-1')
+    expect(urls).toEqual([
+      '/api/chambers/cham-a/messages?limit=40',
+      '/api/chambers/cham-a/messages?limit=100&before=cursor-1',
+    ])
+  })
+
+  it('does not replay POST mutations on an unexpected 304 response', async () => {
+    const fakeFetch = vi.fn(async () => new Response(null, { status: 304 })) as unknown as typeof fetch
+    const c = new HubClient({ token: 't', fetch: fakeFetch })
+    await expect(c.sendMessage('cham-a', 'hello')).rejects.toMatchObject({ status: 304 })
+    expect(fakeFetch).toHaveBeenCalledTimes(1)
+  })
 })

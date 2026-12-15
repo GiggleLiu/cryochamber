@@ -185,33 +185,58 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
     [mode, client, hubs, chamberId],
   )
   const [loadError, setLoadError] = useState<string | null>(null)
+  const [failedLoadKind, setFailedLoadKind] = useState<'initial' | 'earlier' | null>(null)
   const [retryToken, setRetryToken] = useState(0)
+  const [reconcileToken, setReconcileToken] = useState(0)
   const [showJump, setShowJump] = useState(false)
   const [hasNew, setHasNew] = useState(false)
   const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null)
   const [canCopy] = useState(hasFinePointer)
   const [visibleCount, setVisibleCount] = useState(PAGE)
-  const [nextPage, setNextPage] = useState<string | null>(null)
   const [loadingEarlier, setLoadingEarlier] = useState(false)
-  const pageLoaded = useRef<string | null>(null)
+  const nextPage = useAppStore((s) => s.nextPageByChamber[chamberId] ?? null)
+  const chamberExists = chamber !== undefined
+  const hubId = useMemo(() => splitChamberKey(chamberId).hubId, [chamberId])
+  const hubEpoch = useAppStore((s) => s.hubEpochByHub[hubId] ?? 0)
+  const fetchedCurrentEpoch = useAppStore(
+    (s) => s.fetchedEpochByChamber[chamberId] === (s.hubEpochByHub[hubId] ?? 0),
+  )
+  const hasUnconfirmedSend = useAppStore(
+    (s) => Object.keys(s.unconfirmedSentSeqByChamber[chamberId] ?? {}).length > 0,
+  )
+  const latestUnconfirmedSendSeq = useAppStore((s) => {
+    const map = s.unconfirmedSentSeqByChamber[chamberId]
+    if (!map) return 0
+    let max = 0
+    for (const seq of Object.values(map)) {
+      if (seq > max) max = seq
+    }
+    return max
+  })
+  const mountedRef = useRef(true)
   const activeChamber = useRef(chamberId)
   activeChamber.current = chamberId
   const scrollRef = useRef<HTMLDivElement>(null)
   const resizeObserverRef = useRef<ResizeObserver | null>(null)
-  const observedChildrenRef = useRef<WeakSet<Element>>(new WeakSet())
+  const observedChildrenRef = useRef<Set<Element>>(new Set())
   const chamberRef = useRef(chamber)
   chamberRef.current = chamber
   const clientRef = useRef(client)
   clientRef.current = client
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const prependHeightRef = useRef<number | null>(null)
+  const earlierReqIdRef = useRef(0)
+  const consumedRetryRef = useRef(0)
+  const historyFetchInFlightRef = useRef(false)
+  const lastTriggeredSendSeqRef = useRef(0)
   const transcriptReqRef = useRef(0)
   const pinnedRef = useRef(true)
-  const loadedOlderRef = useRef(false)
   const newestIdRef = useRef<string | null>(null)
   const prevOutboxCountRef = useRef(0)
   const loaded = messages !== undefined
   const historyLoaded = loadedChambers.includes(chamberId)
+  const hasUnresolvedSentOutbox = Boolean(outbox?.some((o) => o.state === 'sent'))
+  const needsHistoryFetch = !historyLoaded || hasUnresolvedSentOutbox || hasUnconfirmedSend
   const messageCount = messages?.length ?? 0
   const outboxCount = outbox?.length ?? 0
 
@@ -226,7 +251,9 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
     }
     return list
   }, [messages])
-  const newestMessageId = streamMessages.at(-1)?.id ?? null
+  const newestMessage = streamMessages.at(-1)
+  const newestMessageId = newestMessage?.id ?? null
+  const newestMessageKey = newestMessage ? messageKey(newestMessage) : ''
   const firstVisible = Math.max(0, streamMessages.length - visibleCount)
   const visibleMessages = useMemo(
     () => (firstVisible === 0 ? streamMessages : streamMessages.slice(firstVisible)),
@@ -325,28 +352,56 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
       setVisibleCount((count) => Math.min(streamMessages.length, count + PAGE))
       return
     }
-    if (!client?.getMessagePage || !nextPage || loadingEarlier) return
+    const reqClient = client
+    const getMessagePage = reqClient?.getMessagePage
+    if (!reqClient || !getMessagePage || !nextPage || loadingEarlier || !fetchedCurrentEpoch) return
+    const reqChamberId = chamberId
+    const reqCursor = nextPage
+    const reqEpoch = useAppStore.getState().hubEpochByHub[hubId] ?? 0
+    const reqId = ++earlierReqIdRef.current
+    const isStaleEarlier = () => {
+      const state = useAppStore.getState()
+      return (
+        !mountedRef.current ||
+        activeChamber.current !== reqChamberId ||
+        earlierReqIdRef.current !== reqId ||
+        state.client !== reqClient ||
+        (state.hubEpochByHub[hubId] ?? 0) !== reqEpoch ||
+        state.fetchedEpochByChamber[reqChamberId] !== reqEpoch ||
+        (state.nextPageByChamber[reqChamberId] ?? null) !== reqCursor
+      )
+    }
     setLoadingEarlier(true)
     setLoadError(null)
+    setFailedLoadKind(null)
     try {
-      const page = await client.getMessagePage(chamberId, nextPage)
-      if (activeChamber.current !== chamberId) return
-      pinnedRef.current = false
+      const page = await getMessagePage.call(reqClient, reqChamberId, reqCursor)
+      // Reject responses after unmount, navigation, logout/credential swap, or reconnect
+      // BEFORE mutating scroll pin state or committing to the store.
+      if (isStaleEarlier()) return
       if (el) prependHeightRef.current = el.scrollHeight
-      const current = useAppStore.getState().messagesByChamber[chamberId] ?? []
-      loadedOlderRef.current = true
-      useAppStore.getState().setMessages(chamberId, sortByKey([...page.messages, ...current]))
-      setVisibleCount((count) => count + page.messages.length)
-      setNextPage(page.next)
+      const committed = useAppStore
+        .getState()
+        .prependOlderMessages(reqChamberId, page.messages, page.next, {
+          hubEpoch: reqEpoch,
+          cursor: reqCursor,
+        })
+      if (committed) {
+        pinnedRef.current = false
+        setVisibleCount((count) => count + page.messages.length)
+      } else {
+        prependHeightRef.current = null
+      }
     } catch (error) {
-      if (activeChamber.current !== chamberId) return
+      if (isStaleEarlier()) return
       if (error instanceof ApiError && (error.status === 403 || error.status === 404)) {
-        useAppStore.getState().pruneChamber(chamberId, ACCESS_REVOKED_NOTICE)
+        useAppStore.getState().pruneChamber(reqChamberId, ACCESS_REVOKED_NOTICE)
       } else if (!isUnauthorized(error)) {
+        setFailedLoadKind('earlier')
         setLoadError('Could not load earlier messages. Check your connection and try again.')
       }
     } finally {
-      if (activeChamber.current === chamberId) setLoadingEarlier(false)
+      if (mountedRef.current && earlierReqIdRef.current === reqId) setLoadingEarlier(false)
     }
   }
 
@@ -415,14 +470,20 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
   }, [visibleCount])
 
   useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
     prependHeightRef.current = null
-    loadedOlderRef.current = false
     newestIdRef.current = null
     prevOutboxCountRef.current = 0
     setVisibleCount(PAGE)
-    setNextPage(null)
-    pageLoaded.current = null
     setLoadingEarlier(false)
+    setLoadError(null)
+    setFailedLoadKind(null)
     transcriptReqRef.current += 1
     setTranscriptSheet(null)
     setComposerOpen(hasSavedDraft(useAppStore.getState().creds, chamberId))
@@ -485,12 +546,12 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
       if (pinnedRef.current) scrollToLatest('auto')
     })
     resizeObserverRef.current = observer
-    observedChildrenRef.current = new WeakSet()
+    observedChildrenRef.current = new Set()
     observer.observe(el)
     return () => {
       observer.disconnect()
       resizeObserverRef.current = null
-      observedChildrenRef.current = new WeakSet()
+      observedChildrenRef.current.clear()
     }
   }, [chamberId, scrollToLatest])
 
@@ -498,43 +559,116 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
     const el = scrollRef.current
     const observer = resizeObserverRef.current
     if (!el || !observer) return
-    const seen = observedChildrenRef.current
-    for (const child of Array.from(el.children)) {
-      if (!seen.has(child)) {
-        seen.add(child)
+    const current = new Set(Array.from(el.children))
+    const observed = observedChildrenRef.current
+    for (const prev of Array.from(observed)) {
+      if (!current.has(prev)) {
+        observer.unobserve(prev)
+        observed.delete(prev)
+      }
+    }
+    for (const child of current) {
+      if (!observed.has(child)) {
+        observed.add(child)
         observer.observe(child)
       }
     }
-  }, [messageCount, visibleCount, outboxCount])
+  }, [visibleMessages, outbox])
+
+  // Reset in-flight older-page loading state whenever the active chamber,
+  // client, or hub registration generation changes.
+  useEffect(() => {
+    earlierReqIdRef.current += 1
+    lastTriggeredSendSeqRef.current = 0
+    setLoadingEarlier(false)
+  }, [chamberId, client, hubEpoch])
+
+  // Clear obsolete reconciliation errors once SSE confirms the pending outbox
+  // item and no history fetch is still needed.
+  useEffect(() => {
+    if (failedLoadKind === 'initial' && !needsHistoryFetch) {
+      setLoadError(null)
+      setFailedLoadKind(null)
+    }
+  }, [failedLoadKind, needsHistoryFetch])
 
   useEffect(() => {
-    if (!client || !chamber || (historyLoaded && !client.getMessagePage)) return
-    if (historyLoaded && pageLoaded.current === chamberId) return
+    const isExplicitRetry = retryToken !== consumedRetryRef.current
+    if (!client || !chamberExists || (!needsHistoryFetch && !isExplicitRetry)) return
+    consumedRetryRef.current = retryToken
     let cancelled = false
+    const reqClient = client
+    const reqEpoch = hubEpoch
+    const fetchStartedSeq = useAppStore.getState().liveMessageSeq
+    const fetchStartedSendSeq = useAppStore.getState().sendAckSeq
+    historyFetchInFlightRef.current = true
+    lastTriggeredSendSeqRef.current = Math.max(
+      lastTriggeredSendSeqRef.current,
+      fetchStartedSendSeq,
+    )
+    const maxUnconfirmedSeq = () => {
+      const map = useAppStore.getState().unconfirmedSentSeqByChamber[chamberId]
+      if (!map) return 0
+      let max = 0
+      for (const seq of Object.values(map)) {
+        if (seq > max) max = seq
+      }
+      return max
+    }
     setLoadError(null)
-    const fetchPage = client.getMessagePage
-      ? client.getMessagePage(chamberId)
-      : client.getMessages(chamberId).then((msgs) => ({ messages: msgs, next: null }))
+    setFailedLoadKind(null)
+    const fetchPage = reqClient.getMessagePage
+      ? reqClient.getMessagePage(chamberId)
+      : reqClient.getMessages(chamberId).then((msgs) => ({ messages: msgs, next: null }))
     fetchPage
       .then((page) => {
-        if (cancelled) return
-        pageLoaded.current = chamberId
-        const preserveOlder = loadedOlderRef.current
-        const preserved = useAppStore
-          .getState()
-          .setMessages(chamberId, page.messages, { preserveOlder })
-        if (!preserveOlder || !preserved) {
-          loadedOlderRef.current = false
-          setNextPage(page.next)
+        if (
+          cancelled ||
+          !mountedRef.current ||
+          useAppStore.getState().client !== reqClient ||
+          (useAppStore.getState().hubEpochByHub[hubId] ?? 0) !== reqEpoch
+        ) {
+          return
+        }
+        historyFetchInFlightRef.current = false
+        useAppStore.getState().setMessages(chamberId, page.messages, {
+          preserveOlder: useAppStore.getState().loadedOlderChambers.includes(chamberId),
+          nextPage: page.next,
+          fetchStartedSeq,
+          fetchStartedSendSeq,
+        })
+        // If another send was accepted while this snapshot was in flight and
+        // still has not been confirmed by SSE or REST, run one trailing fetch.
+        const nextSeq = maxUnconfirmedSeq()
+        if (nextSeq > fetchStartedSendSeq) {
+          lastTriggeredSendSeqRef.current = nextSeq
+          setReconcileToken((n) => n + 1)
         }
       })
       .catch((e) => {
-        if (cancelled) return
+        if (
+          cancelled ||
+          !mountedRef.current ||
+          useAppStore.getState().client !== reqClient ||
+          (useAppStore.getState().hubEpochByHub[hubId] ?? 0) !== reqEpoch
+        ) {
+          return
+        }
+        historyFetchInFlightRef.current = false
         if (isUnauthorized(e)) return
         if (e instanceof ApiError && (e.status === 403 || e.status === 404)) {
           useAppStore.getState().pruneChamber(chamberId, ACCESS_REVOKED_NOTICE)
           return
         }
+        // If a newer send was accepted while this failed fetch was in flight,
+        // run one trailing reconciliation for it instead of stranding it.
+        const nextSeq = maxUnconfirmedSeq()
+        if (nextSeq > fetchStartedSendSeq) {
+          lastTriggeredSendSeqRef.current = nextSeq
+          setReconcileToken((n) => n + 1)
+          return
+        }
+        setFailedLoadKind('initial')
         setLoadError(
           e instanceof ApiError && e.hubSaid
             ? e.message
@@ -543,12 +677,33 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
       })
     return () => {
       cancelled = true
+      historyFetchInFlightRef.current = false
     }
-  }, [client, chamber, historyLoaded, chamberId, retryToken])
+  }, [
+    client,
+    chamberExists,
+    needsHistoryFetch,
+    hubId,
+    hubEpoch,
+    chamberId,
+    retryToken,
+    reconcileToken,
+  ])
+
+  // Must run AFTER the history fetch effect so a send that already triggered
+  // the fetch via `needsHistoryFetch` sets `historyFetchInFlightRef` first;
+  // only schedules a reconciliation when no fetch is running (e.g. REST loaded
+  // while SSE is still connecting, so `needsHistoryFetch` was already true).
+  useEffect(() => {
+    if (latestUnconfirmedSendSeq <= lastTriggeredSendSeqRef.current) return
+    if (historyFetchInFlightRef.current) return
+    lastTriggeredSendSeqRef.current = latestUnconfirmedSendSeq
+    setReconcileToken((n) => n + 1)
+  }, [latestUnconfirmedSendSeq])
 
   useEffect(() => {
     if (loaded) useAppStore.getState().markRead(chamberId)
-  }, [chamberId, loaded, messageCount])
+  }, [chamberId, loaded, messageCount, newestMessageKey])
 
   useEffect(() => {
     if (chamber) return
@@ -641,7 +796,16 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
               <div className="alert-body">
                 <strong>Couldn’t load this conversation.</strong>
                 <p className="alert-detail">{loadError}</p>
-                <button className="alert-action" onClick={() => setRetryToken((n) => n + 1)}>
+                <button
+                  className="alert-action"
+                  onClick={() => {
+                    if (failedLoadKind === 'earlier') {
+                      void revealEarlier()
+                    } else {
+                      setRetryToken((n) => n + 1)
+                    }
+                  }}
+                >
                   Try again
                 </button>
               </div>
@@ -664,7 +828,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
             </div>
           )}
 
-          {(firstVisible > 0 || nextPage !== null) && (
+          {(firstVisible > 0 || (nextPage !== null && fetchedCurrentEpoch)) && (
             <button
               type="button"
               className="stream-reveal"

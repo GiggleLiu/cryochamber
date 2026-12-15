@@ -214,6 +214,33 @@ describe('makeTauriRuntime', () => {
     expect(f.load).not.toHaveBeenCalled()
   })
 
+  it('routes unpinned /api/events through native_sse instead of plugin fetch', async () => {
+    fakeStore()
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const t = (window as any).__TAURI__
+    t.core.Channel = class {
+      onmessage: ((msg: unknown) => void) | undefined
+    }
+    t.core.invoke.mockImplementation((cmd: string, args: { onEvent?: { onmessage?: (m: unknown) => void } }) => {
+      if (cmd === 'native_sse') {
+        args.onEvent?.onmessage?.({ status: 200 })
+        args.onEvent?.onmessage?.({ done: true })
+      }
+      return Promise.resolve()
+    })
+    const rt = makeTauriRuntime()
+    const res = await rt.transportFor(hub('https://a.example', { kind: 'https' }))(
+      'https://a.example/api/events',
+      { headers: { Authorization: 'Bearer deadbeef' } },
+    )
+    expect(res.status).toBe(200)
+    expect(t.core.invoke).toHaveBeenCalledWith(
+      'native_sse',
+      expect.objectContaining({ url: 'https://a.example/api/events' }),
+    )
+    expect(t.http.fetch).not.toHaveBeenCalled()
+  })
+
   it('routes a pinned hub through the pinned transport, not the plugin fetch', async () => {
     const f = fakeStore()
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
