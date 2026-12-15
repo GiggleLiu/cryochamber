@@ -51,7 +51,7 @@
   --warn: #9a5b00;
   --warn-tint: #fdf3e3;
   --info-tint: #eef1f7;
-  --bar-bg: rgba(245, 245, 246, 0.86);  /* translucent top bar over --surface-2 */
+  --bar-bg: rgba(245, 245, 246, 0.92);  /* translucent top bar over --surface-2 */
 
   /* Type ----------------------------------------------------------------- */
   --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
@@ -172,7 +172,7 @@
   --warn: #e0a34a;
   --warn-tint: #322512;
   --info-tint: #172231;
-  --bar-bg: rgba(21, 21, 23, 0.86);
+  --bar-bg: rgba(21, 21, 23, 0.92);
 
   --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.45);
   --shadow-2: 0 6px 20px rgba(0, 0, 0, 0.55), 0 1px 3px rgba(0, 0, 0, 0.45);
@@ -222,7 +222,7 @@
   --warn: #e0a34a;
   --warn-tint: #322512;
   --info-tint: #172231;
-  --bar-bg: rgba(21, 21, 23, 0.86);
+  --bar-bg: rgba(21, 21, 23, 0.92);
 
   --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.45);
   --shadow-2: 0 6px 20px rgba(0, 0, 0, 0.55), 0 1px 3px rgba(0, 0, 0, 0.45);

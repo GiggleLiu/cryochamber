@@ -31,6 +31,7 @@ import { UpdateBar } from './components/UpdateBar'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { Sheet } from './components/Sheet'
 import { Logo } from './components/Icon'
+import { preloadMarkdown } from './components/MessageBody'
 import { hashForView, viewFromHash } from './lib/hashRoute'
 
 /** Returned by takeInviteToken for a `#invite=` fragment whose value is not a
@@ -350,6 +351,26 @@ export default function App() {
   // Bridge Service Worker notification clicks (browser/PWA) and native Android
   // notification actions / background SSE call_ring events into the store.
   const isAuthenticated = mode === 'app' ? hubs.length > 0 : Boolean(creds)
+
+  // Warm the markdown/KaTeX chunk during idle time right after sign-in so
+  // tapping a conversation renders directly in one pass without flashing
+  // plain-text fallbacks and re-parsing all 100 visible messages.
+  useEffect(() => {
+    if (!isAuthenticated) return
+    const ric = (window as unknown as {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
+      cancelIdleCallback?: (id: number) => void
+    }).requestIdleCallback
+    const cic = (window as unknown as { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback
+    if (typeof ric === 'function') {
+      const id = ric(() => preloadMarkdown(), { timeout: 600 })
+      return () => {
+        if (typeof cic === 'function') cic(id)
+      }
+    }
+    const timer = setTimeout(preloadMarkdown, 150)
+    return () => clearTimeout(timer)
+  }, [isAuthenticated])
 
   useEffect(() => {
     const handleCallAction = (payload: {

@@ -177,6 +177,35 @@ export function useEventLoop(): void {
           window.addEventListener('online', onOnline)
           document.addEventListener('visibilitychange', onVisibility)
           try {
+            // Single-flight + trailing coalesce for status-triggered index reads
+            // so a burst of status SSE frames never piles up concurrent
+            // `GET /api/chambers` calls while still serving the first frame immediately.
+            let statusRefreshInFlight = false
+            let statusRefreshQueued = false
+            const refreshStatus = () => {
+              if (stopped || streamAbort.signal.aborted) return
+              if (statusRefreshInFlight) {
+                statusRefreshQueued = true
+                return
+              }
+              statusRefreshInFlight = true
+              statusRefreshQueued = false
+              chambersFor(hubId, client, storeClient)
+                .then((l) => {
+                  if (!stopped && !streamAbort.signal.aborted) {
+                    store.getState().updateChamberStatus(l)
+                  }
+                })
+                .catch(() => {})
+                .finally(() => {
+                  statusRefreshInFlight = false
+                  if (statusRefreshQueued && !stopped && !streamAbort.signal.aborted) {
+                    statusRefreshQueued = false
+                    refreshStatus()
+                  }
+                })
+            }
+
             await client.events((event, payload) => {
               markHealthy()
               // `resync` is the hub asking for the same thing `index` does:
@@ -199,9 +228,7 @@ export function useEventLoop(): void {
                 // Fire and forget: a stale banner heals on the next status
                 // event, and a 401 has already signed the app out inside the
                 // client — there is nothing left for this catch to do.
-                chambersFor(hubId, client, storeClient)
-                  .then((l) => store.getState().updateChamberStatus(l))
-                  .catch(() => {})
+                refreshStatus()
                 return
               }
               if (event === 'log') {

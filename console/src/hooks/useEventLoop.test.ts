@@ -665,3 +665,48 @@ test('call_ring sets incomingCall and call_claimed clears it', async () => {
   await waitFor(() => expect(useAppStore.getState().incomingCall).toBeNull())
   unmount()
 })
+
+test('burst of status SSE events coalesces into at most one trailing chambers fetch', async () => {
+  let push!: (chunk: string) => void
+  const stream = new ReadableStream({
+    start(controller) {
+      push = (chunk) => controller.enqueue(new TextEncoder().encode(chunk))
+    },
+  })
+  let chambersCalls = 0
+  let releaseSecond!: () => void
+  const secondGate = new Promise<void>((resolve) => {
+    releaseSecond = resolve
+  })
+  const fetchMock = vi.fn(async (url: string) => {
+    if (String(url).includes('/api/events')) return new Response(stream, { status: 200 })
+    chambersCalls += 1
+    if (chambersCalls === 2) {
+      await secondGate
+    }
+    return new Response(
+      JSON.stringify([{ id: 'cham-a', name: 'alpha', running: true, agent_running: chambersCalls >= 3 }]),
+      { status: 200 },
+    )
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  useAppStore.setState({ client: new HubClient({ token: creds.token }) })
+  const { unmount } = renderHook(() => useEventLoop())
+  await waitFor(() => expect(useAppStore.getState().connection).toBe('live'))
+  expect(chambersCalls).toBe(1)
+
+  // Fire 5 status events rapidly while the first status refresh is in flight.
+  for (let i = 0; i < 5; i += 1) {
+    push('event: status\ndata: {"chamber_id":"cham-a"}\n\n')
+  }
+  await waitFor(() => expect(chambersCalls).toBe(2))
+  // Still only 1 in-flight refresh despite 5 SSE events.
+  await new Promise((r) => setTimeout(r, 20))
+  expect(chambersCalls).toBe(2)
+
+  releaseSecond()
+  // Exactly one trailing follow-up runs to pick up the newest status.
+  await waitFor(() => expect(useAppStore.getState().chambers[0]?.agentRunning).toBe(true))
+  expect(chambersCalls).toBe(3)
+  unmount()
+})

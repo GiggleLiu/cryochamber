@@ -728,4 +728,21 @@ describe('markdown chunk loading', () => {
     await waitFor(() => expect(document.querySelector('strong')).toHaveTextContent('bold'))
     vi.doUnmock('../lib/markdown')
   })
+
+  test('plain prose messages skip MutationObserver overhead while code blocks still decorate', async () => {
+    const observeSpy = vi.spyOn(MutationObserver.prototype, 'observe')
+    try {
+      const plain = await renderBody({ source: 'Hello **plain** world' }, 'strong')
+      const plainBody = plain.container.querySelector('.message-body')!
+      // Filter to `.message-body` targets because Testing Library's `waitFor`
+      // creates its own MutationObserver on `document.body`.
+      expect(observeSpy.mock.calls.some(([target]) => target === plainBody)).toBe(false)
+
+      const code = await renderBody({ source: '```js\nconst x = 1\n```' }, 'pre')
+      const codeBody = code.container.querySelector('.message-body')!
+      expect(observeSpy.mock.calls.some(([target]) => target === codeBody)).toBe(true)
+    } finally {
+      observeSpy.mockRestore()
+    }
+  })
 })

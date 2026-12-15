@@ -42,7 +42,7 @@
   align-items: flex-start;
   gap: var(--sp-2);
   margin-bottom: var(--sp-3);
-  animation: msg-in var(--dur-2) var(--ease);
+  contain: layout style;
 }
 .msg-row.msg-grouped { margin-top: calc(var(--sp-3) * -1 + 3px); }
 .msg-self { flex-direction: row-reverse; }
@@ -98,6 +98,7 @@
 
 /* A message the server has not acknowledged yet: same bubble, faded, with a
    caption underneath saying where it stands. */
+.msg-pending { animation: msg-in var(--dur-2) var(--ease); }
 .msg-pending .bubble { opacity: 0.72; }
 .send-state {
   margin: 3px var(--sp-1) 0;

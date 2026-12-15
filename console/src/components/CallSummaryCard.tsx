@@ -1,3 +1,4 @@
+import { memo } from 'react'
 import type { ChamberMessage } from '../api/types'
 import { exactTimestamp } from '../lib/format'
 import { MessageBody } from './MessageBody'
@@ -11,7 +12,7 @@ export function formatCallDuration(secs: number): string {
   return `${m}m ${s}s`
 }
 
-export function CallSummaryCard({
+export const CallSummaryCard = memo(function CallSummaryCard({
   message,
   fetchBlob,
   hubChamberId,
@@ -56,4 +57,4 @@ export function CallSummaryCard({
       </div>
     </article>
   )
-}
+})

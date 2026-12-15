@@ -140,8 +140,20 @@ export function filterStyleAttribute(style: string): string | null {
 /** SVG presentation attributes that accept a `url(#…)` paint reference. */
 const PAINT_ATTRS = ['fill', 'stroke', 'filter', 'mask', 'clip-path']
 
+/**
+ * Conservative gate for the post-DOMPurify DOMParser pass. DOMPurify has
+ * already parsed and serialized `clean` as normalized HTML, so none of the
+ * selectors below (`.katex-mathml`, `[style]`, paint attributes, `<a>`, `<img>`)
+ * can match unless at least one of these ASCII tokens appears in `clean`.
+ * Skipping DOMParser on ordinary plain-text paragraphs avoids a redundant HTML
+ * parse + 9 DOM queries per chat bubble without weakening any security check.
+ */
+const NEEDS_POST_PROCESS_RE =
+  /katex-mathml|<a\b|<img\b|(?:style|fill|stroke|filter|mask|clip-path)\b/i
+
 export function sanitizeHtml(html: string): string {
   const clean = DOMPurify.sanitize(html, { ALLOWED_TAGS, ALLOWED_ATTR })
+  if (!NEEDS_POST_PROCESS_RE.test(clean)) return clean
   const doc = new DOMParser().parseFromString(clean, 'text/html')
   // The visible math is .katex-html; .katex-mathml is the MathML fallback whose
   // raw-TeX <annotation> would otherwise leak as duplicate text after the

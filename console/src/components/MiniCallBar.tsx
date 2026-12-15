@@ -3,13 +3,8 @@ import {
   triggerActiveCallHangup,
   triggerActiveCallMuteToggle,
 } from '../lib/activeCallBar'
+import { CallTimer } from './CallTimer'
 import { Mic, MicOff, PhoneOff } from './Icon'
-
-function formatTimer(secs: number): string {
-  const m = Math.floor(secs / 60)
-  const s = secs % 60
-  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
-}
 
 /**
  * Persistent slim top bar displayed whenever a live voice call is minimized.
@@ -25,11 +20,6 @@ export function MiniCallBar() {
   if (!minimized || !bar) return null
 
   const title = bar.hubLabel ? `${bar.chamberName} · ${bar.hubLabel}` : bar.chamberName
-  const sub = bar.warning
-    ? bar.warning
-    : bar.handoffNote
-      ? `Delegated · ${formatTimer(bar.elapsed)}`
-      : `${bar.statusText} · ${formatTimer(bar.elapsed)}`
 
   return (
     <div
@@ -51,7 +41,14 @@ export function MiniCallBar() {
             role={bar.warning ? 'status' : undefined}
             aria-live={bar.warning ? 'polite' : undefined}
           >
-            {sub}
+            {bar.warning ? (
+              bar.warning
+            ) : (
+              <>
+                {bar.handoffNote ? 'Delegated' : bar.statusText} ·{' '}
+                <CallTimer startedAtMs={bar.startedAtMs} frozenSecs={bar.endedElapsed} />
+              </>
+            )}
           </span>
         </span>
       </button>

@@ -1,3 +1,4 @@
+import { memo } from 'react'
 import type { ChamberMessage } from '../api/types'
 import { exactTimestamp } from '../lib/format'
 import { MessageBody } from './MessageBody'
@@ -20,7 +21,7 @@ function statusLabel(status?: string): string | null {
   }
 }
 
-export function CallRequestCard({
+export const CallRequestCard = memo(function CallRequestCard({
   message,
   fetchBlob,
   hubChamberId,
@@ -86,4 +87,4 @@ export function CallRequestCard({
       </div>
     </article>
   )
-}
+})

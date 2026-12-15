@@ -6,6 +6,12 @@ import { isTopBackHandler, registerBackHandler } from '../lib/backStack'
 import { registerActiveCallBarControls } from '../lib/activeCallBar'
 import { splitChamberKey } from '../lib/hubKeys'
 import { MiniCallBar } from '../components/MiniCallBar'
+import { CallTimer, formatCallTimer } from '../components/CallTimer'
+import {
+  applyVoiceBargeIn,
+  applyVoiceCaption,
+  applyVoicePhaseToCaptions,
+} from '../lib/voiceCaptions'
 import {
   AudioActivationRequiredError,
   buildVoiceWsUrl,
@@ -28,14 +34,6 @@ import {
   PhoneOff,
   StopCircle,
 } from '../components/Icon'
-
-const MAX_CAPTIONS = 60
-
-function formatTimer(secs: number): string {
-  const m = Math.floor(secs / 60)
-  const s = secs % 60
-  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
-}
 
 function phaseLabel(phase: VoicePhase, detail?: string): string {
   if (detail) return detail
@@ -76,7 +74,8 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   const [phase, setPhase] = useState<VoicePhase>('connecting')
   const [detail, setDetail] = useState<string | undefined>('Preparing microphone…')
   const [muted, setMuted] = useState(false)
-  const [elapsed, setElapsed] = useState(0)
+  const [startedAtMs, setStartedAtMs] = useState<number | null>(null)
+  const [endedElapsed, setEndedElapsed] = useState<number | null>(null)
   const [maxSecs, setMaxSecs] = useState<number | null>(null)
   const [canAct, setCanAct] = useState(false)
   const [showCaptions, setShowCaptions] = useState(true)
@@ -196,13 +195,19 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
     }
 
     let cancelled = false
-    let timer: ReturnType<typeof setInterval> | null = null
+    let callStartedAt: number | null = null
+    const freezeElapsed = () => {
+      if (callStartedAt !== null) {
+        setEndedElapsed(Math.max(0, Math.floor((Date.now() - callStartedAt) / 1000)))
+      }
+    }
     userHungUpRef.current = false
     hasErrorRef.current = false
     setMuted(false)
     setPhase('connecting')
     setDetail('Preparing microphone…')
-    setElapsed(0)
+    setStartedAtMs(null)
+    setEndedElapsed(null)
     setWarning(null)
     setNotice(null)
     setError(null)
@@ -214,34 +219,22 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
         if (cancelled) return
         setPhase(nextPhase)
         setDetail(nextDetail)
+        setCaptions((prev) => applyVoicePhaseToCaptions(prev, nextPhase))
       },
       onReady: (info) => {
         if (cancelled) return
         setCanAct(info.canAct)
         setMaxSecs(info.maxSecs)
-        timer = setInterval(() => setElapsed((n) => n + 1), 1000)
+        callStartedAt = Date.now()
+        setStartedAtMs(callStartedAt)
       },
       onCaption: (speaker, text, isFinal) => {
         if (cancelled) return
-        setCaptions((prev) => {
-          const last = prev[prev.length - 1]
-          if (last && last.speaker === speaker && !last.final) {
-            const nextText = isFinal ? text : speaker === 'agent' ? last.text + text : text
-            return [...prev.slice(0, -1), { ...last, text: nextText, final: isFinal }]
-          }
-          return [
-            ...prev.slice(-(MAX_CAPTIONS - 1)),
-            { id: crypto.randomUUID(), speaker, text, final: isFinal },
-          ]
-        })
+        setCaptions((prev) => applyVoiceCaption(prev, speaker, text, isFinal))
       },
       onBargeIn: () => {
         if (cancelled) return
-        setCaptions((prev) => {
-          const last = prev[prev.length - 1]
-          if (!last || last.speaker !== 'agent' || last.final) return prev
-          return [...prev.slice(0, -1), { ...last, final: true, interrupted: true }]
-        })
+        setCaptions((prev) => applyVoiceBargeIn(prev))
       },
       onCard: (card) => {
         if (cancelled) return
@@ -273,7 +266,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
       },
       onSummaryReady: (_messageId, reason) => {
         if (cancelled) return
-        if (timer) clearInterval(timer)
+        freezeElapsed()
         session.dispose()
         if (userHungUpRef.current && !hasErrorRef.current) {
           endCall()
@@ -297,7 +290,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
       },
       onClosed: () => {
         if (cancelled) return
-        if (timer) clearInterval(timer)
+        freezeElapsed()
         setPhase('ended')
         if (userHungUpRef.current && !hasErrorRef.current) {
           endCall()
@@ -356,7 +349,6 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
 
     return () => {
       cancelled = true
-      if (timer) clearInterval(timer)
       session.dispose()
       sessionRef.current = null
     }
@@ -454,7 +446,8 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
       hubLabel,
       phase,
       statusText,
-      elapsed,
+      startedAtMs,
+      endedElapsed,
       muted,
       warning,
       handoffNote,
@@ -465,7 +458,8 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
     hubLabel,
     phase,
     statusText,
-    elapsed,
+    startedAtMs,
+    endedElapsed,
     muted,
     warning,
     handoffNote,
@@ -505,9 +499,9 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
           <div className="call-title-block">
             <strong className="call-room-name">{chamber?.name ?? 'Project call'}</strong>
             <div className="call-meta">
-              <span className="call-timer">{formatTimer(elapsed)}</span>
+              <CallTimer className="call-timer" startedAtMs={startedAtMs} frozenSecs={endedElapsed} />
               {maxSecs !== null && (
-                <span className="call-cap"> / {formatTimer(maxSecs)}</span>
+                <span className="call-cap"> / {formatCallTimer(maxSecs)}</span>
               )}
               <span className="call-badge">{roleBadge}</span>
             </div>
