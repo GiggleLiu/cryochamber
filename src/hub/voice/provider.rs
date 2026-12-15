@@ -64,6 +64,9 @@ pub enum ProviderEvent {
     UserTranscript {
         text: String,
         is_final: bool,
+        /// Optional provider-assigned utterance/item identifier linking partial
+        /// ASR deltas to their matching final transcription event.
+        utterance_id: Option<String>,
     },
     AgentTranscript {
         text: String,

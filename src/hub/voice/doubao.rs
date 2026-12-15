@@ -200,9 +200,13 @@ async fn connect_doubao(
                                 continue;
                             }
                             if pcm_queue.len() + bytes.len() > MAX_UPLINK_QUEUE_BYTES {
-                                let drop_n = (pcm_queue.len() + bytes.len())
+                                let overflow = (pcm_queue.len() + bytes.len())
                                     .saturating_sub(MAX_UPLINK_QUEUE_BYTES);
-                                for _ in 0..drop_n.min(pcm_queue.len()) {
+                                // Keep 16-bit s16le sample alignment by dropping an even byte count.
+                                let aligned_overflow = overflow.saturating_add(1) & !1;
+                                let max_even = pcm_queue.len() & !1;
+                                let drop_n = aligned_overflow.min(max_even);
+                                for _ in 0..drop_n {
                                     pcm_queue.pop_front();
                                 }
                             }
@@ -419,11 +423,13 @@ async fn connect_doubao(
                 }
                 "conversation.item.input_audio_transcription.delta" => {
                     let t = extract_text(&val);
+                    let utterance_id = extract_utterance_id(&val);
                     if !t.is_empty()
                         && event_tx
                             .send(ProviderEvent::UserTranscript {
                                 text: t,
                                 is_final: false,
+                                utterance_id,
                             })
                             .await
                             .is_err()
@@ -433,11 +439,13 @@ async fn connect_doubao(
                 }
                 "conversation.item.input_audio_transcription.completed" => {
                     let t = extract_text(&val);
+                    let utterance_id = extract_utterance_id(&val);
                     if !t.is_empty()
                         && event_tx
                             .send(ProviderEvent::UserTranscript {
                                 text: t,
                                 is_final: true,
+                                utterance_id,
                             })
                             .await
                             .is_err()
@@ -632,6 +640,20 @@ fn extract_text(val: &Value) -> String {
         }
     }
     String::new()
+}
+
+fn extract_utterance_id(val: &Value) -> Option<String> {
+    for ptr in ["/item_id", "/utterance_id", "/item/id", "/data/item_id"] {
+        if let Some(id) = val
+            .pointer(ptr)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(id.to_string());
+        }
+    }
+    None
 }
 
 fn extract_audio(val: &Value) -> Option<Vec<u8>> {

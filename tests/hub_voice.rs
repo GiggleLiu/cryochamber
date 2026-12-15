@@ -90,6 +90,7 @@ impl VoiceProviderFactory for MockVoiceFactory {
                                         .send(ProviderEvent::UserTranscript {
                                             text: "What version is Cargo.toml?".into(),
                                             is_final: true,
+                                            utterance_id: None,
                                         })
                                         .await;
                                     // Wait for first caller audio chunk, then fire transcript + three tool calls
@@ -143,6 +144,11 @@ impl VoiceProviderFactory for MockVoiceFactory {
                                             is_final: true,
                                         })
                                         .await;
+                                }
+                                ProviderCommand::SendAudioPcm16k(_)
+                                | ProviderCommand::CancelResponse => {
+                                    // Provider-initiated barge-in upon hearing follow-up speech
+                                    // (or explicit CancelResponse).
                                     let _ = event_tx.send(ProviderEvent::SpeakingCanceled).await;
                                 }
                                 ProviderCommand::Close => break,
@@ -155,6 +161,7 @@ impl VoiceProviderFactory for MockVoiceFactory {
                             .send(ProviderEvent::UserTranscript {
                                 text: "Please ask the agent to run cargo test.".into(),
                                 is_final: true,
+                                utterance_id: None,
                             })
                             .await;
                         let _ = event_tx
@@ -744,6 +751,8 @@ async fn visitor_voice_call_reads_repo_refuses_delegation_and_writes_shared_summ
             WsMsg::Binary(pcm) => {
                 if pcm == vec![1, 2, 3, 4] {
                     saw_audio_out = true;
+                    // Send follow-up caller speech PCM to trigger provider-initiated barge-in.
+                    ws.send(WsMsg::Binary(vec![0u8; 640].into())).await.unwrap();
                 }
             }
             WsMsg::Text(t) => {
