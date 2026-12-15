@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>跳转中 — Cryochamber</title>
+  <meta http-equiv="refresh" content="0; url=./guide/voice-and-calls.html">
+  <link rel="canonical" href="./guide/voice-and-calls.html">
+  <script>
+    (function () {
+      var raw = location.hash || '';
+      var hash = raw;
+      try { hash = decodeURIComponent(raw); } catch (e) {}
+      var target = './guide/voice-and-calls.html';
+      if (hash.indexOf('#public-deployment') === 0 || hash.indexOf('#公网部署') === 0) {
+        target = './deploy/self-hosting.html';
+      } else if (
+        hash.indexOf('#inviting') === 0 ||
+        hash.indexOf('#owner-surface') === 0 ||
+        hash.indexOf('#owner-') === 0 ||
+        hash.indexOf('#邀请') === 0 ||
+        hash.indexOf('#所有者') === 0
+      ) {
+        target = './deploy/sharing.html';
+      } else if (hash.indexOf('#installing') === 0 || hash.indexOf('#安装') === 0) {
+        target = './deploy/apps.html';
+      } else if (hash.indexOf('#choosing-which-agent') === 0 || hash.indexOf('#选择') === 0) {
+        target = './guide/getting-started.html#set-up-an-agent-runner';
+      } else {
+        target += raw;
+      }
+      location.replace(target);
+    })();
+  </script>
+</head>
+<body>
+  <p>正在跳转到 <a href="./guide/voice-and-calls.html">语音房间与主动来电</a>…</p>
+</body>
+</html>

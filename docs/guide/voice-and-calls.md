@@ -1,0 +1,111 @@
+# Voice rooms & agent calls
+
+When voice is configured on your Cryohub host, every chamber becomes a **voice-first room**: talk live with a chamber, review code or figures on screen while speaking, and let blocked agents ring your phone or Mac.
+
+![Cryochamber voice-first room](/images/voice-room.png)
+
+## Voice-first room dock
+
+Each room has a single bottom dock:
+
+- **Phone button (center):** start a live full-duplex 1-on-1 voice call with the chamber's voice assistant.
+- **Keyboard button (left):** toggle between the voice dock and the text composer.
+- **Paperclip button (right):** attach files or images (up to 10 files, 25 MB each) in either mode.
+
+During an active call, you can **minimize** the call overlay into a compact top bar to scroll the room history, inspect attachments, or read **Visual Cards** (code snippets, file excerpts, search results) pushed by the assistant without hanging up.
+
+## What the voice assistant can do
+
+Capabilities and context visibility depend on your access tier. **Owners** connect with `plan.md`, `NOTES.md`, TODOs, live status, recent messages, and a Git snapshot preloaded; **guests** receive recent room messages, shared call summaries, and read-only tools over attached source repositories (`list_project_files`, `search_project`, `read_project_file`), without access to private chamber files (`plan.md`, `NOTES.md`, TODOs, live status, or Git snapshots):
+
+| Capability | Owner | Collaborator invite | Discuss invite |
+| --- | :---: | :---: | :---: |
+| Live voice Q&A + recent room messages & shared call summaries | Yes | Yes | Yes |
+| Read-only attached source code (`project_dirs` & cloned chamber repo, `.gitignore` + secret-filtered) | Yes | Yes | Yes |
+| Private chamber context (`plan.md`, `NOTES.md`, TODOs, live status, Git snapshot) | Yes | — | — |
+| Live web search (`web_search`) | Yes | Yes | Yes |
+| Record follow-up TODOs (`add_todo`) | Yes | — | — |
+| Delegate tasks to chamber agent (`delegate_to_agent`) | Yes | Yes | — |
+| Call duration limit | Uncapped | `max_collaborator_call_secs` (default 60 min) | `max_visitor_call_secs` (default 15 min) |
+
+::: warning Guest visibility of source code & call summaries
+When you share a chamber with a **Discuss** or **Collaborator** invite, the guest's voice calls can read non-ignored source files inside attached `project_dirs` (and any Git repo cloned into the chamber). Finished **Call Summaries** and archived call transcripts for that chamber are also shared in the room stream and readable by invited guests.
+:::
+
+When you hang up, Cryohub writes a **Call Summary** card into the room stream. Any TODOs recorded during the call appear explicitly under **New TODOs**, and the call transcript (capped at 250 turns or 64,000 characters) is archived alongside the chamber's call logs.
+
+## Agent-initiated calls (`cryo-agent call`)
+
+A running chamber agent can ring the owner when it needs a fast decision or hits a blocker:
+
+```bash
+cryo-agent call \
+  --subject "Distance-9 sweep diverged on node 4" \
+  --brief "Two parameter fixes look viable; confirm whether to switch preconditioner before burning 6 GPU-hours." \
+  --file logs/node4.err \
+  --urgency urgent
+```
+
+What happens next:
+
+1. **Ringing:** Cryohub checks `[outbound_calls]` guardrails (`enabled`, `min_interval_secs` cooldown, and `quiet_hours`), then rings the owner across all active channels:
+   - **Open browser or app:** full-screen incoming call sheet with subject and brief.
+   - **Android app (background / locked):** foreground call service wakes the screen with a native ringtone and Answer / Decline actions.
+   - **macOS app (background / menu bar):** plays a chime, posts a Notification Center alert, bounces the Dock icon, and brings the window forward.
+   - **Browser / iOS PWA:** delivers a **Web Push** alert (enable under **Settings → Background call ring**).
+   - **Optional webhook:** sends an HTTP `POST` with a JSON `call_ring` payload (`chamber_id`, `chamber_name`, `request_id`, `subject`, `brief` up to 240 chars, `urgency`, `expires_at`, `expires_at_ms`) to `webhook_url`, with optional `Authorization: Bearer <webhook_bearer>`. Works directly with generic JSON webhook endpoints (or services like Pushover / Bark / Feishu through a small adapter). Because the payload includes the call subject and brief, use an authenticated endpoint or an unpredictable private topic if posting to a public relay such as `ntfy.sh`.
+2. **Answered:** the Voice Room opens with the agent's brief and referenced `--file` paths already loaded so the voice assistant immediately explains the issue and delegates your decision back to the chamber agent.
+3. **Declined or missed:** if you hang up, decline, or do not answer within `ring_timeout_secs` (default 90 s), Cryohub notifies the chamber and posts a concise **missed-call summary** card into the room stream — with buttons to **Call back** or **Dismiss**.
+
+## Setup (`cryohub-voice.toml`) {#setup}
+
+Voice settings live in `~/.config/cryo/cryohub-voice.toml` (or `$XDG_CONFIG_HOME/cryo/cryohub-voice.toml`), separate from `cryohub.toml` so API keys never appear in HTTP payloads or chamber files.
+
+```bash
+mkdir -p ~/.config/cryo
+touch ~/.config/cryo/cryohub-voice.toml
+chmod 600 ~/.config/cryo/cryohub-voice.toml
+```
+
+Paste a minimal config using **Doubao-Seed-Realtime** (Volcengine):
+
+```toml
+provider = "doubao"
+max_visitor_call_secs = 900
+max_collaborator_call_secs = 3600
+
+[doubao]
+api_key = "<your-doubao-seed-realtime-api-key>"
+# model = "1.3.0.0"
+# voice = "zh_female_vv_jupiter_bigtts"   # or e.g. bilingual voices supported by your endpoint
+
+[search]
+provider = "duckduckgo"                   # zero-key default; also "tavily" or "brave"
+
+# Optional: richer post-call summaries via any OpenAI-compatible chat API
+# [summarizer]
+# base_url = "https://ark.cn-beijing.volces.com/api/v3"
+# api_key = "<your-llm-api-key>"
+# model = "<model-or-endpoint-id>"
+
+[outbound_calls]
+enabled = true
+ring_timeout_secs = 90
+min_interval_secs = 300
+# quiet_hours = "23:00-08:00"
+urgent_bypasses_quiet_hours = false
+# webhook_url = "https://hooks.example.com/cryochamber-ring"
+# webhook_bearer = "<optional-bearer-token>"
+```
+
+Then restart the hub:
+
+```bash
+cryohub restart
+```
+
+Cryohub warns on startup if `cryohub-voice.toml` is group- or world-readable. For the full field list, see [Configuration → `cryohub-voice.toml`](/reference/configuration#cryohub-voice-toml).
+
+::: tip Network & audio quality
+Live Voice Rooms stream 16 kHz PCM microphone audio upstream and 24 kHz PCM assistant audio downstream over WebSockets. If your hub is behind a CDN proxy (such as Cloudflare orange-cloud) and you notice sluggish UI loads or voice latency, switching to **DNS-only** (direct to your reverse proxy) or connecting via **Tailscale** removes the extra proxy hop.
+:::

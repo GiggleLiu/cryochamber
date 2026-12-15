@@ -1,9 +1,9 @@
 # Agent Console — developer notes
 
 The Agent Console is the web surface `cryohub` serves. **User documentation
-lives in the mdbook:** [Agent Console](https://giggleliu.github.io/cryochamber/agent-console.html)
-(sign-in, owner vs guest, invites, PWA install, public deployment behind
-Caddy). This file is only about working on the app.
+lives in the VitePress site:** [Voice rooms & agent calls](https://giggleliu.github.io/cryochamber/guide/voice-and-calls.html)
+and [Deploy Cryohub](https://giggleliu.github.io/cryochamber/deploy/self-hosting.html)
+(sign-in, owner vs guest, invites, PWA install, Tailscale / Caddy deployment). This file is only about working on the app.
 
 It is a static site — Vite + React + TypeScript, Zustand for state,
 markdown-it + KaTeX + DOMPurify for message bodies — that talks to the hub's
@@ -93,7 +93,7 @@ src/styles/          the design system split by domain (tokens, base, layout, co
 public/sw.js         service worker: precache list, cache-first assets, Web Push call notifications, update prompt
 e2e/                 Playwright: smoke + layout contract, hub flows, screenshot harness
 scripts/             icon generation from public/icons/icon.svg
-deploy/Caddyfile     the reverse-proxy block the mdbook guide quotes
+deploy/Caddyfile     the reverse-proxy block the deployment guide quotes
 ```
 
 ## Regenerating the app icon

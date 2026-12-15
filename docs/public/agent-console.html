@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Redirecting — Cryochamber</title>
+  <meta http-equiv="refresh" content="0; url=./guide/voice-and-calls.html">
+  <link rel="canonical" href="./guide/voice-and-calls.html">
+  <script>
+    (function () {
+      var hash = location.hash || '';
+      var target = './guide/voice-and-calls.html';
+      if (hash.indexOf('#public-deployment') === 0) target = './deploy/self-hosting.html';
+      else if (hash.indexOf('#inviting') === 0 || hash.indexOf('#owner-surface') === 0) target = './deploy/sharing.html';
+      else if (hash.indexOf('#installing') === 0) target = './deploy/apps.html';
+      else if (hash.indexOf('#choosing-which-agent') === 0) target = './guide/getting-started.html#set-up-an-agent-runner';
+      else target += hash;
+      location.replace(target);
+    })();
+  </script>
+</head>
+<body>
+  <p>Redirecting to <a href="./guide/voice-and-calls.html">Voice rooms &amp; agent calls</a>…</p>
+</body>
+</html>

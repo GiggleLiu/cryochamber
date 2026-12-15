@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>跳转中 — Cryochamber</title>
+  <meta http-equiv="refresh" content="0; url=./deploy/apps.html">
+  <link rel="canonical" href="./deploy/apps.html">
+  <script>
+    (function () {
+      var raw = location.hash || '';
+      var hash = raw;
+      try { hash = decodeURIComponent(raw); } catch (e) {}
+      if (hash.indexOf('#trust') === 0 || hash.indexOf('#信任') === 0) {
+        location.replace('./deploy/apps.html#tls-trust-and-certificate-pinning');
+      } else {
+        location.replace('./deploy/apps.html' + raw);
+      }
+    })();
+  </script>
+</head>
+<body>
+  <p>正在跳转到 <a href="./deploy/apps.html">客户端与浏览器</a>…</p>
+</body>
+</html>

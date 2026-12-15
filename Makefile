@@ -1,6 +1,6 @@
 # Makefile for cryochamber
 
-.PHONY: help build test fmt fmt-check clippy check clean example-clean coverage run-plan logo example example-start-all example-cancel example-hub time check-agent check-round-trip check-service check-mock cli console-build console-check app-dev app-macos app-android app-check book book-serve copilot-review release
+.PHONY: help build test fmt fmt-check clippy check clean example-clean coverage run-plan logo example example-start-all example-cancel example-hub time check-agent check-round-trip check-service check-mock cli console-build console-check app-dev app-macos app-android app-check docs docs-dev docs-preview copilot-review release
 
 RUNNER ?= codex
 CLAUDE_MODEL ?= opus
@@ -36,10 +36,9 @@ help:
 	@echo "  app-macos    - Build the macOS app bundle + dmg from the production console build"
 	@echo "  app-android  - Build the arm64 Android APK"
 	@echo "  app-check    - Format + lint + test the native shell crate"
-	@echo "  book         - Build mdbook documentation (en + zh)"
-	@echo "  book-serve   - Build and serve the full book (en + zh) at :3000"
-	@echo "  book-serve-live - mdbook serve with live reload (English book only; zh links 404 here)"
-	@echo "  book-serve-zh - Serve the Chinese book locally with live reload"
+	@echo "  docs         - Build VitePress documentation site (en + zh)"
+	@echo "  docs-dev     - Run VitePress dev server with live reload (en + zh)"
+	@echo "  docs-preview - Build and preview the production VitePress site locally"
 	@echo "  copilot-review - Request Copilot code review on current PR"
 	@echo "  release V=x.y.z - Bump versions on a release branch (open PR, then tag vV on main)"
 	@echo ""
@@ -355,35 +354,17 @@ check-service: build
 check-mock:
 	cargo test --test mock_agent_tests -- --nocapture --test-threads=1
 
-# Build mdbook documentation (English at book/, Chinese at book/zh/)
-book:
-	@command -v mdbook >/dev/null 2>&1 || { echo "Installing mdbook..."; cargo install mdbook; }
-	mdbook build
-	MDBOOK_BOOK__LANGUAGE=zh \
-	MDBOOK_BOOK__SRC=docs/zh \
-	MDBOOK_OUTPUT__HTML__EDIT_URL_TEMPLATE="https://github.com/GiggleLiu/cryochamber/edit/main/{path}" \
-	MDBOOK_OUTPUT__HTML__SEARCH__ENABLE=false \
-	mdbook build -d book/zh
+# Build VitePress documentation (English + Chinese -> docs/.vitepress/dist/)
+docs:
+	cd docs && npm ci && npm run build
 
-# Build and serve the full book (en + zh) so the language switcher works
-# end-to-end locally. A static server is used because mdbook serve only
-# serves the book it is running, at the root path — the zh pages at /zh/
-# would 404 under it.
-book-serve: book
-	@command -v python3 >/dev/null 2>&1 || { echo "python3 is required to serve the book; run \`make book\` and serve book/ yourself, or use \`make book-serve-live\` (en only)"; exit 1; }
-	@echo "Serving the full book at http://127.0.0.1:3000/ (Ctrl-C to stop)"
-	@cd book && python3 -m http.server 3000
+# Run VitePress dev server with live reload (both English and Chinese work)
+docs-dev:
+	cd docs && (test -d node_modules || npm ci) && npm run dev
 
-# mdbook serve with live reload (English book only; the zh pages at /zh/
-# are not served by mdbook, so the language switcher will 404 on them)
-book-serve-live:
-	@command -v mdbook >/dev/null 2>&1 || { echo "Installing mdbook..."; cargo install mdbook; }
-	mdbook serve --open
-
-# Serve the Chinese book locally with live reload
-book-serve-zh:
-	@command -v mdbook >/dev/null 2>&1 || { echo "Installing mdbook..."; cargo install mdbook; }
-	MDBOOK_BOOK__LANGUAGE=zh MDBOOK_BOOK__SRC=docs/zh MDBOOK_OUTPUT__HTML__SEARCH__ENABLE=false mdbook serve -d book/zh --open
+# Build and preview the production VitePress site locally
+docs-preview: docs
+	cd docs && npm run preview
 
 # Bump versions across Cargo.toml and Tauri on a release branch.
 # Because `main` requires PRs, open a PR with the bump commit, merge it, then:

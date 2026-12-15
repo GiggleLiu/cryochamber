@@ -73,7 +73,7 @@ Releases, configuring all six `APPLE_*` secrets produces Developer ID signed
 and notarized `.dmg`/`.app.zip` installers; when none are configured, the
 release workflow attaches ad-hoc signed Apple Silicon installers (first launch
 requires *Privacy & Security → Open Anyway*), and partial secret sets fail
-fast. See [release operations](../docs/src/operations.md#release-checks) for
+fast. See [release checks](../CONTRIBUTING.md#release-checks) for
 required secrets.
 
 ## Release smoke checklist
