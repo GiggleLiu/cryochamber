@@ -31,13 +31,13 @@ export interface OwnerHubSelection {
  * of going through the router. This is the one place that narrowing happens,
  * and it answers for both modes: browser mode's client is already the hub.
  */
-export function useOwnerHub(): OwnerHubSelection {
+export function useOwnerHub(initialHubId = ''): OwnerHubSelection {
   const mode = useAppStore((s) => s.mode)
   const client = useAppStore((s) => s.client)
   const hubs = useAppStore((s) => s.hubs)
   const hubRole = useAppStore((s) => s.hubRole)
   const roleByHub = useAppStore((s) => s.roleByHub)
-  const [hubChoice, setHubChoice] = useState('')
+  const [hubChoice, setHubChoice] = useState(initialHubId)
 
   const app = mode === 'app'
   const ownedHubs = app ? hubs.filter((h) => roleByHub[h.id] === 'owner') : []

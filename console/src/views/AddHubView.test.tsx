@@ -466,3 +466,19 @@ test('repairMode="token" locks origin and rejects invite links for another host'
   expect(await screen.findByRole('alert')).toHaveTextContent(/locked to https:\/\/hub\.example/i)
   expect(screen.getByLabelText(/hub address/i)).toHaveValue('https://hub.example')
 })
+
+test('onAdded still fires when adding the first hub unmounts AddHubView', async () => {
+  await boot(whoamiMock({ role: 'owner', name: 'First' }))
+  const onAdded = vi.fn()
+  function Wrapper() {
+    const hubs = useAppStore((s) => s.hubs)
+    if (hubs.length > 0) return <p>Loaded</p>
+    return <AddHubView onAdded={onAdded} />
+  }
+  render(<Wrapper />)
+  await userEvent.type(screen.getByLabelText(/hub address/i), 'https://first-launch.example')
+  await userEvent.type(screen.getByLabelText(/access token/i), TOKEN)
+  await userEvent.click(screen.getByRole('button', { name: /add chamber/i }))
+  expect(await screen.findByText('Loaded')).toBeInTheDocument()
+  await waitFor(() => expect(onAdded).toHaveBeenCalledTimes(1))
+})

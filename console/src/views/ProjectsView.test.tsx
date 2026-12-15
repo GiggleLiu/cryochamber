@@ -1,8 +1,10 @@
-import { render, screen } from '@testing-library/react'
+import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { ProjectsView, foldedLabel } from './ProjectsView'
 import { useAppStore, resetAppStore, type Connection } from '../store/appStore'
-import { makeHubAccount } from '../store/hubs'
+import { makeHubAccount, MemoryHubsBackend } from '../store/hubs'
+import { appRuntime, setAppRuntime } from '../lib/appBoot'
+import { HubClient } from '../api/hubClient'
 import type { Chamber, ChamberMessage } from '../api/types'
 
 function chamber(id: string, name = id, extra: Partial<Chamber> = {}): Chamber {
@@ -133,10 +135,18 @@ describe('new chamber', () => {
     expect(await screen.findByRole('dialog', { name: 'New chamber' })).toBeInTheDocument()
   })
 
-  test('a guest never sees the + button', () => {
+  test('a guest sees the + button and tapping it opens creation guidance (browser mode)', async () => {
     useAppStore.setState({ hubRole: 'invite' })
     render(<ProjectsView />)
-    expect(screen.queryByRole('button', { name: 'New chamber' })).toBeNull()
+    await userEvent.click(screen.getByRole('button', { name: 'New chamber' }))
+    expect(screen.queryByRole('dialog', { name: 'New chamber' })).toBeNull()
+    const guide = await screen.findByRole('dialog', { name: 'How to create a chamber' })
+    expect(guide).toBeInTheDocument()
+    expect(guide).toHaveTextContent(/chamber invite link/i)
+    expect(guide).toHaveTextContent(/cryohub token owner/i)
+    await userEvent.click(screen.getByRole('button', { name: 'Open Settings' }))
+    expect(useAppStore.getState().settingsOpen).toBe(true)
+    expect(screen.queryByRole('dialog', { name: 'How to create a chamber' })).toBeNull()
   })
 
   test('a session whose role is unknown sees no + button', () => {
@@ -159,7 +169,7 @@ describe('new chamber', () => {
     expect(await screen.findByRole('dialog', { name: 'New chamber' })).toBeInTheDocument()
   })
 
-  test('in app mode, a guest on every hub still sees no + button', () => {
+  test('in app mode, a guest on every hub sees + guidance with Add owner hub action', async () => {
     const hub = makeHubAccount({
       url: 'https://a.example', label: 'Alpha hub', token: 'ka', trust: { kind: 'https' },
     })
@@ -167,7 +177,129 @@ describe('new chamber', () => {
       mode: 'app', creds: null, hubs: [hub], roleByHub: { [hub.id]: 'invite' },
     })
     render(<ProjectsView />)
-    expect(screen.queryByRole('button', { name: 'New chamber' })).toBeNull()
+    await userEvent.click(screen.getByRole('button', { name: 'New chamber' }))
+    expect(screen.queryByRole('dialog', { name: 'New chamber' })).toBeNull()
+    expect(await screen.findByRole('dialog', { name: 'How to create a chamber' })).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Add owner hub' }))
+    expect(await screen.findByRole('dialog', { name: 'Add hub' })).toBeInTheDocument()
+  })
+
+  test('dismissing a pending Add owner hub attempt prevents persisting it or targeting the wrong hub', async () => {
+    const guestHub = makeHubAccount({
+      url: 'https://guest.example', label: 'Guest hub', token: 'kg', role: 'invite',
+      trust: { kind: 'https' },
+    })
+    let resolveFirstWhoami!: (res: Response) => void
+    const fetchByHost = (url: string) =>
+      vi.fn(async (reqUrl: RequestInfo | URL) => {
+        const u = String(reqUrl)
+        if (u.endsWith('/api/whoami')) {
+          if (url === 'https://first.example') {
+            return new Promise<Response>((resolve) => {
+              resolveFirstWhoami = resolve
+            })
+          }
+          return new Response(JSON.stringify({ role: 'owner', name: 'Owner' }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ default_agent: 'pi' }), { status: 200 })
+      }) as unknown as typeof fetch
+    const prevRuntime = appRuntime()
+    const backend = new MemoryHubsBackend()
+    await backend.save([guestHub])
+    setAppRuntime({
+      backend,
+      transportFor: (account) => fetchByHost(account.url),
+    })
+    try {
+      useAppStore
+        .getState()
+        .initApp(
+          [guestHub],
+          backend,
+          (h) => new HubClient({ token: h.token, baseUrl: h.url, fetch: fetchByHost(h.url) }),
+        )
+      useAppStore.setState({ creds: null, roleByHub: { [guestHub.id]: 'invite' } })
+
+      render(<ProjectsView />)
+      await userEvent.click(screen.getByRole('button', { name: 'New chamber' }))
+      await userEvent.click(screen.getByRole('button', { name: 'Add owner hub' }))
+
+      // Start first owner verification, then dismiss the Add hub sheet before it resolves.
+      const firstDialog = await screen.findByRole('dialog', { name: 'Add hub' })
+      await userEvent.type(within(firstDialog).getByLabelText(/hub address/i), 'https://first.example')
+      await userEvent.type(within(firstDialog).getByLabelText(/access token/i), 'tok-first')
+      await userEvent.click(within(firstDialog).getByRole('button', { name: 'Add chamber' }))
+      await userEvent.click(within(firstDialog).getByRole('button', { name: 'Close' }))
+
+      // Now open a second attempt and add second.example.
+      await userEvent.click(screen.getByRole('button', { name: 'Add owner hub' }))
+      const secondDialog = await screen.findByRole('dialog', { name: 'Add hub' })
+      await userEvent.type(within(secondDialog).getByLabelText(/hub address/i), 'https://second.example')
+      await userEvent.type(within(secondDialog).getByLabelText(/access token/i), 'tok-second')
+      await userEvent.click(within(secondDialog).getByRole('button', { name: 'Add chamber' }))
+
+      // Resolve the dismissed first attempt concurrently; it must NOT be persisted.
+      resolveFirstWhoami(new Response(JSON.stringify({ role: 'owner', name: 'First' }), { status: 200 }))
+      expect(await screen.findByRole('dialog', { name: 'New chamber' })).toBeInTheDocument()
+      await new Promise((r) => setTimeout(r, 20))
+      expect(useAppStore.getState().hubs.map((h) => h.url)).toEqual([
+        'https://guest.example',
+        'https://second.example',
+      ])
+    } finally {
+      setAppRuntime(prevRuntime)
+    }
+  })
+
+  test('adding a second owner hub from the guest flow targets that newly added hub in New chamber', async () => {
+    const guestHub = makeHubAccount({
+      url: 'https://guest.example', label: 'Guest hub', token: 'kg', role: 'invite',
+      trust: { kind: 'https' },
+    })
+    const existingOwner = makeHubAccount({
+      url: 'https://first-owner.example', label: 'First owner', token: 'ko1', role: 'owner',
+      trust: { kind: 'https' },
+    })
+    const fetchFor = vi.fn(async (reqUrl: RequestInfo | URL) => {
+      const u = String(reqUrl)
+      if (u.endsWith('/api/whoami')) {
+        return new Response(JSON.stringify({ role: 'owner', name: 'Second' }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ default_agent: 'pi' }), { status: 200 })
+    }) as unknown as typeof fetch
+    const prevRuntime = appRuntime()
+    const backend = new MemoryHubsBackend()
+    await backend.save([guestHub])
+    setAppRuntime({ backend, transportFor: () => fetchFor })
+    try {
+      useAppStore
+        .getState()
+        .initApp(
+          [guestHub],
+          backend,
+          (h) => new HubClient({ token: h.token, baseUrl: h.url, fetch: fetchFor }),
+        )
+      useAppStore.setState({ creds: null, roleByHub: { [guestHub.id]: 'invite' } })
+
+      render(<ProjectsView />)
+      await userEvent.click(screen.getByRole('button', { name: 'New chamber' }))
+      await userEvent.click(screen.getByRole('button', { name: 'Add owner hub' }))
+
+      // Simulate another owner hub arriving in the store before the user's Add hub finishes,
+      // so two owned hubs exist when NewChamberSheet opens.
+      await useAppStore.getState().addHub(existingOwner)
+
+      const addDialog = await screen.findByRole('dialog', { name: 'Add hub' })
+      await userEvent.type(within(addDialog).getByLabelText(/hub address/i), 'https://second-owner.example')
+      await userEvent.type(within(addDialog).getByLabelText(/access token/i), 'tok-second')
+      await userEvent.click(within(addDialog).getByRole('button', { name: 'Add chamber' }))
+
+      const newDialog = await screen.findByRole('dialog', { name: 'New chamber' })
+      const secondHub = useAppStore.getState().hubs.find((h) => h.url === 'https://second-owner.example')!
+      expect(within(newDialog).getByRole('combobox', { name: 'Hub' })).toHaveValue(secondHub.id)
+    } finally {
+      setAppRuntime(prevRuntime)
+    }
   })
 })
 

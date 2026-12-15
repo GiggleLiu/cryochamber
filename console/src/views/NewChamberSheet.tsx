@@ -79,10 +79,16 @@ export function buildNewChamberPayload(fields: {
 /** Create a chamber from the phone: name, optional Git remote link to clone
  * into the chamber, and which agent runner to use (defaulting to the hub's
  * configured default agent). */
-export function NewChamberSheet({ onClose }: { onClose: () => void }) {
+export function NewChamberSheet({
+  onClose,
+  initialHubId,
+}: {
+  onClose: () => void
+  initialHubId?: string
+}) {
   const client = useAppStore((s) => s.client)
   const navigate = useAppStore((s) => s.navigate)
-  const { ownedHubs, ownerHubId, ownerHub, chooseHub } = useOwnerHub()
+  const { ownedHubs, ownerHubId, ownerHub, chooseHub } = useOwnerHub(initialHubId)
   const [gitUrl, setGitUrl] = useState('')
   const [name, setName] = useState('')
   const [agent, setAgent] = useState('')

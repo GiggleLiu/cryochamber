@@ -340,10 +340,14 @@ test('an invited user sees no owner controls anywhere', async ({ page }) => {
   await expect(page.getByRole('button', { name: 'Invite' })).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Chamber controls' })).toHaveCount(0)
 
-  // Projects list, one step back: no way to create a chamber, and Settings
+  // Projects list, one step back: '+' opens read-only guidance explaining how
+  // to connect as Owner (with no chamber-creation controls), and Settings
   // offers signing out and nothing an owner would use.
   await page.getByRole('button', { name: 'Back' }).click()
-  await expect(page.getByRole('button', { name: 'New chamber' })).toHaveCount(0)
+  await page.getByRole('button', { name: 'New chamber' }).click()
+  await expect(page.getByRole('dialog', { name: 'How to create a chamber' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Create and start' })).toHaveCount(0)
+  await page.getByRole('button', { name: 'Close' }).click()
   await page.getByRole('button', { name: /settings/i }).click()
   await expect(page.getByRole('button', { name: /log out/i })).toBeVisible()
   await expect(page.getByRole('checkbox', { name: 'Show completed & archived' })).toHaveCount(0)
