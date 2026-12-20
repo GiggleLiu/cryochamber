@@ -340,7 +340,12 @@ fn round81_p2_5_p2_6_p2_7_p2_8_registry_prune_lock_fingerprint_removal_and_activ
     let after_unlock = crate::registry::list_checked_detailed().unwrap();
     assert!(!after_unlock.had_error);
     assert_eq!(after_unlock.entries.len(), 1);
-    assert_eq!(after_unlock.entries[0].dir, locked_canon);
+    assert_eq!(
+        std::path::Path::new(&after_unlock.entries[0].dir)
+            .canonicalize()
+            .unwrap(),
+        locked_canon
+    );
 
     // 2. R81-P2-6 & R81-P2-7: Explicitly forgetting/deleting `ext_deleted`
     //    while an unrelated external chamber (`locked_ch`) has an interrupted

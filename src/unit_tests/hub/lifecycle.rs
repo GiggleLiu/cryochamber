@@ -57,7 +57,7 @@ fn archive_logs_moves_existing_logs_and_skips_missing() {
     // cryo-agent.log intentionally absent
 
     let archive = archive_logs(dir.path()).unwrap();
-    assert!(archive.starts_with(dir.path().join("history")));
+    assert!(archive.starts_with(dir.path().canonicalize().unwrap().join("history")));
     assert!(archive.join("cryo.log").exists());
     assert!(!archive.join("cryo-agent.log").exists());
     assert!(!cryo_log.exists(), "original cryo.log should be moved");

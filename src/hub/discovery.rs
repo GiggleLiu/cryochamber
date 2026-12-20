@@ -164,10 +164,6 @@ fn scan_workspace_checked(
             return (out, !is_absent, !is_absent, uncertain);
         }
     };
-    // Reap any verified `.cryo-del-*.json` tombstones left behind by an
-    // earlier interrupted or permission-blocked managed deletion (Round 85
-    // P2-3).
-    let _ = workspace_pin.reap_pending_deletion_tombstones();
     let rd = match std::fs::read_dir(workspace_pin.canonical_path()) {
         Ok(rd) => rd,
         Err(err) => {

@@ -4037,8 +4037,19 @@ impl ChamberDirPin {
             use std::os::unix::fs::MetadataExt;
             use std::os::unix::io::{AsRawFd, FromRawFd};
 
-            let markers =
-                self.list_hidden_files_with_prefix_suffix(DELETION_TOMBSTONE_PREFIX, ".json")?;
+            self.verify("before reaping deletion tombstones")?;
+            let mut markers = Vec::new();
+            for entry in std::fs::read_dir(&self.canonical)? {
+                let Ok(entry) = entry else {
+                    continue;
+                };
+                if let Some(name) = entry.file_name().to_str() {
+                    if name.starts_with(DELETION_TOMBSTONE_PREFIX) && name.ends_with(".json") {
+                        markers.push(name.to_string());
+                    }
+                }
+            }
+            markers.sort();
             let mut reaped = 0usize;
             for tx_name in markers {
                 let Ok(Some(tx_lock_file)) = self.open_regular_child_file(&tx_name) else {
@@ -6788,10 +6799,7 @@ impl ChamberDirPin {
                 });
             }
         };
-        if resolved_orig != self.canonical {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(resolved_orig == self.canonical)
     }
 
     pub fn verify(&self, stage: &str) -> Result<()> {

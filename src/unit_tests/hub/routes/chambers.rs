@@ -283,16 +283,17 @@ mod post_new {
         assert_eq!(status, axum::http::StatusCode::CREATED);
         let alpha = dir.path().join("alpha");
         assert!(alpha.join("cryo.toml").exists());
+        let alpha_canon = alpha.canonicalize().unwrap();
         assert!(app
             .chambers
             .read()
             .unwrap()
             .values()
-            .any(|c| { c.name == "alpha" && c.path == alpha.canonicalize().unwrap() }));
+            .any(|c| { c.name == "alpha" && c.path == alpha_canon }));
         assert!(crate::registry::list()
             .unwrap()
             .iter()
-            .any(|entry| entry.dir == alpha.display().to_string()));
+            .any(|entry| entry.dir == alpha_canon.display().to_string()));
     }
 
     #[tokio::test]

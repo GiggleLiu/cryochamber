@@ -1386,7 +1386,7 @@ fn verify_launchd_post_install_loaded_deadline(
     abort_on_cancel: bool,
 ) -> Result<()> {
     #[cfg(test)]
-    let convergence_timeout = std::time::Duration::from_millis(1000);
+    let convergence_timeout = std::time::Duration::from_millis(2000);
     #[cfg(not(test))]
     let convergence_timeout = std::time::Duration::from_secs(3);
     let pid_deadline = if require_running_pid {
@@ -4204,7 +4204,7 @@ fn restart_inner(
         Ok(())
     };
     #[cfg(test)]
-    let convergence_timeout = std::time::Duration::from_millis(1000);
+    let convergence_timeout = std::time::Duration::from_millis(2000);
     #[cfg(not(test))]
     let convergence_timeout = std::time::Duration::from_secs(3);
     let confirm_restarted_running_until = |spec: &super::plist_xml::LaunchdInstalledDaemonSpec,

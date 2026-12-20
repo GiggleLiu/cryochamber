@@ -5709,7 +5709,7 @@ case "$1" in
   print-disabled)
     if [ "$(cat '{pmode}')" = "slow_post_load_disabled_active" ]; then
       printf 'post-load inspection started\n' >> '{log}'
-      sleep 2.2
+      sleep 3.5
       printf 'post-load inspection completed\n' >> '{log}'
     fi
     dis_val="$(cat '{dis}' 2>/dev/null || echo false)"
@@ -5746,7 +5746,7 @@ case "$1" in
     if [ "$(cat '{loaded}')" = "1" ]; then
       if [ "$(cat '{pmode}')" = "slow_post_print_active" ]; then
         printf 'post-restart inspection started\n' >> '{log}'
-        sleep 2.2
+        sleep 3.5
         printf 'post-restart inspection completed\n' >> '{log}'
       fi
       if [ -f "{dtgt}" ] && [ -f "{dpay}" ]; then
