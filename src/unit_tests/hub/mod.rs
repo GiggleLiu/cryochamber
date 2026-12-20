@@ -34,6 +34,38 @@ fn test_classify_relative_time_preserves_unit_boundaries() {
     );
 }
 
+#[test]
+fn round77_p2_8_announce_owner_token_gates_secret_on_terminal() {
+    let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let path = std::path::Path::new("/tmp/cryohub-tokens.json");
+
+    let mut tty_out = Vec::new();
+    let mut tty_err = Vec::new();
+    announce_owner_token_to(token, true, path, &mut tty_out, &mut tty_err);
+    let tty_stdout = String::from_utf8(tty_out).unwrap();
+    let tty_stderr = String::from_utf8(tty_err).unwrap();
+    assert!(tty_stdout.contains(token));
+    assert!(tty_stdout.contains("cryohub token owner"));
+    assert!(tty_stderr.contains("/tmp/cryohub-tokens.json"));
+
+    let mut pipe_out = Vec::new();
+    let mut pipe_err = Vec::new();
+    announce_owner_token_to(token, false, path, &mut pipe_out, &mut pipe_err);
+    let pipe_stdout = String::from_utf8(pipe_out).unwrap();
+    let pipe_stderr = String::from_utf8(pipe_err).unwrap();
+    assert!(
+        !pipe_stdout.contains(token),
+        "redirected stdout must never leak the owner token: {pipe_stdout}"
+    );
+    assert!(
+        !pipe_stderr.contains(token),
+        "redirected stderr must never leak the owner token: {pipe_stderr}"
+    );
+    assert!(pipe_stdout.contains("not a terminal"));
+    assert!(pipe_stdout.contains("cryohub token owner"));
+    assert!(pipe_stderr.contains("/tmp/cryohub-tokens.json"));
+}
+
 /// End-to-end coverage of the security layer wired in `build_router_with_state`.
 mod router_security {
     use std::sync::Arc;

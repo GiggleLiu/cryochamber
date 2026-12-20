@@ -3,32 +3,55 @@
 Walk one machine from a fresh install to a running **Cryohub** and your first autonomous chamber.
 
 ::: info Platform support
-`cryo` and `cryohub` run on **macOS** and **Linux** (daemons use Unix domain sockets and `launchd` / `systemd` user services; Windows is not supported). Clients run in any browser (PWA) or as the native **macOS** (Apple Silicon) and **Android** (arm64) apps.
+`cryo` and `cryohub` run on **macOS** and **Linux** (daemons use Unix domain sockets and `launchd` / `systemd` user services; Windows is not supported). On Linux, transactional user service installation (`cryohub setup` / `cryohub start` and `cryo start`) requires both `systemd --user` (`systemctl`) and `busctl` with structured `--json=short` D-Bus property support (`org.freedesktop.DBus.Properties.GetAll`); on minimal or container Linux hosts without `busctl` or a user systemd manager, service installation fails closed rather than activating an unverified unit—use `CRYO_NO_SERVICE=1 cryohub start --foreground` for Cryohub (so chambers created from the Console also spawn directly without systemd; print your login token with `cryohub token owner`) or `CRYO_NO_SERVICE=1 cryo start` for standalone chamber daemons. Clients run in any browser (PWA) or as the native **macOS** (Apple Silicon) and **Android** (arm64) apps.
 :::
 
-## 1. Install and start Cryohub
+If you upgraded from a release with Zulip sync enabled, [stop the legacy sync service](/deploy/self-hosting#zulip-migration).
 
-Install Cryochamber from crates.io. The web Agent Console is embedded inside the `cryohub` binary — nothing else to install.
+## 1. Install and set up Cryohub
+
+Install prebuilt binaries (macOS & Linux — no Rust or Node.js required; the web Agent Console is embedded inside `cryohub`), make sure your worker coding agent (such as `pi`, `claude`, or `codex`) is on `PATH`, and run the guided setup:
+
+```bash
+(set -o pipefail; curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -LsSf https://giggleliu.github.io/cryochamber/install.sh | sh) \
+  && export PATH="${CRYO_INSTALL_DIR:-$HOME/.local/bin}:$PATH" \
+  && cryohub setup
+# Install a worker coding CLI first so the background service captures its PATH, e.g.:
+# npm install -g @mariozechner/pi-coding-agent
+```
+
+*Prefer crates.io or building from source?*
 
 ```bash
 cargo install cryochamber
-cryohub start
+cryohub setup
 ```
 
-*(Building from a git checkout instead? Run `make console-build && cargo install --path . --locked` with Rust and Node.js 22 installed.)*
+*(From a git checkout: `make console-build && cargo install --path . --locked` with Rust and Node.js 22 installed.)*
 
-`cryohub start` installs Cryohub as a reboot-persistent user service on `http://127.0.0.1:8765`, enables bearer-token auth by default, and prints your **owner token** on the first run:
+`cryohub setup` captures your current shell `PATH` in the installed background service. If you install a worker CLI or change your `PATH` later (for example via `nvm`, `fnm`, or `mise`), re-run `cryohub setup` (or `cryohub start`) from a shell where the runner is on `PATH`.
+
+`cryohub setup` walks through your **worker coding agent**, optional **voice agent** (`cryohub-voice.toml`), installs Cryohub as a reboot-persistent user service on `http://127.0.0.1:8765` with bearer-token auth enabled, optionally configures **Tailscale Serve** private HTTPS + `public_hosts`, and prints your owner admin link (plus a terminal QR code whenever a remote HTTPS URL is configured).
+
+You can also start Cryohub directly without the wizard using `cryohub start`, which prints your **owner token** on the first run only when stdout is an interactive terminal:
 
 ```text
 Owner token (save it — or reprint later with `cryohub token owner`):
 3f9c...
 ```
 
-There are no accounts, passwords, or email sign-ups. Your token is your identity, and `cryohub token owner` reprints it anytime.
+When stdout is redirected or piped (for example in logs or scripts), the token is suppressed and only retrieval instructions are printed instead. There are no accounts, passwords, or email sign-ups. Your token is your identity, and `cryohub token owner` displays it anytime.
 
-## 2. Set up an agent runner {#set-up-an-agent-runner}
+## 2. Set up the worker agent and voice agent {#set-up-an-agent-runner}
 
-Each chamber runs a CLI coding agent installed on the hub host. Built-in runners:
+Cryochamber uses **two cooperating agents**:
+
+- **Worker agent (required, per chamber):** a CLI coding agent installed on your host that wakes inside a chamber, reads `plan.md`, edits code, runs experiments, and schedules TODOs.
+- **Voice agent (optional, host-wide):** a realtime voice front desk configured in `~/.config/cryo/cryohub-voice.toml` that handles live calls in every room, inspects attached code read-only, records TODOs, delegates engineering work to the worker agent, and powers agent-initiated calls (`cryo-agent call`).
+
+### Worker agent (coding CLI)
+
+Built-in worker runners:
 
 | Runner | Command | Notes |
 | --- | --- | --- |
@@ -39,13 +62,22 @@ Each chamber runs a CLI coding agent installed on the hub host. Built-in runners
 | **Kimi Code** | `kimi` | Moonshot CLI |
 | **Antigravity** | `agy` | Antigravity CLI |
 
-Verify that your chosen runner is on `PATH` and authenticated without interactive login prompts (`which claude`, `which pi`, etc.). Cryohub checks that the executable exists before creating or starting a chamber.
+Verify that your chosen runner is on `PATH` and authenticated without interactive login prompts (`which claude`, `which pi`, etc.) **before** running `cryohub setup`. Cryohub checks that the executable exists on the service's `PATH` before creating or starting a chamber; if you install a runner or change `PATH` afterward, re-run `cryohub setup` (or `cryohub start`) so the service picks up the updated `PATH`.
 
-You can set the host-wide default runner under **Settings → Default agent** in the Console (or `cryohub start --default-agent claude`), and still override the runner per chamber.
+You can set the host-wide default runner via `cryohub setup`, under **Settings → Default agent** in the Console, or with `cryohub start --default-agent claude` — and still override the runner per chamber.
 
 ::: tip Environment & API keys
 If your runner reads model API keys from the environment, export them in the service environment or configure `[provider] env` in that chamber's `cryo.toml` (see [Configuration](/reference/configuration#provider)).
 :::
+
+### Voice agent (optional, Voice Rooms & calls)
+
+Live Voice Rooms and `cryo-agent call` use a separate host-level config (`~/.config/cryo/cryohub-voice.toml`, mode `0600`) powered by **Doubao-Seed-Realtime** so API keys stay isolated from chamber files.
+
+- **Guided:** answer `y` when `cryohub setup` asks to configure the Voice Room agent and paste your Doubao-Seed-Realtime API key (input is hidden and saved with mode `0600`).
+- **Manual / advanced:** edit `~/.config/cryo/cryohub-voice.toml` anytime to set custom voices, web search (`duckduckgo` / `tavily` / `brave`), an optional post-call `[summarizer]` LLM, or `[outbound_calls]` quiet hours & webhooks — see [Voice rooms & agent calls](/guide/voice-and-calls#setup).
+
+If you skip voice setup, text chat, attachments, plans, TODOs, logs, and chamber controls all work out of the box.
 
 ## 3. Connect to the Console
 

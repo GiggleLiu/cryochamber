@@ -55,10 +55,6 @@ pub struct CryoConfig {
     /// backwards compatibility but is not written by new configs.
     #[serde(default, skip_serializing)]
     pub providers: Vec<ProviderConfig>,
-
-    /// Zulip sync polling interval in seconds (default: 5)
-    #[serde(default = "default_poll_interval")]
-    pub zulip_poll_interval: u64,
 }
 
 pub fn default_agent() -> String {
@@ -67,10 +63,6 @@ pub fn default_agent() -> String {
 
 fn default_max_session_duration() -> u64 {
     DEFAULT_MAX_SESSION_DURATION_SECS
-}
-
-fn default_poll_interval() -> u64 {
-    5
 }
 
 impl Default for CryoConfig {
@@ -82,7 +74,6 @@ impl Default for CryoConfig {
             project_dirs: Vec::new(),
             provider: None,
             providers: Vec::new(),
-            zulip_poll_interval: default_poll_interval(),
         }
     }
 }
@@ -126,11 +117,19 @@ pub fn config_path(dir: &Path) -> PathBuf {
 }
 
 pub fn load_config(path: &Path) -> Result<Option<CryoConfig>> {
-    if !path.exists() {
+    // Use bounded, non-blocking, non-symlink regular-file reads so a FIFO or
+    // special file at `cryo.toml` cannot block guarded CLI startup (Round 54 P2-6).
+    let Some((bytes, _id)) = crate::persistence::read_regular_file_bounded(
+        path,
+        "cryo.toml",
+        crate::persistence::MAX_CONFIG_FILE_BYTES,
+    )?
+    else {
         return Ok(None);
-    }
-    let contents = std::fs::read_to_string(path)?;
-    let mut config: CryoConfig = toml::from_str(&contents)?;
+    };
+    let contents = std::str::from_utf8(&bytes)
+        .map_err(|e| anyhow::anyhow!("cryo.toml {} is not valid UTF-8: {e}", path.display()))?;
+    let mut config: CryoConfig = toml::from_str(contents)?;
     if config.uses_legacy_providers() {
         eprintln!("{LEGACY_PROVIDERS_DEPRECATION_WARNING}");
         config.normalize_legacy_provider();
@@ -138,10 +137,108 @@ pub fn load_config(path: &Path) -> Result<Option<CryoConfig>> {
     Ok(Some(config))
 }
 
+pub type PinnedConfigSnapshot = (CryoConfig, Vec<u8>, Option<(u64, u64)>, u32);
+
+/// Deterministic `cryo.toml` UTF-8 or TOML parse failure, distinct from
+/// transient filesystem I/O errors encountered while reading the file
+/// (Round 84 P3-1).
+#[derive(Debug)]
+pub(crate) struct ConfigParseError(pub String);
+
+impl std::fmt::Display for ConfigParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ConfigParseError {}
+
+#[cfg(test)]
+thread_local! {
+    /// One-shot fault injection forcing the next `load_config_in_pin` file read
+    /// to fail with `EIO` even though `cryo.toml` is a valid regular file
+    /// (Round 84 P3-1).
+    pub(crate) static TEST_FORCE_NEXT_CONFIG_READ_EIO: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Load `cryo.toml` strictly relative to a pinned chamber directory descriptor,
+/// returning `(config, raw_bytes, file_id, mode)` or `Ok(None)` if absent
+/// (Round 79 P2-16).
+pub fn load_config_in_pin(
+    dir_pin: &crate::lifecycle::ChamberDirPin,
+) -> Result<Option<PinnedConfigSnapshot>> {
+    #[cfg(test)]
+    if TEST_FORCE_NEXT_CONFIG_READ_EIO.with(|f| f.replace(false)) {
+        #[cfg(unix)]
+        return Err(std::io::Error::from_raw_os_error(libc::EIO).into());
+        #[cfg(not(unix))]
+        return Err(std::io::Error::other("injected config read EIO").into());
+    }
+    let Some((bytes, file_id, mode)) = dir_pin.read_child_file_with_id_and_mode_bounded(
+        "cryo.toml",
+        crate::persistence::MAX_CONFIG_FILE_BYTES,
+    )?
+    else {
+        return Ok(None);
+    };
+    let contents = std::str::from_utf8(&bytes).map_err(|e| {
+        anyhow::Error::new(ConfigParseError(format!(
+            "cryo.toml {} is not valid UTF-8: {e}",
+            dir_pin.canonical_path().join("cryo.toml").display()
+        )))
+    })?;
+    let mut config: CryoConfig = toml::from_str(contents)
+        .map_err(|e| anyhow::Error::new(ConfigParseError(e.to_string())))?;
+    if config.uses_legacy_providers() {
+        eprintln!("{LEGACY_PROVIDERS_DEPRECATION_WARNING}");
+        config.normalize_legacy_provider();
+    }
+    Ok(Some((config, bytes, file_id, mode)))
+}
+
+/// Atomically publish `cryo.toml` relative to a pinned chamber directory
+/// descriptor via CAS against `prior` so concurrent edits or directory swaps
+/// cannot be overwritten (Round 79 P2-16).
+pub fn save_config_in_pin(
+    dir_pin: &crate::lifecycle::ChamberDirPin,
+    config: &CryoConfig,
+    prior: crate::lifecycle::PinnedExpectedPrior<'_>,
+    mode: u32,
+) -> Result<bool> {
+    let mut config = config.clone();
+    config.normalize_legacy_provider();
+    let toml = toml::to_string_pretty(&config)?;
+    let max_bytes = crate::persistence::MAX_CONFIG_FILE_BYTES;
+    if toml.len() as u64 > max_bytes {
+        anyhow::bail!(
+            "cryo.toml {} serialized size ({} bytes) exceeds {max_bytes}-byte safety limit; preserving previous file",
+            dir_pin.canonical_path().join("cryo.toml").display(),
+            toml.len()
+        );
+    }
+    let published = dir_pin.publish_child_file_if_matches_with_sync(
+        "cryo.toml",
+        prior,
+        toml.as_bytes(),
+        mode,
+        &crate::lifecycle::ChamberDirPin::sync_dir,
+    )?;
+    Ok(published.is_some())
+}
+
 pub fn save_config(path: &Path, config: &CryoConfig) -> Result<()> {
     let mut config = config.clone();
     config.normalize_legacy_provider();
     let toml = toml::to_string_pretty(&config)?;
+    let max_bytes = crate::persistence::MAX_CONFIG_FILE_BYTES;
+    if toml.len() as u64 > max_bytes {
+        anyhow::bail!(
+            "cryo.toml {} serialized size ({} bytes) exceeds {max_bytes}-byte safety limit; preserving previous file",
+            path.display(),
+            toml.len()
+        );
+    }
     crate::persistence::write_atomic(path, toml)?;
     Ok(())
 }

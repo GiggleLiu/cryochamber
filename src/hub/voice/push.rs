@@ -8,7 +8,6 @@
 //! 2. **Optional Webhook** (`[outbound_calls].webhook_url` in
 //!    `cryohub-voice.toml`) for Bark, ntfy, Pushover, Feishu, or custom hooks.
 
-use std::collections::HashSet;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -81,6 +80,8 @@ struct DeliverySnapshot {
 /// Manages VAPID keys, owner push subscriptions, and background delivery.
 pub struct PushHub {
     store_path: Option<PathBuf>,
+    #[cfg(test)]
+    allow_http_for_test: bool,
 }
 
 impl Default for PushHub {
@@ -91,12 +92,26 @@ impl Default for PushHub {
 
 impl PushHub {
     pub fn new() -> Self {
-        Self { store_path: None }
+        Self {
+            store_path: None,
+            #[cfg(test)]
+            allow_http_for_test: false,
+        }
     }
 
     pub fn with_store_path(path: PathBuf) -> Self {
         Self {
             store_path: Some(path),
+            #[cfg(test)]
+            allow_http_for_test: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_store_path_allowing_http_for_test(path: PathBuf) -> Self {
+        Self {
+            store_path: Some(path),
+            allow_http_for_test: true,
         }
     }
 
@@ -337,14 +352,200 @@ impl PushHub {
         ttl_secs: u64,
         owner_gen: Option<&str>,
     ) -> Result<(usize, usize)> {
+        self.send_to_all_for_owner_inner(
+            payload,
+            PushDeliveryTtl::FixedSecs(ttl_secs),
+            owner_gen,
+            &|| chrono::Utc::now().timestamp_millis(),
+            None,
+            &send_one_web_push,
+        )
+    }
+
+    /// Deadline-aware variant of [`send_to_all_for_owner`] that carries
+    /// `expires_at_ms` through push-store lock release, batch iteration, AND
+    /// individual HTTP request preparation so expired rings never begin an HTTP
+    /// POST even if DNS resolution or crypto prep crosses the deadline
+    /// (Round 82 P2-13, Round 83 P2-7).
+    pub fn send_to_all_for_owner_until(
+        &self,
+        payload: &Value,
+        expires_at_ms: i64,
+        owner_gen: Option<&str>,
+    ) -> Result<(usize, usize)> {
+        self.send_to_all_for_owner_inner(
+            payload,
+            PushDeliveryTtl::UntilUtcMs(expires_at_ms),
+            owner_gen,
+            &|| chrono::Utc::now().timestamp_millis(),
+            None,
+            &send_one_web_push,
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn send_to_all_for_owner_until_with_test_hooks(
+        &self,
+        payload: &Value,
+        expires_at_ms: i64,
+        owner_gen: Option<&str>,
+        now_ms: &(dyn Fn() -> i64 + Sync),
+        sender: &(dyn Fn(
+            &ureq::Agent,
+            &EcdsaKeyPair,
+            &str,
+            &PushSubscription,
+            &[u8],
+            u64,
+        ) -> Result<PushSendOutcome>
+              + Sync),
+    ) -> Result<(usize, usize)> {
+        let adapter = |agent: &ureq::Agent,
+                       kp: &EcdsaKeyPair,
+                       pub_b64: &str,
+                       sub: &PushSubscription,
+                       body: &[u8],
+                       ttl_mode: PushDeliveryTtl,
+                       clock: &(dyn Fn() -> i64 + Sync),
+                       still_eligible: Option<&(dyn Fn() -> bool + Sync)>|
+         -> Result<PushSendOutcome> {
+            if still_eligible.is_some_and(|ok| !ok()) {
+                return Ok(PushSendOutcome::Expired);
+            }
+            let Some(live_ttl) = resolve_live_ttl_secs(ttl_mode, clock) else {
+                return Ok(PushSendOutcome::Expired);
+            };
+            sender(agent, kp, pub_b64, sub, body, live_ttl)
+        };
+        self.send_to_all_for_owner_inner(
+            payload,
+            PushDeliveryTtl::UntilUtcMs(expires_at_ms),
+            owner_gen,
+            now_ms,
+            None,
+            &adapter,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn send_to_all_for_owner_until_real_sender_for_test(
+        &self,
+        payload: &Value,
+        expires_at_ms: i64,
+        now_ms: &(dyn Fn() -> i64 + Sync),
+        after_prep: Option<&(dyn Fn() + Sync)>,
+    ) -> Result<(usize, usize)> {
+        self.send_to_all_for_owner_until_real_sender_with_eligibility_for_test(
+            payload,
+            expires_at_ms,
+            now_ms,
+            None,
+            after_prep,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn send_to_all_for_owner_until_real_sender_with_eligibility_for_test(
+        &self,
+        payload: &Value,
+        expires_at_ms: i64,
+        now_ms: &(dyn Fn() -> i64 + Sync),
+        still_eligible: Option<&(dyn Fn() -> bool + Sync)>,
+        after_prep: Option<&(dyn Fn() + Sync)>,
+    ) -> Result<(usize, usize)> {
+        let adapter = |agent: &ureq::Agent,
+                       kp: &EcdsaKeyPair,
+                       pub_b64: &str,
+                       sub: &PushSubscription,
+                       body: &[u8],
+                       ttl_mode: PushDeliveryTtl,
+                       clock: &(dyn Fn() -> i64 + Sync),
+                       eligible: Option<&(dyn Fn() -> bool + Sync)>|
+         -> Result<PushSendOutcome> {
+            send_one_web_push_inner(
+                agent, kp, pub_b64, sub, body, ttl_mode, clock, eligible, true, after_prep,
+            )
+        };
+        self.send_to_all_for_owner_inner(
+            payload,
+            PushDeliveryTtl::UntilUtcMs(expires_at_ms),
+            None,
+            now_ms,
+            still_eligible,
+            &adapter,
+        )
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn send_to_all_for_owner_inner(
+        &self,
+        payload: &Value,
+        ttl_mode: PushDeliveryTtl,
+        owner_gen: Option<&str>,
+        now_ms: &(dyn Fn() -> i64 + Sync),
+        still_eligible: Option<&(dyn Fn() -> bool + Sync)>,
+        sender: &(dyn Fn(
+            &ureq::Agent,
+            &EcdsaKeyPair,
+            &str,
+            &PushSubscription,
+            &[u8],
+            PushDeliveryTtl,
+            &(dyn Fn() -> i64 + Sync),
+            Option<&(dyn Fn() -> bool + Sync)>,
+        ) -> Result<PushSendOutcome>
+              + Sync),
+    ) -> Result<(usize, usize)> {
+        let (delivered, pruned, _) = self.send_to_all_for_owner_inner_detailed(
+            payload,
+            ttl_mode,
+            owner_gen,
+            now_ms,
+            still_eligible,
+            sender,
+        )?;
+        Ok((delivered, pruned))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn send_to_all_for_owner_inner_detailed(
+        &self,
+        payload: &Value,
+        ttl_mode: PushDeliveryTtl,
+        owner_gen: Option<&str>,
+        now_ms: &(dyn Fn() -> i64 + Sync),
+        still_eligible: Option<&(dyn Fn() -> bool + Sync)>,
+        sender: &(dyn Fn(
+            &ureq::Agent,
+            &EcdsaKeyPair,
+            &str,
+            &PushSubscription,
+            &[u8],
+            PushDeliveryTtl,
+            &(dyn Fn() -> i64 + Sync),
+            Option<&(dyn Fn() -> bool + Sync)>,
+        ) -> Result<PushSendOutcome>
+              + Sync),
+    ) -> Result<(usize, usize, PushBatchOutcome)> {
+        if still_eligible.is_some_and(|ok| !ok())
+            || resolve_live_ttl_secs(ttl_mode, now_ms).is_none()
+        {
+            return Ok((0, 0, PushBatchOutcome::Suppressed));
+        }
         let Some(DeliverySnapshot {
             pkcs8,
             vapid_pub_b64,
             subs,
         }) = self.snapshot_for_delivery(owner_gen)?
         else {
-            return Ok((0, 0));
+            return Ok((0, 0, PushBatchOutcome::NoTargets));
         };
+        if still_eligible.is_some_and(|ok| !ok())
+            || resolve_live_ttl_secs(ttl_mode, now_ms).is_none()
+        {
+            return Ok((0, 0, PushBatchOutcome::Suppressed));
+        }
         let rng = SystemRandom::new();
         let key_pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8, &rng)
             .map_err(|_| anyhow::anyhow!("invalid VAPID private key"))?;
@@ -357,19 +558,40 @@ impl PushHub {
             .new_agent();
 
         let mut delivered = 0usize;
+        let mut attempted = 0usize;
+        let mut suppressed = false;
         let mut stale: Vec<(String, u64)> = Vec::new();
         for sub in &subs {
-            match send_one_web_push(
+            if still_eligible.is_some_and(|ok| !ok())
+                || resolve_live_ttl_secs(ttl_mode, now_ms).is_none()
+            {
+                suppressed = true;
+                break;
+            }
+            match sender(
                 &agent,
                 &key_pair,
                 &vapid_pub_b64,
                 sub,
                 &payload_bytes,
-                ttl_secs,
+                ttl_mode,
+                now_ms,
+                still_eligible,
             ) {
-                Ok(PushSendOutcome::Delivered) => delivered += 1,
-                Ok(PushSendOutcome::Gone) => stale.push((sub.endpoint.clone(), sub.revision)),
+                Ok(PushSendOutcome::Delivered) => {
+                    attempted += 1;
+                    delivered += 1;
+                }
+                Ok(PushSendOutcome::Gone) => {
+                    attempted += 1;
+                    stale.push((sub.endpoint.clone(), sub.revision));
+                }
+                Ok(PushSendOutcome::Expired) => {
+                    suppressed = true;
+                    break;
+                }
                 Err(err) => {
+                    attempted += 1;
                     eprintln!("[push] web push delivery failed: {err:#}");
                 }
             }
@@ -380,7 +602,14 @@ impl PushHub {
                 pruned += 1;
             }
         }
-        Ok((delivered, pruned))
+        let outcome = if attempted > 0 {
+            PushBatchOutcome::DeliveredOrAttempted
+        } else if suppressed {
+            PushBatchOutcome::Suppressed
+        } else {
+            PushBatchOutcome::NoTargets
+        };
+        Ok((delivered, pruned, outcome))
     }
 }
 
@@ -678,21 +907,163 @@ fn seal_aes128gcm(
     Ok(body)
 }
 
-enum PushSendOutcome {
+pub(crate) enum PushSendOutcome {
     Delivered,
     Gone,
+    Expired,
 }
 
+fn resolve_live_ttl_secs(
+    ttl_mode: PushDeliveryTtl,
+    now_ms: &(dyn Fn() -> i64 + Sync),
+) -> Option<u64> {
+    match ttl_mode {
+        PushDeliveryTtl::FixedSecs(secs) => Some(secs),
+        PushDeliveryTtl::UntilUtcMs(exp_ms) => {
+            let remaining_ms = exp_ms - now_ms();
+            (remaining_ms > 0).then(|| ((remaining_ms + 999) / 1000).clamp(1, 600) as u64)
+        }
+    }
+}
+
+/// Captured chamber identity, generation, and request ID carried through
+/// notification delivery so Web Push, webhooks, and deferred SSE emission can
+/// revalidate live ringing and reset eligibility right at each final boundary
+/// without holding filesystem locks during network I/O (Round 84 P2-8).
+#[derive(Clone)]
+pub(crate) struct RingNotificationTarget {
+    pub(crate) chamber_dir: PathBuf,
+    dir_pin: crate::lifecycle::ChamberDirPin,
+    expected_generation: String,
+    request_id: String,
+}
+
+impl RingNotificationTarget {
+    pub(crate) fn capture(chamber_dir: &Path, request_id: &str) -> Option<Self> {
+        if crate::call_request::has_pending_reset_marker_readonly(chamber_dir) {
+            return None;
+        }
+        let dir_pin = crate::lifecycle::ChamberDirPin::capture(chamber_dir).ok()?;
+        let path = dir_pin.canonical_path();
+        let expected_generation = crate::lifecycle::chamber_generation_checked(path).ok()?;
+        if !crate::call_request::peek_call_request(path, request_id, Local::now().naive_local())
+            .is_some_and(|r| r.status == crate::call_request::CallRequestStatus::Ringing)
+        {
+            return None;
+        }
+        if crate::call_request::has_pending_reset_marker_readonly(chamber_dir)
+            || crate::call_request::has_pending_reset_marker_readonly(path)
+            || !dir_pin
+                .verify_checked("capturing ring notification target")
+                .unwrap_or(false)
+            || crate::lifecycle::chamber_generation_checked(path)
+                .ok()
+                .as_deref()
+                != Some(expected_generation.as_str())
+        {
+            return None;
+        }
+        Some(Self {
+            chamber_dir: chamber_dir.to_path_buf(),
+            dir_pin,
+            expected_generation,
+            request_id: request_id.to_string(),
+        })
+    }
+
+    pub(crate) fn is_still_ringing(&self) -> bool {
+        let path = self.dir_pin.canonical_path();
+        if crate::call_request::has_pending_reset_marker_readonly(&self.chamber_dir)
+            || crate::call_request::has_pending_reset_marker_readonly(path)
+        {
+            return false;
+        }
+        if !self
+            .dir_pin
+            .verify_checked("revalidating ring notification target")
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        if crate::lifecycle::chamber_generation_checked(path)
+            .ok()
+            .as_deref()
+            != Some(self.expected_generation.as_str())
+        {
+            return false;
+        }
+        crate::call_request::peek_call_request(path, &self.request_id, Local::now().naive_local())
+            .is_some_and(|r| r.status == crate::call_request::CallRequestStatus::Ringing)
+    }
+
+    /// Revalidate active, unarchived index membership matching this target's
+    /// captured `(path, dir_id, generation)` AND live disk ringing/reset state
+    /// (Round 85 P2-12, P2-13).
+    pub(crate) fn is_eligible_in_app(&self, app: &AppState, chamber_id: &str) -> bool {
+        app.is_active_unarchived_chamber(
+            chamber_id,
+            &self.chamber_dir,
+            &self.dir_pin,
+            &self.expected_generation,
+        ) && self.is_still_ringing()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PushBatchOutcome {
+    DeliveredOrAttempted,
+    Suppressed,
+    NoTargets,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn send_one_web_push(
     agent: &ureq::Agent,
     key_pair: &EcdsaKeyPair,
     vapid_pub_b64: &str,
     sub: &PushSubscription,
     plaintext: &[u8],
-    ttl_secs: u64,
+    ttl_mode: PushDeliveryTtl,
+    now_ms: &(dyn Fn() -> i64 + Sync),
+    still_eligible: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Result<PushSendOutcome> {
-    let aud = validate_push_endpoint(&sub.endpoint)?;
-    verify_endpoint_resolves_public(&sub.endpoint)?;
+    send_one_web_push_inner(
+        agent,
+        key_pair,
+        vapid_pub_b64,
+        sub,
+        plaintext,
+        ttl_mode,
+        now_ms,
+        still_eligible,
+        false,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_one_web_push_inner(
+    agent: &ureq::Agent,
+    key_pair: &EcdsaKeyPair,
+    vapid_pub_b64: &str,
+    sub: &PushSubscription,
+    plaintext: &[u8],
+    ttl_mode: PushDeliveryTtl,
+    now_ms: &(dyn Fn() -> i64 + Sync),
+    still_eligible: Option<&(dyn Fn() -> bool + Sync)>,
+    skip_public_endpoint_check: bool,
+    after_prep: Option<&(dyn Fn() + Sync)>,
+) -> Result<PushSendOutcome> {
+    if still_eligible.is_some_and(|ok| !ok()) || resolve_live_ttl_secs(ttl_mode, now_ms).is_none() {
+        return Ok(PushSendOutcome::Expired);
+    }
+    let aud = if skip_public_endpoint_check {
+        "http://127.0.0.1".to_string()
+    } else {
+        let a = validate_push_endpoint(&sub.endpoint)?;
+        verify_endpoint_resolves_public(&sub.endpoint)?;
+        a
+    };
     let ua_pub = decode_base64url(&sub.p256dh)?;
     let auth = decode_base64url(&sub.auth)?;
     let encrypted = encrypt_aes128gcm(&ua_pub, &auth, plaintext)?;
@@ -703,12 +1074,26 @@ fn send_one_web_push(
         .as_secs();
     let vapid_header = build_vapid_auth_header(key_pair, vapid_pub_b64, &aud, now_unix)?;
 
+    if let Some(hook) = after_prep {
+        hook();
+    }
+    // Revalidate chamber reset/ringing eligibility AND recompute live remaining
+    // TTL immediately BEFORE beginning the HTTP POST (keeping TTL last and
+    // holding zero filesystem locks during network I/O) (Round 83 P2-7,
+    // Round 84 P2-8).
+    if still_eligible.is_some_and(|ok| !ok()) {
+        return Ok(PushSendOutcome::Expired);
+    }
+    let Some(live_ttl_secs) = resolve_live_ttl_secs(ttl_mode, now_ms) else {
+        return Ok(PushSendOutcome::Expired);
+    };
+
     let resp = agent
         .post(&sub.endpoint)
         .header("Authorization", &vapid_header)
         .header("Content-Encoding", "aes128gcm")
         .header("Content-Type", "application/octet-stream")
-        .header("TTL", &ttl_secs.to_string())
+        .header("TTL", &live_ttl_secs.to_string())
         .header("Urgency", "high")
         .send(encrypted.as_slice())
         .context("send web push HTTP request")?;
@@ -772,23 +1157,116 @@ pub fn send_webhook(url: &str, bearer: Option<&str>, payload: &Value) -> Result<
     Ok(())
 }
 
+/// Handle for triggering explicit deduplicated ringing-call reconciliation on
+/// the background push dispatcher (used at startup AFTER orphan recovery so
+/// active rings are pushed exactly once without pre-subscription gaps)
+/// (Round 79 P2-14).
+#[derive(Clone)]
+pub struct PushDispatcherHandle {
+    reconcile_tx: tokio::sync::mpsc::UnboundedSender<()>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PushDeliveryTtl {
+    FixedSecs(u64),
+    UntilUtcMs(i64),
+}
+
+#[cfg(test)]
+pub(crate) struct PushDispatcherTestHooks {
+    pub now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
+    pub post_peek_reached: Option<Arc<tokio::sync::Notify>>,
+    pub post_peek_release: Option<Arc<tokio::sync::Notify>>,
+    pub worker_done: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl PushDispatcherHandle {
+    pub fn reconcile_now(&self) {
+        let _ = self.reconcile_tx.send(());
+    }
+}
+
+/// Push deduplication state separating in-flight pending checks from confirmed
+/// dispatches, expiring dispatched entries individually by their UTC deadline
+/// instead of clearing active requests in bulk (Round 80 P2-12).
+#[derive(Default)]
+struct PushDispatchDedup {
+    /// Request IDs currently queued/in-flight -> whether a newer `CallRing`
+    /// arrived while eligibility was being checked (triggers one race-safe
+    /// recheck before retiring an unsuccessful pending entry).
+    pending: std::collections::HashMap<String, bool>,
+    /// Request IDs confirmed eligible and dispatched -> UTC epoch-ms expiry.
+    dispatched: std::collections::HashMap<String, i64>,
+}
+
+struct PendingDispatchGuard {
+    dedup: Arc<Mutex<PushDispatchDedup>>,
+    request_id: String,
+    armed: bool,
+}
+
+impl PendingDispatchGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingDispatchGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut st = self.dedup.lock().unwrap_or_else(|e| e.into_inner());
+            st.pending.remove(&self.request_id);
+        }
+    }
+}
+
 /// Spawn a single hub-lifetime background task that forwards every
 /// `SseEvent::CallRing` to registered Web Push subscriptions and any configured
 /// `[outbound_calls].webhook_url`.
 ///
-/// Uses a bounded concurrency semaphore, deduplicates per `request_id`,
-/// verifies the request is still `Ringing` before delivering, computes TTL from
-/// remaining lifetime, runs webhooks independently of slow Web Push loops, and
-/// reconciles active calls after broadcast lag.
-pub fn spawn_call_ring_dispatcher(app: Arc<AppState>) {
+/// Subscribes to `app.tx` synchronously BEFORE returning so callers can start
+/// watchers afterward without missing early rings (Round 79 P2-14). Uses a
+/// bounded concurrency semaphore, tracks pending vs confirmed dispatches so a
+/// temporary `Claimed` suppression never poisons future retries after claim
+/// release, expires dispatched records individually by deadline, verifies the
+/// request is still `Ringing` before delivering, computes TTL from remaining
+/// lifetime, runs webhooks independently of slow Web Push loops, and reconciles
+/// active calls on lag or explicit startup trigger using paired clock samples
+/// (Round 79 P2-15, Round 80 P2-12).
+pub fn spawn_call_ring_dispatcher(app: Arc<AppState>) -> PushDispatcherHandle {
+    spawn_call_ring_dispatcher_inner(
+        app,
+        Arc::new(|| chrono::Utc::now().timestamp_millis()),
+        #[cfg(test)]
+        None,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn spawn_call_ring_dispatcher_with_hooks(
+    app: Arc<AppState>,
+    hooks: PushDispatcherTestHooks,
+) -> PushDispatcherHandle {
+    let now_ms = hooks.now_ms.clone();
+    spawn_call_ring_dispatcher_inner(app, now_ms, Some(Arc::new(hooks)))
+}
+
+fn spawn_call_ring_dispatcher_inner(
+    app: Arc<AppState>,
+    now_ms_fn: Arc<dyn Fn() -> i64 + Send + Sync>,
+    #[cfg(test)] test_hooks: Option<Arc<PushDispatcherTestHooks>>,
+) -> PushDispatcherHandle {
     let mut rx = app.tx.subscribe();
+    let (reconcile_tx, mut reconcile_rx) = tokio::sync::mpsc::unbounded_channel();
     let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PUSH_DISPATCHES));
-    let dispatched: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let dedup: Arc<Mutex<PushDispatchDedup>> = Arc::new(Mutex::new(PushDispatchDedup::default()));
 
     tokio::spawn(async move {
         let dispatch_one = |app: Arc<AppState>,
                             sem: Arc<tokio::sync::Semaphore>,
-                            dispatched: Arc<Mutex<HashSet<String>>>,
+                            dedup: Arc<Mutex<PushDispatchDedup>>,
+                            now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
+                            #[cfg(test)] hooks: Option<Arc<PushDispatcherTestHooks>>,
                             chamber_id: String,
                             chamber_name: String,
                             request_id: String,
@@ -797,14 +1275,23 @@ pub fn spawn_call_ring_dispatcher(app: Arc<AppState>) {
                             urgency: String,
                             expires_at: String,
                             expires_at_ms: i64| {
+            let now_utc_ms = now_ms();
+            if expires_at_ms <= now_utc_ms {
+                return;
+            }
             {
-                let mut seen = dispatched.lock().unwrap_or_else(|e| e.into_inner());
-                if seen.len() > 512 {
-                    seen.clear();
-                }
-                if !seen.insert(request_id.clone()) {
+                let mut st = dedup.lock().unwrap_or_else(|e| e.into_inner());
+                st.dispatched.retain(|_, exp_ms| *exp_ms > now_utc_ms);
+                if st.dispatched.contains_key(&request_id) {
                     return;
                 }
+                if let Some(recheck) = st.pending.get_mut(&request_id) {
+                    // Another `CallRing` arrived while a worker is checking
+                    // eligibility; ask that worker to recheck before retiring.
+                    *recheck = true;
+                    return;
+                }
+                st.pending.insert(request_id.clone(), false);
             }
             let payload = json!({
                 "type": "call_ring",
@@ -818,81 +1305,295 @@ pub fn spawn_call_ring_dispatcher(app: Arc<AppState>) {
                 "expires_at_ms": expires_at_ms,
             });
             tokio::spawn(async move {
+                #[cfg(test)]
+                struct WorkerDoneGuard(Option<Arc<tokio::sync::Notify>>);
+                #[cfg(test)]
+                impl Drop for WorkerDoneGuard {
+                    fn drop(&mut self) {
+                        if let Some(ref notify) = self.0 {
+                            notify.notify_waiters();
+                        }
+                    }
+                }
+                #[cfg(test)]
+                let _worker_done_guard =
+                    WorkerDoneGuard(hooks.as_ref().and_then(|h| h.worker_done.clone()));
+
+                let mut pending_guard = PendingDispatchGuard {
+                    dedup: dedup.clone(),
+                    request_id: request_id.clone(),
+                    armed: true,
+                };
                 let Ok(_permit) = sem.acquire_owned().await else {
                     return;
                 };
-                // Verify the request is still actively ringing before pushing.
-                let still_ringing = app.resolve(&chamber_id).is_some_and(|(path, _)| {
-                    crate::call_request::peek_call_request(
-                        &path,
-                        &request_id,
-                        Local::now().naive_local(),
-                    )
-                    .is_some_and(|r| r.status == crate::call_request::CallRequestStatus::Ringing)
-                });
-                if !still_ringing {
-                    return;
-                }
-                let remaining_secs =
-                    ((expires_at_ms - chrono::Utc::now().timestamp_millis()) / 1000).max(15) as u64;
-                let ttl = remaining_secs.clamp(15, 600);
-                let outbound = app
-                    .voice
-                    .load_config()
-                    .ok()
-                    .flatten()
-                    .map(|c| c.outbound_calls)
-                    .unwrap_or_default();
-                let owner_gen = app.owner_generation();
-
-                // Dispatch Web Push and optional Webhook independently so slow
-                // Web Push endpoints never stall the webhook.
-                let app_for_push = app.clone();
-                let payload_for_push = payload.clone();
-                let push_task = tokio::task::spawn_blocking(move || {
-                    if let Err(err) = app_for_push.push.send_to_all_for_owner(
-                        &payload_for_push,
-                        ttl,
-                        owner_gen.as_deref(),
-                    ) {
-                        eprintln!("[push] failed sending call_ring web push: {err:#}");
-                    }
-                });
-
-                let webhook_task = outbound.webhook_url.map(|url| {
-                    let bearer = outbound.webhook_bearer;
-                    let payload_for_hook = payload;
-                    tokio::task::spawn_blocking(move || {
-                        if let Err(err) = send_webhook(&url, bearer.as_deref(), &payload_for_hook) {
-                            eprintln!("[push] failed sending call_ring webhook: {err:#}");
+                // Race-safe eligibility & dispatch loop: keep `request_id` in
+                // `pending` (NEVER poisoning `dispatched` prematurely!) until
+                // actual push/webhook transmission occurs so late claim
+                // suppression allows a subsequent restored-ring retry, and
+                // honor queued `recheck` flags on every suppression path
+                // (Round 85 P2-13, P2-14).
+                loop {
+                    let check_utc_ms = now_ms();
+                    let candidate = if expires_at_ms <= check_utc_ms {
+                        None
+                    } else if let Some((path, entry)) = app.resolve(&chamber_id) {
+                        if entry.archived {
+                            None
+                        } else {
+                            let req_id_for_check = request_id.clone();
+                            let expected_dir_id = entry.dir_id();
+                            let expected_gen = entry.generation.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let captured =
+                                    RingNotificationTarget::capture(&path, &req_id_for_check)?;
+                                if captured.dir_pin.dir_id() != expected_dir_id
+                                    || expected_gen.as_deref()
+                                        != Some(captured.expected_generation.as_str())
+                                {
+                                    return None;
+                                }
+                                Some(captured)
+                            })
+                            .await
+                            .ok()
+                            .flatten()
                         }
-                    })
-                });
+                    } else {
+                        None
+                    };
+                    if let Some(captured) = candidate {
+                        #[cfg(test)]
+                        if let Some(ref h) = hooks {
+                            if let Some(ref notify) = h.post_peek_reached {
+                                notify.notify_one();
+                            }
+                            if let Some(ref gate) = h.post_peek_release {
+                                gate.notified().await;
+                            }
+                        }
+                        let still_ok = if expires_at_ms <= now_ms() {
+                            false
+                        } else {
+                            let check_target = captured.clone();
+                            let app_check = app.clone();
+                            let cid_check = chamber_id.clone();
+                            tokio::task::spawn_blocking(move || {
+                                check_target.is_eligible_in_app(&app_check, &cid_check)
+                            })
+                            .await
+                            .unwrap_or(false)
+                        };
+                        if still_ok && expires_at_ms > now_ms() {
+                            let outbound = app
+                                .voice
+                                .load_config()
+                                .ok()
+                                .flatten()
+                                .map(|c| c.outbound_calls)
+                                .unwrap_or_default();
+                            let owner_gen = app.owner_generation();
 
-                let _ = push_task.await;
-                if let Some(hook) = webhook_task {
-                    let _ = hook.await;
+                            // Dispatch Web Push and optional Webhook
+                            // independently so slow Web Push endpoints never
+                            // stall the webhook.
+                            let app_for_push = app.clone();
+                            let payload_for_push = payload.clone();
+                            let now_for_push = now_ms.clone();
+                            let target_for_push = captured.clone();
+                            let chamber_id_for_push = chamber_id.clone();
+                            let push_task = tokio::task::spawn_blocking(move || {
+                                let still_eligible = || {
+                                    target_for_push
+                                        .is_eligible_in_app(&app_for_push, &chamber_id_for_push)
+                                };
+                                if !still_eligible() || expires_at_ms <= now_for_push() {
+                                    return PushBatchOutcome::Suppressed;
+                                }
+                                #[cfg(test)]
+                                let allow_http = app_for_push.push.allow_http_for_test;
+                                #[cfg(not(test))]
+                                let allow_http = false;
+                                let sender = |agent: &ureq::Agent,
+                                              kp: &EcdsaKeyPair,
+                                              pub_b64: &str,
+                                              sub: &PushSubscription,
+                                              body: &[u8],
+                                              ttl_mode: PushDeliveryTtl,
+                                              clock: &(dyn Fn() -> i64 + Sync),
+                                              eligible: Option<&(dyn Fn() -> bool + Sync)>|
+                                 -> Result<PushSendOutcome> {
+                                    send_one_web_push_inner(
+                                        agent, kp, pub_b64, sub, body, ttl_mode, clock, eligible,
+                                        allow_http, None,
+                                    )
+                                };
+                                match app_for_push.push.send_to_all_for_owner_inner_detailed(
+                                    &payload_for_push,
+                                    PushDeliveryTtl::UntilUtcMs(expires_at_ms),
+                                    owner_gen.as_deref(),
+                                    now_for_push.as_ref(),
+                                    Some(&still_eligible),
+                                    &sender,
+                                ) {
+                                    Ok((_, _, outcome)) => outcome,
+                                    Err(err) => {
+                                        eprintln!(
+                                            "[push] failed sending call_ring web push: {err:#}"
+                                        );
+                                        PushBatchOutcome::DeliveredOrAttempted
+                                    }
+                                }
+                            });
+
+                            let webhook_task = outbound.webhook_url.map(|url| {
+                                let bearer = outbound.webhook_bearer;
+                                let payload_for_hook = payload.clone();
+                                let now_for_hook = now_ms.clone();
+                                let target_for_hook = captured;
+                                let app_for_hook = app.clone();
+                                let chamber_id_for_hook = chamber_id.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    if !target_for_hook
+                                        .is_eligible_in_app(&app_for_hook, &chamber_id_for_hook)
+                                        || expires_at_ms <= now_for_hook()
+                                    {
+                                        return PushBatchOutcome::Suppressed;
+                                    }
+                                    if let Err(err) =
+                                        send_webhook(&url, bearer.as_deref(), &payload_for_hook)
+                                    {
+                                        eprintln!(
+                                            "[push] failed sending call_ring webhook: {err:#}"
+                                        );
+                                    }
+                                    PushBatchOutcome::DeliveredOrAttempted
+                                })
+                            });
+
+                            let push_outcome =
+                                push_task.await.unwrap_or(PushBatchOutcome::Suppressed);
+                            let hook_outcome = match webhook_task {
+                                Some(hook) => hook.await.unwrap_or(PushBatchOutcome::Suppressed),
+                                None => PushBatchOutcome::NoTargets,
+                            };
+                            let transmitted = push_outcome
+                                == PushBatchOutcome::DeliveredOrAttempted
+                                || hook_outcome == PushBatchOutcome::DeliveredOrAttempted;
+                            let any_suppressed = push_outcome == PushBatchOutcome::Suppressed
+                                || hook_outcome == PushBatchOutcome::Suppressed;
+
+                            if transmitted {
+                                let mut st = dedup.lock().unwrap_or_else(|e| e.into_inner());
+                                st.pending.remove(&request_id);
+                                pending_guard.disarm();
+                                st.dispatched.insert(request_id.clone(), expires_at_ms);
+                                return;
+                            }
+                            if !any_suppressed {
+                                // Neither subscriptions nor webhook configured.
+                                let mut st = dedup.lock().unwrap_or_else(|e| e.into_inner());
+                                st.pending.remove(&request_id);
+                                pending_guard.disarm();
+                                return;
+                            }
+                            // Suppressed before any transmission: do NOT mark
+                            // `dispatched`; fall through to `should_recheck`!
+                        }
+                    }
+                    let should_recheck = {
+                        let mut st = dedup.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(flag) = st.pending.get_mut(&request_id) {
+                            if *flag {
+                                *flag = false;
+                                true
+                            } else {
+                                st.pending.remove(&request_id);
+                                pending_guard.disarm();
+                                false
+                            }
+                        } else {
+                            pending_guard.disarm();
+                            false
+                        }
+                    };
+                    if !should_recheck {
+                        return;
+                    }
                 }
             });
         };
 
-        loop {
-            match rx.recv().await {
-                Ok(SseEvent::CallRing {
-                    chamber_id,
-                    chamber_name,
-                    request_id,
-                    subject,
-                    brief,
-                    urgency,
-                    expires_at,
-                    expires_at_ms,
-                    ..
-                }) => {
+        let reconcile_snapshot =
+            |app: Arc<AppState>,
+             sem: Arc<tokio::sync::Semaphore>,
+             dedup: Arc<Mutex<PushDispatchDedup>>,
+             now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
+             #[cfg(test)] hooks: Option<Arc<PushDispatcherTestHooks>>| async move {
+                let entries: Vec<_> = {
+                    let idx = app.chambers.read().unwrap_or_else(|e| e.into_inner());
+                    idx.values()
+                        .filter(|e| !e.archived)
+                        .map(|e| (e.id.clone(), e.name.clone(), e.path.clone()))
+                        .collect()
+                };
+                let collected = tokio::task::spawn_blocking(move || {
+                    let mut out = Vec::new();
+                    for (chamber_id, chamber_name, path) in entries {
+                        let (ringing, clock) =
+                            crate::call_request::list_ringing_readonly_with_utc(&path);
+                        for req in ringing {
+                            let expires_at_ms = req.expires_at_utc_ms_pair(clock);
+                            out.push((
+                                chamber_id.clone(),
+                                chamber_name.clone(),
+                                req,
+                                expires_at_ms,
+                            ));
+                        }
+                    }
+                    out
+                })
+                .await
+                .unwrap_or_default();
+                let emit_utc_ms = now_ms();
+                for (chamber_id, chamber_name, req, expires_at_ms) in collected {
+                    if expires_at_ms <= emit_utc_ms {
+                        continue;
+                    }
                     dispatch_one(
                         app.clone(),
                         sem.clone(),
-                        dispatched.clone(),
+                        dedup.clone(),
+                        now_ms.clone(),
+                        #[cfg(test)]
+                        hooks.clone(),
+                        chamber_id,
+                        chamber_name,
+                        req.id,
+                        req.subject,
+                        req.brief,
+                        req.urgency.as_str().to_string(),
+                        req.expires_at,
+                        expires_at_ms,
+                    );
+                }
+            };
+
+        loop {
+            tokio::select! {
+                Some(()) = reconcile_rx.recv() => {
+                    reconcile_snapshot(
+                        app.clone(),
+                        sem.clone(),
+                        dedup.clone(),
+                        now_ms_fn.clone(),
+                        #[cfg(test)]
+                        test_hooks.clone(),
+                    ).await;
+                }
+                recv = rx.recv() => match recv {
+                    Ok(SseEvent::CallRing {
                         chamber_id,
                         chamber_name,
                         request_id,
@@ -901,42 +1602,43 @@ pub fn spawn_call_ring_dispatcher(app: Arc<AppState>) {
                         urgency,
                         expires_at,
                         expires_at_ms,
-                    );
-                }
-                Ok(_) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    // Reconcile any active ringing calls missed during broadcast lag.
-                    let entries: Vec<_> = {
-                        let idx = app.chambers.read().unwrap_or_else(|e| e.into_inner());
-                        idx.values()
-                            .filter(|e| !e.archived)
-                            .map(|e| (e.id.clone(), e.name.clone(), e.path.clone()))
-                            .collect()
-                    };
-                    let now = Local::now().naive_local();
-                    for (chamber_id, chamber_name, path) in entries {
-                        for req in crate::call_request::list_ringing_readonly(&path, now) {
-                            let expires_at_ms = req.expires_at_utc_ms(now);
-                            dispatch_one(
-                                app.clone(),
-                                sem.clone(),
-                                dispatched.clone(),
-                                chamber_id.clone(),
-                                chamber_name.clone(),
-                                req.id,
-                                req.subject,
-                                req.brief,
-                                req.urgency.as_str().to_string(),
-                                req.expires_at,
-                                expires_at_ms,
-                            );
-                        }
+                        ..
+                    }) => {
+                        dispatch_one(
+                            app.clone(),
+                            sem.clone(),
+                            dedup.clone(),
+                            now_ms_fn.clone(),
+                            #[cfg(test)]
+                            test_hooks.clone(),
+                            chamber_id,
+                            chamber_name,
+                            request_id,
+                            subject,
+                            brief,
+                            urgency,
+                            expires_at,
+                            expires_at_ms,
+                        );
                     }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        reconcile_snapshot(
+                            app.clone(),
+                            sem.clone(),
+                            dedup.clone(),
+                            now_ms_fn.clone(),
+                            #[cfg(test)]
+                            test_hooks.clone(),
+                        ).await;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     });
+
+    PushDispatcherHandle { reconcile_tx }
 }
 
 #[cfg(test)]

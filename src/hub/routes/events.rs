@@ -17,6 +17,15 @@ use tokio_stream::StreamExt;
 use crate::hub::auth::{AuthCtx, BearerToken};
 use crate::hub::state::{AppState, SseEvent};
 use crate::hub::tokens::Role;
+use crate::hub::voice::push::RingNotificationTarget;
+
+#[cfg(test)]
+type CollectChamberHook = Box<dyn FnOnce(&std::path::Path) + Send>;
+
+#[cfg(test)]
+pub(crate) static TEST_AFTER_COLLECT_ONE_CHAMBER_HOOKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, CollectChamberHook>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 /// How the per-event filter decides what this stream may carry.
 ///
@@ -109,6 +118,7 @@ impl StreamScope {
 /// or the receiver's report that it fell behind and events were evicted.
 enum Tick {
     Event(Box<SseEvent>),
+    InitialCallRing(Box<SseEvent>, RingNotificationTarget),
     Reauth,
     /// The broadcast buffer overflowed for this connection. Whatever was
     /// evicted is gone; the client is told to refetch rather than left
@@ -147,9 +157,12 @@ pub async fn get_events(
     };
     let rx = app.tx.subscribe();
     let initial_rings: Vec<Tick> = if is_owner_stream {
-        collect_initial_ringing_calls(&app)
+        let app_for_scan = app.clone();
+        tokio::task::spawn_blocking(move || collect_initial_ringing_calls(&app_for_scan))
+            .await
+            .unwrap_or_default()
             .into_iter()
-            .map(|ev| Tick::Event(Box::new(ev)))
+            .map(|(ev, target)| Tick::InitialCallRing(Box::new(ev), target))
             .collect()
     } else {
         Vec::new()
@@ -168,15 +181,71 @@ pub async fn get_events(
     // Deduplicate active CallRing IDs per SSE connection so an initial snapshot
     // ring followed closely by the watcher's first broadcast never rings twice.
     let mut active_ring_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let app_for_validate = app.clone();
     // `take_while` ends the response the first time the credential no longer
     // resolves — on the next event, or on the next re-auth tick if idle. The
     // client sees EOF, reconnects, and is told 401.
+    // Revalidate EVERY queued `CallRing` (both initial snapshot AND live
+    // broadcast) against active unarchived index membership, reset marker,
+    // generation, and live ringing state right before emission, keeping the
+    // UTC expiry check LAST (Round 84 P2-8, Round 85 P2-12, P2-13).
     let stream = tokio_stream::iter(initial_rings)
         .chain(events.merge(reauth))
         .take_while(move |_| scope_for_end.still_authorized())
-        .filter_map(move |tick| {
+        .then(move |tick| {
+            let app = app_for_validate.clone();
+            async move {
+                match tick {
+                    Tick::InitialCallRing(event, target) => {
+                        let chamber_id = match event.as_ref() {
+                            SseEvent::CallRing { chamber_id, .. } => chamber_id.clone(),
+                            _ => return Some(Tick::Event(event)),
+                        };
+                        let ok = tokio::task::spawn_blocking(move || {
+                            target.is_eligible_in_app(&app, &chamber_id)
+                        })
+                        .await
+                        .unwrap_or(false);
+                        ok.then_some(Tick::Event(event))
+                    }
+                    Tick::Event(event) => {
+                        if let SseEvent::CallRing {
+                            chamber_id,
+                            request_id,
+                            ..
+                        } = event.as_ref()
+                        {
+                            let cid = chamber_id.clone();
+                            let rid = request_id.clone();
+                            let ok = tokio::task::spawn_blocking(move || {
+                                let Some((path, entry)) = app.resolve(&cid) else {
+                                    return false;
+                                };
+                                if entry.archived {
+                                    return false;
+                                }
+                                let Some(target) = RingNotificationTarget::capture(&path, &rid)
+                                else {
+                                    return false;
+                                };
+                                target.is_eligible_in_app(&app, &cid)
+                            })
+                            .await
+                            .unwrap_or(false);
+                            ok.then_some(Tick::Event(event))
+                        } else {
+                            Some(Tick::Event(event))
+                        }
+                    }
+                    other => Some(other),
+                }
+            }
+        })
+        .filter_map(move |maybe_tick| {
+            let tick = maybe_tick?;
             let event = match tick {
                 Tick::Event(event) => *event,
+                Tick::InitialCallRing(event, _) => *event,
                 Tick::Reauth => return None,
                 Tick::Resync => {
                     active_ring_ids.clear();
@@ -187,7 +256,18 @@ pub async fn get_events(
                 return None;
             }
             match &event {
-                SseEvent::CallRing { request_id, .. } => {
+                SseEvent::CallRing {
+                    request_id,
+                    expires_at_ms,
+                    ..
+                } => {
+                    // Final pre-emit expiry check BEFORE inserting into
+                    // `active_ring_ids` so delayed initial scans or stream
+                    // backpressure can never emit an already-expired ring or
+                    // poison per-connection deduplication (Round 80 P2-13).
+                    if *expires_at_ms <= chrono::Utc::now().timestamp_millis() {
+                        return None;
+                    }
                     if !active_ring_ids.insert(request_id.clone()) {
                         return None;
                     }
@@ -292,31 +372,48 @@ pub async fn get_events(
 /// Read-only snapshot of currently ringing outbound call requests across active
 /// chambers so an owner who connects mid-ring immediately receives `call_ring`
 /// without mutating disk or swallowing expiration broadcasts from the watcher.
-fn collect_initial_ringing_calls(app: &AppState) -> Vec<SseEvent> {
-    let entries: Vec<_> = {
+fn collect_initial_ringing_calls(app: &AppState) -> Vec<(SseEvent, RingNotificationTarget)> {
+    let mut entries: Vec<_> = {
         let idx = app.chambers.read().unwrap_or_else(|e| e.into_inner());
         idx.values()
             .filter(|e| !e.archived)
             .map(|e| (e.id.clone(), e.name.clone(), e.path.clone()))
             .collect()
     };
-    let now = chrono::Local::now().naive_local();
+    entries.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     let mut out = Vec::new();
     for (chamber_id, chamber_name, path) in entries {
-        for req in crate::call_request::list_ringing_readonly(&path, now) {
-            let expires_at_ms = req.expires_at_utc_ms(now);
-            out.push(SseEvent::CallRing {
-                chamber_id: chamber_id.clone(),
-                chamber_name: chamber_name.clone(),
-                request_id: req.id,
-                subject: req.subject,
-                brief: req.brief,
-                files: req.files,
-                urgency: req.urgency.as_str().to_string(),
-                created_at: req.created_at,
-                expires_at: req.expires_at,
-                expires_at_ms,
-            });
+        let (ringing, clock) = crate::call_request::list_ringing_readonly_with_utc(&path);
+        let emit_utc_ms = chrono::Utc::now().timestamp_millis();
+        for req in ringing {
+            let expires_at_ms = req.expires_at_utc_ms_pair(clock);
+            if expires_at_ms <= emit_utc_ms {
+                continue;
+            }
+            let Some(target) = RingNotificationTarget::capture(&path, &req.id) else {
+                continue;
+            };
+            out.push((
+                SseEvent::CallRing {
+                    chamber_id: chamber_id.clone(),
+                    chamber_name: chamber_name.clone(),
+                    request_id: req.id,
+                    subject: req.subject,
+                    brief: req.brief,
+                    files: req.files,
+                    urgency: req.urgency.as_str().to_string(),
+                    created_at: req.created_at,
+                    expires_at: req.expires_at,
+                    expires_at_ms,
+                },
+                target,
+            ));
+        }
+        #[cfg(test)]
+        if let Ok(mut map) = TEST_AFTER_COLLECT_ONE_CHAMBER_HOOKS.lock() {
+            if let Some(hook) = map.remove(&path) {
+                hook(&path);
+            }
         }
     }
     out

@@ -9,7 +9,7 @@
 //! 2. A real file in the console source is served with its content type.
 //! 3. Anything else that could be a client-side route (no extension on the
 //!    last segment, outside `/assets`) gets `index.html`, so a deep link into
-//!    `/c/...` or `/user_uploads/...` survives a reload. A *missing file*
+//!    `/c/...` or `/workspace/...` survives a reload. A *missing file*
 //!    stays a 404: answering a stale hashed asset with HTML would break the
 //!    module loader instead of reporting the bad build.
 //! 4. If there is no `index.html` at all, the console is not installed. That is

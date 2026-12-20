@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static MESSAGE_SEQ: AtomicU64 = AtomicU64::new(0);
-
 #[derive(Debug, Clone)]
 pub struct Message {
     pub from: String,
@@ -24,6 +23,41 @@ pub fn ensure_dirs(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Descriptor-anchored variant of [`ensure_dirs`] that creates `messages/`,
+/// `messages/inbox/`, `messages/inbox/archive/`, and `messages/outbox/`
+/// strictly through `dir_pin`'s retained directory descriptor, revalidating
+/// ownership at each level so a concurrent same-path chamber replacement or
+/// deletion can never be populated or recreated (Round 78 P2-1, P2-3).
+pub fn ensure_dirs_in_pin(dir_pin: &crate::lifecycle::ChamberDirPin) -> Result<()> {
+    dir_pin.verify("before initializing chamber message directories")?;
+    let messages_pin = dir_pin.open_or_create_child_dir_pin("messages")?;
+    dir_pin.verify_child_dir_pin(
+        &messages_pin,
+        "messages",
+        "initializing chamber message directories",
+    )?;
+    let inbox_pin = messages_pin.open_or_create_child_dir_pin("inbox")?;
+    messages_pin.verify_child_dir_pin(
+        &inbox_pin,
+        "inbox",
+        "initializing chamber message directories",
+    )?;
+    let archive_pin = inbox_pin.open_or_create_child_dir_pin("archive")?;
+    inbox_pin.verify_child_dir_pin(
+        &archive_pin,
+        "archive",
+        "initializing chamber message directories",
+    )?;
+    let outbox_pin = messages_pin.open_or_create_child_dir_pin("outbox")?;
+    messages_pin.verify_child_dir_pin(
+        &outbox_pin,
+        "outbox",
+        "initializing chamber message directories",
+    )?;
+    dir_pin.verify("after initializing chamber message directories")?;
+    Ok(())
+}
+
 /// Write a message to the given box (e.g. "inbox" or "outbox").
 /// Returns the path of the written file.
 pub fn write_message(dir: &Path, box_name: &str, msg: &Message) -> Result<PathBuf> {
@@ -38,6 +72,37 @@ pub fn write_message(dir: &Path, box_name: &str, msg: &Message) -> Result<PathBu
     crate::persistence::write_durable(&path, message_to_markdown(msg))?;
 
     Ok(path)
+}
+
+/// Like [`write_message`], but anchored strictly to `dir_pin`'s retained
+/// directory descriptor (`messages/<box_name>/<filename>`) so a deleted or
+/// replaced chamber can never be recreated or mutated by a late commit
+/// (Round 66 P1-3).
+pub fn write_message_in_pinned_dir(
+    dir_pin: &crate::lifecycle::ChamberDirPin,
+    box_name: &str,
+    msg: &Message,
+) -> Result<PathBuf> {
+    let messages_pin = dir_pin.open_or_create_child_dir_pin("messages")?;
+    let box_pin = messages_pin.open_or_create_child_dir_pin(box_name)?;
+    dir_pin.verify_child_dir_pin(&messages_pin, "messages", "before writing pinned message")?;
+    messages_pin.verify_child_dir_pin(&box_pin, box_name, "before writing pinned message")?;
+
+    let ts = msg.timestamp.format("%Y-%m-%dT%H-%M-%S");
+    let base = message_filename_base(msg);
+    let filename = format!("{ts}_{}_{}.md", base.as_str(), unique_suffix());
+    let markdown = message_to_markdown(msg);
+    let _ = box_pin.write_child_file_atomic_with_id(&filename, markdown.as_bytes(), 0o600)?;
+
+    // Re-verify BOTH retained mailbox directory identities AFTER atomic
+    // publication so a concurrent replacement of `messages/` or
+    // `messages/<box_name>/` during staging/fsync cannot silently land the
+    // message in a detached directory before receipt/cursor updates
+    // (Round 71 P2-10).
+    dir_pin.verify_child_dir_pin(&messages_pin, "messages", "after writing pinned message")?;
+    messages_pin.verify_child_dir_pin(&box_pin, box_name, "after writing pinned message")?;
+
+    Ok(box_pin.canonical_path().join(&filename))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,10 +331,6 @@ fn read_message_dir(message_dir: &Path, malformed_label: &str) -> Result<Vec<(St
     Ok(messages)
 }
 
-/// Render a list of inbox messages as the block the agent sees — same
-/// format `cryo-agent receive` prints, so the daemon's wake-time prompt
-/// inlining and the IPC path share this formatter. Empty input returns
-/// "No messages.\n". Pure; does not archive.
 pub fn format_inbox(messages: &[(String, Message)]) -> String {
     if messages.is_empty() {
         return "No messages.\n".to_string();
@@ -298,27 +359,6 @@ pub fn archive_messages(dir: &Path, filenames: &[String]) -> Result<()> {
         &inbox_archive_dir(dir),
         filenames,
         "archive",
-    )
-}
-
-/// Move processed messages from outbox/ to outbox/archive/.
-pub fn archive_outbox_messages(dir: &Path, filenames: &[String]) -> Result<()> {
-    move_messages(
-        &message_box_dir(dir, "outbox"),
-        &message_box_dir(dir, "outbox").join("archive"),
-        filenames,
-        "archive",
-    )
-}
-
-/// Move permanently rejected outbox messages from outbox/ to outbox/failed/
-/// so they remain visible for inspection without blocking later deliveries.
-pub fn fail_outbox_messages(dir: &Path, filenames: &[String]) -> Result<()> {
-    move_messages(
-        &message_box_dir(dir, "outbox"),
-        &message_box_dir(dir, "outbox").join("failed"),
-        filenames,
-        "quarantine failed",
     )
 }
 
@@ -486,8 +526,8 @@ fn parse_frontmatter_fields(
             FrontmatterLine::From(value) => fields.from = value,
             FrontmatterLine::Subject(value) => fields.subject = value,
             FrontmatterLine::Timestamp(value) => {
-                // Canonical form is `%Y-%m-%dT%H:%M:%S`, but the legacy Zulip
-                // bridge wrote `%Y-%m-%dT%H-%M-%S` (dashes, matching the
+                // Canonical form is `%Y-%m-%dT%H:%M:%S`, but older records
+                // used `%Y-%m-%dT%H-%M-%S` (dashes, matching the
                 // filename style). Accept both, so old archive messages keep
                 // their true time instead of falling back to `now` and
                 // resurfacing as "new" on every refetch.
@@ -537,6 +577,16 @@ fn parse_frontmatter_line(line: &str) -> FrontmatterLine {
             value,
         },
     }
+}
+
+/// Parse a message directly from raw UTF-8 bytes with a fallback timestamp
+/// (e.g. when reading messages through a pinned directory).
+pub fn parse_message_bytes_with_fallback(
+    bytes: &[u8],
+    fallback_timestamp: NaiveDateTime,
+) -> Result<Message> {
+    let content = std::str::from_utf8(bytes).context("message is not valid UTF-8")?;
+    parse_message_with_fallback(content, fallback_timestamp)
 }
 
 fn slugify(text: &str) -> String {

@@ -262,8 +262,7 @@ separate build output to gitignore.
 ## Message lifecycle (for the `lifecycles` diagram)
 
 States, in order:
-1. **Arrived** — file landed in `messages/inbox/` (external sync or
-   direct drop).
+1. **Arrived** — file landed in `messages/inbox/`.
 2. **Waiting to be Read** — file sits in the inbox; the daemon uses
    its existence to schedule a wake but does not preview the body.
 3. **Received** — `cryo-agent receive` routed through the daemon

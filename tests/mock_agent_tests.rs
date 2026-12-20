@@ -557,7 +557,7 @@ fn test_delayed_wake_detection() {
 
 // --- Inbox wake tests ---
 
-/// Write an inbox message file directly (simulates what cryo-zulip sync does).
+/// Write an inbox message file directly.
 fn write_inbox_message(dir: &std::path::Path, filename: &str, body: &str) {
     let inbox = dir.join("messages").join("inbox");
     fs::create_dir_all(&inbox).unwrap();

@@ -113,7 +113,5 @@ fn test_message_store_covers_inbox_outbox_and_archives() {
     store.archive_inbox(&inbox_filenames).unwrap();
     assert_eq!(store.read_inbox_archive_named().unwrap().len(), 1);
 
-    let outbox_filenames: Vec<String> = outbox.iter().map(|(name, _)| name.clone()).collect();
-    store.archive_outbox(&outbox_filenames).unwrap();
-    assert_eq!(store.read_outbox_archive_named().unwrap().len(), 1);
+    assert_eq!(store.read_outbox_named().unwrap()[0].0, outbox[0].0);
 }

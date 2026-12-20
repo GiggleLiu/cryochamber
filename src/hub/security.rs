@@ -36,6 +36,17 @@ use axum::{
 /// Loopback hosts that are always allowed, independent of configuration.
 const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
 
+/// Whether `host` (after host-part normalization) is one of the implicitly
+/// allowed loopback `Host` header values (`127.0.0.1`, `localhost`, `::1`).
+///
+/// Shared between the HTTP host guard and `cryohub setup`'s `public_hosts`
+/// builder so non-default loopback aliases such as `127.0.0.2` are never
+/// dropped by setup while rejected by the guard (Round 57 P3-6).
+pub fn is_implicit_loopback_host(host: &str) -> bool {
+    let norm = normalize_host(host);
+    LOOPBACK_HOSTS.iter().any(|h| *h == norm)
+}
+
 /// Wrap `router` with the host guard, the CSRF guard, and the response
 /// headers every answer carries. `configured_hosts` are the host
 /// names from `HubConfig` — the bind host (so non-default binds keep working)
@@ -166,12 +177,55 @@ fn host_part(value: &str) -> &str {
     }
 }
 
-/// Lowercase and strip IPv6 brackets so `[::1]` and `::1` compare equal.
-fn normalize_host(host: &str) -> String {
-    host.trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase()
+/// Format an IPv6 address per the WHATWG URL IPv6 serializer (pure 16-bit hex
+/// pieces without dotted-quad IPv4-mapped syntax) so `[::ffff:192.0.2.10]`
+/// canonicalizes to `::ffff:c000:20a`, matching browsers' `Host` header.
+pub(crate) fn format_ipv6_whatwg(ip: std::net::Ipv6Addr) -> String {
+    let segs = ip.segments();
+    let mut best_start = 8usize;
+    let mut best_len = 0usize;
+    let mut i = 0;
+    while i < 8 {
+        if segs[i] == 0 {
+            let start = i;
+            while i < 8 && segs[i] == 0 {
+                i += 1;
+            }
+            let len = i - start;
+            if len >= 2 && len > best_len {
+                best_start = start;
+                best_len = len;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let mut out = String::new();
+    let mut idx = 0;
+    while idx < 8 {
+        if best_len >= 2 && idx == best_start {
+            out.push_str("::");
+            idx += best_len;
+            continue;
+        }
+        if idx > 0 && !(best_len >= 2 && idx == best_start + best_len) {
+            out.push(':');
+        }
+        use std::fmt::Write;
+        let _ = write!(out, "{:x}", segs[idx]);
+        idx += 1;
+    }
+    out
+}
+
+/// Lowercase, strip IPv6 brackets, and apply WHATWG IPv6 canonicalization so
+/// `[::1]`, `::1`, `[::ffff:192.0.2.10]`, and `::ffff:c000:20a` compare equal.
+pub(crate) fn normalize_host(host: &str) -> String {
+    let inner = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if let Ok(v6) = inner.parse::<std::net::Ipv6Addr>() {
+        return format_ipv6_whatwg(v6);
+    }
+    inner.to_ascii_lowercase()
 }
 
 #[cfg(test)]

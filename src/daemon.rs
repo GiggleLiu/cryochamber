@@ -496,8 +496,10 @@ impl Daemon {
     pub fn run(&self) -> Result<()> {
         // Acquire exclusive OS ownership lock for the entire daemon lifetime
         // BEFORE loading/mutating timer.json, recovering inbox obligations, or
-        // binding the IPC socket, preventing concurrent starts from racing.
-        let _daemon_lock = match crate::persistence::FileLock::try_lock_exclusive(
+        // binding the IPC socket, without recreating a deleted chamber dir
+        // (Round 69 P2-11).
+        let _daemon_lock = match crate::persistence::FileLock::try_lock_exclusive_in_existing_dir(
+            &self.dir,
             &crate::lifecycle::daemon_lock_path(&self.dir),
         )? {
             Some(lock) => lock,
@@ -505,6 +507,15 @@ impl Daemon {
                 "Another daemon is already running for this chamber. Use `cryo cancel` first."
             ),
         };
+
+        // Complete any interrupted reset transaction BEFORE loading `timer.json`
+        // or publishing startup state (Round 80 P1-2), and recover any
+        // interrupted CAS fallback isolation dirs under `.daemon.lock`
+        // (Round 80 P2-4).
+        let dir_pin = crate::lifecycle::ChamberDirPin::capture(&self.dir)?;
+        let _ = crate::lifecycle::complete_interrupted_reset_holding_daemon_lock(&dir_pin)?;
+        let _ = dir_pin.recover_interrupted_cas_in_pin("timer.json")?;
+        let _ = dir_pin.recover_interrupted_cas_in_pin("todo.json")?;
 
         let mut cryo_state =
             state::load_state(&self.state_path)?.context("No cryochamber state found")?;
@@ -521,9 +532,22 @@ impl Daemon {
 
         inbox::recover(&self.dir)?;
 
-        // Load project config from cryo.toml (fall back to defaults for legacy projects)
-        let mut config =
-            crate::config::load_config(&crate::config::config_path(&self.dir))?.unwrap_or_default();
+        // Load project config while holding `.cryo/.config.lock` across
+        // recovery AND pinned read so a concurrent `ENOSYS` CAS settings
+        // update can never cause daemon startup to fall back to default config;
+        // fall back to defaults ONLY on confirmed absence under the lock
+        // (Round 83 P2-8).
+        let mut config = match crate::lifecycle::load_chamber_config_coordinated(&dir_pin, true)? {
+            crate::lifecycle::CoordinatedConfigRead::Loaded(cfg) => *cfg,
+            crate::lifecycle::CoordinatedConfigRead::ConfirmedAbsent => {
+                crate::config::CryoConfig::default()
+            }
+            crate::lifecycle::CoordinatedConfigRead::ConfigError(msg) => anyhow::bail!("{msg}"),
+            crate::lifecycle::CoordinatedConfigRead::ContendedOrUncertain => anyhow::bail!(
+                "Failed to load {} safely during daemon startup",
+                crate::config::config_path(&self.dir).display()
+            ),
+        };
         config.apply_overrides(&cryo_state);
         let stale_session_active = cryo_state.session_active;
         let recovered_claimed_todos = self.reschedule_claimed_after_crash(None).unwrap_or(false);

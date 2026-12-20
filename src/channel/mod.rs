@@ -1,13 +1,11 @@
 pub mod store;
-pub mod zulip;
+pub use store::MessageStore;
 
 use anyhow::Result;
 
 use crate::message::Message;
 
-/// Abstraction over message I/O, implemented by the local file-based
-/// store. The agent always sees files; the sync utility selects the
-/// channel.
+/// Message I/O for the local file-based store.
 pub trait MessageChannel {
     /// Read unread messages from the channel.
     fn read_inbox(&self) -> Result<Vec<Message>>;

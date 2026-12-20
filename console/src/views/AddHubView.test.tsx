@@ -73,7 +73,12 @@ function pinnedRequests(): { url: string; headers: [string, string][]; sha256: s
     .map(([, args]) => args.req as { url: string; headers: [string, string][]; sha256: string })
 }
 
+let user: ReturnType<typeof userEvent.setup>
+
 beforeEach(() => {
+  // Exercise every keystroke without scheduling a separate timer for each
+  // character in the fixture URLs and tokens.
+  user = userEvent.setup({ delay: null })
   resetAppStore()
   localStorage.clear()
   invoke.mockReset()
@@ -86,9 +91,9 @@ test('a hub URL and a token are enough to add a hub', async () => {
   const backend = await boot(fetchMock)
   const onAdded = vi.fn()
   render(<AddHubView onAdded={onAdded} />)
-  await userEvent.type(await screen.findByLabelText(/hub address/i), 'https://hub.example')
-  await userEvent.type(screen.getByLabelText(/access token/i), TOKEN)
-  await userEvent.click(screen.getByRole('button', { name: /add chamber/i }))
+  await user.type(await screen.findByLabelText(/hub address/i), 'https://hub.example')
+  await user.type(screen.getByLabelText(/access token/i), TOKEN)
+  await user.click(screen.getByRole('button', { name: /add chamber/i }))
 
   await waitFor(() => expect(useAppStore.getState().hubs).toHaveLength(1))
   const [hub] = useAppStore.getState().hubs
@@ -111,26 +116,26 @@ test('a hub URL and a token are enough to add a hub', async () => {
 test('an optional label names the hub in place of its host', async () => {
   await boot(whoamiMock({ role: 'invite', name: 'guest' }))
   render(<AddHubView />)
-  await userEvent.type(await screen.findByLabelText(/hub address/i), 'https://hub.example')
-  await userEvent.type(screen.getByLabelText(/access token/i), TOKEN)
-  await userEvent.type(screen.getByLabelText(/label/i), 'Lab box')
-  await userEvent.click(screen.getByRole('button', { name: /add chamber/i }))
+  await user.type(await screen.findByLabelText(/hub address/i), 'https://hub.example')
+  await user.type(screen.getByLabelText(/access token/i), TOKEN)
+  await user.type(screen.getByLabelText(/label/i), 'Lab box')
+  await user.click(screen.getByRole('button', { name: /add chamber/i }))
   await waitFor(() => expect(useAppStore.getState().hubs[0]?.label).toBe('Lab box'))
 })
 
 test('a plain-http hub is added only after the risk is acknowledged', async () => {
   await boot(whoamiMock({ role: 'owner', name: 'Jin' }))
   render(<AddHubView />)
-  await userEvent.type(await screen.findByLabelText(/hub address/i), 'http://hub.local:8765')
-  await userEvent.type(screen.getByLabelText(/access token/i), TOKEN)
+  await user.type(await screen.findByLabelText(/hub address/i), 'http://hub.local:8765')
+  await user.type(screen.getByLabelText(/access token/i), TOKEN)
   expect(screen.getByRole('button', { name: /add chamber/i })).toBeDisabled()
 
-  await userEvent.click(
+  await user.click(
     screen.getByRole('checkbox', { name: /traffic to this hub is unencrypted/i }),
   )
   const submit = screen.getByRole('button', { name: /add chamber/i })
   expect(submit).toBeEnabled()
-  await userEvent.click(submit)
+  await user.click(submit)
 
   await waitFor(() => expect(useAppStore.getState().hubs).toHaveLength(1))
   expect(useAppStore.getState().hubs[0].trust).toEqual({ kind: 'plain-http' })
@@ -141,14 +146,14 @@ test('a single-slash http address is still plain HTTP, warning and all', async (
   // the scheme by the raw text would wave it through as HTTPS and store that.
   await boot(whoamiMock({ role: 'owner', name: 'Jin' }))
   render(<AddHubView />)
-  await userEvent.type(await screen.findByLabelText(/hub address/i), 'http:/hub.local')
-  await userEvent.type(screen.getByLabelText(/access token/i), TOKEN)
+  await user.type(await screen.findByLabelText(/hub address/i), 'http:/hub.local')
+  await user.type(screen.getByLabelText(/access token/i), TOKEN)
   expect(screen.getByRole('button', { name: /add chamber/i })).toBeDisabled()
 
-  await userEvent.click(
+  await user.click(
     screen.getByRole('checkbox', { name: /traffic to this hub is unencrypted/i }),
   )
-  await userEvent.click(screen.getByRole('button', { name: /add chamber/i }))
+  await user.click(screen.getByRole('button', { name: /add chamber/i }))
 
   await waitFor(() => expect(useAppStore.getState().hubs).toHaveLength(1))
   expect(useAppStore.getState().hubs[0].trust).toEqual({ kind: 'plain-http' })
@@ -161,9 +166,9 @@ test('an address with a scheme the app cannot speak is refused in plain words', 
   render(<AddHubView />)
   // Parses fine — as scheme `hub.local:`. The refusal must not be the internal
   // "Hub URLs must be http or https, got …".
-  await userEvent.type(await screen.findByLabelText(/hub address/i), 'hub.local:8765')
-  await userEvent.type(screen.getByLabelText(/access token/i), TOKEN)
-  await userEvent.click(screen.getByRole('button', { name: /add chamber/i }))
+  await user.type(await screen.findByLabelText(/hub address/i), 'hub.local:8765')
+  await user.type(screen.getByLabelText(/access token/i), TOKEN)
+  await user.click(screen.getByRole('button', { name: /add chamber/i }))
 
   expect(await screen.findByRole('alert')).toHaveTextContent(
     'Enter an http:// or https:// hub address.',
@@ -175,22 +180,22 @@ test('an address with a scheme the app cannot speak is refused in plain words', 
 test('changing the address asks for the acknowledgement again', async () => {
   await boot(whoamiMock({ role: 'owner', name: 'Jin' }))
   render(<AddHubView />)
-  await userEvent.type(await screen.findByLabelText(/hub address/i), 'http://hub.local:8765')
-  await userEvent.type(screen.getByLabelText(/access token/i), TOKEN)
-  await userEvent.click(
+  await user.type(await screen.findByLabelText(/hub address/i), 'http://hub.local:8765')
+  await user.type(screen.getByLabelText(/access token/i), TOKEN)
+  await user.click(
     screen.getByRole('checkbox', { name: /traffic to this hub is unencrypted/i }),
   )
   // The box was ticked for one host; it cannot carry over to another.
-  await userEvent.type(screen.getByLabelText(/hub address/i), '9')
+  await user.type(screen.getByLabelText(/hub address/i), '9')
   expect(screen.getByRole('button', { name: /add chamber/i })).toBeDisabled()
 })
 
 test('a rejected token is said in the hub’s own terms and adds nothing', async () => {
   await boot(whoamiMock('', 401))
   render(<AddHubView />)
-  await userEvent.type(await screen.findByLabelText(/hub address/i), 'https://hub.example')
-  await userEvent.type(screen.getByLabelText(/access token/i), TOKEN)
-  await userEvent.click(screen.getByRole('button', { name: /add chamber/i }))
+  await user.type(await screen.findByLabelText(/hub address/i), 'https://hub.example')
+  await user.type(screen.getByLabelText(/access token/i), TOKEN)
+  await user.click(screen.getByRole('button', { name: /add chamber/i }))
 
   expect(await screen.findByRole('alert')).toHaveTextContent('The hub rejected this token')
   expect(useAppStore.getState().hubs).toEqual([])
@@ -207,9 +212,9 @@ test('a rejected candidate does not mark the saved hub with that URL offline', a
   useAppStore.getState().setConnectionForHub(saved.id, 'live')
 
   render(<AddHubView />)
-  await userEvent.type(await screen.findByLabelText(/hub address/i), saved.url)
-  await userEvent.type(screen.getByLabelText(/access token/i), TOKEN)
-  await userEvent.click(screen.getByRole('button', { name: /add chamber/i }))
+  await user.type(await screen.findByLabelText(/hub address/i), saved.url)
+  await user.type(screen.getByLabelText(/access token/i), TOKEN)
+  await user.click(screen.getByRole('button', { name: /add chamber/i }))
 
   expect(await screen.findByRole('alert')).toHaveTextContent(REJECTED_TOKEN_ERROR)
   expect(useAppStore.getState().connectionByHub[saved.id]).toBe('live')
@@ -222,9 +227,9 @@ test('an unreachable hub shows what went wrong and adds nothing', async () => {
   }) as unknown as typeof fetch
   await boot(failing)
   render(<AddHubView />)
-  await userEvent.type(await screen.findByLabelText(/hub address/i), 'https://hub.example')
-  await userEvent.type(screen.getByLabelText(/access token/i), TOKEN)
-  await userEvent.click(screen.getByRole('button', { name: /add chamber/i }))
+  await user.type(await screen.findByLabelText(/hub address/i), 'https://hub.example')
+  await user.type(screen.getByLabelText(/access token/i), TOKEN)
+  await user.click(screen.getByRole('button', { name: /add chamber/i }))
 
   expect(await screen.findByRole('alert')).toHaveTextContent(/Failed to fetch/)
   expect(useAppStore.getState().hubs).toEqual([])
@@ -242,14 +247,14 @@ test('a boot that could not read the saved hubs offers Retry and blocks accident
   expect(screen.getByRole('alert')).toHaveTextContent(HUB_LOAD_ERROR)
   expect(screen.getByRole('button', { name: /retry unlocking saved hubs/i })).toBeInTheDocument()
 
-  await userEvent.type(screen.getByLabelText(/hub address/i), 'https://hub.example')
-  await userEvent.type(screen.getByLabelText(/access token/i), TOKEN)
+  await user.type(screen.getByLabelText(/hub address/i), 'https://hub.example')
+  await user.type(screen.getByLabelText(/access token/i), TOKEN)
   // Submit stays disabled until the user explicitly confirms replacing saved hubs.
   expect(screen.getByRole('button', { name: /add chamber/i })).toBeDisabled()
 
   // Clicking Retry calls backend.load() again and clears the error on recovery.
   loadSpy.mockResolvedValueOnce([])
-  await userEvent.click(screen.getByRole('button', { name: /retry unlocking saved hubs/i }))
+  await user.click(screen.getByRole('button', { name: /retry unlocking saved hubs/i }))
   await waitFor(() => expect(useAppStore.getState().hubLoadFailed).toBe(false))
   expect(screen.getByRole('button', { name: /add chamber/i })).toBeEnabled()
 })
@@ -258,7 +263,7 @@ test('a pasted invite link fills in the address and the token', async () => {
   await boot(whoamiMock({ role: 'invite', name: 'guest' }))
   render(<AddHubView />)
   const link = 'http://hub.local:8765/#invite=' + 'a'.repeat(32)
-  await userEvent.type(await screen.findByLabelText(/invite link/i), link)
+  await user.type(await screen.findByLabelText(/invite link/i), link)
   expect(screen.getByLabelText(/hub address/i)).toHaveValue('http://hub.local:8765')
   expect(screen.getByLabelText(/access token/i)).toHaveValue('a'.repeat(32))
 })
@@ -267,9 +272,9 @@ test('a hub address that is not a URL is refused before anything is asked of it'
   const fetchMock = whoamiMock({ role: 'owner' })
   await boot(fetchMock)
   render(<AddHubView />)
-  await userEvent.type(await screen.findByLabelText(/hub address/i), 'hub.example')
-  await userEvent.type(screen.getByLabelText(/access token/i), TOKEN)
-  await userEvent.click(screen.getByRole('button', { name: /add chamber/i }))
+  await user.type(await screen.findByLabelText(/hub address/i), 'hub.example')
+  await user.type(screen.getByLabelText(/access token/i), TOKEN)
+  await user.click(screen.getByRole('button', { name: /add chamber/i }))
   expect(await screen.findByRole('alert')).toBeInTheDocument()
   expect(useAppStore.getState().hubs).toEqual([])
   expect(fetchMock).not.toHaveBeenCalled()
@@ -278,9 +283,9 @@ test('a hub address that is not a URL is refused before anything is asked of it'
 /** Fill in the form and press Add chamber. */
 async function addHub(url: string) {
   render(<AddHubView />)
-  await userEvent.type(await screen.findByLabelText(/hub address/i), url)
-  await userEvent.type(screen.getByLabelText(/access token/i), TOKEN)
-  await userEvent.click(screen.getByRole('button', { name: /add chamber/i }))
+  await user.type(await screen.findByLabelText(/hub address/i), url)
+  await user.type(screen.getByLabelText(/access token/i), TOKEN)
+  await user.click(screen.getByRole('button', { name: /add chamber/i }))
 }
 
 test('a certificate the system does not trust is offered for pinning, not silently taken', async () => {
@@ -296,7 +301,7 @@ test('a certificate the system does not trust is offered for pinning, not silent
   expect(useAppStore.getState().hubs).toEqual([])
   expect(pinnedRequests()).toEqual([])
 
-  await userEvent.click(screen.getByRole('button', { name: /add chamber anyway/i }))
+  await user.click(screen.getByRole('button', { name: /add chamber anyway/i }))
   await waitFor(() => expect(useAppStore.getState().hubs).toHaveLength(1))
   const [hub] = useAppStore.getState().hubs
   expect(hub.trust).toEqual({ kind: 'pinned', sha256: FINGERPRINT })
@@ -322,7 +327,7 @@ test('a certificate the system does not trust is offered for pinning, not silent
 test('a pinned hub that rejects the token adds nothing', async () => {
   await bootPinned(() => pinnedAnswer('', 401))
   await addHub('https://hub.example')
-  await userEvent.click(await screen.findByRole('button', { name: /add chamber anyway/i }))
+  await user.click(await screen.findByRole('button', { name: /add chamber anyway/i }))
 
   // The fingerprint was right and the token was not: the same sentence the
   // unpinned path gives, because it is the same mistake.
@@ -335,7 +340,7 @@ test('a pinned hub that cannot be reached after the pin is confirmed adds nothin
     throw new Error('This hub is presenting a different certificate than the one you pinned.')
   })
   await addHub('https://hub.example')
-  await userEvent.click(await screen.findByRole('button', { name: /add chamber anyway/i }))
+  await user.click(await screen.findByRole('button', { name: /add chamber anyway/i }))
 
   // A hub that answers nothing is not a hub to store: the certificate the
   // probe saw is no promise that the address works.
@@ -354,7 +359,7 @@ test('the form behind an open pin sheet cannot be submitted again', async () => 
   // The form is still in the document behind the sheet, and a keyboard user can
   // reach its button: pressing it must not probe again or stack a second
   // question on top of the one already asked.
-  await userEvent.click(screen.getByRole('button', { name: 'Add chamber' }))
+  await user.click(screen.getByRole('button', { name: 'Add chamber' }))
   expect(invoke).toHaveBeenCalledTimes(1)
   expect(screen.getAllByRole('dialog')).toHaveLength(1)
 })
@@ -366,7 +371,7 @@ test('declining an untrusted certificate adds nothing', async () => {
   invoke.mockResolvedValue({ https_valid: false, fingerprint: FINGERPRINT })
   await addHub('https://hub.example')
 
-  await userEvent.click(await screen.findByRole('button', { name: /^cancel$/i }))
+  await user.click(await screen.findByRole('button', { name: /^cancel$/i }))
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
   expect(useAppStore.getState().hubs).toEqual([])
   expect(await backend.load()).toEqual([])
@@ -391,12 +396,12 @@ test('a plain-http hub is never probed — the checkbox is its whole trust decis
   enterAppShell()
   await boot(whoamiMock({ role: 'owner', name: 'Jin' }))
   render(<AddHubView />)
-  await userEvent.type(await screen.findByLabelText(/hub address/i), 'http://hub.local:8765')
-  await userEvent.type(screen.getByLabelText(/access token/i), TOKEN)
-  await userEvent.click(
+  await user.type(await screen.findByLabelText(/hub address/i), 'http://hub.local:8765')
+  await user.type(screen.getByLabelText(/access token/i), TOKEN)
+  await user.click(
     screen.getByRole('checkbox', { name: /traffic to this hub is unencrypted/i }),
   )
-  await userEvent.click(screen.getByRole('button', { name: /add chamber/i }))
+  await user.click(screen.getByRole('button', { name: /add chamber/i }))
 
   await waitFor(() => expect(useAppStore.getState().hubs).toHaveLength(1))
   expect(invoke).not.toHaveBeenCalled()
@@ -440,13 +445,13 @@ test('repairMode="repin" locks origin and requires fingerprint confirmation even
   expect(addressInput).toHaveAttribute('readonly')
   expect(screen.queryByLabelText(/access token/i)).toBeNull()
 
-  await userEvent.click(screen.getByRole('button', { name: /add chamber/i }))
+  await user.click(screen.getByRole('button', { name: /add chamber/i }))
   const sheet = await screen.findByRole('dialog', { name: /certificate/i })
   expect(sheet).toHaveTextContent('7E:3D:12:74:FB:15:F9:BC')
   expect(fetchMock).not.toHaveBeenCalled()
   expect(pinnedRequests()).toEqual([])
 
-  await userEvent.click(screen.getByRole('button', { name: /add chamber anyway/i }))
+  await user.click(screen.getByRole('button', { name: /add chamber anyway/i }))
   await waitFor(() => expect(useAppStore.getState().hubs).toHaveLength(1))
   expect(useAppStore.getState().hubs[0].trust).toEqual({ kind: 'pinned', sha256: FINGERPRINT })
 })
@@ -462,7 +467,7 @@ test('repairMode="token" locks origin and rejects invite links for another host'
   )
   expect(screen.getByLabelText(/hub address/i)).toHaveAttribute('readonly')
   const wrongHostLink = 'https://evil.example/#invite=' + 'b'.repeat(32)
-  await userEvent.type(screen.getByLabelText(/invite link/i), wrongHostLink)
+  await user.type(screen.getByLabelText(/invite link/i), wrongHostLink)
   expect(await screen.findByRole('alert')).toHaveTextContent(/locked to https:\/\/hub\.example/i)
   expect(screen.getByLabelText(/hub address/i)).toHaveValue('https://hub.example')
 })
@@ -476,9 +481,9 @@ test('onAdded still fires when adding the first hub unmounts AddHubView', async 
     return <AddHubView onAdded={onAdded} />
   }
   render(<Wrapper />)
-  await userEvent.type(screen.getByLabelText(/hub address/i), 'https://first-launch.example')
-  await userEvent.type(screen.getByLabelText(/access token/i), TOKEN)
-  await userEvent.click(screen.getByRole('button', { name: /add chamber/i }))
+  await user.type(screen.getByLabelText(/hub address/i), 'https://first-launch.example')
+  await user.type(screen.getByLabelText(/access token/i), TOKEN)
+  await user.click(screen.getByRole('button', { name: /add chamber/i }))
   expect(await screen.findByText('Loaded')).toBeInTheDocument()
   await waitFor(() => expect(onAdded).toHaveBeenCalledTimes(1))
 })

@@ -29,17 +29,19 @@ Security and reliability hardening.
   started again without the flag.
 
 - **Public mode (bearer auth) is now the default** (breaking). `cryohub start`
-  enforces the bearer token on every `/api` route and prints the owner token on
-  first run — copy it and paste it into the console to sign in (`cryohub token
-  owner` reprints it any time). A missing owner token is no longer a startup
-  error. `cryohub start --no-public` opts out into
+  enforces the bearer token on every `/api` route and on first run prints the
+  owner token only when stdout is an interactive terminal — copy it and paste
+  it into the console to sign in. When stdout is redirected or piped, the
+  secret is suppressed and retrieval instructions (`cryohub token owner`) are
+  printed instead (`cryohub token owner` displays it any time). A missing owner
+  token is no longer a startup error. `cryohub start --no-public` opts out into
   the old open (loopback-only) mode, where sharing and invite links do not
   work. An existing `cryohub.toml` keeps whatever `public` value it already
   spells out.
 - **The Agent Console replaces the bundled dashboard** (breaking). `cryohub`
   no longer serves the old `web_shell.html` panel; its only web surface is the
   Agent Console — a phone-first, installable app with one flat conversation
-  per chamber, owner controls (lifecycle, todos, plan, notes, sync, settings,
+  per chamber, owner controls (lifecycle, todos, plan, notes, settings,
   live log), and **per-chamber invite links** that give a guest one
   conversation and nothing else. The console is **embedded in the binary**:
   `cargo install cryochamber && cryohub start` is the whole install. Set
@@ -69,7 +71,7 @@ Security and reliability hardening.
 - **Log and message frontmatter are sanitized**, so untrusted inbox content
   cannot forge log lines or message headers.
 - **`cryo init` writes a chamber `.gitignore`** covering `.cryo/`, keeping
-  `.cryo/zuliprc` and other runtime state out of version control.
+  private runtime state out of version control.
 - **LICENSE added** to the repository.
 
 ### Reliability
@@ -80,17 +82,8 @@ Security and reliability hardening.
   cannot leave orphaned child processes behind.
 - **Inbox messages waiting at startup wake the agent** instead of sitting until
   the next scheduled wake.
-- **Zulip sync uses HTTP timeouts**, so an unresponsive Zulip server no longer
-  stalls the sync daemon.
 - **Default session timeout applied** and `cryo-agent send` made more robust.
 - Removed an unused dependency.
-
-### Deprecated
-
-- **GitHub Discussions sync (`cryo-gh`) is deprecated** and may be removed in a
-  future release. In single-account setups the pull path drops your own
-  comments, so inbound messages are unreliable — prefer Zulip sync
-  (`cryo-zulip`).
 
 ### Changed
 
@@ -108,6 +101,21 @@ Security and reliability hardening.
 
 ### Removed
 
+- **Removed: Zulip sync.** The legacy `zulip-sync` service can continue to
+  forward and archive outbox messages after an upgrade. In each chamber where
+  you enabled sync (including chambers managed through Cryohub), run the
+  previous `cryo-zulip unsync` command before deleting `zulip-sync.json` and
+  `.cryo/zuliprc`. If the old command is unavailable, inspect each matching
+  `com.cryo.zulip-sync.<hash>` service file to confirm its `WorkingDirectory`
+  (`~/Library/LaunchAgents/com.cryo.zulip-sync.<hash>.plist` on macOS
+  `launchd`, or `~/.config/systemd/user/com.cryo.zulip-sync.<hash>.service` on
+  Linux `systemd --user`), then unload/disable and remove it (and run
+  `systemctl --user daemon-reload` on Linux). The installer preserves the old
+  executable. `cryo start` and `cryo status` print a migration notice when
+  either legacy file is present and leave both files untouched. Once the
+  service is stopped, new replies stay in `messages/outbox/`. Existing
+  `cryo.toml` files can still contain `zulip_poll_interval`.
+
 - **`cryo wake` and `cryo send --wake` removed**, along with the SIGUSR1 wake
   path. A chamber wakes for its schedule, for mail via the `watch_dirs`
   inbox watcher, or at daemon start; `cryo send` is how an operator reaches
@@ -119,8 +127,7 @@ Security and reliability hardening.
   reply window, `hibernate --linger`). Leftover keys are silently ignored;
   update existing `cryo.toml` files.
 - **GitHub Discussions message sync (`cryo-gh`) removed.** The `cryo-gh` binary
-  and its Discussion-based sync channel are gone. Use Zulip (`cryo-zulip`) for
-  remote sync, or the local file-based inbox/outbox.
+  and its Discussion-based sync channel are gone.
 
 ## v0.2.5 — 2026-05-19
 
@@ -178,11 +185,7 @@ User-facing improvements over v0.1.2.
 - **`cryo status` shows next wake.** Status output now displays the upcoming
   TODO-derived wake time, so you can see at a glance when the agent will
   run next.
-- **Alerts go through your sync channel.** Removed desktop pop-up
-  notifications (`notify-rust`). All alerts now flow through the outbox, so
-  they reach you over whichever channel you've configured (GitHub
-  Discussions, Zulip, or local) — meaning you get them on your phone or
-  email, not just on the machine running the daemon.
+- **Alerts use the outbox.** Removed desktop pop-up notifications (`notify-rust`).
 
 ### Reliability
 
@@ -190,10 +193,6 @@ User-facing improvements over v0.1.2.
   scheduling a fallback alert and sending it, the alert is replayed on next
   startup with a `(replay after crash)` prefix instead of being silently
   lost.
-- **Sync stops looping on bad config.** If your GitHub token is wrong or
-  your Zulip stream doesn't exist, the sync daemon now halts cleanly with a
-  visible reason, instead of either retrying forever in silence (Zulip) or
-  dying opaquely (GitHub). Transient network errors still retry as before.
 - **`make release` works on macOS.** Previously broke due to a BSD `sed`
   incompatibility.
 
@@ -201,5 +200,3 @@ User-facing improvements over v0.1.2.
 
 - `cryo-agent hibernate --wake <time>` no longer accepts `--wake`. Use
   `cryo-agent todo` to schedule the next wake.
-- Desktop notifications are gone — configure a sync channel (GitHub or
-  Zulip) if you want to be reached when away from the machine.

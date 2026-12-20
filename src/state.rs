@@ -20,7 +20,7 @@ pub struct CryoState {
 
     /// Stable identifier for the current chamber run, minted on each fresh
     /// `cryo start` and preserved across daemon restarts/exits so external
-    /// deduplication (such as `cryo-zulip push`) never collides when a new run
+    /// deduplication never collides when a new run
     /// resets `session_number` to 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
@@ -46,20 +46,37 @@ pub fn state_path(dir: &Path) -> PathBuf {
 
 pub fn save_state(path: &Path, state: &CryoState) -> Result<()> {
     let json = serde_json::to_string_pretty(state)?;
+    let max_bytes = crate::persistence::MAX_CONFIG_FILE_BYTES;
+    if json.len() as u64 > max_bytes {
+        anyhow::bail!(
+            "timer.json {} serialized size ({} bytes) exceeds {max_bytes}-byte safety limit; preserving previous file",
+            path.display(),
+            json.len()
+        );
+    }
     crate::persistence::write_atomic(path, json)?;
     Ok(())
 }
 
 pub fn load_state(path: &Path) -> Result<Option<CryoState>> {
-    if !path.exists() {
+    // Use bounded, non-blocking, non-symlink regular-file reads so a FIFO or
+    // special file at `timer.json` can never block guarded CLI startup
+    // indefinitely while holding `.lifecycle.lock` (Round 54 P2-6).
+    let Some((bytes, _id)) = crate::persistence::read_regular_file_bounded(
+        path,
+        "timer.json",
+        crate::persistence::MAX_CONFIG_FILE_BYTES,
+    )?
+    else {
         return Ok(None);
-    }
-    let contents = std::fs::read_to_string(path)?;
+    };
+    let contents = std::str::from_utf8(&bytes)
+        .map_err(|e| anyhow::anyhow!("timer.json {} is not valid UTF-8: {e}", path.display()))?;
     if contents.trim().is_empty() {
         // File exists but is empty — likely caught mid-write (truncate-then-write race).
         return Ok(None);
     }
-    let state: CryoState = serde_json::from_str(&contents)?;
+    let state: CryoState = serde_json::from_str(contents)?;
     Ok(Some(state))
 }
 

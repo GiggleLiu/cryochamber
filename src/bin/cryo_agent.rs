@@ -136,6 +136,7 @@ fn send(dir: &Path, req: &Request) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    cryochamber::process::init_startup_exe();
     let cli = Cli::parse();
     let dir = cryochamber::work_dir()?;
 
@@ -265,7 +266,14 @@ fn cmd_todo(dir: &Path, action: TodoAction) -> Result<()> {
     match action {
         TodoAction::Add { text, at } => {
             let at = resolve_at_arg(&at)?;
-            send(dir, &Request::TodoAdd { text, at })
+            send(
+                dir,
+                &Request::TodoAdd {
+                    text,
+                    at,
+                    op_id: None,
+                },
+            )
         }
         TodoAction::List => send(dir, &Request::TodoList),
         TodoAction::Done { id } => send(dir, &Request::TodoDone { id }),

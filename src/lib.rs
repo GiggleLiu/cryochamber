@@ -1,6 +1,7 @@
 use anyhow::Context;
 
 pub mod agent;
+pub mod attachments;
 pub mod call_request;
 pub mod chamber_status;
 pub mod channel;
@@ -19,10 +20,7 @@ pub mod service;
 pub mod session;
 pub mod socket;
 pub mod state;
-pub mod sync_common;
-pub mod sync_control;
 pub mod todo;
-pub mod zulip_sync;
 
 /// Environment variable naming the chamber directory. The daemon injects it
 /// into every spawned agent session, so `cryo-agent` resolves the right
@@ -69,28 +67,75 @@ pub(crate) mod test_support {
 
     pub(crate) struct EnvVarGuard<'a> {
         _lock: MutexGuard<'a, ()>,
-        key: &'static str,
-        previous: Option<OsString>,
+        saved: Vec<(&'static str, Option<OsString>)>,
     }
 
     impl<'a> EnvVarGuard<'a> {
-        pub(crate) fn set_path(key: &'static str, value: &Path) -> Self {
+        /// Acquire the process-wide environment lock without modifying any
+        /// variables so tests that read `XDG_CONFIG_HOME` / `HOME` never race
+        /// with parallel tests mutating those variables.
+        pub(crate) fn hold() -> Self {
             let lock = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
-            let previous = std::env::var_os(key);
-            std::env::set_var(key, value);
             Self {
                 _lock: lock,
-                key,
-                previous,
+                saved: Vec::new(),
             }
+        }
+
+        pub(crate) fn set_path(key: &'static str, value: &Path) -> Self {
+            Self::set_paths(&[(key, value)])
+        }
+
+        pub(crate) fn set_paths(entries: &[(&'static str, &Path)]) -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+            let mut saved = Vec::with_capacity(entries.len());
+            for &(key, value) in entries {
+                saved.push((key, std::env::var_os(key)));
+                std::env::set_var(key, value);
+            }
+            Self { _lock: lock, saved }
+        }
+
+        /// Acquire `ENV_LOCK`, read the current `PATH` while holding the lock,
+        /// prepend `bin_dir`, and set `PATH` plus any additional `(key, path)`
+        /// entries atomically so parallel tests never capture another test's
+        /// temporary stub directory.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        pub(crate) fn prepend_path_and_set(
+            bin_dir: &Path,
+            extra: &[(&'static str, &Path)],
+        ) -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+            let mut saved = Vec::with_capacity(extra.len() + 1);
+            let prev_path = std::env::var_os("PATH");
+            let mut paths = vec![bin_dir.to_path_buf()];
+            match &prev_path {
+                Some(existing) if !existing.is_empty() => {
+                    paths.extend(std::env::split_paths(existing));
+                }
+                _ => {
+                    paths.push(std::path::PathBuf::from("/usr/bin"));
+                    paths.push(std::path::PathBuf::from("/bin"));
+                }
+            }
+            let new_path = std::env::join_paths(paths).expect("join PATH entries");
+            saved.push(("PATH", prev_path));
+            std::env::set_var("PATH", &new_path);
+            for &(key, value) in extra {
+                saved.push((key, std::env::var_os(key)));
+                std::env::set_var(key, value);
+            }
+            Self { _lock: lock, saved }
         }
     }
 
     impl Drop for EnvVarGuard<'_> {
         fn drop(&mut self) {
-            match &self.previous {
-                Some(value) => std::env::set_var(self.key, value),
-                None => std::env::remove_var(self.key),
+            for (key, previous) in self.saved.iter().rev() {
+                match previous {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
             }
         }
     }

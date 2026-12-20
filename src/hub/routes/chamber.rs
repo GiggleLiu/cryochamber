@@ -5,15 +5,56 @@ use std::path::Path;
 use std::sync::Arc;
 
 use axum::{
-    extract::{Path as AxumPath, State},
-    http::{HeaderMap, StatusCode},
+    extract::{FromRequestParts, Path as AxumPath, State},
+    http::{request::Parts, HeaderMap, StatusCode},
     response::{IntoResponse, Json, Response},
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::channel::store::MessageStore;
 use crate::hub::state::{AppState, SseEvent};
+
+/// Chamber target captured from request parts BEFORE reading request bodies or
+/// awaiting concurrency permits, retaining the open directory pin(s) and
+/// generation recorded at discovery so mutations never fall back to pathname
+/// capture or adopt an inode-reused replacement (Round 80 P1-1, P2-1, P2-2).
+pub(crate) struct CapturedChamberTarget {
+    pub path: std::path::PathBuf,
+    pub entry: crate::hub::discovery::ChamberEntry,
+    pub dir_pin: crate::lifecycle::ChamberDirPin,
+    pub workspace_pin: Option<crate::lifecycle::ChamberDirPin>,
+    pub generation: String,
+}
+
+impl CapturedChamberTarget {
+    pub(crate) fn resolve(app: &AppState, id: &str) -> Result<Self, StatusCode> {
+        let (path, entry) = app.resolve(id).ok_or(StatusCode::NOT_FOUND)?;
+        let dir_pin = entry.dir_pin.clone().ok_or(StatusCode::CONFLICT)?;
+        let generation = entry.generation.clone().ok_or(StatusCode::CONFLICT)?;
+        let workspace_pin = entry.workspace_pin.clone();
+        Ok(Self {
+            path,
+            entry,
+            dir_pin,
+            workspace_pin,
+            generation,
+        })
+    }
+}
+
+impl FromRequestParts<Arc<AppState>> for CapturedChamberTarget {
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let AxumPath(id) = AxumPath::<String>::from_request_parts(parts, state)
+            .await
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        Self::resolve(state, &id)
+    }
+}
 
 /// Build the JSON status payload for a single chamber.
 pub fn status_json(dir: &Path) -> Value {
@@ -171,6 +212,16 @@ pub struct SendRequest {
 /// would be a lie it has to special-case.
 ///
 /// Argument order matters: axum requires the `Json` body extractor last.
+pub(crate) async fn post_send_http(
+    State(app): State<Arc<AppState>>,
+    target: CapturedChamberTarget,
+    role: Option<axum::Extension<crate::hub::tokens::Role>>,
+    owner_name: Option<axum::Extension<crate::hub::config::OwnerName>>,
+    Json(req): Json<SendRequest>,
+) -> Response {
+    post_send_with_target(app, target, role, owner_name, req).await
+}
+
 pub async fn post_send(
     State(app): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
@@ -178,9 +229,21 @@ pub async fn post_send(
     owner_name: Option<axum::Extension<crate::hub::config::OwnerName>>,
     Json(req): Json<SendRequest>,
 ) -> Response {
-    let Some((path, entry)) = app.resolve(&id) else {
-        return StatusCode::NOT_FOUND.into_response();
+    let target = match CapturedChamberTarget::resolve(&app, &id) {
+        Ok(target) => target,
+        Err(status) => return status.into_response(),
     };
+    post_send_with_target(app, target, role, owner_name, req).await
+}
+
+async fn post_send_with_target(
+    app: Arc<AppState>,
+    target: CapturedChamberTarget,
+    role: Option<axum::Extension<crate::hub::tokens::Role>>,
+    owner_name: Option<axum::Extension<crate::hub::config::OwnerName>>,
+    req: SendRequest,
+) -> Response {
+    let entry = target.entry;
     if let Some(throttled) = app.write_limiter.refuse(role.as_ref().map(|e| &e.0)) {
         return throttled;
     }
@@ -198,7 +261,6 @@ pub async fn post_send(
         )
             .into_response();
     }
-    let store = MessageStore::new(path.clone());
     let msg = crate::message::Message {
         from,
         subject: req.subject.unwrap_or_default(),
@@ -207,8 +269,48 @@ pub async fn post_send(
         metadata: std::collections::BTreeMap::new(),
         is_question: false,
     };
-    match store.send_in(&msg) {
-        Ok(written) => {
+    // Use the open directory pin and generation captured at discovery (before
+    // HTTP body collection), serialize via non-creating reset lock, require a
+    // live regular `cryo.toml`, and publish strictly through `MessageStore`
+    // anchored to the retained descriptor (Round 80 P1-1, P2-1).
+    let dir_pin = target.dir_pin;
+    let expected_gen = target.generation;
+    let write_msg = msg.clone();
+    let send_res = tokio::task::spawn_blocking(
+        move || -> Result<std::path::PathBuf, (StatusCode, String)> {
+            let guard = crate::lifecycle::PinnedChamberWriteGuard::acquire_from_pin(
+                &dir_pin,
+                &expected_gen,
+            )
+            .map_err(|e| match e {
+                crate::lifecycle::PinnedChamberWriteError::Conflict(msg) => {
+                    (StatusCode::CONFLICT, msg)
+                }
+                crate::lifecycle::PinnedChamberWriteError::Internal(err) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed: {err:#}"),
+                ),
+            })?;
+            let written =
+                crate::channel::MessageStore::write_inbox_in_pin(&guard.dir_pin, &write_msg)
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed: {e:#}")))?;
+            guard
+                .verify_after("after posting inbox message")
+                .map_err(|e| match e {
+                    crate::lifecycle::PinnedChamberWriteError::Conflict(msg) => {
+                        (StatusCode::CONFLICT, msg)
+                    }
+                    crate::lifecycle::PinnedChamberWriteError::Internal(err) => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Failed: {err:#}"),
+                    ),
+                })?;
+            Ok(written)
+        },
+    )
+    .await;
+    match send_res {
+        Ok(Ok(written)) => {
             let id = crate::chamber_status::message_id_for_path("inbox", &written);
             let _ = app.tx.send(SseEvent::NewMessage {
                 id: id.clone(),
@@ -227,9 +329,10 @@ pub async fn post_send(
             });
             (StatusCode::OK, Json(json!({"ok": true, "id": id}))).into_response()
         }
-        Err(e) => (
+        Ok(Err((status, err))) => (status, Json(json!({"error": err}))).into_response(),
+        Err(join_err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": format!("Failed: {e}")})),
+            Json(json!({"error": format!("Failed: {join_err}")})),
         )
             .into_response(),
     }
@@ -256,14 +359,31 @@ pub struct PlanRequest {
 /// editor loading it and the operator saving — there is no revision token,
 /// because the agent is instructed to keep its running state in `NOTES.md` and
 /// the operator is the one who owns the plan.
+pub(crate) async fn post_plan_http(
+    State(app): State<Arc<AppState>>,
+    target: CapturedChamberTarget,
+    Json(req): Json<PlanRequest>,
+) -> Response {
+    post_plan_with_target(app, target, req).await
+}
+
 pub async fn post_plan(
     State(app): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     Json(req): Json<PlanRequest>,
 ) -> Response {
-    let Some((path, _entry)) = app.resolve(&id) else {
-        return StatusCode::NOT_FOUND.into_response();
+    let target = match CapturedChamberTarget::resolve(&app, &id) {
+        Ok(target) => target,
+        Err(status) => return status.into_response(),
     };
+    post_plan_with_target(app, target, req).await
+}
+
+async fn post_plan_with_target(
+    app: Arc<AppState>,
+    target: CapturedChamberTarget,
+    req: PlanRequest,
+) -> Response {
     if req.content.len() > MAX_PLAN_BYTES {
         return (
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -283,17 +403,33 @@ pub async fn post_plan(
     if !content.is_empty() && !content.ends_with('\n') {
         content.push('\n');
     }
-    let plan_path = path.join("plan.md");
     let content_bytes = content.len();
-    let write_res =
-        tokio::task::spawn_blocking(move || crate::persistence::write_durable(&plan_path, content))
-            .await;
+    let dir_pin = target.dir_pin;
+    let expected_gen = target.generation;
+    let write_res = tokio::task::spawn_blocking(
+        move || -> Result<(), crate::lifecycle::PinnedChamberWriteError> {
+            let guard = crate::lifecycle::PinnedChamberWriteGuard::acquire_from_pin(
+                &dir_pin,
+                &expected_gen,
+            )?;
+            guard
+                .dir_pin
+                .write_child_file_atomic_with_id("plan.md", content.as_bytes(), 0o644)
+                .map_err(crate::lifecycle::PinnedChamberWriteError::Internal)?;
+            guard.verify_after("after writing plan.md")?;
+            Ok(())
+        },
+    )
+    .await;
     match write_res {
         Ok(Ok(())) => {}
-        Ok(Err(error)) => {
+        Ok(Err(crate::lifecycle::PinnedChamberWriteError::Conflict(msg))) => {
+            return (StatusCode::CONFLICT, Json(json!({ "error": msg }))).into_response();
+        }
+        Ok(Err(crate::lifecycle::PinnedChamberWriteError::Internal(error))) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("could not write plan.md: {error}") })),
+                Json(json!({ "error": format!("could not write plan.md: {error:#}") })),
             )
                 .into_response();
         }
@@ -305,7 +441,7 @@ pub async fn post_plan(
                 .into_response();
         }
     }
-    app.refresh();
+    app.refresh_async().await;
     (StatusCode::OK, Json(json!({ "bytes": content_bytes }))).into_response()
 }
 
@@ -329,14 +465,100 @@ pub struct AgentRequest {
 /// `cryo.toml`'s `agent` for as long as it is there. Writing the file is still
 /// the right thing to do — it is where the override is eventually dropped back
 /// to — but the caller has to be told it is not what runs tonight.
+pub(crate) async fn post_agent_http(
+    State(app): State<Arc<AppState>>,
+    target: CapturedChamberTarget,
+    Json(req): Json<AgentRequest>,
+) -> Response {
+    post_agent_with_target(app, target, req).await
+}
+
 pub async fn post_agent(
     State(app): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     Json(req): Json<AgentRequest>,
 ) -> Response {
-    let Some((path, _entry)) = app.resolve(&id) else {
-        return StatusCode::NOT_FOUND.into_response();
+    let target = match CapturedChamberTarget::resolve(&app, &id) {
+        Ok(target) => target,
+        Err(status) => return status.into_response(),
     };
+    post_agent_with_target(app, target, req).await
+}
+
+/// Shared pinned, lock-serialized `cryo.toml` CAS mutation helper used by both
+/// `post_agent` and `post_project_dirs` so lock ordering (`.reset.lock ->
+/// .config.lock`), interrupted CAS recovery, error mapping, and post-write
+/// verification stay in one place (Round 81 Section 6 DRY).
+fn update_chamber_config_in_pin<T>(
+    dir_pin: &crate::lifecycle::ChamberDirPin,
+    expected_gen: &str,
+    stage: &str,
+    mutate: impl FnOnce(&crate::lifecycle::ChamberDirPin, &mut crate::config::CryoConfig) -> (bool, T),
+) -> Result<T, crate::lifecycle::PinnedChamberWriteError> {
+    let guard = crate::lifecycle::PinnedChamberWriteGuard::acquire_from_pin(dir_pin, expected_gen)?;
+    let chamber = guard.dir_pin.canonical_path();
+    let _cfg_lock = crate::persistence::FileLock::lock_exclusive_in_existing_dir_distinct_from(
+        chamber,
+        &chamber.join(".cryo").join(".config.lock"),
+        guard.reset_lock(),
+    )
+    .map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            crate::lifecycle::PinnedChamberWriteError::Conflict("Chamber was deleted.".to_string())
+        } else {
+            crate::lifecycle::PinnedChamberWriteError::Internal(e.into())
+        }
+    })?;
+    // Verify `.config.lock` belongs to `guard.dir_pin` before recovering or
+    // mutating `cryo.toml` through the retained descriptor (Round 86 P2-15).
+    if !crate::lifecycle::verify_cryo_lock_matches_pin(
+        &guard.dir_pin,
+        &_cfg_lock,
+        ".config.lock",
+        "under config lock before updating chamber config",
+    )
+    .map_err(crate::lifecycle::PinnedChamberWriteError::Internal)?
+    {
+        return Err(crate::lifecycle::PinnedChamberWriteError::Conflict(
+            "Chamber directory changed before config update.".to_string(),
+        ));
+    }
+    let _ = guard
+        .dir_pin
+        .recover_interrupted_cas_in_pin("cryo.toml")
+        .map_err(crate::lifecycle::PinnedChamberWriteError::Internal)?;
+    let Some((mut config, raw_bytes, file_id, mode)) =
+        crate::config::load_config_in_pin(&guard.dir_pin)
+            .map_err(crate::lifecycle::PinnedChamberWriteError::Internal)?
+    else {
+        return Err(crate::lifecycle::PinnedChamberWriteError::Conflict(
+            "Chamber cryo.toml no longer exists.".to_string(),
+        ));
+    };
+    let (changed, output) = mutate(&guard.dir_pin, &mut config);
+    if changed {
+        let saved = crate::config::save_config_in_pin(
+            &guard.dir_pin,
+            &config,
+            Some((file_id, raw_bytes.as_slice())),
+            mode,
+        )
+        .map_err(crate::lifecycle::PinnedChamberWriteError::Internal)?;
+        if !saved {
+            return Err(crate::lifecycle::PinnedChamberWriteError::Conflict(
+                "cryo.toml changed concurrently; retry the update.".to_string(),
+            ));
+        }
+    }
+    guard.verify_after(stage)?;
+    Ok(output)
+}
+
+async fn post_agent_with_target(
+    app: Arc<AppState>,
+    target: CapturedChamberTarget,
+    req: AgentRequest,
+) -> Response {
     let agent = req.agent.trim();
     if agent.is_empty() {
         return (
@@ -347,7 +569,7 @@ pub async fn post_agent(
     }
     // `{error:#}` preserves the shell parser's specific reason (for example an
     // unbalanced quote) as well as the missing-executable preflight.
-    if let Err(error) = crate::hub::lifecycle::validate_agent_command(agent) {
+    if let Err(error) = crate::hub::lifecycle::validate_agent_command_in_dir(&target.path, agent) {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": format!("invalid agent command: {error:#}") })),
@@ -356,28 +578,37 @@ pub async fn post_agent(
     }
 
     let agent_owned = agent.to_string();
-    let cfg_dir = path.clone();
-    let updated = tokio::task::spawn_blocking(move || -> anyhow::Result<(String, bool, bool)> {
-        let _lock = crate::persistence::FileLock::lock_exclusive(
-            &cfg_dir.join(".cryo").join(".config.lock"),
-        )?;
-        let config_path = crate::config::config_path(&cfg_dir);
-        let mut config = crate::config::load_config(&config_path)?.unwrap_or_default();
-        let state = crate::state::load_state(&crate::state::state_path(&cfg_dir))
-            .ok()
-            .flatten();
-        let restart_required = state.as_ref().is_some_and(crate::state::is_locked);
-        let override_active = state.as_ref().is_some_and(|st| st.agent_override.is_some());
-        if config.agent != agent_owned {
-            config.agent = agent_owned;
-            crate::config::save_config(&config_path, &config)?;
-        }
-        Ok((config.agent, restart_required, override_active))
+    let dir_pin = target.dir_pin;
+    let expected_gen = target.generation;
+    let updated = tokio::task::spawn_blocking(move || {
+        update_chamber_config_in_pin(
+            &dir_pin,
+            &expected_gen,
+            "after updating chamber agent in cryo.toml",
+            |pin, config| {
+                let state = crate::lifecycle::load_state_from_pinned_dir(pin)
+                    .ok()
+                    .flatten();
+                let restart_required = state.as_ref().is_some_and(crate::state::is_locked);
+                let override_active = state.as_ref().is_some_and(|st| st.agent_override.is_some());
+                let changed = config.agent != agent_owned;
+                if changed {
+                    config.agent = agent_owned;
+                }
+                (
+                    changed,
+                    (config.agent.clone(), restart_required, override_active),
+                )
+            },
+        )
     })
     .await;
     let (saved_agent, restart_required, override_active) = match updated {
         Ok(Ok(res)) => res,
-        Ok(Err(error)) => {
+        Ok(Err(crate::lifecycle::PinnedChamberWriteError::Conflict(msg))) => {
+            return (StatusCode::CONFLICT, Json(json!({ "error": msg }))).into_response();
+        }
+        Ok(Err(crate::lifecycle::PinnedChamberWriteError::Internal(error))) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("could not update cryo.toml: {error:#}") })),
@@ -392,7 +623,7 @@ pub async fn post_agent(
                 .into_response();
         }
     };
-    app.refresh();
+    app.refresh_async().await;
     (
         StatusCode::OK,
         Json(json!({
@@ -415,14 +646,31 @@ pub struct ProjectDirsRequest {
 /// the hub host; paths are trimmed and deduplicated in order. Takes effect
 /// immediately for new voice calls and on the next daemon wake without needing
 /// a daemon restart.
+pub(crate) async fn post_project_dirs_http(
+    State(app): State<Arc<AppState>>,
+    target: CapturedChamberTarget,
+    Json(req): Json<ProjectDirsRequest>,
+) -> Response {
+    post_project_dirs_with_target(app, target, req).await
+}
+
 pub async fn post_project_dirs(
     State(app): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     Json(req): Json<ProjectDirsRequest>,
 ) -> Response {
-    let Some((path, _entry)) = app.resolve(&id) else {
-        return StatusCode::NOT_FOUND.into_response();
+    let target = match CapturedChamberTarget::resolve(&app, &id) {
+        Ok(target) => target,
+        Err(status) => return status.into_response(),
     };
+    post_project_dirs_with_target(app, target, req).await
+}
+
+async fn post_project_dirs_with_target(
+    app: Arc<AppState>,
+    target: CapturedChamberTarget,
+    req: ProjectDirsRequest,
+) -> Response {
     let mut dirs = Vec::new();
     for raw in req.project_dirs {
         let trimmed = raw.trim();
@@ -448,22 +696,27 @@ pub async fn post_project_dirs(
             dirs.push(p);
         }
     }
-    let cfg_dir = path.clone();
+    let dir_pin = target.dir_pin;
+    let expected_gen = target.generation;
     let dirs_to_save = dirs.clone();
-    let saved = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        let _lock = crate::persistence::FileLock::lock_exclusive(
-            &cfg_dir.join(".cryo").join(".config.lock"),
-        )?;
-        let config_path = crate::config::config_path(&cfg_dir);
-        let mut config = crate::config::load_config(&config_path)?.unwrap_or_default();
-        config.project_dirs = dirs_to_save;
-        crate::config::save_config(&config_path, &config)?;
-        Ok(())
+    let saved = tokio::task::spawn_blocking(move || {
+        update_chamber_config_in_pin(
+            &dir_pin,
+            &expected_gen,
+            "after updating project_dirs in cryo.toml",
+            |_pin, config| {
+                config.project_dirs = dirs_to_save;
+                (true, ())
+            },
+        )
     })
     .await;
     match saved {
         Ok(Ok(())) => {}
-        Ok(Err(error)) => {
+        Ok(Err(crate::lifecycle::PinnedChamberWriteError::Conflict(msg))) => {
+            return (StatusCode::CONFLICT, Json(json!({ "error": msg }))).into_response();
+        }
+        Ok(Err(crate::lifecycle::PinnedChamberWriteError::Internal(error))) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("could not update cryo.toml: {error:#}") })),
@@ -478,7 +731,7 @@ pub async fn post_project_dirs(
                 .into_response();
         }
     }
-    app.refresh();
+    app.refresh_async().await;
     let project_dirs: Vec<String> = dirs.iter().map(|p| p.display().to_string()).collect();
     (
         StatusCode::OK,
@@ -491,14 +744,23 @@ pub async fn post_start(
     State(app): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, StatusCode> {
-    let (path, entry) = app.resolve(&id).ok_or(StatusCode::NOT_FOUND)?;
-    if entry.archived {
+    let target = CapturedChamberTarget::resolve(&app, &id)?;
+    if target.entry.archived {
         return Ok(Json(json!({
             "ok": false,
             "message": "Unarchive the chamber before launching it",
         })));
     }
-    let result = run_blocking_lifecycle(app, path, crate::hub::lifecycle::start_chamber).await;
+    let expected_gen = target.generation;
+    let require_existing = app.discovery_options.include_registry;
+    let result = run_blocking_lifecycle_pinned(app, target.dir_pin, move |pin| {
+        crate::hub::lifecycle::start_chamber_with_pin_checked(
+            pin,
+            Some(&expected_gen),
+            require_existing,
+        )
+    })
+    .await;
     Ok(Json(lifecycle_status_json(result, "Started")))
 }
 
@@ -506,8 +768,17 @@ pub async fn post_stop(
     State(app): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, StatusCode> {
-    let (path, _entry) = app.resolve(&id).ok_or(StatusCode::NOT_FOUND)?;
-    let result = run_blocking_lifecycle(app, path, crate::hub::lifecycle::stop_chamber).await;
+    let target = CapturedChamberTarget::resolve(&app, &id)?;
+    let expected_gen = target.generation;
+    let require_existing = app.discovery_options.include_registry;
+    let result = run_blocking_lifecycle_pinned(app, target.dir_pin, move |pin| {
+        crate::hub::lifecycle::stop_chamber_with_pin_checked(
+            pin,
+            Some(&expected_gen),
+            require_existing,
+        )
+    })
+    .await;
     Ok(Json(lifecycle_status_json(result, "Stopped")))
 }
 
@@ -515,14 +786,23 @@ pub async fn post_restart(
     State(app): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, StatusCode> {
-    let (path, entry) = app.resolve(&id).ok_or(StatusCode::NOT_FOUND)?;
-    if entry.archived {
+    let target = CapturedChamberTarget::resolve(&app, &id)?;
+    if target.entry.archived {
         return Ok(Json(json!({
             "ok": false,
             "message": "Unarchive the chamber before launching it",
         })));
     }
-    let result = run_blocking_lifecycle(app, path, crate::hub::lifecycle::restart_chamber).await;
+    let expected_gen = target.generation;
+    let require_existing = app.discovery_options.include_registry;
+    let result = run_blocking_lifecycle_pinned(app, target.dir_pin, move |pin| {
+        crate::hub::lifecycle::restart_chamber_with_pin_checked(
+            pin,
+            Some(&expected_gen),
+            require_existing,
+        )
+    })
+    .await;
     Ok(Json(lifecycle_status_json(result, "Restarted")))
 }
 
@@ -530,18 +810,54 @@ pub async fn post_reset(
     State(app): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, StatusCode> {
-    let (path, _entry) = app.resolve(&id).ok_or(StatusCode::NOT_FOUND)?;
-    // Drop before reset AND again immediately after `reset_chamber` completes,
-    // before `app.refresh()`, so a concurrent refresh during reset cannot leave
-    // the watcher tied to the archived `messages/` directory.
-    app.watchers.drop_watcher(&path);
-    let reset_path = path.clone();
-    let result =
-        tokio::task::spawn_blocking(move || crate::hub::lifecycle::reset_chamber(&reset_path))
-            .await;
-    app.watchers.drop_watcher(&path);
-    app.refresh();
-    let result = match result {
+    let target = CapturedChamberTarget::resolve(&app, &id)?;
+    // Execute the full captured-pin verification -> suppression -> blocking
+    // reset -> refresh -> watcher reconciliation lifecycle inside an
+    // independently owned Tokio task using the open directory descriptor
+    // retained at discovery so replacements (including after delete+recreate
+    // inode reuse) can never be adopted and HTTP cancellation never drops
+    // suppression mid-reset (Round 79 P1-1, P2-4, P2-13, Round 80 P1-1).
+    let path = target.path;
+    let dir_pin = target.dir_pin;
+    let expected_gen = target.generation;
+    let require_existing = app.discovery_options.include_registry;
+    let op = tokio::spawn(async move {
+        let verify_pin = dir_pin.clone();
+        let verify_gen = expected_gen.clone();
+        tokio::task::spawn_blocking(move || {
+            verify_pin.verify("verifying captured chamber pin before reset")?;
+            let live_gen =
+                crate::lifecycle::chamber_generation_checked(verify_pin.canonical_path())?;
+            if live_gen != verify_gen {
+                anyhow::bail!("Chamber was already reset since discovery.");
+            }
+            crate::registry::verify_chamber_membership_with_pin(
+                &verify_pin,
+                require_existing,
+                false,
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Lifecycle task failed: {e}"))??;
+        let suppress_guard = app.watchers.suppress_and_quiesce(&path).await;
+        let result = tokio::task::spawn_blocking(move || {
+            crate::hub::lifecycle::reset_chamber_with_pin_checked(
+                &dir_pin,
+                Some(&expected_gen),
+                require_existing,
+            )
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Lifecycle task failed: {e}"))
+        .and_then(|r| r);
+        app.refresh_async().await;
+        drop(suppress_guard);
+        app.reconcile_watchers_async().await;
+        result
+    })
+    .await;
+    let result = match op {
         Ok(r) => r,
         Err(e) => Err(anyhow::anyhow!("Lifecycle task failed: {e}")),
     };
@@ -559,8 +875,55 @@ pub async fn post_archive(
     State(app): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, StatusCode> {
-    let (path, _entry) = app.resolve(&id).ok_or(StatusCode::NOT_FOUND)?;
-    let result = run_blocking_lifecycle(app, path, crate::hub::lifecycle::archive_chamber).await;
+    let target = CapturedChamberTarget::resolve(&app, &id)?;
+    let path = target.path;
+    let dir_pin = target.dir_pin;
+    let expected_gen = target.generation;
+    let require_existing = app.discovery_options.include_registry;
+    // Mirror `post_reset`/`post_delete`: verify captured pin/generation,
+    // suppress and quiesce any live watcher BEFORE committing archival so a
+    // trailing watcher sweep can never mutate an archived chamber
+    // (Round 85 P2-18).
+    let op = tokio::spawn(async move {
+        let verify_pin = dir_pin.clone();
+        let verify_gen = expected_gen.clone();
+        tokio::task::spawn_blocking(move || {
+            verify_pin.verify("verifying captured chamber pin before archive")?;
+            let live_gen =
+                crate::lifecycle::chamber_generation_checked(verify_pin.canonical_path())?;
+            if live_gen != verify_gen {
+                anyhow::bail!("Chamber was already reset since discovery.");
+            }
+            crate::registry::verify_chamber_membership_with_pin(
+                &verify_pin,
+                require_existing,
+                false,
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Lifecycle task failed: {e}"))??;
+        let suppress_guard = app.watchers.suppress_and_quiesce(&path).await;
+        let result = tokio::task::spawn_blocking(move || {
+            crate::hub::lifecycle::archive_chamber_with_pin_checked(
+                &dir_pin,
+                Some(&expected_gen),
+                require_existing,
+            )
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Lifecycle task failed: {e}"))
+        .and_then(|r| r);
+        app.refresh_async().await;
+        drop(suppress_guard);
+        app.reconcile_watchers_async().await;
+        result
+    })
+    .await;
+    let result = match op {
+        Ok(r) => r,
+        Err(e) => Err(anyhow::anyhow!("Lifecycle task failed: {e}")),
+    };
     Ok(Json(lifecycle_status_json(result, "Archived")))
 }
 
@@ -568,8 +931,17 @@ pub async fn post_unarchive(
     State(app): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, StatusCode> {
-    let (path, _entry) = app.resolve(&id).ok_or(StatusCode::NOT_FOUND)?;
-    let result = run_blocking_lifecycle(app, path, crate::hub::lifecycle::unarchive_chamber).await;
+    let target = CapturedChamberTarget::resolve(&app, &id)?;
+    let expected_gen = target.generation;
+    let require_existing = app.discovery_options.include_registry;
+    let result = run_blocking_lifecycle_pinned(app, target.dir_pin, move |pin| {
+        crate::hub::lifecycle::unarchive_chamber_with_pin_checked(
+            pin,
+            Some(&expected_gen),
+            require_existing,
+        )
+    })
+    .await;
     Ok(Json(lifecycle_status_json(result, "Unarchived")))
 }
 
@@ -577,17 +949,55 @@ pub async fn post_delete(
     State(app): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, StatusCode> {
-    let (path, _entry) = app.resolve(&id).ok_or(StatusCode::NOT_FOUND)?;
-    app.watchers.drop_watcher(&path);
-    let workspace = app.workspace_dir.clone();
-    let delete_path = path.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        crate::hub::lifecycle::delete_chamber(&workspace, &delete_path)
+    let target = CapturedChamberTarget::resolve(&app, &id)?;
+    // Execute the complete discovery-pin verification -> watcher suppression &
+    // shared quiescence -> blocking delete -> async refresh -> final watcher
+    // reconciliation inside an owned Tokio task using the open descriptors
+    // captured at discovery (Round 78 P1-1, Round 79 P1-1, P2-4, P2-13,
+    // Round 80 P1-1).
+    let path = target.path;
+    let dir_pin = target.dir_pin;
+    let ws_pin = target.workspace_pin;
+    let expected_gen = target.generation;
+    let op = tokio::spawn(async move {
+        let capture_ws = app.workspace_dir.clone();
+        let delete_target = tokio::task::spawn_blocking(move || {
+            crate::hub::lifecycle::delete_target_from_captured(
+                &capture_ws,
+                dir_pin,
+                ws_pin,
+                Some(expected_gen),
+            )
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Lifecycle task failed: {e}"))??;
+        let suppress_guard = app.watchers.suppress_and_quiesce(&path).await;
+        let workspace = app.workspace_dir.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            crate::hub::lifecycle::delete_chamber_with_pin(&workspace, &delete_target)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Lifecycle task failed: {e}"))
+        .and_then(|r| r);
+        if result.is_ok() {
+            // Mark the chamber explicitly removed serialized with
+            // `refresh_lock` BEFORE refreshing so an in-flight refresh or
+            // unrelated partial-discovery error can never resurrect a
+            // deliberately forgotten external chamber (Round 81 P2-7, Round 82 P2-6).
+            let app_for_forget = app.clone();
+            let path_for_forget = path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                app_for_forget.forget_indexed_chamber(&path_for_forget);
+            })
+            .await;
+        }
+        app.refresh_async().await;
+        drop(suppress_guard);
+        app.reconcile_watchers_async().await;
+        result
     })
     .await;
-    app.watchers.drop_watcher(&path);
-    app.refresh();
-    let result = match result {
+    let result = match op {
         Ok(r) => r,
         Err(e) => Err(anyhow::anyhow!("Lifecycle task failed: {e}")),
     };
@@ -615,17 +1025,17 @@ fn lifecycle_status_json(result: anyhow::Result<()>, success_message: &str) -> V
     }
 }
 
-async fn run_blocking_lifecycle<F, T>(
+async fn run_blocking_lifecycle_pinned<F, T>(
     app: Arc<AppState>,
-    path: std::path::PathBuf,
+    dir_pin: crate::lifecycle::ChamberDirPin,
     action: F,
 ) -> anyhow::Result<T>
 where
-    F: FnOnce(&std::path::Path) -> anyhow::Result<T> + Send + 'static,
+    F: FnOnce(&crate::lifecycle::ChamberDirPin) -> anyhow::Result<T> + Send + 'static,
     T: Send + 'static,
 {
-    let result = tokio::task::spawn_blocking(move || action(&path)).await;
-    app.refresh();
+    let result = tokio::task::spawn_blocking(move || action(&dir_pin)).await;
+    app.refresh_async().await;
     match result {
         Ok(result) => result,
         Err(e) => Err(anyhow::anyhow!("Lifecycle task failed: {e}")),

@@ -17,8 +17,7 @@ pub(super) fn inbox_retry_delay_minutes(consecutive_failures: u32) -> i64 {
 }
 
 /// Non-disclosing pointer appended to crash fallback messages. Raw agent
-/// stdout/stderr stays in the owner-only `cryo-agent.log` so invite holders
-/// and external sync bridges never receive unsanitized diagnostics or secrets.
+/// stdout/stderr stays in the owner-only `cryo-agent.log`.
 pub(super) fn crash_diagnostic_reference(session_number: u32) -> String {
     if session_number > 0 {
         format!(

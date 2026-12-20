@@ -91,12 +91,12 @@ jobs:
           prerelease: false
           generate_release_notes: true
 
-  # Publish to crates.io. Gated on the app builds too: a publish is
+  # Publish to crates.io. Gated on the CLI and app builds too: a publish is
   # irrevocable, so a release whose binaries fail to build must stop
   # before the crate ships.
   publish-crate:
     name: Publish to crates.io
-    needs: [verify, build-android, build-macos]
+    needs: [verify, build-cli, build-android, build-macos]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -118,11 +118,153 @@ jobs:
       - name: Console build present
         run: test -f console/dist/index.html
 
+      - name: Verify expected CLI release assets before publishing crate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          assets="$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin x86_64-apple-darwin; do
+            for ext in .tar.gz .tar.gz.sha256; do
+              expected="cryochamber-${GITHUB_REF_NAME}-${target}${ext}"
+              if ! printf '%s\n' "$assets" | grep -Fqx "$expected"; then
+                echo "::error::Missing expected release asset: ${expected}"
+                exit 1
+              fi
+            done
+          done
+
       # `--allow-dirty`: the crate `include`s `console/dist/**`, which is
       # gitignored on purpose (build output, never committed). Without the
       # flag cargo's dirty check aborts the publish on those very files.
       - name: Publish crate
         run: cargo publish --allow-dirty --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+  # Build prebuilt CLI tarballs (with embedded Agent Console) + SHA-256
+  # checksums for macOS and static Linux (musl) and attach them to the release.
+  build-cli:
+    name: CLI (${{ matrix.target }})
+    needs: [verify, create-release]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            musl: true
+            native_smoke: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            musl: true
+            native_smoke: true
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            musl: false
+            native_smoke: true
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            musl: false
+            native_smoke: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cli-${{ matrix.target }}
+
+      - name: Install musl toolchain
+        if: matrix.musl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: console/.nvmrc
+          cache: npm
+          cache-dependency-path: console/package-lock.json
+
+      - name: Build the Agent Console
+        run: cd console && npm ci && npm run build
+
+      - name: Verify embedded console build
+        run: test -f console/dist/index.html
+
+      - name: Build CLI binaries
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: |
+          cargo build --release --locked --target "${{ matrix.target }}" \
+            --bin cryo --bin cryohub --bin cryo-agent
+
+      - name: Package tarball and SHA-256 checksum
+        env:
+          TARGET: ${{ matrix.target }}
+          IS_MUSL: ${{ matrix.musl }}
+          NATIVE_SMOKE: ${{ matrix.native_smoke }}
+        run: |
+          pkg_name="cryochamber-${GITHUB_REF_NAME}-${TARGET}"
+          staging="$(mktemp -d)/${pkg_name}"
+          mkdir -p "$staging"
+          for bin in cryo cryohub cryo-agent; do
+            cp "target/${TARGET}/release/${bin}" "${staging}/${bin}"
+            chmod 755 "${staging}/${bin}"
+          done
+          cp README.md LICENSE "$staging/"
+
+          if [ "$NATIVE_SMOKE" = "true" ]; then
+            expected_ver="${GITHUB_REF_NAME#v}"
+            for bin in cryo cryohub cryo-agent; do
+              actual_ver="$("${staging}/${bin}" --version)"
+              expected_out="${bin} ${expected_ver}"
+              if [ "$actual_ver" != "$expected_out" ]; then
+                echo "::error::unexpected --version output for ${bin}: got '${actual_ver}', expected '${expected_out}'"
+                exit 1
+              fi
+            done
+          elif [ "$TARGET" = "x86_64-apple-darwin" ]; then
+            for bin in cryo cryohub cryo-agent; do
+              file -b "${staging}/${bin}" | grep -q "x86_64"
+              lipo -archs "${staging}/${bin}" | grep -qw "x86_64"
+            done
+          fi
+          if [ "$IS_MUSL" = "true" ]; then
+            for bin in cryo cryohub cryo-agent; do
+              if ! file "${staging}/${bin}" | grep -qiE "statically linked|static-pie linked"; then
+                echo "::error::${bin} is not statically linked"
+                exit 1
+              fi
+              if readelf -d "${staging}/${bin}" 2>/dev/null | grep -q "(NEEDED)"; then
+                echo "::error::${bin} unexpectedly declares shared library dependencies"
+                readelf -d "${staging}/${bin}"
+                exit 1
+              fi
+            done
+          fi
+
+          archive="${pkg_name}.tar.gz"
+          tar -C "$(dirname "$staging")" -czf "$archive" "$pkg_name"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$archive" > "${archive}.sha256"
+          else
+            shasum -a 256 "$archive" > "${archive}.sha256"
+          fi
+          cat "${archive}.sha256"
+
+      - name: Attach to release
+        uses: softprops/action-gh-release@v1
+        with:
+          draft: true
+          fail_on_unmatched_files: true
+          files: |
+            cryochamber-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+            cryochamber-${{ github.ref_name }}-${{ matrix.target }}.tar.gz.sha256
 
   # Build one signed arm64 APK and attach it to the GitHub release.
   build-android:
@@ -314,9 +456,24 @@ jobs:
 
   publish-release:
     name: Publish complete release
-    needs: [publish-crate, build-android, build-macos]
+    needs: [publish-crate, build-cli, build-android, build-macos]
     runs-on: ubuntu-latest
     steps:
+      - name: Verify expected CLI release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          assets="$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin x86_64-apple-darwin; do
+            for ext in .tar.gz .tar.gz.sha256; do
+              expected="cryochamber-${GITHUB_REF_NAME}-${target}${ext}"
+              if ! printf '%s\n' "$assets" | grep -Fqx "$expected"; then
+                echo "::error::Missing expected release asset: ${expected}"
+                exit 1
+              fi
+            done
+          done
+
       - name: Publish the draft
         env:
           GH_TOKEN: ${{ github.token }}

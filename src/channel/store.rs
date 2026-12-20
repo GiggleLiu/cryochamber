@@ -23,6 +23,235 @@ impl MessageStore {
         message::ensure_dirs(&self.dir)
     }
 
+    pub fn ensure_dirs_in_pin(dir_pin: &crate::lifecycle::ChamberDirPin) -> Result<()> {
+        message::ensure_dirs_in_pin(dir_pin)
+    }
+
+    /// Publish an inbox message strictly anchored to a pinned chamber directory
+    /// descriptor so concurrent deletion or directory replacement can never
+    /// recreate or redirect mailbox writes (Round 79 P3-4).
+    pub fn write_inbox_in_pin(
+        dir_pin: &crate::lifecycle::ChamberDirPin,
+        msg: &Message,
+    ) -> Result<PathBuf> {
+        Self::send_in_pin(dir_pin, "inbox", msg)
+    }
+
+    /// Publish an outbox message strictly anchored to a pinned chamber
+    /// directory descriptor (Round 79 P3-4).
+    pub fn write_outbox_in_pin(
+        dir_pin: &crate::lifecycle::ChamberDirPin,
+        msg: &Message,
+    ) -> Result<PathBuf> {
+        Self::send_in_pin(dir_pin, "outbox", msg)
+    }
+
+    pub fn send_in_pin(
+        dir_pin: &crate::lifecycle::ChamberDirPin,
+        box_name: &str,
+        msg: &Message,
+    ) -> Result<PathBuf> {
+        message::write_message_in_pinned_dir(dir_pin, box_name, msg)
+    }
+
+    /// Parse a single mailbox Markdown file through `MessageStore` so callers
+    /// outside `crate::message` compose mailbox reads through the store API
+    /// (Round 80 P3-1).
+    pub fn parse_message_file(path: &std::path::Path) -> Result<Message> {
+        message::parse_message_file(path)
+    }
+
+    /// Scan `messages/inbox/` and `messages/inbox/archive/` strictly relative
+    /// to `dir_pin` for a regular `.md` message matching `predicate`,
+    /// propagating directory verification, enumeration, and non-oversize read
+    /// errors. When `sync_fn` is supplied, durably syncs the containing pinned
+    /// mailbox directory and revalidates the directory chain and matched file
+    /// identity before confirming receipt (Round 77 P2-6, Round 80 P3-1).
+    pub fn find_inbox_receipt_in_pin<F, S>(
+        dir_pin: &crate::lifecycle::ChamberDirPin,
+        max_bytes: u64,
+        sync_fn: Option<S>,
+        predicate: F,
+    ) -> Result<Option<PathBuf>>
+    where
+        F: FnMut(&Message) -> bool,
+        S: Fn(&crate::lifecycle::ChamberDirPin) -> Result<()>,
+    {
+        Ok(
+            Self::find_mailbox_receipt_in_pin(dir_pin, "inbox", max_bytes, sync_fn, predicate)?
+                .map(|(path, _)| path),
+        )
+    }
+
+    /// Scan `messages/outbox/` and `messages/outbox/archive/` strictly relative
+    /// to `dir_pin` for a regular `.md` message matching `predicate`,
+    /// propagating directory verification, enumeration, and non-oversize read
+    /// errors. When `sync_fn` is supplied, durably syncs the containing pinned
+    /// mailbox directory and revalidates the directory chain and matched file
+    /// identity before confirming receipt (Round 84 P2-6, P2-7).
+    pub fn find_outbox_receipt_in_pin<F, S>(
+        dir_pin: &crate::lifecycle::ChamberDirPin,
+        max_bytes: u64,
+        sync_fn: Option<S>,
+        predicate: F,
+    ) -> Result<Option<(PathBuf, Message)>>
+    where
+        F: FnMut(&Message) -> bool,
+        S: Fn(&crate::lifecycle::ChamberDirPin) -> Result<()>,
+    {
+        Self::find_mailbox_receipt_in_pin(dir_pin, "outbox", max_bytes, sync_fn, predicate)
+    }
+
+    fn find_mailbox_receipt_in_pin<F, S>(
+        dir_pin: &crate::lifecycle::ChamberDirPin,
+        box_name: &str,
+        max_bytes: u64,
+        sync_fn: Option<S>,
+        mut predicate: F,
+    ) -> Result<Option<(PathBuf, Message)>>
+    where
+        F: FnMut(&Message) -> bool,
+        S: Fn(&crate::lifecycle::ChamberDirPin) -> Result<()>,
+    {
+        let stage = format!("checking pinned {box_name} receipt");
+        let after_sync_stage = format!("after syncing pinned {box_name} receipt");
+        let Some(messages_pin) = dir_pin.open_existing_child_dir_pin("messages")? else {
+            return Ok(None);
+        };
+        dir_pin.verify_child_dir_pin(&messages_pin, "messages", &stage)?;
+        let Some(box_pin) = messages_pin.open_existing_child_dir_pin(box_name)? else {
+            return Ok(None);
+        };
+        messages_pin.verify_child_dir_pin(&box_pin, box_name, &stage)?;
+
+        let fallback_ts = chrono::NaiveDateTime::default();
+        type ReceiptMatch = (String, Option<(u64, u64)>, Message);
+        let find_match = |dir: &crate::lifecycle::ChamberDirPin,
+                          pred: &mut F|
+         -> Result<Option<ReceiptMatch>> {
+            for name in dir.list_md_filenames()? {
+                let (bytes, file_id) = match dir
+                    .read_child_file_with_id_and_mode_bounded(&name, max_bytes)
+                {
+                    Ok(Some((bytes, file_id, _))) => (bytes, file_id),
+                    Ok(None) => continue,
+                    Err(err) if err.is::<crate::lifecycle::ChildFileTooLargeError>() => continue,
+                    Err(err) => return Err(err),
+                };
+                if let Ok(msg) = message::parse_message_bytes_with_fallback(&bytes, fallback_ts) {
+                    if pred(&msg) {
+                        return Ok(Some((name, file_id, msg)));
+                    }
+                }
+            }
+            Ok(None)
+        };
+
+        enum ConfirmOutcome {
+            Confirmed(PathBuf, Message),
+            Vanished,
+            ChangedInPlace,
+        }
+
+        let confirm_synced = |dir: &crate::lifecycle::ChamberDirPin,
+                              name: &str,
+                              expected_id: Option<(u64, u64)>,
+                              msg: Message,
+                              is_archive: bool,
+                              pred: &mut F|
+         -> Result<ConfirmOutcome> {
+            if let Some(ref sync) = sync_fn {
+                sync(dir)?;
+                dir_pin.verify_child_dir_pin(&messages_pin, "messages", &after_sync_stage)?;
+                messages_pin.verify_child_dir_pin(&box_pin, box_name, &after_sync_stage)?;
+                if is_archive {
+                    box_pin.verify_child_dir_pin(dir, "archive", &after_sync_stage)?;
+                }
+                let Some((current_bytes, current_id, _)) =
+                    dir.read_child_file_with_id_and_mode_bounded(name, max_bytes)?
+                else {
+                    return Ok(ConfirmOutcome::Vanished);
+                };
+                if current_id != expected_id {
+                    return Ok(ConfirmOutcome::ChangedInPlace);
+                }
+                // Re-parse the post-sync bytes and re-verify the receipt
+                // predicate so an in-place rewrite preserving `(dev, ino)` can
+                // never confirm a stale pre-sync receipt (Round 85 P2-11).
+                let Ok(reparsed) =
+                    message::parse_message_bytes_with_fallback(&current_bytes, fallback_ts)
+                else {
+                    return Ok(ConfirmOutcome::ChangedInPlace);
+                };
+                if !pred(&reparsed) {
+                    return Ok(ConfirmOutcome::ChangedInPlace);
+                }
+                return Ok(ConfirmOutcome::Confirmed(
+                    dir.canonical_path().join(name),
+                    reparsed,
+                ));
+            }
+            Ok(ConfirmOutcome::Confirmed(
+                dir.canonical_path().join(name),
+                msg,
+            ))
+        };
+
+        for attempt in 0..2 {
+            let mut saw_in_place_change = false;
+            if let Some((name, file_id, msg)) = find_match(&box_pin, &mut predicate)? {
+                match confirm_synced(&box_pin, &name, file_id, msg, false, &mut predicate)? {
+                    ConfirmOutcome::Confirmed(path, confirmed_msg) => {
+                        return Ok(Some((path, confirmed_msg)));
+                    }
+                    ConfirmOutcome::ChangedInPlace => {
+                        saw_in_place_change = true;
+                    }
+                    ConfirmOutcome::Vanished => {
+                        // Receipt may have been archived concurrently before sync
+                        // revalidation; fall through to verify + sync `<box>/archive/`.
+                    }
+                }
+            }
+            if !saw_in_place_change {
+                if let Some(archive_pin) = box_pin.open_existing_child_dir_pin("archive")? {
+                    box_pin.verify_child_dir_pin(
+                        &archive_pin,
+                        "archive",
+                        &format!("checking pinned {box_name} archive receipt"),
+                    )?;
+                    if let Some((name, file_id, msg)) = find_match(&archive_pin, &mut predicate)? {
+                        match confirm_synced(
+                            &archive_pin,
+                            &name,
+                            file_id,
+                            msg,
+                            true,
+                            &mut predicate,
+                        )? {
+                            ConfirmOutcome::Confirmed(path, confirmed_msg) => {
+                                return Ok(Some((path, confirmed_msg)));
+                            }
+                            ConfirmOutcome::ChangedInPlace => {
+                                saw_in_place_change = true;
+                            }
+                            ConfirmOutcome::Vanished => {}
+                        }
+                    }
+                }
+            }
+            if !saw_in_place_change {
+                return Ok(None);
+            }
+            if attempt == 1 {
+                anyhow::bail!(
+                    "{box_name} receipt file changed concurrently during durability confirmation"
+                );
+            }
+        }
+        Ok(None)
+    }
+
     pub fn list_inbox_filenames(&self) -> Result<Vec<String>> {
         message::list_inbox(&self.dir)
     }
@@ -64,14 +293,6 @@ impl MessageStore {
 
     pub fn archive_inbox(&self, filenames: &[String]) -> Result<()> {
         message::archive_messages(&self.dir, filenames)
-    }
-
-    pub fn archive_outbox(&self, filenames: &[String]) -> Result<()> {
-        message::archive_outbox_messages(&self.dir, filenames)
-    }
-
-    pub fn fail_outbox(&self, filenames: &[String]) -> Result<()> {
-        message::fail_outbox_messages(&self.dir, filenames)
     }
 
     /// Resolve an archive-stable mailbox id without allowing path traversal.
@@ -216,7 +437,8 @@ impl MessageStore {
         let mut next = None;
         let mut files = files.into_iter().rev().peekable();
         while let Some((cursor, (source, file))) = files.next() {
-            // A watcher/bridge may archive or quarantine between listing and opening.
+            // An inbox claim can move the file after listing. Also resolve legacy
+            // outbox history for previously archived or failed messages.
             let parsed = message::parse_message_file(&file.path).or_else(|error| {
                 if source.contains('/') {
                     return Err(error);

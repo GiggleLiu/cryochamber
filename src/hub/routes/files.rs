@@ -1,7 +1,5 @@
 //! Chamber attachments over HTTP: uploads land in
-//! `<chamber>/messages/attachments/` (where uploads and Zulip sync materialize
-//! platform attachments) and are served back with a containment check that
-//! never lets a request name escape that directory.
+//! `<chamber>/messages/attachments/` and downloads are confined to that directory.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,6 +14,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio_util::io::ReaderStream;
 
+use crate::attachments::{resolve_local_attachment, ATTACHMENTS_SUBDIR};
 use crate::hub::mime::mime_for;
 use crate::hub::state::AppState;
 
@@ -48,9 +47,26 @@ pub const MAX_ATTACHMENTS_DIR_BYTES: u64 = 200 * 1024 * 1024;
 /// aggregate use.
 const MAX_CONCURRENT_UPLOADS: usize = 2;
 
-fn upload_slots() -> &'static tokio::sync::Semaphore {
-    static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
-    SLOTS.get_or_init(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_UPLOADS))
+#[cfg(test)]
+type UploadStoreTestHook = (
+    Arc<tokio::sync::Notify>,
+    Arc<tokio::sync::Notify>,
+    Arc<std::sync::atomic::AtomicBool>,
+);
+
+#[cfg(test)]
+static TEST_UPLOAD_STORE_HOOKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, UploadStoreTestHook>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+static TEST_UPLOAD_SLOTS_OVERRIDES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, Arc<tokio::sync::Semaphore>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn upload_slots() -> &'static Arc<tokio::sync::Semaphore> {
+    static SLOTS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_UPLOADS)))
 }
 
 /// Reduce a client-supplied filename to a single safe path segment: keep
@@ -76,13 +92,13 @@ pub fn safe_name(name: &str) -> String {
 }
 
 fn attachments_dir(chamber: &Path) -> PathBuf {
-    chamber.join("messages").join("attachments")
+    chamber.join(ATTACHMENTS_SUBDIR)
 }
 
 /// The canonicalized attachments directory, or `None` if it is missing, is
 /// itself a symlink, or resolves outside the chamber.
 ///
-/// Same shape as [`crate::channel::zulip::resolve_local_attachment`]: resolve
+/// Same shape as [`crate::attachments::resolve_local_attachment`]: resolve
 /// first, then require containment. `symlink_metadata` is what catches a
 /// swapped-out directory — `canonicalize` alone would cheerfully follow it and
 /// then report a perfectly "contained" path outside the chamber.
@@ -111,54 +127,108 @@ fn contained_file(root: &Path, name: &str) -> Option<PathBuf> {
     resolved.is_file().then_some(resolved)
 }
 
-/// Apparent size of the attachments directory. Attachments are stored flat, so
-/// this is a single non-recursive pass; `DirEntry::metadata` does not follow
-/// symlinks, so a planted link cannot inflate or hide the total.
-fn attachments_bytes(dir: &Path) -> u64 {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    entries
-        .filter_map(|e| e.ok())
-        .filter_map(|e| e.metadata().ok())
-        .filter(|m| m.is_file())
-        .map(|m| m.len())
-        .sum()
+/// Maximum subdirectory depth inspected when accounting attachment storage quota.
+const MAX_ATTACHMENTS_SCAN_DEPTH: usize = 4;
+
+/// Apparent size of the attachments directory via descriptor-relative fallible
+/// traversal (ignoring symlinks and failing closed on unreadable entries or
+/// nesting beyond [`MAX_ATTACHMENTS_SCAN_DEPTH`]) (Round 67 P3-5, Round 79 P3-3).
+fn attachments_bytes_in_pin(att_pin: &crate::lifecycle::ChamberDirPin) -> anyhow::Result<u64> {
+    att_pin.total_regular_bytes_recursive(MAX_ATTACHMENTS_SCAN_DEPTH)
 }
 
-/// Write `bytes` to `<chamber>/messages/attachments/<stored>`.
-///
-/// Atomic replacement keeps interrupted writes invisible and repairs a
-/// truncated file when the same content-addressed upload is retried. Existing
-/// entries still have to be regular contained files before replacement.
-fn store_attachment(chamber: &Path, stored: &str, bytes: &[u8]) -> Result<(), StatusCode> {
-    let _lock = crate::persistence::FileLock::lock_exclusive(
-        &chamber.join(".cryo").join(".attachments.lock"),
+#[cfg(test)]
+fn attachments_bytes(dir: &Path) -> u64 {
+    crate::lifecycle::ChamberDirPin::capture(dir)
+        .and_then(|pin| attachments_bytes_in_pin(&pin))
+        .unwrap_or(0)
+}
+
+/// Write `bytes` to `<chamber>/messages/attachments/<stored>` strictly anchored
+/// to the pre-upload chamber identity (`expected_dir_id`, `expected_gen`) via
+/// [`crate::lifecycle::PinnedChamberWriteGuard`] + `.attachments.lock` so an
+/// upload waiting on permits or multipart streaming can never recreate a
+/// deleted chamber, adopt a replacement, or publish across a chamber reset
+/// (Round 78 P2-4, Round 79 P2-5, P3-3).
+fn store_attachment_pinned(
+    dir_pin: &crate::lifecycle::ChamberDirPin,
+    expected_gen: &str,
+    stored: &str,
+    bytes: &[u8],
+) -> Result<(), StatusCode> {
+    let guard = crate::lifecycle::PinnedChamberWriteGuard::acquire_from_pin(dir_pin, expected_gen)
+        .map_err(|e| match e {
+            crate::lifecycle::PinnedChamberWriteError::Conflict(_) => StatusCode::CONFLICT,
+            crate::lifecycle::PinnedChamberWriteError::Internal(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        })?;
+    let canonical = guard.dir_pin.canonical_path();
+    let _att_lock = crate::persistence::FileLock::lock_exclusive_in_existing_dir_distinct_from(
+        canonical,
+        &canonical.join(".cryo").join(".attachments.lock"),
+        guard.reset_lock(),
     )
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let dir = attachments_dir(chamber);
-    std::fs::create_dir_all(&dir).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let root = contained_attachments_dir(chamber).ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
-    let path = root.join(stored);
-    let existing_len = match std::fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.file_type().is_file() => {
-            contained_file(&root, stored).ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
-            metadata.len()
+    .map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
         }
-        Ok(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
-    };
-    // Enforce exact projected quota under the per-chamber lock so neither a
-    // single upload nor concurrent uploads can push the directory over the cap.
-    let used = attachments_bytes(&root);
+    })?;
+    guard
+        .verify_after("under attachment lock before storing attachment")
+        .map_err(|e| match e {
+            crate::lifecycle::PinnedChamberWriteError::Conflict(_) => StatusCode::CONFLICT,
+            crate::lifecycle::PinnedChamberWriteError::Internal(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        })?;
+    let messages_pin = guard
+        .dir_pin
+        .open_or_create_child_dir_pin("messages")
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    guard
+        .dir_pin
+        .verify_child_dir_pin(&messages_pin, "messages", "before storing attachment")
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let att_pin = messages_pin
+        .open_or_create_child_dir_pin("attachments")
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    messages_pin
+        .verify_child_dir_pin(&att_pin, "attachments", "before storing attachment")
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let existing_len = att_pin
+        .child_regular_file_len(stored)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .unwrap_or(0);
+    let used = attachments_bytes_in_pin(&att_pin).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let projected = used
         .saturating_sub(existing_len)
         .saturating_add(bytes.len() as u64);
     if projected > MAX_ATTACHMENTS_DIR_BYTES {
         return Err(StatusCode::INSUFFICIENT_STORAGE);
     }
-    crate::persistence::write_durable(&path, bytes).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    att_pin
+        .write_child_file_atomic_with_id(stored, bytes, 0o600)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    guard
+        .dir_pin
+        .verify_child_dir_pin(&messages_pin, "messages", "after storing attachment")
+        .map_err(|_| StatusCode::CONFLICT)?;
+    messages_pin
+        .verify_child_dir_pin(&att_pin, "attachments", "after storing attachment")
+        .map_err(|_| StatusCode::CONFLICT)?;
+    guard
+        .verify_after("after storing attachment")
+        .map_err(|e| match e {
+            crate::lifecycle::PinnedChamberWriteError::Conflict(_) => StatusCode::CONFLICT,
+            crate::lifecycle::PinnedChamberWriteError::Internal(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        })?;
+    Ok(())
 }
 
 fn sha12(bytes: &[u8]) -> String {
@@ -215,29 +285,71 @@ fn stored_attachment_name(original: &str, bytes: &[u8]) -> String {
 /// worker so a slow disk cannot stall the async runtime.
 pub(crate) async fn post_upload(
     State(app): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
+    target: crate::hub::routes::chamber::CapturedChamberTarget,
     role: Option<axum::Extension<crate::hub::tokens::Role>>,
     mut multipart: Multipart,
 ) -> Result<Json<serde_json::Value>, UploadError> {
-    let (chamber, entry) = app
-        .resolve(&id)
-        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
+    let entry = target.entry;
     // Same bucket as `send`: an upload is the other way a guest writes to the
     // owner's disk, so a flood of either must run the credential dry.
     if let Some(throttled) = app.write_limiter.refuse(role.as_ref().map(|e| &e.0)) {
         return Err(throttled.into());
     }
-    let _slot = upload_slots()
-        .acquire()
+    // `target` was captured via `FromRequestParts` BEFORE waiting on the
+    // upload semaphore or reading the multipart body (Round 80 P1-1, P2-1).
+    // Acquire an OWNED permit and transfer it into the blocking worker along
+    // with the buffered bytes so handler cancellation can never release the
+    // memory bound early (Round 80 P2-3, Round 85 P3-6).
+    #[cfg(test)]
+    let slots = TEST_UPLOAD_SLOTS_OVERRIDES
+        .lock()
+        .ok()
+        .and_then(|map| map.get(target.dir_pin.canonical_path()).cloned())
+        .unwrap_or_else(|| Arc::clone(upload_slots()));
+    #[cfg(not(test))]
+    let slots = Arc::clone(upload_slots());
+    let slot = slots
+        .acquire_owned()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
 
-    // Quota before the body: no point buffering 25 MB that will be refused.
-    let quota_chamber = chamber.clone();
-    let used =
-        tokio::task::spawn_blocking(move || attachments_bytes(&attachments_dir(&quota_chamber)))
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    let precheck_pin = target.dir_pin.clone();
+    let precheck_gen = target.generation.clone();
+    let used = tokio::task::spawn_blocking(move || {
+        if !precheck_pin
+            .verify_checked("before upload quota precheck")
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        {
+            return Err(StatusCode::CONFLICT);
+        }
+        if !precheck_pin
+            .child_is_regular_file("cryo.toml")
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        {
+            return Err(StatusCode::CONFLICT);
+        }
+        let live_gen = crate::lifecycle::chamber_generation_checked(precheck_pin.canonical_path())
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if live_gen != precheck_gen {
+            return Err(StatusCode::CONFLICT);
+        }
+        let Some(messages_pin) = precheck_pin
+            .open_existing_child_dir_pin("messages")
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        else {
+            return Ok::<_, StatusCode>(0u64);
+        };
+        let Some(att_pin) = messages_pin
+            .open_existing_child_dir_pin("attachments")
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        else {
+            return Ok(0u64);
+        };
+        attachments_bytes_in_pin(&att_pin).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
+    .map_err(IntoResponse::into_response)?;
     if used >= MAX_ATTACHMENTS_DIR_BYTES {
         return Err(StatusCode::INSUFFICIENT_STORAGE.into_response().into());
     }
@@ -259,10 +371,41 @@ pub(crate) async fn post_upload(
             return Err(StatusCode::PAYLOAD_TOO_LARGE.into_response().into());
         }
         let stored = stored_attachment_name(&original, &bytes);
-        let write_chamber = chamber.clone();
+        let write_pin = target.dir_pin;
+        let write_gen = target.generation;
         let write_stored = stored.clone();
+        // Transfer owned semaphore permit into the blocking worker so it stays
+        // held until `bytes` are dropped even if the HTTP request is cancelled
+        // (Round 80 P2-3).
         tokio::task::spawn_blocking(move || {
-            store_attachment(&write_chamber, &write_stored, &bytes)
+            #[cfg(test)]
+            struct ExitGuard(
+                Option<(Arc<tokio::sync::Notify>, Arc<std::sync::atomic::AtomicBool>)>,
+            );
+            #[cfg(test)]
+            impl Drop for ExitGuard {
+                fn drop(&mut self) {
+                    if let Some((notify, flag)) = self.0.take() {
+                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        notify.notify_one();
+                    }
+                }
+            }
+            #[cfg(test)]
+            let _exit_guard = {
+                let hook = TEST_UPLOAD_STORE_HOOKS
+                    .lock()
+                    .ok()
+                    .and_then(|mut map| map.remove(write_pin.canonical_path()));
+                if let Some((entered, exited, flag)) = hook {
+                    entered.notify_one();
+                    ExitGuard(Some((exited, flag)))
+                } else {
+                    ExitGuard(None)
+                }
+            };
+            let _slot = slot;
+            store_attachment_pinned(&write_pin, &write_gen, &write_stored, &bytes)
         })
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
@@ -401,16 +544,9 @@ pub struct ChamberFileQuery {
     path: String,
 }
 
-/// `GET /api/chambers/{id}/file?path=articles/review.pdf` — serve a
-/// chamber-local research artifact (a report or reference the agent linked in
-/// a message). Unlike attachments, these are produced on disk by the agent
-/// (e.g. a Typst PDF) rather than uploaded through the console, so they live
-/// outside `messages/attachments/`.
-///
-/// The `path` is chamber-relative. It is validated component-wise, resolved
-/// against the canonical chamber root, and must still be contained inside it
-/// and under a shareable top-level directory. A symlink that resolves outside
-/// the chamber — or a path that escapes `articles/`/`.knowledge/` — 404s.
+/// `GET /api/chambers/{id}/file?path=...` serves chamber-relative links from
+/// messages, including research artifacts and files in attachment subdirectories.
+/// The resolved file must remain inside its permitted directory.
 pub async fn get_chamber_file(
     State(app): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
@@ -424,30 +560,13 @@ pub async fn get_chamber_file(
     let read_path = path.clone();
     let name = path.rsplit('/').next().unwrap_or(&path).to_string();
     let (file, len) = tokio::task::spawn_blocking(move || {
-        let root = chamber.canonicalize().ok()?;
-        let resolved = root.join(&read_path).canonicalize().ok()?;
-        if !resolved.starts_with(&root) {
-            return None;
-        }
-        let rel_canonical = resolved.strip_prefix(&root).ok()?;
-        let comps: Vec<_> = rel_canonical.components().collect();
-        let top = comps.first()?.as_os_str().to_str()?;
-        if !SHAREABLE_DIRS.contains(&top) {
-            return None;
-        }
-        // Within `calls/`, only top-level call transcript markdown files
-        // (`calls/<ts>_<caller>_<id>.md`) are shareable; internal owner-only
-        // request records under `calls/requests/` must never be exposed.
-        if top == "calls" {
-            let is_top_level_md = comps.len() == 2
-                && resolved
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("md"));
-            if !is_top_level_md {
-                return None;
-            }
-        }
+        let resolved = if Path::new(&read_path).starts_with(ATTACHMENTS_SUBDIR) {
+            let root = contained_attachments_dir(&chamber)?;
+            let resolved = resolve_local_attachment(&chamber, &read_path)?;
+            resolved.starts_with(root).then_some(resolved)?
+        } else {
+            shareable_artifact(&chamber, &read_path)?
+        };
         // Only regular files. Note: a *hard link* inside a shareable dir to a
         // file elsewhere in the chamber is indistinguishable by path and would
         // be served. That requires local write access to the chamber — the
@@ -468,6 +587,34 @@ pub async fn get_chamber_file(
         .header(header::CONTENT_LENGTH, len)
         .body(body)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+fn shareable_artifact(chamber: &Path, read_path: &str) -> Option<PathBuf> {
+    let root = chamber.canonicalize().ok()?;
+    let resolved = root.join(read_path).canonicalize().ok()?;
+    if !resolved.starts_with(&root) {
+        return None;
+    }
+    let rel_canonical = resolved.strip_prefix(&root).ok()?;
+    let comps: Vec<_> = rel_canonical.components().collect();
+    let top = comps.first()?.as_os_str().to_str()?;
+    if !SHAREABLE_DIRS.contains(&top) {
+        return None;
+    }
+    // Within `calls/`, only top-level call transcript markdown files
+    // (`calls/<ts>_<caller>_<id>.md`) are shareable; internal owner-only
+    // request records under `calls/requests/` must never be exposed.
+    if top == "calls" {
+        let is_top_level_md = comps.len() == 2
+            && resolved
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("md"));
+        if !is_top_level_md {
+            return None;
+        }
+    }
+    Some(resolved)
 }
 
 #[cfg(test)]

@@ -7,6 +7,7 @@ pub mod paths;
 pub mod ratelimit;
 pub mod routes;
 pub mod security;
+pub mod setup;
 pub mod state;
 pub mod tokens;
 pub mod voice;
@@ -25,12 +26,13 @@ use axum::{
 use crate::hub::state::AppState as WebAppState;
 
 pub fn build_router() -> Router {
-    let app = Arc::new(WebAppState::global());
+    let config = crate::hub::config::load_config().unwrap_or_default();
+    let app = Arc::new(WebAppState::from_config(&config));
     app.refresh();
     // Out-of-process registrations (a terminal `cryo start`) only touch
     // registry files; the watch turns them into index refreshes on its own.
     app.spawn_registry_watch();
-    build_router_with_state(app)
+    build_router_with_config(app, config)
 }
 
 pub fn build_router_local_only(workspace_dir: PathBuf) -> Router {
@@ -97,19 +99,19 @@ pub fn build_router_with_config(
         )
         .route(
             "/api/chambers/{id}/send",
-            post(crate::hub::routes::chamber::post_send),
+            post(crate::hub::routes::chamber::post_send_http),
         )
         .route(
             "/api/chambers/{id}/plan",
-            post(crate::hub::routes::chamber::post_plan),
+            post(crate::hub::routes::chamber::post_plan_http),
         )
         .route(
             "/api/chambers/{id}/agent",
-            post(crate::hub::routes::chamber::post_agent),
+            post(crate::hub::routes::chamber::post_agent_http),
         )
         .route(
             "/api/chambers/{id}/project-dirs",
-            post(crate::hub::routes::chamber::post_project_dirs),
+            post(crate::hub::routes::chamber::post_project_dirs_http),
         )
         .route(
             "/api/chambers/{id}/voice/ticket",
@@ -174,14 +176,6 @@ pub fn build_router_with_config(
         .route(
             "/api/chambers/{id}/delete",
             post(crate::hub::routes::chamber::post_delete),
-        )
-        .route(
-            "/api/chambers/{id}/sync",
-            get(crate::hub::routes::sync::get_sync),
-        )
-        .route(
-            "/api/chambers/{id}/sync/{backend}/{verb}",
-            post(crate::hub::routes::sync::post_sync_action),
         )
         .route(
             "/api/chambers/{id}/uploads",
@@ -270,36 +264,142 @@ pub fn ensure_owner_token() -> anyhow::Result<Option<String>> {
 
 /// [`ensure_owner_token`] against an explicit store path.
 pub fn ensure_owner_token_at(path: &std::path::Path) -> anyhow::Result<Option<String>> {
-    if crate::hub::tokens::load_tokens(path)?.owner.is_some() {
-        return Ok(None);
-    }
-    // Through `AuthCtx` so the CLI, the API, and startup all share one
-    // transaction: the token is on disk before it is considered to exist.
-    let ctx = crate::hub::auth::AuthCtx::load(path)?;
-    let token = ctx
-        .mutate(|store| store.ensure_owner())
-        .map_err(|e| match e {
-            crate::hub::auth::MutateError::Rejected(e) => e,
-            crate::hub::auth::MutateError::Persist(e) => {
-                e.context("owner token could not be written; no change was made")
-            }
-        })?;
-    Ok(Some(token))
+    Ok(ensure_owner_token_with_receipt_at(path)?.map(|(token, _)| token))
 }
 
-/// Print a freshly created owner token, for `cryohub start` at a terminal.
+/// Ensure an owner token exists in the default token store, returning BOTH the
+/// newly generated secret AND the exact lock-captured [`TokenMutationReceipt`]
+/// so service-mode `cryohub start` can roll back without losing recovered
+/// invitations or clobbering concurrent token mutations (Round 51 P2-2).
+pub fn ensure_owner_token_with_receipt(
+) -> anyhow::Result<Option<(String, crate::hub::auth::TokenMutationReceipt)>> {
+    ensure_owner_token_with_receipt_at(&crate::hub::tokens::default_tokens_path())
+}
+
+/// [`ensure_owner_token_with_receipt`] against an explicit store path.
+pub fn ensure_owner_token_with_receipt_at(
+    path: &std::path::Path,
+) -> anyhow::Result<Option<(String, crate::hub::auth::TokenMutationReceipt)>> {
+    ensure_owner_token_with_receipt_cancellable_at(
+        path,
+        std::time::Duration::from_secs(30),
+        crate::process::is_mutation_cancelled,
+    )
+}
+
+/// Bounded, cancellation-aware [`ensure_owner_token_with_receipt`] for
+/// standalone startup transactions so a stalled token lock holder cannot make
+/// Ctrl+C / SIGTERM hang indefinitely (Round 53 P2-2).
+pub fn ensure_owner_token_with_receipt_cancellable(
+    timeout: std::time::Duration,
+    is_cancelled: impl Fn() -> bool,
+) -> anyhow::Result<Option<(String, crate::hub::auth::TokenMutationReceipt)>> {
+    ensure_owner_token_with_receipt_cancellable_at(
+        &crate::hub::tokens::default_tokens_path(),
+        timeout,
+        is_cancelled,
+    )
+}
+
+pub fn ensure_owner_token_with_receipt_cancellable_at(
+    path: &std::path::Path,
+    timeout: std::time::Duration,
+    is_cancelled: impl Fn() -> bool,
+) -> anyhow::Result<Option<(String, crate::hub::auth::TokenMutationReceipt)>> {
+    let loaded =
+        crate::hub::auth::load_tokens_synchronized_cancellable(path, timeout, &is_cancelled)?;
+    if let Some(existing) = loaded.owner {
+        if !crate::hub::tokens::TokenFile::is_valid_owner_token(&existing) {
+            anyhow::bail!(
+                "existing owner token in {} is empty or invalid (must be non-empty visible ASCII); \
+                 remove the invalid `owner` entry (or delete the token file) and re-run `cryohub start --public`, `cryohub setup`, or `cryohub token owner` to generate a new owner token",
+                path.display()
+            );
+        }
+        return Ok(None);
+    }
+    let (created, receipt) = crate::hub::auth::AuthCtx::mutate_at_returning_receipt_cancellable(
+        path,
+        timeout,
+        &is_cancelled,
+        |store| {
+            if let Some(existing) = store.owner.as_deref() {
+                if !crate::hub::tokens::TokenFile::is_valid_owner_token(existing) {
+                    anyhow::bail!(
+                        "existing owner token in {} is empty or invalid (must be non-empty visible ASCII); \
+                         remove the invalid `owner` entry (or delete the token file) and re-run `cryohub start --public`, `cryohub setup`, or `cryohub token owner` to generate a new owner token",
+                        path.display()
+                    );
+                }
+                return Ok(None);
+            }
+            Ok(Some(store.ensure_owner()?))
+        },
+    )
+    .map_err(|e| match e {
+        crate::hub::auth::MutateError::Rejected(e) => e,
+        crate::hub::auth::MutateError::Persist(e) => {
+            let ctx = crate::hub::auth::persist_error_context(&e);
+            e.context(ctx)
+        }
+    })?;
+    match (created, receipt) {
+        (Some(token), Some(rcpt)) => Ok(Some((token, rcpt))),
+        _ => Ok(None),
+    }
+}
+
+/// Announce a freshly created owner token during `cryohub start`.
 ///
-/// Stdout carries the secret so it can be piped; the explanation and the store
-/// path go to stderr, matching `cryohub token owner`. Only call this where the
-/// output is a terminal the operator is looking at — a service start writes its
-/// stdout to a world-readable log, which is exactly what `save_tokens`' 0600
-/// mode exists to avoid.
+/// Enforces the terminal-only credential invariant (`CLAUDE.md`): the secret is
+/// printed ONLY when stdout is an interactive terminal. When stdout is
+/// redirected or captured (such as logs, pipes, or automation), only safe
+/// retrieval instructions are emitted without the token (Round 77 P2-8).
 pub fn announce_owner_token(token: &str) {
-    println!("Owner token (save it — or reprint later with `cryohub token owner`):\n{token}");
-    eprintln!(
-        "Stored in {}",
-        crate::hub::tokens::default_tokens_path().display()
+    use std::io::IsTerminal;
+    let mut stdout = std::io::stdout().lock();
+    let mut stderr = std::io::stderr().lock();
+    announce_owner_token_to(
+        token,
+        std::io::stdout().is_terminal(),
+        &crate::hub::tokens::default_tokens_path(),
+        &mut stdout,
+        &mut stderr,
     );
+}
+
+pub(crate) fn announce_owner_token_to(
+    token: &str,
+    stdout_is_terminal: bool,
+    tokens_path: &std::path::Path,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) {
+    if stdout_is_terminal {
+        let _ = writeln!(
+            out,
+            "Owner token (save it — or reprint later with `cryohub token owner`):\n{token}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "Owner token minted (suppressed because stdout is not a terminal; run `cryohub token owner` in a terminal to display it)."
+        );
+    }
+    let _ = writeln!(err, "Stored in {}", tokens_path.display());
+}
+
+/// Service-unit entry point: captures the pinned configuration directory
+/// identity BEFORE reading `cryohub.toml`, overlays unit flag overrides in
+/// memory, binds canonical config & token paths throughout startup, and
+/// revalidates the configuration directory after blocking DNS and token-store
+/// operations (Round 60 P2-3).
+pub async fn serve_daemon(
+    host: Option<String>,
+    port: Option<u16>,
+    public: Option<bool>,
+) -> anyhow::Result<()> {
+    serve_inner(host, port, public, None, None, None).await
 }
 
 /// Serve the hub. In `public` mode every `/api` route is behind the bearer
@@ -311,57 +411,338 @@ pub fn announce_owner_token(token: &str) {
 /// all. `cryohub start` normally creates it a moment earlier; this call is what
 /// covers `cryohub daemon` after someone deletes the store.
 pub async fn serve(host: &str, port: u16, public: bool) -> anyhow::Result<()> {
-    crate::hub::config::validate_bind_policy(host, public)?;
+    serve_with_paths(host, port, public, None, None).await
+}
+
+/// Like [`serve`], but binds configuration and token loading to explicitly
+/// verified pinned paths (used by foreground `cryohub start --foreground` so a
+/// concurrent config-directory retarget after token creation cannot reload
+/// config or tokens from a different directory) (Round 58 P2-4).
+pub async fn serve_with_paths(
+    host: &str,
+    port: u16,
+    public: bool,
+    config_path: Option<&std::path::Path>,
+    tokens_path: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    serve_with_paths_and_pin(host, port, public, config_path, tokens_path, None).await
+}
+
+/// Like [`serve_with_paths`], also verifying the configuration directory
+/// identity matches the caller's pre-verified [`PinnedConfigDirId`] before the
+/// first configuration read so replacing the directory at the same canonical
+/// pathname between transaction-lock release and server startup is rejected
+/// (Round 61 P2-8).
+pub async fn serve_with_paths_and_pin(
+    host: &str,
+    port: u16,
+    public: bool,
+    config_path: Option<&std::path::Path>,
+    tokens_path: Option<&std::path::Path>,
+    expected_dir_id: Option<crate::hub::config::PinnedConfigDirId>,
+) -> anyhow::Result<()> {
+    serve_inner(
+        Some(host.to_string()),
+        Some(port),
+        Some(public),
+        config_path,
+        tokens_path,
+        expected_dir_id,
+    )
+    .await
+}
+
+type PreparedHubStartup = (
+    Arc<WebAppState>,
+    crate::hub::config::HubConfig,
+    Option<Arc<crate::hub::auth::AuthCtx>>,
+    Vec<std::net::SocketAddr>,
+);
+
+/// Prepare hub startup state while pinning configuration directory identity
+/// BEFORE the first configuration read, routing config and token loading
+/// through canonical pinned paths, and revalidating directory identity after
+/// blocking DNS and token-store operations (Round 60 P2-3, Round 61 P2-8).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn prepare_hub_startup_with_hook(
+    host_override: Option<String>,
+    port_override: Option<u16>,
+    public_override: Option<bool>,
+    config_path: Option<&std::path::Path>,
+    tokens_path: Option<&std::path::Path>,
+    expected_dir_id: Option<crate::hub::config::PinnedConfigDirId>,
+    after_config_load: Option<&dyn Fn()>,
+) -> anyhow::Result<PreparedHubStartup> {
+    crate::hub::paths::validate_xdg_env()?;
+    let raw_cfg_dir = config_path
+        .and_then(|p| p.parent())
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(crate::hub::paths::hub_config_dir);
+    let observed_dir_id = crate::hub::config::PinnedConfigDirId::capture_existing(&raw_cfg_dir)?;
+    let mut pinned_dir_id = match (expected_dir_id, observed_dir_id) {
+        (Some(exp), Some(cur)) if exp.matches(&cur) => Some(exp),
+        (Some(exp), Some(cur)) => anyhow::bail!(
+            "Cryohub configuration directory {} changed identity before server startup \
+             (expected {}, got {}); refusing to start",
+            raw_cfg_dir.display(),
+            exp.canonical_dir().display(),
+            cur.canonical_dir().display()
+        ),
+        (Some(exp), None) => anyhow::bail!(
+            "Cryohub configuration directory {} disappeared before server startup (was {}); refusing to start",
+            raw_cfg_dir.display(),
+            exp.canonical_dir().display()
+        ),
+        (None, cur) => cur,
+    };
+
+    let effective_cfg_path = match (config_path, pinned_dir_id.as_ref()) {
+        (Some(p), Some(id)) => match p.file_name() {
+            Some(name) => id.canonical_dir().join(name),
+            None => p.to_path_buf(),
+        },
+        (Some(p), None) => p.to_path_buf(),
+        (None, Some(id)) => id.canonical_dir().join("cryohub.toml"),
+        (None, None) => crate::hub::paths::hub_config_path(),
+    };
+    let mut effective_tokens_path = match (tokens_path, pinned_dir_id.as_ref()) {
+        (Some(p), Some(id)) if p.parent() == Some(raw_cfg_dir.as_path()) => match p.file_name() {
+            Some(name) => id.canonical_dir().join(name),
+            None => p.to_path_buf(),
+        },
+        (Some(p), _) => p.to_path_buf(),
+        (None, Some(id)) => id.canonical_dir().join("cryohub-tokens.json"),
+        (None, None) => crate::hub::tokens::default_tokens_path(),
+    };
+
+    let loaded_config = crate::hub::config::load_config_at(&effective_cfg_path)?;
+    let config = crate::hub::config::overlay_config(
+        loaded_config,
+        host_override,
+        port_override,
+        public_override,
+        None,
+    );
+    crate::hub::config::validate_runtime_config_for(&config, &effective_cfg_path)?;
+
+    if let Some(hook) = after_config_load {
+        hook();
+    }
 
     // Resolve the bind address up front so open (unauthenticated) mode cannot
     // be tricked into binding a non-loopback address via DNS or `/etc/hosts`.
-    let bind_addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|e| anyhow::anyhow!("failed to resolve bind host '{host}:{port}': {e}"))?
-        .collect();
+    let bind_addrs: Vec<std::net::SocketAddr> =
+        tokio::net::lookup_host((config.host.as_str(), config.port))
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to resolve bind host '{}:{}': {e}",
+                    config.host,
+                    config.port
+                )
+            })?
+            .collect();
     if bind_addrs.is_empty() {
-        anyhow::bail!("bind host '{host}:{port}' resolved to no addresses");
+        anyhow::bail!(
+            "bind host '{}:{}' resolved to no addresses",
+            config.host,
+            config.port
+        );
     }
-    if !public {
+    if !config.public {
         if let Some(non_loopback) = bind_addrs.iter().find(|addr| !addr.ip().is_loopback()) {
             anyhow::bail!(
                 "Refusing to bind open (unauthenticated) mode to non-loopback address {non_loopback} \
-                 (resolved from '{host}'). Use 127.0.0.1 or enable --public."
+                 (resolved from '{}'). Use 127.0.0.1 or enable --public.",
+                config.host
             );
         }
     }
 
-    let ctx = if public {
+    let check_dir_consistency = |expected: &Option<crate::hub::config::PinnedConfigDirId>,
+                                 stage: &str|
+     -> anyhow::Result<
+        Option<crate::hub::config::PinnedConfigDirId>,
+    > {
+        let current = crate::hub::config::PinnedConfigDirId::capture_existing(&raw_cfg_dir)?;
+        match (expected.as_ref(), current) {
+                (Some(orig), Some(cur)) if orig.matches(&cur) => Ok(Some(cur)),
+                (Some(orig), Some(cur)) => anyhow::bail!(
+                    "Cryohub configuration directory {} was retargeted {stage} (from {} to {}); refusing to start",
+                    raw_cfg_dir.display(),
+                    orig.canonical_dir().display(),
+                    cur.canonical_dir().display()
+                ),
+                (Some(orig), None) => anyhow::bail!(
+                    "Cryohub configuration directory {} disappeared {stage} (was {}); refusing to start",
+                    raw_cfg_dir.display(),
+                    orig.canonical_dir().display()
+                ),
+                (None, cur) => Ok(cur),
+            }
+    };
+
+    let after_dns_id = check_dir_consistency(&pinned_dir_id, "during startup DNS resolution")?;
+    if pinned_dir_id.is_none() {
+        if let Some(cur) = after_dns_id {
+            if cur.canonical_dir().join("cryohub.toml").exists() {
+                anyhow::bail!(
+                    "Cryohub configuration directory {} appeared concurrently with cryohub.toml during startup; refusing to start with stale defaults",
+                    cur.canonical_dir().display()
+                );
+            }
+            if tokens_path.is_none() {
+                effective_tokens_path = cur.canonical_dir().join("cryohub-tokens.json");
+            }
+            pinned_dir_id = Some(cur);
+        }
+    }
+
+    let ctx = if config.public {
         // Mint but do not print: this path is normally a launchd/systemd unit
         // whose stdout is a 0644 log file. The token is recoverable from the
         // store, so there is nothing to gain by leaking it into a log.
-        if ensure_owner_token()?.is_some() {
+        if ensure_owner_token_at(&effective_tokens_path)?.is_some() {
             eprintln!("Created a new owner token — run `cryohub token owner` to print it.");
         }
-        Some(crate::hub::auth::AuthCtx::load(
-            &crate::hub::tokens::default_tokens_path(),
-        )?)
+        if pinned_dir_id.is_none() {
+            if let Some(cur) =
+                crate::hub::config::PinnedConfigDirId::capture_existing(&raw_cfg_dir)?
+            {
+                if cur.canonical_dir().join("cryohub.toml").exists() {
+                    anyhow::bail!(
+                        "Cryohub configuration directory {} appeared concurrently with cryohub.toml during startup; refusing to start with stale defaults",
+                        cur.canonical_dir().display()
+                    );
+                }
+                if tokens_path.is_none() {
+                    effective_tokens_path = cur.canonical_dir().join("cryohub-tokens.json");
+                }
+                pinned_dir_id = Some(cur);
+            }
+        }
+        Some(crate::hub::auth::AuthCtx::load(&effective_tokens_path)?)
     } else {
         None
     };
 
-    let app = Arc::new(WebAppState::global());
+    let final_dir_id =
+        check_dir_consistency(&pinned_dir_id, "during startup token initialization")?;
+    if pinned_dir_id.is_none() {
+        if let Some(ref cur) = final_dir_id {
+            if cur.canonical_dir().join("cryohub.toml").exists() {
+                anyhow::bail!(
+                    "Cryohub configuration directory {} appeared concurrently with cryohub.toml during startup; refusing to start with stale defaults",
+                    cur.canonical_dir().display()
+                );
+            }
+        }
+    }
+
+    let app = Arc::new(WebAppState::from_config(&config));
+    if let Some(dir_id) = final_dir_id {
+        app.set_pinned_config_dir_id(dir_id);
+    }
     if let Some(ref ctx) = ctx {
         app.set_auth_ctx(ctx.clone());
     }
-    app.refresh();
-    app.recover_orphaned_call_claims();
+    Ok((app, config, ctx, bind_addrs))
+}
+
+async fn serve_inner(
+    host_override: Option<String>,
+    port_override: Option<u16>,
+    public_override: Option<bool>,
+    config_path: Option<&std::path::Path>,
+    tokens_path: Option<&std::path::Path>,
+    expected_dir_id: Option<crate::hub::config::PinnedConfigDirId>,
+) -> anyhow::Result<()> {
+    let (app, config, ctx, bind_addrs) = prepare_hub_startup_with_hook(
+        host_override,
+        port_override,
+        public_override,
+        config_path,
+        tokens_path,
+        expected_dir_id,
+        None,
+    )
+    .await?;
+    // Bind the HTTP listener BEFORE any startup mutations or orphan claim
+    // recovery so a second hub instance targeting an already-bound port fails
+    // immediately without touching the running hub's active call claims
+    // (Round 78 P2-9).
+    let listener = tokio::net::TcpListener::bind(bind_addrs.as_slice()).await?;
+    let bound = listener.local_addr()?;
+
+    // Acquire non-blocking exclusive serving ownership across the global
+    // registry domain BEFORE enabling legacy (unleased) startup orphan
+    // recovery so two hubs with different `chamber_root` paths sharing the same
+    // user registry cannot clobber each other's claims (Round 78 P2-9,
+    // Round 79 P2-1). All production claims also hold kernel-enforced per-claim
+    // advisory `flock` leases.
+    let serve_lock_path = crate::hub::paths::hub_global_serve_lock_path();
+    let _global_serve_lock = match crate::persistence::FileLock::try_lock_exclusive(
+        &serve_lock_path,
+    ) {
+        Ok(Some(lock)) => Some(lock),
+        Ok(None) => {
+            eprintln!(
+                    "[hub] another Cryohub instance already holds {}; restricting startup recovery to dead-lease claims",
+                    serve_lock_path.display()
+                );
+            None
+        }
+        Err(err) => {
+            eprintln!(
+                    "[hub] warning: could not acquire global serving lock {} ({err}); restricting startup recovery to dead-lease claims",
+                    serve_lock_path.display()
+                );
+            None
+        }
+    };
+
+    // Subscribe the push dispatcher BEFORE starting chamber watchers so no
+    // early `CallRing` event can be dropped before subscription, record global
+    // serving ownership (with precision-consistent whole-second legacy cutoff),
+    // then refresh, recover orphaned claims, and run a deduplicated ringing
+    // reconciliation pass (Round 79 P2-14, Round 80 P2-6).
+    if _global_serve_lock.is_some() {
+        app.enable_legacy_orphan_recovery();
+    }
+    let push_dispatcher = crate::hub::voice::push::spawn_call_ring_dispatcher(app.clone());
+    let registry_had_err = app.refresh_async().await;
+    app.recover_orphaned_call_claims(_global_serve_lock.is_some());
+    push_dispatcher.reconcile_now();
+    if registry_had_err {
+        let app_retry = Arc::downgrade(&app);
+        let push_retry = push_dispatcher.clone();
+        let allow_unleased = _global_serve_lock.is_some();
+        tokio::spawn(async move {
+            let mut backoff = std::time::Duration::from_secs(1);
+            loop {
+                tokio::time::sleep(backoff).await;
+                let Some(app) = app_retry.upgrade() else {
+                    return;
+                };
+                if !app.refresh_async().await {
+                    app.recover_orphaned_call_claims(allow_unleased);
+                    push_retry.reconcile_now();
+                    return;
+                }
+                backoff = backoff
+                    .saturating_mul(2)
+                    .min(std::time::Duration::from_secs(30));
+            }
+        });
+    }
     app.spawn_registry_watch();
-    crate::hub::voice::push::spawn_call_ring_dispatcher(app.clone());
     let router = match ctx {
         Some(ctx) => {
             println!("Cryochamber hub: PUBLIC mode (bearer auth enforced)");
-            build_router_public(app, ctx)
+            build_router_public_with_config(app, ctx, config)
         }
-        None => build_router_with_state(app),
+        None => build_router_with_config(app, config),
     };
-    let listener = tokio::net::TcpListener::bind(bind_addrs.as_slice()).await?;
-    let bound = listener.local_addr()?;
     println!("Cryochamber hub: http://{bound}");
     axum::serve(listener, router).await?;
     Ok(())

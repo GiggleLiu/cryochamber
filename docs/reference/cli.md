@@ -2,6 +2,8 @@
 
 Every Cryochamber binary accepts `--version` and `--help`. For file settings (`cryo.toml`, `cryohub.toml`, `cryohub-voice.toml`), see [Configuration](/reference/configuration).
 
+When legacy Zulip files are present, `cryo start` and `cryo status` prompt you to [stop the legacy sync service](/deploy/self-hosting#zulip-migration) before deleting the files.
+
 ## Operator CLI (`cryo`)
 
 Run inside a chamber directory unless noted otherwise.
@@ -26,8 +28,9 @@ One global user service per machine, runnable from any directory.
 
 | Command | Description |
 | --- | --- |
-| `cryohub start [--host <ip>] [--port <n>] [--default-agent <cmd>]` | Install and start the global hub service (default `127.0.0.1:8765`, bearer auth on). Prints the owner token on first run. Supplied flags update `cryohub.toml`. |
-| `cryohub start --foreground` | Run in the current terminal instead of installing a user service. |
+| `cryohub setup [--default-agent <cmd>] [--port <n>] [--public-url <url>] [--tailscale \| --no-tailscale] [--no-qr] [--print-token] [--yes]` | Guided first-run setup: detect installed worker agents, optionally configure the voice agent (`cryohub-voice.toml`), persist authenticated hub settings, start the user service (on Linux requires `systemd --user` and `busctl --json=short`; fails closed if unavailable — use `CRYO_NO_SERVICE=1 cryohub start --foreground` and `cryohub token owner`), verify live readiness + auth, optionally configure Tailscale Serve HTTPS + `public_hosts`, and print browser/app admin links + QR code (credentials printed only on a TTY or with `--print-token`). |
+| `cryohub start [--host <ip>] [--port <n>] [--default-agent <cmd>]` | Install and start the global hub service (default `127.0.0.1:8765`, bearer auth on). On first run, prints the owner token only when stdout is an interactive terminal; when redirected or piped, it suppresses the token and prints `cryohub token owner` retrieval instructions instead. Supplied flags update `cryohub.toml`. |
+| `cryohub start --foreground` | Run in the current terminal instead of installing a user service. Prefix with `CRYO_NO_SERVICE=1` on hosts without user `systemd` / `busctl` so Console-created chambers also spawn without systemd (retrieve the login token with `cryohub token owner`). |
 | `cryohub start --public` | Enforce bearer auth on REST/SSE `/api` routes (with single-use tickets for browser Voice Room WebSockets) — the default, persisted to `cryohub.toml`. |
 | `cryohub start --no-public` | Opt out of auth on loopback only (non-loopback binds refused; sharing disabled; persisted to `cryohub.toml`). |
 | `cryohub stop` | Stop and uninstall the global hub service. |
@@ -57,16 +60,3 @@ Called by the spawned AI agent over `.cryo/cryo.sock` (resolved via `CRYO_CHAMBE
 | | `cryo-agent receive` | Claim and archive all pending inbox messages immediately. Hub attachment links rewrite to local `messages/attachments/...` paths. |
 | | `cryo-agent dialog [--last N \| --all \| --since <iso>]` | Print conversation history (default last 20) and claim/archive any pending inbox batch. |
 | **Time** | `cryo-agent time [OFFSET \| ISO]` | Local-only utility: print current local ISO 8601 time, compute `+N minutes\|hours\|days\|weeks`, or validate an ISO timestamp. |
-
-## Zulip Sync (`cryo-zulip`)
-
-Optional bridge between a chamber's local mailbox and a Zulip stream/topic.
-
-| Command | Description |
-| --- | --- |
-| `cryo-zulip init --config <zuliprc> --stream <name> [--topic <topic>] [--history]` | Validate credentials, resolve the stream, and write `zulip-sync.json` (credentials copied to `.cryo/zuliprc`). |
-| `cryo-zulip sync [--interval N]` | Start the background Zulip sync OS service (default poll interval from `cryo.toml` or `5` s). |
-| `cryo-zulip unsync` | Stop the background sync service. |
-| `cryo-zulip pull` | One-shot pull from Zulip into `messages/inbox/`. |
-| `cryo-zulip push` | One-shot push from `messages/outbox/` to Zulip. |
-| `cryo-zulip status` | Show current Zulip sync configuration and status. |

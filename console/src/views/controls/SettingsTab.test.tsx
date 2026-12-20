@@ -39,7 +39,6 @@ test('custom config rows show inside Config details while internal plumbing keys
     settings_rows: [
       { key: 'agent', value: '"opencode"', kind: 'scalar' },
       { key: 'watch_dirs', value: '["messages/inbox"]', kind: 'scalar' },
-      { key: 'zulip_poll_interval', value: '5', kind: 'scalar' },
       { key: 'max_session_duration', value: '1800', kind: 'scalar' },
       { key: 'provider', value: 'anthropic · env: ANTHROPIC_API_KEY', kind: 'section' },
     ],
@@ -47,12 +46,11 @@ test('custom config rows show inside Config details while internal plumbing keys
   expect(screen.getByText('anthropic · env: ANTHROPIC_API_KEY')).not.toHaveClass('is-mono')
   expect(screen.getByText('1800')).toHaveClass('is-mono')
   expect(screen.getByText('1800')).toHaveClass('is-wrap')
-  // `agent`, `watch_dirs`, and `zulip_poll_interval` are hidden from read-only rows.
+  // `agent` and `watch_dirs` are hidden from read-only rows.
   expect(screen.queryByText('agent')).toBeNull()
   expect(screen.queryByText('"opencode"')).toBeNull()
   expect(screen.queryByText('watch_dirs')).toBeNull()
   expect(screen.queryByText('["messages/inbox"]')).toBeNull()
-  expect(screen.queryByText('zulip_poll_interval')).toBeNull()
   // Grouped rows: the dropdown plus the two surviving custom config rows.
   expect(container.querySelectorAll('.group .row:not(summary)')).toHaveLength(3)
   expect(screen.getByText('Config details').closest('details')).not.toHaveAttribute('open')
@@ -64,11 +62,19 @@ test('Config details is omitted completely when cryo.toml only has standard defa
     settings_rows: [
       { key: 'agent', value: '"opencode"', kind: 'scalar' },
       { key: 'watch_dirs', value: '["messages/inbox"]', kind: 'scalar' },
-      { key: 'zulip_poll_interval', value: '5', kind: 'scalar' },
       { key: 'max_session_duration', value: '3600', kind: 'scalar' },
     ],
   })
   expect(screen.queryByText('Config details')).toBeNull()
+})
+
+test('a config with only the retired polling setting hides it without showing a parse error', () => {
+  renderTab({
+    has_config: true,
+    settings_rows: [{ key: 'zulip_poll_interval', value: '5', kind: 'scalar' }],
+  })
+  expect(screen.queryByText('Config details')).toBeNull()
+  expect(screen.queryByText(/could not parse cryo.toml/)).toBeNull()
 })
 
 test('no cryo.toml at all says so, and offers nothing to change', () => {

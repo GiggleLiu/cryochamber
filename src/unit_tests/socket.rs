@@ -311,6 +311,7 @@ fn test_todo_add_request_serialization() {
     let req = Request::TodoAdd {
         text: "Check CI".into(),
         at: "2026-03-02T14:00".into(),
+        op_id: None,
     };
     let json = serde_json::to_string(&req).unwrap();
     assert!(json.contains("\"cmd\":\"todo_add\""));

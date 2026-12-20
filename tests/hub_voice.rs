@@ -402,6 +402,7 @@ fn fallback_summary_neutralizes_local_markdown_links_but_keeps_https() {
         call_id: "call-1".into(),
         chamber_id: "c1".into(),
         chamber_dir: tmp.path().to_path_buf(),
+        chamber_dir_pin: None,
         chamber_name: "demo".into(),
         chamber_generation: String::new(),
         caller: "Visitor".into(),
@@ -424,21 +425,15 @@ fn fallback_summary_neutralizes_local_markdown_links_but_keeps_https() {
     assert!(summary.contains("[docs](https://example.com/a)"));
     assert!(summary.contains("[Rust](https://rust-lang.org)"));
 
-    // Feeding the rendered summary through Zulip's attachment uploader must NOT
-    // upload any local chamber file.
-    let mut uploaded = Vec::new();
-    let (_rewritten, _warnings) = cryochamber::channel::zulip::externalize_local_links(
-        &summary,
-        tmp.path(),
-        "https://zulip.example",
-        |p| {
-            uploaded.push(p.to_path_buf());
-            Ok("/user_uploads/1/2/leaked".into())
-        },
-    );
+    let local_files: Vec<_> = cryochamber::attachments::markdown_links(&summary)
+        .into_iter()
+        .filter_map(|link| {
+            cryochamber::attachments::resolve_local_attachment(tmp.path(), &summary[link.span])
+        })
+        .collect();
     assert!(
-        uploaded.is_empty(),
-        "voice summary must never trigger local attachment uploads, got: {uploaded:?}"
+        local_files.is_empty(),
+        "voice summary must not link to local files: {local_files:?}"
     );
 }
 
@@ -1278,6 +1273,7 @@ async fn chamber_reset_prevents_stale_voice_summary_publication() {
         call_id: "call_stale_gen".into(),
         chamber_id: "alpha".into(),
         chamber_dir: chamber.clone(),
+        chamber_dir_pin: cryochamber::lifecycle::ChamberDirPin::capture(&chamber).ok(),
         chamber_name: "alpha".into(),
         chamber_generation: gen_before,
         caller: "Alice".into(),
@@ -1790,6 +1786,7 @@ async fn owner_add_todo_tool_persists_todo_and_lists_new_todos_after_call() {
     // Non-owner collaborator is refused `add_todo`.
     let guest_ctx = ToolExecCtx {
         chamber_id: "fugu".into(),
+        chamber_dir_pin: cryochamber::lifecycle::ChamberDirPin::capture(&chamber).ok(),
         chamber_generation: gen.clone(),
         caller_name: "Alice".into(),
         call_id: "call-guest".into(),
@@ -1800,6 +1797,7 @@ async fn owner_add_todo_tool_persists_todo_and_lists_new_todos_after_call() {
         bearer: None,
         delegated_log: Arc::new(Mutex::new(Vec::new())),
         created_todos_log: Arc::new(Mutex::new(Vec::new())),
+        mutation_tracker: Default::default(),
         project: project.clone(),
         search: SearchConfig::default(),
         app: app.clone(),
@@ -1817,6 +1815,7 @@ async fn owner_add_todo_tool_persists_todo_and_lists_new_todos_after_call() {
     let created_log = Arc::new(Mutex::new(Vec::new()));
     let owner_ctx = ToolExecCtx {
         chamber_id: "fugu".into(),
+        chamber_dir_pin: cryochamber::lifecycle::ChamberDirPin::capture(&chamber).ok(),
         chamber_generation: gen.clone(),
         caller_name: "human".into(),
         call_id: "call-owner".into(),
@@ -1827,6 +1826,7 @@ async fn owner_add_todo_tool_persists_todo_and_lists_new_todos_after_call() {
         bearer: None,
         delegated_log: Arc::new(Mutex::new(Vec::new())),
         created_todos_log: Arc::clone(&created_log),
+        mutation_tracker: Default::default(),
         project: project.clone(),
         search: SearchConfig::default(),
         app: app.clone(),
@@ -1868,6 +1868,7 @@ async fn owner_add_todo_tool_persists_todo_and_lists_new_todos_after_call() {
         call_id: "call-owner".into(),
         chamber_id: "fugu".into(),
         chamber_dir: chamber.clone(),
+        chamber_dir_pin: cryochamber::lifecycle::ChamberDirPin::capture(&chamber).ok(),
         chamber_name: "fugu".into(),
         chamber_generation: gen,
         caller: "human".into(),
@@ -1906,4 +1907,2387 @@ async fn owner_add_todo_tool_persists_todo_and_lists_new_todos_after_call() {
     let transcript = std::fs::read_to_string(chamber.join(transcript_rel)).unwrap();
     assert!(transcript.contains("## New TODOs from This Discussion"));
     assert!(transcript.contains("- [ ] #1 ("));
+}
+
+#[tokio::test]
+async fn round64_p2_9_late_voice_summary_never_recreates_deleted_or_leaks_into_replacement() {
+    use cryochamber::hub::voice::summary::{finalize_call, CallRecord, TranscriptTurn};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    let chamber = ws.join("ephemeral");
+    std::fs::create_dir_all(&chamber).unwrap();
+    std::fs::write(chamber.join("cryo.toml"), "agent = \"/bin/sh -c true\"\n").unwrap();
+
+    // Fresh never-reset chamber has empty `chamber_generation == ""`.
+    let orig_gen = cryochamber::lifecycle::chamber_generation(&chamber);
+    assert!(orig_gen.is_empty());
+    let orig_pin = cryochamber::lifecycle::ChamberDirPin::capture(&chamber).unwrap();
+    let now = chrono::Local::now().naive_local();
+    let stale_record = CallRecord {
+        call_id: "call-late-1".into(),
+        chamber_id: "ephemeral".into(),
+        chamber_dir: chamber.clone(),
+        chamber_dir_pin: Some(orig_pin),
+        chamber_name: "ephemeral".into(),
+        chamber_generation: orig_gen.clone(),
+        caller: "Alice".into(),
+        started_at: now,
+        duration_secs: 25,
+        turns: vec![TranscriptTurn {
+            speaker: "Alice".into(),
+            text: "Sensitive discussion from deleted chamber".into(),
+            timestamp: now,
+        }],
+        cited_files: vec![],
+        cited_urls: vec![],
+        delegated_tasks: vec![],
+        created_todos: vec![],
+        call_request_id: None,
+        call_request_subject: None,
+    };
+
+    // Case 1: Chamber is deleted while summary is in flight. `finalize_call`
+    // MUST return `Ok(None)` and NEVER recreate the deleted directory!
+    std::fs::remove_dir_all(&chamber).unwrap();
+    assert!(!chamber.exists());
+    let (tx, _rx) = tokio::sync::broadcast::channel(8);
+    let res1 = finalize_call(stale_record.clone(), None, tx.clone())
+        .await
+        .unwrap();
+    assert!(
+        res1.is_none(),
+        "R64-P2-9: late voice summary must skip deleted chamber"
+    );
+    assert!(
+        !chamber.exists(),
+        "R64-P2-9: late voice summary MUST NOT recreate a deleted chamber directory!"
+    );
+
+    // Case 2: A brand-new never-reset chamber with the EXACT SAME pathname and
+    // empty `chamber_generation == ""` is created. The old call's pinned
+    // `ChamberDirPin` MUST reject publishing into the replacement chamber!
+    std::fs::create_dir_all(&chamber).unwrap();
+    std::fs::write(chamber.join("cryo.toml"), "agent = \"/bin/sh -c true\"\n").unwrap();
+    assert_eq!(
+        cryochamber::lifecycle::chamber_generation(&chamber),
+        orig_gen
+    );
+    let res2 = finalize_call(stale_record, None, tx).await.unwrap();
+    assert!(
+        res2.is_none(),
+        "R64-P2-9: late voice summary must skip recreated same-name replacement chamber"
+    );
+    assert!(
+        cryochamber::message::read_outbox(&chamber)
+            .unwrap()
+            .is_empty(),
+        "R64-P2-9: replacement chamber must receive ZERO stale call summaries"
+    );
+    assert!(
+        !chamber.join("calls").exists(),
+        "R64-P2-9: replacement chamber must receive ZERO stale transcripts"
+    );
+}
+
+#[tokio::test]
+async fn round65_p2_4_p2_5_p2_6_voice_guards_tools_and_cryo_clean_generation_isolation() {
+    use cryochamber::call_request::{
+        claim_call_request, create_call_request, finish_call_request_checked_with_pin,
+        CallRequestStatus, ClaimOutcome,
+    };
+    use cryochamber::hub::state::AppState;
+    use cryochamber::hub::voice::config::SearchConfig;
+    use cryochamber::hub::voice::context::ProjectContext;
+    use cryochamber::hub::voice::summary::{finalize_call, CallRecord, TranscriptTurn};
+    use cryochamber::hub::voice::tools::{execute_tool, ToolExecCtx};
+    use std::sync::{Arc, Mutex};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let now = chrono::Local::now().naive_local();
+
+    // 1. R65-P2-4: `finish_call_request_checked_with_pin` (used by
+    //    `OutboundCallGuard::finalize_now` and `Drop`) MUST NOT recreate a
+    //    deleted chamber or mutate a same-name replacement!
+    {
+        let ch = tmp.path().join("r65-outbound-del");
+        std::fs::create_dir_all(&ch).unwrap();
+        std::fs::write(ch.join("cryo.toml"), "agent = \"/bin/sh -c true\"\n").unwrap();
+        let req = create_call_request(
+            &ch,
+            "Check build",
+            "Ready",
+            &[],
+            cryochamber::call_request::CallUrgency::Normal,
+            now,
+            &cryochamber::hub::voice::config::OutboundCallConfig::default(),
+        )
+        .unwrap();
+        let ClaimOutcome::Claimed(claimed) = claim_call_request(&ch, &req.id, now, false).unwrap()
+        else {
+            panic!("expected Claimed");
+        };
+        let orig_gen = cryochamber::lifecycle::chamber_generation(&ch);
+        let orig_pin = cryochamber::lifecycle::ChamberDirPin::capture(&ch).unwrap();
+
+        // Delete chamber before outbound call guard finalizes.
+        std::fs::remove_dir_all(&ch).unwrap();
+        let res = finish_call_request_checked_with_pin(
+            &ch,
+            Some(&orig_pin),
+            &claimed.id,
+            claimed.reservation_id.as_deref(),
+            CallRequestStatus::Missed,
+            Some(&orig_gen),
+            now,
+        )
+        .unwrap();
+        assert!(res.is_none());
+        assert!(
+            !ch.exists(),
+            "R65-P2-4: outbound call finalization MUST NOT recreate deleted chamber (.cryo/.reset.lock)!"
+        );
+
+        // Recreate same-name replacement chamber (empty generation `""`) -> still skipped!
+        std::fs::create_dir_all(&ch).unwrap();
+        std::fs::write(ch.join("cryo.toml"), "agent = \"/bin/sh -c true\"\n").unwrap();
+        let res_rep = finish_call_request_checked_with_pin(
+            &ch,
+            Some(&orig_pin),
+            &claimed.id,
+            claimed.reservation_id.as_deref(),
+            CallRequestStatus::Missed,
+            Some(&orig_gen),
+            now,
+        )
+        .unwrap();
+        assert!(res_rep.is_none());
+        assert!(
+            cryochamber::message::read_inbox_readonly(&ch)
+                .unwrap()
+                .is_empty(),
+            "R65-P2-4: replacement chamber must receive ZERO stale missed-call notices"
+        );
+    }
+
+    // 2. R65-P2-5: Active voice tools (`delegate_to_chamber` & `add_todo`) carry
+    //    the startup `ChamberDirPin` and refuse both deleted chambers (never
+    //    recreating them) and fresh same-name replacement chambers (empty gen)!
+    {
+        let ws = tmp.path().join("r65-tools-ws");
+        let ch = ws.join("alpha");
+        std::fs::create_dir_all(ch.join("messages/inbox")).unwrap();
+        std::fs::write(ch.join("cryo.toml"), "agent = \"/bin/sh -c true\"\n").unwrap();
+        std::fs::write(ch.join("plan.md"), "# alpha\n").unwrap();
+        let orig_gen = cryochamber::lifecycle::chamber_generation(&ch);
+        assert!(orig_gen.is_empty());
+        let orig_pin = cryochamber::lifecycle::ChamberDirPin::capture(&ch).unwrap();
+        let app = Arc::new(AppState::new(ws.clone()));
+        let project = Arc::new(ProjectContext::load(ch.clone(), "alpha".into()));
+        let ctx = ToolExecCtx {
+            chamber_id: "alpha".into(),
+            chamber_dir_pin: Some(orig_pin),
+            chamber_generation: orig_gen,
+            caller_name: "Owner".into(),
+            call_id: "call-r65".into(),
+            is_owner: true,
+            can_act: true,
+            auth_role: None,
+            auth_ctx: None,
+            bearer: None,
+            delegated_log: Arc::new(Mutex::new(Vec::new())),
+            created_todos_log: Arc::new(Mutex::new(Vec::new())),
+            mutation_tracker: Default::default(),
+            project,
+            search: SearchConfig::default(),
+            app,
+        };
+
+        // Case A: Deleted chamber -> both tools refuse and NEVER recreate `ch`.
+        std::fs::remove_dir_all(&ch).unwrap();
+        let del_out = execute_tool(
+            &ctx,
+            "delegate_to_agent",
+            r#"{"summary":"Run test","instruction":"Run cargo test"}"#,
+        )
+        .await;
+        assert!(
+            del_out.output.contains("deleted") || del_out.output.contains("replaced"),
+            "R65-P2-5: delegate_to_agent must refuse deleted chamber: {}",
+            del_out.output
+        );
+        assert!(
+            !ch.exists(),
+            "R65-P2-5: delegate_to_agent MUST NOT recreate deleted chamber"
+        );
+
+        let todo_out = execute_tool(
+            &ctx,
+            "add_todo",
+            r#"{"text":"Check later","at":"+10 minutes"}"#,
+        )
+        .await;
+        assert!(
+            todo_out.output.contains("Failed to add TODO"),
+            "R65-P2-5: add_todo must refuse deleted chamber: {}",
+            todo_out.output
+        );
+        assert!(
+            !ch.exists(),
+            "R65-P2-5: add_todo MUST NOT recreate deleted chamber"
+        );
+
+        // Case B: Fresh same-name replacement chamber (empty generation `""`) ->
+        // both tools refuse and leave replacement inbox & todo.json completely empty!
+        std::fs::create_dir_all(ch.join("messages/inbox")).unwrap();
+        std::fs::write(ch.join("cryo.toml"), "agent = \"/bin/sh -c true\"\n").unwrap();
+        let del_rep = execute_tool(
+            &ctx,
+            "delegate_to_agent",
+            r#"{"summary":"Run test","instruction":"Run cargo test"}"#,
+        )
+        .await;
+        assert!(
+            del_rep.output.contains("deleted") || del_rep.output.contains("replaced"),
+            "R65-P2-5: delegate_to_agent must refuse same-name replacement: {}",
+            del_rep.output
+        );
+        let todo_rep = execute_tool(
+            &ctx,
+            "add_todo",
+            r#"{"text":"Check later","at":"+10 minutes"}"#,
+        )
+        .await;
+        assert!(
+            todo_rep.output.contains("Failed to add TODO"),
+            "R65-P2-5: add_todo must refuse same-name replacement: {}",
+            todo_rep.output
+        );
+        assert!(
+            cryochamber::message::read_inbox_readonly(&ch)
+                .unwrap()
+                .is_empty(),
+            "R65-P2-5: replacement chamber inbox must stay empty"
+        );
+        assert!(
+            cryochamber::chamber_status::todos(&ch).is_empty(),
+            "R65-P2-5: replacement chamber todos must stay empty"
+        );
+    }
+
+    // 3. R65-P2-6: `cryo clean --force` rotates `.cryo/generation` under
+    //    `.reset.lock` so a delayed voice summary finishing AFTER `cryo clean`
+    //    cannot repopulate `calls/` or `messages/outbox/`!
+    {
+        let home = tmp.path().join("r65-clean-home");
+        let cfg_home = tmp.path().join("r65-clean-cfg");
+        let state_home = tmp.path().join("r65-clean-state");
+        let ch = tmp.path().join("r65-clean-chamber");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cfg_home).unwrap();
+        std::fs::create_dir_all(&state_home).unwrap();
+        std::fs::create_dir_all(ch.join("messages/outbox")).unwrap();
+        std::fs::write(ch.join("cryo.toml"), "agent = \"/bin/sh -c true\"\n").unwrap();
+        std::fs::write(ch.join("timer.json"), "{\"session_number\":0}\n").unwrap();
+
+        let pre_clean_gen = cryochamber::lifecycle::chamber_generation(&ch);
+        let pin = cryochamber::lifecycle::ChamberDirPin::capture(&ch).unwrap();
+        let delayed_record = CallRecord {
+            call_id: "call-before-clean".into(),
+            chamber_id: "clean-ch".into(),
+            chamber_dir: ch.clone(),
+            chamber_dir_pin: Some(pin),
+            chamber_name: "clean-ch".into(),
+            chamber_generation: pre_clean_gen.clone(),
+            caller: "Alice".into(),
+            started_at: now,
+            duration_secs: 20,
+            turns: vec![TranscriptTurn {
+                speaker: "Alice".into(),
+                text: "Pre-clean call content".into(),
+                timestamp: now,
+            }],
+            cited_files: vec![],
+            cited_urls: vec![],
+            delegated_tasks: vec![],
+            created_todos: vec![],
+            call_request_id: None,
+            call_request_subject: None,
+        };
+
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_cryo"))
+            .args(["clean", "--force"])
+            .current_dir(&ch)
+            .env_remove("CRYO_CHAMBER_DIR")
+            .env("CRYO_NO_SERVICE", "1")
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &cfg_home)
+            .env("XDG_STATE_HOME", &state_home)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "R65-P2-6: cryo clean --force failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let post_clean_gen = cryochamber::lifecycle::chamber_generation(&ch);
+        assert_ne!(
+            post_clean_gen, pre_clean_gen,
+            "R65-P2-6: cryo clean must rotate .cryo/generation"
+        );
+
+        let (tx, _rx) = tokio::sync::broadcast::channel(8);
+        let res = finalize_call(delayed_record, None, tx).await.unwrap();
+        assert!(
+            res.is_none(),
+            "R65-P2-6: delayed voice summary must be rejected after cryo clean rotated generation"
+        );
+        assert!(
+            !ch.join("calls").exists(),
+            "R65-P2-6: delayed voice summary must NOT recreate calls/ after cryo clean"
+        );
+        assert!(
+            !ch.join("messages").exists(),
+            "R65-P2-6: delayed voice summary must NOT recreate messages/ after cryo clean"
+        );
+    }
+}
+
+/// Round 66 regressions (R66-P2-11, R66-P3-4):
+/// - Voice `add_todo` binds daemon IPC to the `instance_id` captured under
+///   `.reset.lock` (refusing mismatched instances and never sending unpinned
+///   IPC when no instance was running under `.reset.lock`).
+/// - `finish_call_request_checked_with_pin_outcome` distinguishes `Skipped`
+///   (deleted/replaced/reset chamber) from `Finalized`, so stale outbound-call
+///   finalization emits ZERO SSE completion events.
+#[tokio::test]
+async fn round66_voice_todo_instance_binding_and_skipped_call_outcome() {
+    use cryochamber::call_request::{
+        claim_call_request, create_call_request, finish_call_request_checked_with_pin_outcome,
+        CallRequestStatus, CallUrgency, ClaimOutcome, FinishCallRequestOutcome,
+    };
+    use cryochamber::hub::voice::config::{OutboundCallConfig, SearchConfig};
+    use cryochamber::hub::voice::tools::{execute_tool, ToolExecCtx};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let now = chrono::Local::now().naive_local();
+
+    // 1. R66-P2-11: Voice `add_todo` binds IPC to the `instance_id` read under
+    //    `.reset.lock`. If a daemon socket is running with a DIFFERENT instance
+    //    ID (e.g. post-reset daemon) while pre-reset state recorded `old-inst`,
+    //    IPC is rejected with "Daemon instance mismatch" (and never falls back
+    //    to mutating the new generation!). And if `timer.json` has `instance_id:
+    //    None`, `add_todo` skips unpinned IPC entirely!
+    {
+        let ws = tmp.path().join("r66-todo-ws");
+        let ch = ws.join("alpha");
+        std::fs::create_dir_all(ch.join(".cryo")).unwrap();
+        std::fs::write(ch.join("cryo.toml"), "agent = \"/bin/sh -c true\"\n").unwrap();
+        std::fs::write(ch.join("plan.md"), "# alpha\n").unwrap();
+
+        let orig_gen = cryochamber::lifecycle::chamber_generation(&ch);
+        let orig_pin = cryochamber::lifecycle::ChamberDirPin::capture(&ch).unwrap();
+
+        // Bind a real socket server advertising `new-inst`, while `timer.json`
+        // holds `old-inst` (simulating a daemon instance mismatch on IPC).
+        let old_state = cryochamber::state::CryoState {
+            session_number: 1,
+            pid: Some(std::process::id()),
+            agent_override: None,
+            max_session_duration_override: None,
+            instance_id: Some("old-inst".into()),
+            run_id: Some("run-old".into()),
+            session_active: false,
+            previous_session_crashed: false,
+        };
+        cryochamber::state::save_state(&cryochamber::state::state_path(&ch), &old_state).unwrap();
+
+        let sock_path = cryochamber::socket::socket_path(&ch);
+        let server = cryochamber::socket::SocketServer::bind(&sock_path).unwrap();
+        let srv_handle = std::thread::spawn(move || match server.accept_one(Some("new-inst")) {
+            Ok(Some((_req, responder))) => {
+                let _ = responder.respond(&cryochamber::socket::Response {
+                    ok: true,
+                    message: "should not happen".into(),
+                });
+                true
+            }
+            Ok(None) | Err(_) => false,
+        });
+
+        let app = Arc::new(AppState::new(ws.clone()));
+        let project = Arc::new(ProjectContext::load(ch.clone(), "alpha".into()));
+        let ctx = ToolExecCtx {
+            chamber_id: "alpha".into(),
+            chamber_dir_pin: Some(orig_pin),
+            chamber_generation: orig_gen,
+            caller_name: "Owner".into(),
+            call_id: "call-r66-p2-11".into(),
+            is_owner: true,
+            can_act: true,
+            auth_role: None,
+            auth_ctx: None,
+            bearer: None,
+            delegated_log: Arc::new(Mutex::new(Vec::new())),
+            created_todos_log: Arc::new(Mutex::new(Vec::new())),
+            mutation_tracker: Default::default(),
+            project,
+            search: SearchConfig::default(),
+            app,
+        };
+
+        let out = execute_tool(
+            &ctx,
+            "add_todo",
+            r#"{"text":"Must not hit new instance","at":"+10 minutes"}"#,
+        )
+        .await;
+        assert!(
+            out.output.contains("Failed to add TODO")
+                && out.output.contains("Daemon instance mismatch"),
+            "R66-P2-11: mismatched daemon instance must fail closed without falling back: {}",
+            out.output
+        );
+        assert!(
+            cryochamber::chamber_status::todos(&ch).is_empty(),
+            "R66-P2-11: rejected TODO must not be persisted"
+        );
+        // Server rejects mismatched instance inside `accept_one`, returning Ok(None).
+        let _ = srv_handle.join().unwrap();
+
+        // Now verify `instance_id: None` skips unpinned IPC even if a live
+        // socket exists, and writes cleanly via the guarded `.reset.lock` path!
+        let stopped_state = cryochamber::state::CryoState {
+            instance_id: None,
+            pid: None,
+            ..old_state
+        };
+        cryochamber::state::save_state(&cryochamber::state::state_path(&ch), &stopped_state)
+            .unwrap();
+        let _server_unpinned = cryochamber::socket::SocketServer::bind(&sock_path).unwrap();
+        let direct_start = std::time::Instant::now();
+        let out_direct = execute_tool(
+            &ctx,
+            "add_todo",
+            r#"{"text":"Guarded direct write","at":"+15 minutes"}"#,
+        )
+        .await;
+        assert!(
+            direct_start.elapsed() < std::time::Duration::from_secs(1),
+            "R66-P2-11: unpinned state must skip socket IPC immediately instead of waiting on an unaccepted socket"
+        );
+        assert!(
+            !out_direct.output.contains("Failed to add TODO"),
+            "R66-P2-11: unpinned state should use guarded direct fallback cleanly: {}",
+            out_direct.output
+        );
+        assert_eq!(cryochamber::chamber_status::todos(&ch).len(), 1);
+
+        // After a chamber reset rotates generation, `add_todo` MUST reject
+        // even with a live socket listening on the new generation!
+        cryochamber::lifecycle::archive_runtime(&ch).unwrap();
+        let out_after_reset = execute_tool(
+            &ctx,
+            "add_todo",
+            r#"{"text":"Must not hit reset generation","at":"+20 minutes"}"#,
+        )
+        .await;
+        assert!(
+            out_after_reset.output.contains("Failed to add TODO")
+                && out_after_reset.output.contains("reset"),
+            "R66-P2-11: post-reset add_todo must be rejected: {}",
+            out_after_reset.output
+        );
+        assert!(
+            cryochamber::chamber_status::todos(&ch).is_empty(),
+            "R66-P2-11: post-reset generation must receive ZERO stale TODOs"
+        );
+
+        // R67-P2-10: Malformed `timer.json` MUST propagate an error instead of
+        // falling back to direct `todo.json` write, AND a held `.daemon.lock`
+        // (live daemon without reachable socket) MUST refuse direct bypass!
+        let ws2 = tmp.path().join("r67-p2-10-ws");
+        let ch2 = ws2.join("beta");
+        std::fs::create_dir_all(ch2.join(".cryo")).unwrap();
+        std::fs::write(ch2.join("cryo.toml"), "agent = \"/bin/sh -c true\"\n").unwrap();
+        std::fs::write(ch2.join("plan.md"), "# beta\n").unwrap();
+        let pin2 = cryochamber::lifecycle::ChamberDirPin::capture(&ch2).unwrap();
+        let gen2 = cryochamber::lifecycle::chamber_generation(&ch2);
+        let ctx2 = ToolExecCtx {
+            chamber_id: "beta".into(),
+            chamber_dir_pin: Some(pin2),
+            chamber_generation: gen2,
+            caller_name: "Owner".into(),
+            call_id: "call-r67-p2-10".into(),
+            is_owner: true,
+            can_act: true,
+            auth_role: None,
+            auth_ctx: None,
+            bearer: None,
+            delegated_log: Arc::new(Mutex::new(Vec::new())),
+            created_todos_log: Arc::new(Mutex::new(Vec::new())),
+            mutation_tracker: Default::default(),
+            project: Arc::new(ProjectContext::load(ch2.clone(), "beta".into())),
+            search: SearchConfig::default(),
+            app: Arc::new(AppState::new(ws2)),
+        };
+
+        // Case A: Corrupt timer.json -> fail closed!
+        std::fs::write(ch2.join("timer.json"), "{not-valid-json").unwrap();
+        let out_corrupt = execute_tool(
+            &ctx2,
+            "add_todo",
+            r#"{"text":"Must not bypass corrupt state","at":"+10 minutes"}"#,
+        )
+        .await;
+        assert!(
+            out_corrupt.output.contains("Failed to add TODO")
+                && out_corrupt.output.contains("timer.json"),
+            "R67-P2-10: corrupt timer.json must propagate error instead of bypassing daemon: {}",
+            out_corrupt.output
+        );
+        assert!(cryochamber::chamber_status::todos(&ch2).is_empty());
+
+        // Case B: Valid stopped timer.json, but `.cryo/.daemon.lock` is held
+        // (daemon just started / running) -> refuse direct bypass!
+        std::fs::remove_file(ch2.join("timer.json")).unwrap();
+        let _live_daemon_lock = cryochamber::persistence::FileLock::lock_exclusive(
+            &cryochamber::lifecycle::daemon_lock_path(&ch2),
+        )
+        .unwrap();
+        let out_locked = execute_tool(
+            &ctx2,
+            "add_todo",
+            r#"{"text":"Must not bypass held daemon lock","at":"+10 minutes"}"#,
+        )
+        .await;
+        assert!(
+            out_locked.output.contains("Failed to add TODO")
+                && out_locked.output.contains("refusing to bypass daemon IPC"),
+            "R67-P2-10: held .daemon.lock must block direct todo.json bypass: {}",
+            out_locked.output
+        );
+        assert!(cryochamber::chamber_status::todos(&ch2).is_empty());
+    }
+
+    // 2. R66-P3-4: `finish_call_request_checked_with_pin_outcome` returns
+    //    `Skipped` on deleted/replaced/reset chambers and `Finalized` on genuine
+    //    transitions, so `OutboundCallGuard` never broadcasts stale SSE events!
+    {
+        let ch = tmp.path().join("r66-p3-4-outcome");
+        std::fs::create_dir_all(&ch).unwrap();
+        std::fs::write(ch.join("cryo.toml"), "agent = \"/bin/sh -c true\"\n").unwrap();
+        let cfg = OutboundCallConfig {
+            min_interval_secs: 0,
+            ring_timeout_secs: 120,
+            ..Default::default()
+        };
+        let req_real = create_call_request(
+            &ch,
+            "Real transition",
+            "Body",
+            &[],
+            CallUrgency::Normal,
+            now,
+            &cfg,
+        )
+        .unwrap();
+        let ClaimOutcome::Claimed(claimed_real) =
+            claim_call_request(&ch, &req_real.id, now, false).unwrap()
+        else {
+            panic!("expected Claimed");
+        };
+        let pin = cryochamber::lifecycle::ChamberDirPin::capture(&ch).unwrap();
+        let gen0 = cryochamber::lifecycle::chamber_generation(&ch);
+
+        // Genuine Completed transition -> `Finalized(None)` (NOT Skipped!).
+        let outcome_real = finish_call_request_checked_with_pin_outcome(
+            &ch,
+            Some(&pin),
+            &claimed_real.id,
+            claimed_real.reservation_id.as_deref(),
+            CallRequestStatus::Completed,
+            Some(&gen0),
+            now,
+        )
+        .unwrap();
+        assert!(
+            matches!(outcome_real, FinishCallRequestOutcome::Finalized(None)),
+            "R66-P3-4: genuine Completed transition must return Finalized(None), got {outcome_real:?}"
+        );
+
+        // Repeating finalization on already-Completed request -> `Skipped`!
+        let outcome_dup = finish_call_request_checked_with_pin_outcome(
+            &ch,
+            Some(&pin),
+            &claimed_real.id,
+            claimed_real.reservation_id.as_deref(),
+            CallRequestStatus::Completed,
+            Some(&gen0),
+            now,
+        )
+        .unwrap();
+        assert!(
+            matches!(outcome_dup, FinishCallRequestOutcome::Skipped),
+            "R66-P3-4: already-settled request must return Skipped, got {outcome_dup:?}"
+        );
+
+        // Seed a second claimed call, then reset the chamber -> `Skipped`!
+        let req_reset = create_call_request(
+            &ch,
+            "Before reset",
+            "Body",
+            &[],
+            CallUrgency::Normal,
+            now,
+            &cfg,
+        )
+        .unwrap();
+        let ClaimOutcome::Claimed(claimed_reset) =
+            claim_call_request(&ch, &req_reset.id, now, false).unwrap()
+        else {
+            panic!("expected Claimed");
+        };
+        cryochamber::lifecycle::archive_runtime(&ch).unwrap();
+        let outcome_reset = finish_call_request_checked_with_pin_outcome(
+            &ch,
+            Some(&pin),
+            &claimed_reset.id,
+            claimed_reset.reservation_id.as_deref(),
+            CallRequestStatus::Missed,
+            Some(&gen0),
+            now,
+        )
+        .unwrap();
+        assert!(
+            matches!(outcome_reset, FinishCallRequestOutcome::Skipped),
+            "R66-P3-4: post-reset stale finalization must return Skipped, got {outcome_reset:?}"
+        );
+    }
+}
+
+/// Round 68 voice regressions:
+/// - R68-P2-14: Ticket minted on a brand-new chamber (empty generation `""`)
+///   MUST be rejected at WebSocket admission after the first `reset_chamber`
+///   (`409 Conflict`) AND after a same-path directory replacement (`409 Conflict`).
+/// - R68-P2-15: Corrupt non-UTF-8 `.cryo/generation` fails closed on `add_todo`,
+///   `delegate_to_agent`, and `finish_call_request_checked_with_pin_outcome`
+///   instead of collapsing to `""`.
+#[tokio::test]
+async fn round68_voice_ticket_first_reset_dir_swap_and_corrupt_generation() {
+    use cryochamber::call_request::{
+        claim_call_request, create_call_request, finish_call_request_checked_with_pin_outcome,
+        CallRequestStatus, CallUrgency, ClaimOutcome,
+    };
+    use cryochamber::hub::voice::config::{OutboundCallConfig, SearchConfig};
+    use cryochamber::hub::voice::tools::{execute_tool, ToolExecCtx};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let chamber_id = make_chamber(&ws, "fresh-chamber", vec![]);
+    let ch = ws.join("fresh-chamber");
+    // Brand-new chamber has NO `.cryo/generation` file yet (generation == "").
+    assert_eq!(
+        cryochamber::lifecycle::chamber_generation_checked(&ch).unwrap(),
+        ""
+    );
+
+    let recorded = Arc::new(MockRecorded::default());
+    let voice_hub = Arc::new(VoiceHub::with_factory(
+        Arc::new(MockVoiceFactory {
+            recorded,
+            scenario: MockScenario::ReadyOnly,
+        }),
+        VoiceConfig::default(),
+    ));
+    let app = Arc::new(AppState::local_only(ws.clone()).with_voice(voice_hub));
+    app.refresh();
+    let router = cryochamber::hub::build_router_with_config(app.clone(), HubConfig::default());
+
+    // 1a. Mint ticket BEFORE first reset (`generation == ""`).
+    let (st, ticket_json) = http_req(
+        &router,
+        "POST",
+        &format!("/api/chambers/{chamber_id}/voice/ticket"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ticket1 = ticket_json["ticket"].as_str().unwrap().to_string();
+
+    // Perform the FIRST reset (rotates generation from `""` -> `<uuid>`).
+    cryochamber::lifecycle::archive_runtime(&ch).unwrap();
+    assert!(!cryochamber::lifecycle::chamber_generation_checked(&ch)
+        .unwrap()
+        .is_empty());
+
+    // Attempt WS admission with pre-first-reset ticket -> MUST return 409!
+    let (ws_st1, _) = http_req(
+        &router,
+        "GET",
+        &format!("/api/chambers/{chamber_id}/voice?ticket={ticket1}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        ws_st1,
+        StatusCode::CONFLICT,
+        "R68-P2-14: ticket minted before first reset MUST be rejected at WS admission"
+    );
+
+    // 1b. Mint second ticket, then replace chamber directory at same pathname -> 409!
+    let (st2, ticket2_json) = http_req(
+        &router,
+        "POST",
+        &format!("/api/chambers/{chamber_id}/voice/ticket"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    let ticket2 = ticket2_json["ticket"].as_str().unwrap().to_string();
+    let moved_ch = tmp.path().join("moved-fresh-chamber");
+    std::fs::rename(&ch, &moved_ch).unwrap();
+    std::fs::create_dir_all(&ch).unwrap();
+    std::fs::write(ch.join("cryo.toml"), "agent = \"/bin/sh -c true\"\n").unwrap();
+    let (ws_st2, _) = http_req(
+        &router,
+        "GET",
+        &format!("/api/chambers/{chamber_id}/voice?ticket={ticket2}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        ws_st2,
+        StatusCode::CONFLICT,
+        "R68-P2-14: ticket minted before same-path directory replacement MUST be rejected at WS admission"
+    );
+
+    // 2. R68-P2-15: Corrupt non-UTF-8 `.cryo/generation` fails closed on
+    //    `add_todo`, `delegate_to_agent`, and `finish_call_request_checked_with_pin_outcome`
+    //    instead of collapsing to `""`!
+    let ch_corrupt = ws.join("corrupt-gen");
+    std::fs::create_dir_all(ch_corrupt.join(".cryo")).unwrap();
+    std::fs::write(
+        ch_corrupt.join("cryo.toml"),
+        "agent = \"/bin/sh -c true\"\n",
+    )
+    .unwrap();
+    std::fs::write(ch_corrupt.join("plan.md"), "# Plan\n").unwrap();
+    let now = chrono::Local::now().naive_local();
+    let cfg = OutboundCallConfig {
+        min_interval_secs: 0,
+        ring_timeout_secs: 120,
+        ..Default::default()
+    };
+    let req = create_call_request(
+        &ch_corrupt,
+        "Before corruption",
+        "Body",
+        &[],
+        CallUrgency::Normal,
+        now,
+        &cfg,
+    )
+    .unwrap();
+    let ClaimOutcome::Claimed(claimed) =
+        claim_call_request(&ch_corrupt, &req.id, now, false).unwrap()
+    else {
+        panic!("expected Claimed");
+    };
+    std::fs::write(ch_corrupt.join(".cryo/generation"), [0xff, 0xfe]).unwrap();
+    let pin_c = cryochamber::lifecycle::ChamberDirPin::capture(&ch_corrupt).unwrap();
+    let ctx_c = ToolExecCtx {
+        chamber_id: "corrupt".into(),
+        chamber_dir_pin: Some(pin_c.clone()),
+        chamber_generation: String::new(),
+        caller_name: "Owner".into(),
+        call_id: "call-r68".into(),
+        is_owner: true,
+        can_act: true,
+        auth_role: None,
+        auth_ctx: None,
+        bearer: None,
+        delegated_log: Arc::new(Mutex::new(Vec::new())),
+        created_todos_log: Arc::new(Mutex::new(Vec::new())),
+        mutation_tracker: Default::default(),
+        project: Arc::new(ProjectContext::load(ch_corrupt.clone(), "corrupt".into())),
+        search: SearchConfig::default(),
+        app: app.clone(),
+    };
+    let todo_out = execute_tool(
+        &ctx_c,
+        "add_todo",
+        r#"{"text":"Must fail on corrupt generation","at":"+10 minutes"}"#,
+    )
+    .await;
+    assert!(
+        todo_out.output.contains("Failed to add TODO"),
+        "R68-P2-15: corrupt generation must fail add_todo: {}",
+        todo_out.output
+    );
+    let del_out = execute_tool(
+        &ctx_c,
+        "delegate_to_agent",
+        r#"{"summary":"s","instruction":"do work"}"#,
+    )
+    .await;
+    assert!(
+        del_out
+            .output
+            .contains("Error inspecting chamber generation"),
+        "R68-P2-15: corrupt generation must fail delegate_to_agent: {}",
+        del_out.output
+    );
+    assert!(cryochamber::chamber_status::todos(&ch_corrupt).is_empty());
+    let fin_err = finish_call_request_checked_with_pin_outcome(
+        &ch_corrupt,
+        Some(&pin_c),
+        &claimed.id,
+        claimed.reservation_id.as_deref(),
+        CallRequestStatus::Completed,
+        Some(""),
+        now,
+    )
+    .expect_err("R68-P2-15: corrupt generation must fail finish_call_request instead of matching empty generation");
+    assert!(
+        format!("{fin_err:#}").contains("generation"),
+        "unexpected error: {fin_err:#}"
+    );
+
+    // 3. R69-P2-13 & R69-P2-14:
+    //    - Rejecting a voice ticket after a same-path chamber replacement
+    //      (where the replacement chamber holds a copy of the reserved
+    //      request!) MUST NOT mutate the replacement chamber's request!
+    //    - `commit_call_request_claim_checked_with_pin` MUST return `false`
+    //      after generation rotates (leaving `reservation_expires_at` intact)!
+    {
+        use cryochamber::call_request::{
+            commit_call_request_claim_checked_with_pin, reserve_call_request, CallRequest,
+        };
+        let load_req = |dir: &std::path::Path, id: &str| -> CallRequest {
+            let raw =
+                std::fs::read_to_string(dir.join(format!("calls/requests/{id}.json"))).unwrap();
+            serde_json::from_str(&raw).unwrap()
+        };
+        let ws_r69 = tmp.path().join("ws-r69-voice");
+        std::fs::create_dir_all(&ws_r69).unwrap();
+        let ch_id = make_chamber(&ws_r69, "orig", vec![]);
+        let ch_orig = ws_r69.join("orig");
+        let req = create_call_request(
+            &ch_orig,
+            "Alert",
+            "Body",
+            &[],
+            CallUrgency::Normal,
+            now,
+            &cfg,
+        )
+        .unwrap();
+        let voice_hub2 = Arc::new(VoiceHub::with_factory(
+            Arc::new(MockVoiceFactory {
+                recorded: Arc::new(MockRecorded::default()),
+                scenario: MockScenario::ReadyOnly,
+            }),
+            VoiceConfig::default(),
+        ));
+        let app2 = Arc::new(AppState::local_only(ws_r69.clone()).with_voice(voice_hub2));
+        app2.refresh();
+        let router2 =
+            cryochamber::hub::build_router_with_config(app2.clone(), HubConfig::default());
+
+        let (mint_st, mint_v) = http_req(
+            &router2,
+            "POST",
+            &format!("/api/chambers/{ch_id}/voice/ticket"),
+            None,
+            Some(json!({ "call_request_id": req.id })),
+        )
+        .await;
+        assert_eq!(mint_st, StatusCode::OK);
+        let tok = mint_v["ticket"].as_str().unwrap().to_string();
+
+        // Copy the entire chamber (including the reserved request file!) into
+        // a replacement directory and swap it into `ch_orig`!
+        let ch_copy = tmp.path().join("orig-copy");
+        std::fs::create_dir_all(ch_copy.join("calls/requests")).unwrap();
+        std::fs::copy(ch_orig.join("cryo.toml"), ch_copy.join("cryo.toml")).unwrap();
+        std::fs::copy(
+            ch_orig.join(format!("calls/requests/{}.json", req.id)),
+            ch_copy.join(format!("calls/requests/{}.json", req.id)),
+        )
+        .unwrap();
+        let ch_moved = tmp.path().join("orig-moved");
+        std::fs::rename(&ch_orig, &ch_moved).unwrap();
+        std::fs::rename(&ch_copy, &ch_orig).unwrap();
+
+        let (ws_st, _) = http_req(
+            &router2,
+            "GET",
+            &format!("/api/chambers/{ch_id}/voice?ticket={tok}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(ws_st, StatusCode::CONFLICT);
+        let repl_req = load_req(&ch_orig, &req.id);
+        assert_eq!(
+            repl_req.status,
+            CallRequestStatus::Claimed,
+            "R69-P2-13: rejected stale ticket MUST NOT mutate replacement chamber's call request!"
+        );
+        assert!(
+            repl_req.reservation_id.is_some(),
+            "R69-P2-13: replacement chamber's reservation_id must stay intact!"
+        );
+
+        // R69-P2-14: Generation rotation rejects `commit_call_request_claim_checked_with_pin`!
+        let ch_gen = tmp.path().join("r69-p2-14-gen");
+        std::fs::create_dir_all(&ch_gen).unwrap();
+        std::fs::write(ch_gen.join("cryo.toml"), "agent = \"/bin/sh -c true\"\n").unwrap();
+        let req2 = create_call_request(
+            &ch_gen,
+            "Check",
+            "Body",
+            &[],
+            CallUrgency::Normal,
+            now,
+            &cfg,
+        )
+        .unwrap();
+        let ClaimOutcome::Claimed(res2) =
+            reserve_call_request(&ch_gen, &req2.id, now, 60, false).unwrap()
+        else {
+            panic!("expected Claimed");
+        };
+        let pin2 = cryochamber::lifecycle::ChamberDirPin::capture(&ch_gen).unwrap();
+        let gen0 = cryochamber::lifecycle::chamber_generation_checked(&ch_gen).unwrap();
+        // Keep the request file to isolate the generation check from the
+        // missing-request check.
+        std::fs::create_dir_all(ch_gen.join(".cryo")).unwrap();
+        std::fs::write(ch_gen.join(".cryo/generation"), "rotated-gen-r69\n").unwrap();
+        let committed = commit_call_request_claim_checked_with_pin(
+            &ch_gen,
+            Some(&pin2),
+            &res2.id,
+            res2.reservation_id.as_deref().unwrap(),
+            Some(&gen0),
+        )
+        .unwrap();
+        assert!(
+            !committed,
+            "R69-P2-14: claim commitment must reject after generation rotation!"
+        );
+        let after_req2 = load_req(&ch_gen, &req2.id);
+        assert!(
+            after_req2.reservation_expires_at.is_some(),
+            "R69-P2-14: rejected claim commit must NOT clear reservation_expires_at!"
+        );
+    }
+}
+
+/// Round 70 Batch 4 regression suite:
+/// - R70-P2-16: Initial call reservation runs under `.reset.lock` ->
+///   `.call-requests.lock` with pinned directory + checked generation, rejecting
+///   a same-path chamber A -> B replacement while `.call-requests.lock` is held
+///   and leaving B's ringing request untouched!
+/// - R70-P2-18: Checked commit AND checked release sample effective wall-clock
+///   time AFTER acquiring BOTH `.reset.lock` and `.call-requests.lock` so lock
+///   contention past expiry rejects expired commitments AND transitions expired
+///   ringing requests to `Missed`!
+/// - R70-P2-19: Expired outbound voice ticket for chamber A with chamber A's
+///   `.reset.lock` held MUST NOT block ticket admission for unrelated chamber B
+///   (even on a single-worker Tokio runtime)!
+#[test]
+fn round70_voice_reservations_pinned_lock_expiry_and_nonblocking_cleanup() {
+    use cryochamber::call_request::{
+        commit_call_request_claim_checked_with_pin, create_call_request,
+        release_call_request_reservation_checked_with_pin, reserve_call_request_checked_with_pin,
+        CallRequest, CallRequestStatus, CallUrgency, ClaimOutcome, ReleaseOutcome,
+    };
+    use cryochamber::hub::voice::config::OutboundCallConfig;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let load_req = |dir: &std::path::Path, id: &str| -> CallRequest {
+        let raw = std::fs::read_to_string(dir.join(format!("calls/requests/{id}.json"))).unwrap();
+        serde_json::from_str(&raw).unwrap()
+    };
+
+    // 1. R70-P2-16: Hold chamber A's `.call-requests.lock`, start a voice
+    //    ticket request for A's ringing call, replace A with chamber B (having
+    //    a copy of the same ringing request!), release A's lock -> POST rejects
+    //    with 409 Conflict and B's ringing call stays Ringing with no reservation!
+    {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let ws = tmp.path().join("ws-r70-p2-16");
+            std::fs::create_dir_all(&ws).unwrap();
+            let ch_id = make_chamber(&ws, "alpha", vec![]);
+            let ch_a = ws.join("alpha");
+            let now = chrono::Local::now().naive_local();
+            let cfg = OutboundCallConfig::default();
+            let req = create_call_request(
+                &ch_a,
+                "Ring A",
+                "Body",
+                &[],
+                CallUrgency::Normal,
+                now,
+                &cfg,
+            )
+            .unwrap();
+
+            // Prepare replacement chamber B with a copy of the exact same ringing request!
+            let ch_b = tmp.path().join("alpha-repl-b");
+            std::fs::create_dir_all(ch_b.join("calls/requests")).unwrap();
+            std::fs::copy(ch_a.join("cryo.toml"), ch_b.join("cryo.toml")).unwrap();
+            std::fs::copy(
+                ch_a.join(format!("calls/requests/{}.json", req.id)),
+                ch_b.join(format!("calls/requests/{}.json", req.id)),
+            )
+            .unwrap();
+
+            let voice_hub = Arc::new(VoiceHub::with_factory(
+                Arc::new(MockVoiceFactory {
+                    recorded: Arc::new(MockRecorded::default()),
+                    scenario: MockScenario::ReadyOnly,
+                }),
+                VoiceConfig::default(),
+            ));
+            let app = Arc::new(AppState::local_only(ws.clone()).with_voice(voice_hub));
+            app.refresh();
+            let router =
+                cryochamber::hub::build_router_with_config(app.clone(), HubConfig::default());
+
+            // Hold chamber A's `.call-requests.lock` BEFORE requesting the ticket!
+            let lock_a = cryochamber::persistence::FileLock::lock_exclusive(
+                &ch_a.join(".cryo/.call-requests.lock"),
+            )
+            .unwrap();
+
+            let req_id_owned = req.id.clone();
+            let ch_id_owned = ch_id.clone();
+            let ticket_task = tokio::spawn(async move {
+                http_req(
+                    &router,
+                    "POST",
+                    &format!("/api/chambers/{ch_id_owned}/voice/ticket"),
+                    None,
+                    Some(json!({ "call_request_id": req_id_owned })),
+                )
+                .await
+            });
+
+            // Give `post_voice_ticket` time to capture A's pin/gen and block on A's lock.
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+            // Replace chamber A with chamber B at the exact same pathname, then unlock A.
+            let ch_a_moved = tmp.path().join("alpha-moved-old");
+            std::fs::rename(&ch_a, &ch_a_moved).unwrap();
+            std::fs::rename(&ch_b, &ch_a).unwrap();
+            drop(lock_a);
+
+            let (st, body) = ticket_task.await.unwrap();
+            assert_eq!(
+                st,
+                StatusCode::CONFLICT,
+                "R70-P2-16: same-path replacement while waiting on call-requests lock must fail with 409 Conflict, got {st} ({body})"
+            );
+            let b_req = load_req(&ch_a, &req.id);
+            assert_eq!(
+                b_req.status,
+                CallRequestStatus::Ringing,
+                "R70-P2-16: replacement chamber B's ringing request MUST NOT be marked Claimed!"
+            );
+            assert!(
+                b_req.reservation_id.is_none(),
+                "R70-P2-16: replacement chamber B must have no reservation_id!"
+            );
+        });
+    }
+
+    // 2. R70-P2-18: Lock contention on `.reset.lock` past reservation expiry
+    //    MUST cause `commit_call_request_claim_checked_with_pin` to reject AND
+    //    cause `release_call_request_reservation_checked_with_pin(..., None)`
+    //    to transition an expired ringing request to `Missed`!
+    {
+        let ch = tmp.path().join("r70-p2-18-commit-expiry");
+        std::fs::create_dir_all(ch.join(".cryo")).unwrap();
+        std::fs::write(ch.join("cryo.toml"), "agent = \"true\"\n").unwrap();
+        let now = chrono::Local::now().naive_local();
+        let cfg = OutboundCallConfig::default();
+        let req = create_call_request(
+            &ch,
+            "ExpireCommit",
+            "B",
+            &[],
+            CallUrgency::Normal,
+            now,
+            &cfg,
+        )
+        .unwrap();
+        let pin = cryochamber::lifecycle::ChamberDirPin::capture(&ch).unwrap();
+        let gen0 = cryochamber::lifecycle::chamber_generation_checked(&ch).unwrap();
+        let ClaimOutcome::Claimed(mut res) =
+            reserve_call_request_checked_with_pin(&ch, &pin, &req.id, Some(&gen0), 10, false)
+                .unwrap()
+        else {
+            panic!("expected Claimed");
+        };
+        // Shorten reservation deadline on disk to `now + 1s` so test completes fast!
+        let short_exp = (chrono::Local::now().naive_local() + chrono::TimeDelta::seconds(1))
+            .format("%Y-%m-%dT%H:%M:%S")
+            .to_string();
+        res.reservation_expires_at = Some(short_exp);
+        std::fs::write(
+            ch.join(format!("calls/requests/{}.json", res.id)),
+            serde_json::to_string_pretty(&res).unwrap(),
+        )
+        .unwrap();
+
+        let reset_lock = cryochamber::lifecycle::chamber_reset_lock(&ch).unwrap();
+        let ch_bg = ch.clone();
+        let pin_bg = pin.clone();
+        let req_id_bg = res.id.clone();
+        let res_id_bg = res.reservation_id.clone().unwrap();
+        let gen_bg = gen0.clone();
+        let handle = std::thread::spawn(move || {
+            commit_call_request_claim_checked_with_pin(
+                &ch_bg,
+                Some(&pin_bg),
+                &req_id_bg,
+                &res_id_bg,
+                Some(&gen_bg),
+            )
+            .unwrap()
+        });
+        // Hold `.reset.lock` until strictly AFTER `reservation_expires_at`!
+        std::thread::sleep(std::time::Duration::from_millis(1600));
+        drop(reset_lock);
+        let committed = handle.join().unwrap();
+        assert!(
+            !committed,
+            "R70-P2-18: commit blocked on .reset.lock past reservation expiry MUST return false!"
+        );
+
+        // Now verify release under `.reset.lock` contention transitions an
+        // expired ringing request to `Missed` instead of reviving `Ringing`!
+        let ch_rel = tmp.path().join("r70-p2-18-release-expiry");
+        std::fs::create_dir_all(ch_rel.join(".cryo")).unwrap();
+        std::fs::write(ch_rel.join("cryo.toml"), "agent = \"true\"\n").unwrap();
+        let now_rel = chrono::Local::now().naive_local();
+        let req_rel = create_call_request(
+            &ch_rel,
+            "ExpireRelease",
+            "B",
+            &[],
+            CallUrgency::Normal,
+            now_rel,
+            &cfg,
+        )
+        .unwrap();
+        let pin_rel = cryochamber::lifecycle::ChamberDirPin::capture(&ch_rel).unwrap();
+        let gen_rel = cryochamber::lifecycle::chamber_generation_checked(&ch_rel).unwrap();
+        let ClaimOutcome::Claimed(mut res_rel) = reserve_call_request_checked_with_pin(
+            &ch_rel,
+            &pin_rel,
+            &req_rel.id,
+            Some(&gen_rel),
+            60,
+            false,
+        )
+        .unwrap() else {
+            panic!("expected Claimed");
+        };
+        // Shorten the ringing request's `expires_at` to `now + 1s`!
+        let short_ring_exp = (chrono::Local::now().naive_local() + chrono::TimeDelta::seconds(1))
+            .format("%Y-%m-%dT%H:%M:%S")
+            .to_string();
+        res_rel.expires_at = short_ring_exp;
+        std::fs::write(
+            ch_rel.join(format!("calls/requests/{}.json", res_rel.id)),
+            serde_json::to_string_pretty(&res_rel).unwrap(),
+        )
+        .unwrap();
+
+        let reset_lock_rel = cryochamber::lifecycle::chamber_reset_lock(&ch_rel).unwrap();
+        let ch_r_bg = ch_rel.clone();
+        let pin_r_bg = pin_rel.clone();
+        let req_r_bg = res_rel.id.clone();
+        let res_r_bg = res_rel.reservation_id.clone().unwrap();
+        let gen_r_bg = gen_rel.clone();
+        let rel_handle = std::thread::spawn(move || {
+            release_call_request_reservation_checked_with_pin(
+                &ch_r_bg,
+                Some(&pin_r_bg),
+                &req_r_bg,
+                &res_r_bg,
+                Some(&gen_r_bg),
+                None,
+            )
+            .unwrap()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(1600));
+        drop(reset_lock_rel);
+        let rel_outcome = rel_handle.join().unwrap();
+        assert!(
+            matches!(rel_outcome, ReleaseOutcome::ExpiredToMissed(_)),
+            "R70-P2-18: release blocked on .reset.lock past ringing expiry MUST transition to Missed, got: {rel_outcome:?}"
+        );
+    }
+
+    // 3. R70-P2-19: Single-worker Tokio runtime! Chamber A has an expired
+    //    outbound ticket AND A's `.reset.lock` is held. Requesting a voice
+    //    ticket for unrelated chamber B MUST return 200 OK promptly without
+    //    stalling the single async worker thread!
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let ws = tmp.path().join("ws-r70-p2-19");
+            std::fs::create_dir_all(&ws).unwrap();
+            let ch_a_id = make_chamber(&ws, "chamber-a", vec![]);
+            let ch_b_id = make_chamber(&ws, "chamber-b", vec![]);
+            let ch_a = ws.join("chamber-a");
+            let now = chrono::Local::now().naive_local();
+            let cfg = OutboundCallConfig::default();
+            let req_a = create_call_request(
+                &ch_a,
+                "Ring A",
+                "Body",
+                &[],
+                CallUrgency::Normal,
+                now,
+                &cfg,
+            )
+            .unwrap();
+
+            let voice_hub = Arc::new(VoiceHub::with_factory(
+                Arc::new(MockVoiceFactory {
+                    recorded: Arc::new(MockRecorded::default()),
+                    scenario: MockScenario::ReadyOnly,
+                }),
+                VoiceConfig::default(),
+            ));
+            let app = Arc::new(AppState::local_only(ws.clone()).with_voice(voice_hub));
+            app.refresh();
+            let router =
+                cryochamber::hub::build_router_with_config(app.clone(), HubConfig::default());
+
+            // Mint outbound ticket for chamber A and backdate it so it is expired!
+            let (st_a, body_a) = http_req(
+                &router,
+                "POST",
+                &format!("/api/chambers/{ch_a_id}/voice/ticket"),
+                None,
+                Some(json!({ "call_request_id": req_a.id })),
+            )
+            .await;
+            assert_eq!(st_a, StatusCode::OK);
+            let tok_a = body_a["ticket"].as_str().unwrap().to_string();
+            app.voice.expire_ticket_for_test(&tok_a);
+
+            // Hold chamber A's `.reset.lock` on the main task (never released
+            // until AFTER chamber B finishes!).
+            let lock_a = cryochamber::lifecycle::chamber_reset_lock(&ch_a).unwrap();
+
+            // Request a voice ticket for UNRELATED chamber B on this single-
+            // worker runtime: if expired-ticket cleanup for A ran synchronously
+            // on the Tokio worker thread, this would DEADLOCK FOREVER!
+            let b_res = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                http_req(
+                    &router,
+                    "POST",
+                    &format!("/api/chambers/{ch_b_id}/voice/ticket"),
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .expect("R70-P2-19: unrelated chamber B ticket admission MUST NOT stall on chamber A's .reset.lock!");
+            assert_eq!(
+                b_res.0,
+                StatusCode::OK,
+                "R70-P2-19: chamber B ticket admission must succeed while A's .reset.lock is held"
+            );
+
+            // Release chamber A's lock and verify background blocking cleanup
+            // finishes releasing A's expired reservation cleanly!
+            drop(lock_a);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                let cur = load_req(&ch_a, &req_a.id);
+                if cur.status == CallRequestStatus::Ringing && cur.reservation_id.is_none() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let final_a = load_req(&ch_a, &req_a.id);
+            assert_eq!(
+                final_a.status,
+                CallRequestStatus::Ringing,
+                "R70-P2-19: background blocking worker must release A's expired reservation once A's lock frees"
+            );
+            assert!(final_a.reservation_id.is_none());
+        });
+    }
+}
+
+#[test]
+fn round78_p2_12_and_p2_13_voice_delegate_nonblocking_and_cancelled_todo_accounting() {
+    use cryochamber::hub::voice::config::SearchConfig;
+    use cryochamber::hub::voice::tools::{execute_tool, ToolExecCtx, VoiceMutationTracker};
+    use std::sync::Mutex;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let ws = tmp.path().join("ws-r78");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ch_id = make_chamber(&ws, "alpha", vec![]);
+        let ch = ws.join("alpha");
+        let pin = cryochamber::lifecycle::ChamberDirPin::capture(&ch).unwrap();
+        let gen = cryochamber::lifecycle::chamber_generation_checked(&ch).unwrap();
+        let app = Arc::new(AppState::local_only(ws.clone()));
+        app.refresh();
+
+        // 1. R78-P2-12: `delegate_to_agent` must NOT block the single-threaded
+        //    Tokio runtime while `.reset.lock` is held.
+        {
+            let lock = cryochamber::lifecycle::chamber_reset_lock(&ch).unwrap();
+            let delegated_log = Arc::new(Mutex::new(Vec::new()));
+            let tracker = Arc::new(VoiceMutationTracker::default());
+            let ctx = ToolExecCtx {
+                chamber_id: ch_id.clone(),
+                chamber_dir_pin: Some(pin.clone()),
+                chamber_generation: gen.clone(),
+                caller_name: "Owner".into(),
+                call_id: "call-r78-p2-12".into(),
+                is_owner: true,
+                can_act: true,
+                auth_role: None,
+                auth_ctx: None,
+                bearer: None,
+                delegated_log: delegated_log.clone(),
+                created_todos_log: Arc::new(Mutex::new(Vec::new())),
+                mutation_tracker: tracker.clone(),
+                project: Arc::new(ProjectContext::load(ch.clone(), "alpha".into())),
+                search: SearchConfig::default(),
+                app: app.clone(),
+            };
+
+            let delegate_task = tokio::spawn(async move {
+                execute_tool(
+                    &ctx,
+                    "delegate_to_agent",
+                    r#"{"summary":"Run benchmark","instruction":"Measure throughput"}"#,
+                )
+                .await
+            });
+
+            // Yield so `delegate_to_agent` enters its blocking lock wait, then
+            // prove a sibling async task runs promptly on the SAME single-thread runtime.
+            tokio::task::yield_now().await;
+            let sibling_ran = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                tokio::spawn(async { 42usize }),
+            )
+            .await
+            .expect("R78-P2-12: delegate_to_agent blocked the single-threaded Tokio runtime!")
+            .unwrap();
+            assert_eq!(sibling_ran, 42);
+            assert!(
+                !delegate_task.is_finished(),
+                "delegate worker should still be waiting on .reset.lock"
+            );
+
+            drop(lock);
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), delegate_task)
+                .await
+                .expect("delegate_to_agent should complete promptly once lock releases")
+                .unwrap();
+            assert!(
+                outcome.output.contains("Task queued in chamber inbox"),
+                "unexpected delegate output: {}",
+                outcome.output
+            );
+            assert_eq!(
+                delegated_log.lock().unwrap().as_slice(),
+                &["Run benchmark".to_string()]
+            );
+        }
+
+        // 2. R78-P2-13 (cancelled before commit): aborting `add_todo` and
+        //    cancelling `VoiceMutationTracker` while `.reset.lock` is held
+        //    prevents the TODO from being written after lock release.
+        {
+            let lock = cryochamber::lifecycle::chamber_reset_lock(&ch).unwrap();
+            let created_todos_log = Arc::new(Mutex::new(Vec::new()));
+            let tracker = Arc::new(VoiceMutationTracker::default());
+            let ctx = ToolExecCtx {
+                chamber_id: ch_id.clone(),
+                chamber_dir_pin: Some(pin.clone()),
+                chamber_generation: gen.clone(),
+                caller_name: "Owner".into(),
+                call_id: "call-r78-p2-13-cancel".into(),
+                is_owner: true,
+                can_act: true,
+                auth_role: None,
+                auth_ctx: None,
+                bearer: None,
+                delegated_log: Arc::new(Mutex::new(Vec::new())),
+                created_todos_log: created_todos_log.clone(),
+                mutation_tracker: tracker.clone(),
+                project: Arc::new(ProjectContext::load(ch.clone(), "alpha".into())),
+                search: SearchConfig::default(),
+                app: app.clone(),
+            };
+
+            let todo_task = tokio::spawn(async move {
+                execute_tool(
+                    &ctx,
+                    "add_todo",
+                    r#"{"text":"Should never commit after hangup","at":"+10 minutes"}"#,
+                )
+                .await
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+            // Mirror session teardown order: cancel -> abort -> join -> drain.
+            tracker.cancel();
+            todo_task.abort();
+            let _ = todo_task.await;
+            drop(lock);
+            tracker.drain().await;
+
+            assert!(
+                cryochamber::chamber_status::todos(&ch).is_empty(),
+                "R78-P2-13: cancelled unstarted TODO must NOT be written after hangup"
+            );
+            assert!(created_todos_log.lock().unwrap().is_empty());
+        }
+
+        // 3. R78-P2-13 (committed before teardown): aborting the async wrapper
+        //    right after the blocking worker commits still guarantees
+        //    `tracker.drain().await` captures the TODO in `created_todos_log`.
+        {
+            let created_todos_log = Arc::new(Mutex::new(Vec::new()));
+            let tracker = Arc::new(VoiceMutationTracker::default());
+            let ctx = ToolExecCtx {
+                chamber_id: ch_id,
+                chamber_dir_pin: Some(pin),
+                chamber_generation: gen,
+                caller_name: "Owner".into(),
+                call_id: "call-r78-p2-13-commit".into(),
+                is_owner: true,
+                can_act: true,
+                auth_role: None,
+                auth_ctx: None,
+                bearer: None,
+                delegated_log: Arc::new(Mutex::new(Vec::new())),
+                created_todos_log: created_todos_log.clone(),
+                mutation_tracker: tracker.clone(),
+                project: Arc::new(ProjectContext::load(ch.clone(), "alpha".into())),
+                search: SearchConfig::default(),
+                app,
+            };
+
+            let todo_task = tokio::spawn(async move {
+                execute_tool(
+                    &ctx,
+                    "add_todo",
+                    r#"{"text":"Committed before hangup","at":"+15 minutes"}"#,
+                )
+                .await
+            });
+            // Let the blocking worker finish committing while aborting the async
+            // wrapper immediately before it can process `done_rx` (or right as it completes).
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            todo_task.abort();
+            let _ = todo_task.await;
+            tracker.drain().await;
+
+            let disk_todos = cryochamber::chamber_status::todos(&ch);
+            let logged = created_todos_log.lock().unwrap();
+            assert_eq!(disk_todos.len(), 1);
+            assert_eq!(
+                logged.len(),
+                1,
+                "R78-P2-13: every committed TODO must be present in created_todos_log after drain"
+            );
+            assert_eq!(logged[0].text, "Committed before hangup");
+        }
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn round79_p2_10_and_p2_11_cancelled_drain_while_lock_held_and_ambiguous_todo_ipc_reconciliation() {
+    use cryochamber::hub::voice::config::SearchConfig;
+    use cryochamber::hub::voice::tools::{execute_tool, ToolExecCtx, VoiceMutationTracker};
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixListener;
+    use std::sync::Mutex;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let ws = tmp.path().join("ws-r79");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ch_id = make_chamber(&ws, "alpha", vec![]);
+        let ch = ws.join("alpha");
+        let pin = cryochamber::lifecycle::ChamberDirPin::capture(&ch).unwrap();
+        let gen = cryochamber::lifecycle::chamber_generation_checked(&ch).unwrap();
+        let app = Arc::new(AppState::local_only(ws.clone()));
+        app.refresh();
+
+        // 1. R79-P2-10: Cancel BOTH `add_todo` and `delegate_to_agent` while
+        //    `.reset.lock` REMAINS HELD continuously -> `tracker.drain().await`
+        //    MUST finish promptly without ever waiting for `.reset.lock`!
+        {
+            let lock = cryochamber::lifecycle::chamber_reset_lock(&ch).unwrap();
+            let tracker = Arc::new(VoiceMutationTracker::default());
+            let ctx1 = ToolExecCtx {
+                chamber_id: ch_id.clone(),
+                chamber_dir_pin: Some(pin.clone()),
+                chamber_generation: gen.clone(),
+                caller_name: "Owner".into(),
+                call_id: "call-r79-cancel-lock".into(),
+                is_owner: true,
+                can_act: true,
+                auth_role: None,
+                auth_ctx: None,
+                bearer: None,
+                delegated_log: Arc::new(Mutex::new(Vec::new())),
+                created_todos_log: Arc::new(Mutex::new(Vec::new())),
+                mutation_tracker: tracker.clone(),
+                project: Arc::new(ProjectContext::load(ch.clone(), "alpha".into())),
+                search: SearchConfig::default(),
+                app: app.clone(),
+            };
+            let ctx2 = ToolExecCtx {
+                chamber_id: ch_id.clone(),
+                chamber_dir_pin: Some(pin.clone()),
+                chamber_generation: gen.clone(),
+                caller_name: "Owner".into(),
+                call_id: "call-r79-cancel-lock".into(),
+                is_owner: true,
+                can_act: true,
+                auth_role: None,
+                auth_ctx: None,
+                bearer: None,
+                delegated_log: Arc::new(Mutex::new(Vec::new())),
+                created_todos_log: Arc::new(Mutex::new(Vec::new())),
+                mutation_tracker: tracker.clone(),
+                project: Arc::new(ProjectContext::load(ch.clone(), "alpha".into())),
+                search: SearchConfig::default(),
+                app: app.clone(),
+            };
+
+            let t1 = tokio::spawn(async move {
+                execute_tool(
+                    &ctx1,
+                    "add_todo",
+                    r#"{"text":"Must abort under held lock","at":"+10 minutes"}"#,
+                )
+                .await
+            });
+            let t2 = tokio::spawn(async move {
+                execute_tool(
+                    &ctx2,
+                    "delegate_to_agent",
+                    r#"{"summary":"Abort delegate","instruction":"Must abort under held lock"}"#,
+                )
+                .await
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+            tracker.cancel();
+            t1.abort();
+            t2.abort();
+            let _ = t1.await;
+            let _ = t2.await;
+
+            // Lock is STILL HELD here! `drain()` must finish well under 1s.
+            tokio::time::timeout(std::time::Duration::from_secs(1), tracker.drain())
+                .await
+                .expect("R79-P2-10: VoiceMutationTracker::drain() hung while .reset.lock remained held!");
+            drop(lock);
+            assert!(cryochamber::chamber_status::todos(&ch).is_empty());
+        }
+
+        // 2. R79-P2-11: Daemon receives `TodoAdd { op_id }`, persists the TODO
+        //    to `todo.json`, and drops the connection WITHOUT sending a reply
+        //    (ambiguous IPC EOF/error). `add_todo` MUST reconcile by `op_id`
+        //    and record the committed TODO in `created_todos_log` (exactly one
+        //    persisted TODO, never duplicated or omitted)!
+        {
+            let inst_id = "r79-drop-reply-daemon";
+            let state = cryochamber::state::CryoState {
+                session_number: 1,
+                pid: Some(std::process::id()),
+                agent_override: None,
+                max_session_duration_override: None,
+                instance_id: Some(inst_id.to_string()),
+                run_id: Some("run-r79".into()),
+                session_active: false,
+                previous_session_crashed: false,
+            };
+            cryochamber::state::save_state(&cryochamber::state::state_path(&ch), &state).unwrap();
+
+            let sock_path = cryochamber::socket::socket_path(&ch);
+            let _ = std::fs::remove_file(&sock_path);
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            let ch_srv = ch.clone();
+            let srv = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                let text = v["text"].as_str().unwrap().to_string();
+                let at = v["at"].as_str().unwrap().to_string();
+                let op_id = v["op_id"].as_str().map(str::to_string);
+                assert!(op_id.is_some(), "voice TodoAdd IPC must carry an op_id");
+                cryochamber::todo::TodoFile::new(ch_srv.join("todo.json"))
+                    .add_with_op_id(text, at, op_id)
+                    .unwrap();
+                // Drop socket WITHOUT writing a response line!
+            });
+
+            let created_todos_log = Arc::new(Mutex::new(Vec::new()));
+            let tracker = Arc::new(VoiceMutationTracker::default());
+            let ctx = ToolExecCtx {
+                chamber_id: ch_id,
+                chamber_dir_pin: Some(pin),
+                chamber_generation: gen,
+                caller_name: "Owner".into(),
+                call_id: "call-r79-p2-11".into(),
+                is_owner: true,
+                can_act: true,
+                auth_role: None,
+                auth_ctx: None,
+                bearer: None,
+                delegated_log: Arc::new(Mutex::new(Vec::new())),
+                created_todos_log: created_todos_log.clone(),
+                mutation_tracker: tracker.clone(),
+                project: Arc::new(ProjectContext::load(ch.clone(), "alpha".into())),
+                search: SearchConfig::default(),
+                app,
+            };
+
+            let out = execute_tool(
+                &ctx,
+                "add_todo",
+                r#"{"text":"Reconcile dropped reply","at":"+20 minutes"}"#,
+            )
+            .await;
+            srv.join().unwrap();
+            tracker.drain().await;
+
+            assert!(
+                out.output.contains("Added TODO #1"),
+                "ambiguous dropped-reply IPC must reconcile committed TODO by op_id: {}",
+                out.output
+            );
+            let todos_on_disk = cryochamber::chamber_status::todos(&ch);
+            assert_eq!(todos_on_disk.len(), 1);
+            let logged = created_todos_log.lock().unwrap();
+            assert_eq!(logged.len(), 1);
+            assert_eq!(logged[0].id, todos_on_disk[0].id);
+            assert_eq!(logged[0].text, "Reconcile dropped reply");
+        }
+
+        // Helper for deterministic, bounded non-blocking accepts on mock Unix
+        // daemon sockets so tests never hang on an unexpected client error
+        // (R81-P3-2).
+        fn accept_bounded(
+            listener: &UnixListener,
+            timeout: Duration,
+        ) -> std::os::unix::net::UnixStream {
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        return stream;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "timed out waiting for mock daemon Unix connection"
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("mock daemon accept failed: {e}"),
+                }
+            }
+        }
+
+        // 2. R80-P2-10 & R81-P3-2: Daemon receives `TodoAdd { op_id }` BEFORE
+        //    the per-call IPC deadline, holds the reply until the client times
+        //    out, misses the initial receipt check, and connects for the
+        //    daemon-serialized `Ping` barrier — ONLY THEN commits `todo.json`
+        //    and answers `pong`. Uses per-call `execute_tool_with_ipc_timeout`
+        //    and deterministic connection-barrier sync (zero sleeps, zero
+        //    process-global state).
+        {
+            let ch2 = ws.join("beta");
+            std::fs::create_dir_all(ch2.join(".cryo")).unwrap();
+            std::fs::write(ch2.join("cryo.toml"), "agent = \"/bin/sh\"\n").unwrap();
+            let app2 = Arc::new(AppState::local_only(ws.clone()));
+            app2.refresh();
+            let canon2 = ch2.canonicalize().unwrap();
+            let ch2_id = cryochamber::hub::discovery::encode_id(&canon2);
+            let pin2 = cryochamber::lifecycle::ChamberDirPin::capture(&canon2).unwrap();
+            let gen2 = cryochamber::lifecycle::chamber_generation_checked(&canon2).unwrap();
+
+            let inst_id = "r80-late-commit-daemon";
+            let state = cryochamber::state::CryoState {
+                session_number: 1,
+                pid: Some(std::process::id()),
+                agent_override: None,
+                max_session_duration_override: None,
+                instance_id: Some(inst_id.to_string()),
+                run_id: Some("run-r80".into()),
+                session_active: false,
+                previous_session_crashed: false,
+            };
+            cryochamber::state::save_state(&cryochamber::state::state_path(&canon2), &state)
+                .unwrap();
+
+            let sock_path = cryochamber::socket::socket_path(&canon2);
+            let _ = std::fs::remove_file(&sock_path);
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let ch_srv = canon2.clone();
+            let srv = std::thread::spawn(move || {
+                use std::io::Write;
+                // Connection 1: read `TodoAdd { op_id }` and hold it open
+                // without writing `todo.json` yet so client hits its 150ms
+                // per-call timeout and misses the first receipt lookup.
+                let stream1 = accept_bounded(&listener, Duration::from_secs(5));
+                let mut reader1 = BufReader::new(stream1);
+                let mut line1 = String::new();
+                reader1.read_line(&mut line1).unwrap();
+                let v: serde_json::Value = serde_json::from_str(line1.trim()).unwrap();
+                let text = v["text"].as_str().unwrap().to_string();
+                let at = v["at"].as_str().unwrap().to_string();
+                let op_id = v["op_id"].as_str().map(str::to_string);
+                assert!(op_id.is_some());
+
+                // Connection 2 (`Ping` barrier): accepting conn 2 proves
+                // deterministically that conn 1 timed out and the initial
+                // receipt check missed; NOW commit `todo.json` and reply `pong`.
+                let mut stream2 = accept_bounded(&listener, Duration::from_secs(5));
+                let mut reader2 = BufReader::new(stream2.try_clone().unwrap());
+                let mut line2 = String::new();
+                reader2.read_line(&mut line2).unwrap();
+                let v2: serde_json::Value = serde_json::from_str(line2.trim()).unwrap();
+                assert_eq!(v2["cmd"].as_str(), Some("ping"));
+                cryochamber::todo::TodoFile::new(ch_srv.join("todo.json"))
+                    .add_with_op_id(text, at, op_id)
+                    .unwrap();
+                drop(reader1);
+                writeln!(stream2, r#"{{"ok":true,"message":"pong"}}"#).unwrap();
+            });
+
+            let created_todos_log = Arc::new(Mutex::new(Vec::new()));
+            let tracker = Arc::new(VoiceMutationTracker::default());
+            let ctx = ToolExecCtx {
+                chamber_id: ch2_id,
+                chamber_dir_pin: Some(pin2),
+                chamber_generation: gen2,
+                caller_name: "Owner".into(),
+                call_id: "call-r80-p2-10".into(),
+                is_owner: true,
+                can_act: true,
+                auth_role: None,
+                auth_ctx: None,
+                bearer: None,
+                delegated_log: Arc::new(Mutex::new(Vec::new())),
+                created_todos_log: created_todos_log.clone(),
+                mutation_tracker: tracker.clone(),
+                project: Arc::new(ProjectContext::load(canon2.clone(), "beta".into())),
+                search: SearchConfig::default(),
+                app: app2,
+            };
+
+            let out = cryochamber::hub::voice::tools::execute_tool_with_ipc_timeout(
+                &ctx,
+                "add_todo",
+                r#"{"text":"Late commit reconciled","at":"+25 minutes"}"#,
+                Duration::from_millis(150),
+            )
+            .await;
+            srv.join().unwrap();
+            tracker.drain().await;
+
+            assert!(
+                out.output.contains("Added TODO #1"),
+                "late daemon commit after client IPC timeout must reconcile via Ping barrier: {}",
+                out.output
+            );
+            let todos_on_disk = cryochamber::chamber_status::todos(&canon2);
+            assert_eq!(todos_on_disk.len(), 1);
+            let logged = created_todos_log.lock().unwrap();
+            assert_eq!(logged.len(), 1);
+            assert_eq!(logged[0].text, "Late commit reconciled");
+        }
+
+        // 3. R81-P2-11: Daemon commits late TODO and answers `Ping` OK, but
+        //    `todo.json` cannot be inspected (interrupted CAS isolation dir) ->
+        //    MUST report an unresolved inspection error, NEVER claim that the
+        //    daemon confirmed no TODO was committed!
+        {
+            let ch3 = ws.join("gamma");
+            std::fs::create_dir_all(ch3.join(".cryo")).unwrap();
+            std::fs::write(ch3.join("cryo.toml"), "agent = \"/bin/sh\"\n").unwrap();
+            let app3 = Arc::new(AppState::local_only(ws.clone()));
+            app3.refresh();
+            let canon3 = ch3.canonicalize().unwrap();
+            let ch3_id = cryochamber::hub::discovery::encode_id(&canon3);
+            let pin3 = cryochamber::lifecycle::ChamberDirPin::capture(&canon3).unwrap();
+            let gen3 = cryochamber::lifecycle::chamber_generation_checked(&canon3).unwrap();
+
+            let state = cryochamber::state::CryoState {
+                session_number: 1,
+                pid: Some(std::process::id()),
+                agent_override: None,
+                max_session_duration_override: None,
+                instance_id: Some("r81-receipt-err-daemon".into()),
+                run_id: Some("run-r81".into()),
+                session_active: false,
+                previous_session_crashed: false,
+            };
+            cryochamber::state::save_state(&cryochamber::state::state_path(&canon3), &state)
+                .unwrap();
+
+            let sock_path = cryochamber::socket::socket_path(&canon3);
+            let _ = std::fs::remove_file(&sock_path);
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let ch_srv = canon3.clone();
+            let srv = std::thread::spawn(move || {
+                use std::io::Write;
+                let stream1 = accept_bounded(&listener, Duration::from_secs(5));
+                let mut reader1 = BufReader::new(stream1);
+                let mut line1 = String::new();
+                reader1.read_line(&mut line1).unwrap();
+                let v: serde_json::Value = serde_json::from_str(line1.trim()).unwrap();
+                let text = v["text"].as_str().unwrap().to_string();
+                let at = v["at"].as_str().unwrap().to_string();
+                let op_id = v["op_id"].as_str().map(str::to_string);
+
+                let mut stream2 = accept_bounded(&listener, Duration::from_secs(5));
+                let mut reader2 = BufReader::new(stream2.try_clone().unwrap());
+                let mut line2 = String::new();
+                reader2.read_line(&mut line2).unwrap();
+                let v2: serde_json::Value = serde_json::from_str(line2.trim()).unwrap();
+                assert_eq!(v2["cmd"].as_str(), Some("ping"));
+                // Commit the TODO, then isolate `todo.json` so receipt
+                // inspection fails with an I/O / CAS-isolation error!
+                cryochamber::todo::TodoFile::new(ch_srv.join("todo.json"))
+                    .add_with_op_id(text, at, op_id)
+                    .unwrap();
+                let iso = ch_srv.join(cryochamber::lifecycle::cas_isolation_dir_name("todo.json"));
+                std::fs::create_dir_all(&iso).unwrap();
+                std::fs::rename(ch_srv.join("todo.json"), iso.join("item")).unwrap();
+                drop(reader1);
+                writeln!(stream2, r#"{{"ok":true,"message":"pong"}}"#).unwrap();
+            });
+
+            let created_todos_log = Arc::new(Mutex::new(Vec::new()));
+            let tracker = Arc::new(VoiceMutationTracker::default());
+            let ctx = ToolExecCtx {
+                chamber_id: ch3_id,
+                chamber_dir_pin: Some(pin3),
+                chamber_generation: gen3,
+                caller_name: "Owner".into(),
+                call_id: "call-r81-p2-11".into(),
+                is_owner: true,
+                can_act: true,
+                auth_role: None,
+                auth_ctx: None,
+                bearer: None,
+                delegated_log: Arc::new(Mutex::new(Vec::new())),
+                created_todos_log: created_todos_log.clone(),
+                mutation_tracker: tracker.clone(),
+                project: Arc::new(ProjectContext::load(canon3.clone(), "gamma".into())),
+                search: SearchConfig::default(),
+                app: app3,
+            };
+
+            let out = cryochamber::hub::voice::tools::execute_tool_with_ipc_timeout(
+                &ctx,
+                "add_todo",
+                r#"{"text":"Uninspectable receipt","at":"+30 minutes"}"#,
+                Duration::from_millis(150),
+            )
+            .await;
+            srv.join().unwrap();
+            tracker.drain().await;
+
+            assert!(
+                !out.output.contains("daemon confirmed no TODO commit"),
+                "receipt inspection failure must NEVER claim confirmed non-commit: {}",
+                out.output
+            );
+            assert!(
+                out.output.contains("could not inspect")
+                    || out.output.contains("unresolved")
+                    || out.output.contains("uncertain"),
+                "receipt inspection failure must report unresolved error: {}",
+                out.output
+            );
+        }
+
+        // 4. R82-P2-14: Daemon commits late TODO, active agent removes that
+        //    TODO before the `Ping` barrier replies `pong` -> `find_by_op_id`
+        //    returns `Absent`, and `add_todo` MUST report an unresolved
+        //    outcome (NEVER claiming "daemon confirmed no TODO commit")!
+        {
+            let ch4 = ws.join("delta");
+            std::fs::create_dir_all(ch4.join(".cryo")).unwrap();
+            std::fs::write(ch4.join("cryo.toml"), "agent = \"/bin/sh\"\n").unwrap();
+            let app4 = Arc::new(AppState::local_only(ws.clone()));
+            app4.refresh();
+            let canon4 = ch4.canonicalize().unwrap();
+            let ch4_id = cryochamber::hub::discovery::encode_id(&canon4);
+            let pin4 = cryochamber::lifecycle::ChamberDirPin::capture(&canon4).unwrap();
+            let gen4 = cryochamber::lifecycle::chamber_generation_checked(&canon4).unwrap();
+
+            let state = cryochamber::state::CryoState {
+                session_number: 1,
+                pid: Some(std::process::id()),
+                agent_override: None,
+                max_session_duration_override: None,
+                instance_id: Some("r82-removed-before-ping".into()),
+                run_id: Some("run-r82".into()),
+                session_active: false,
+                previous_session_crashed: false,
+            };
+            cryochamber::state::save_state(&cryochamber::state::state_path(&canon4), &state)
+                .unwrap();
+
+            let sock_path = cryochamber::socket::socket_path(&canon4);
+            let _ = std::fs::remove_file(&sock_path);
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let ch_srv = canon4.clone();
+            let srv = std::thread::spawn(move || {
+                use std::io::Write;
+                let stream1 = accept_bounded(&listener, Duration::from_secs(5));
+                let mut reader1 = BufReader::new(stream1);
+                let mut line1 = String::new();
+                reader1.read_line(&mut line1).unwrap();
+                let v: serde_json::Value = serde_json::from_str(line1.trim()).unwrap();
+                let text = v["text"].as_str().unwrap().to_string();
+                let at = v["at"].as_str().unwrap().to_string();
+                let op_id = v["op_id"].as_str().map(str::to_string);
+
+                let mut stream2 = accept_bounded(&listener, Duration::from_secs(5));
+                let mut reader2 = BufReader::new(stream2.try_clone().unwrap());
+                let mut line2 = String::new();
+                reader2.read_line(&mut line2).unwrap();
+                let v2: serde_json::Value = serde_json::from_str(line2.trim()).unwrap();
+                assert_eq!(v2["cmd"].as_str(), Some("ping"));
+                // Daemon commits the TODO, then agent removes it BEFORE `pong`!
+                let todo_file = cryochamber::todo::TodoFile::new(ch_srv.join("todo.json"));
+                let added_id = todo_file.add_with_op_id(text, at, op_id).unwrap();
+                todo_file.remove(added_id).unwrap();
+                drop(reader1);
+                writeln!(stream2, r#"{{"ok":true,"message":"pong"}}"#).unwrap();
+            });
+
+            let created_todos_log = Arc::new(Mutex::new(Vec::new()));
+            let tracker = Arc::new(VoiceMutationTracker::default());
+            let ctx = ToolExecCtx {
+                chamber_id: ch4_id,
+                chamber_dir_pin: Some(pin4),
+                chamber_generation: gen4,
+                caller_name: "Owner".into(),
+                call_id: "call-r82-p2-14".into(),
+                is_owner: true,
+                can_act: true,
+                auth_role: None,
+                auth_ctx: None,
+                bearer: None,
+                delegated_log: Arc::new(Mutex::new(Vec::new())),
+                created_todos_log,
+                mutation_tracker: tracker.clone(),
+                project: Arc::new(ProjectContext::load(canon4.clone(), "delta".into())),
+                search: SearchConfig::default(),
+                app: app4,
+            };
+
+            let out = cryochamber::hub::voice::tools::execute_tool_with_ipc_timeout(
+                &ctx,
+                "add_todo",
+                r#"{"text":"Committed then removed","at":"+30 minutes"}"#,
+                Duration::from_millis(150),
+            )
+            .await;
+            srv.join().unwrap();
+            tracker.drain().await;
+
+            assert!(
+                !out.output.contains("daemon confirmed no TODO commit"),
+                "absent TODO receipt after Ping barrier must NEVER claim confirmed non-commit: {}",
+                out.output
+            );
+            assert!(
+                out.output.contains("unresolved"),
+                "absent TODO receipt after Ping barrier must report unresolved outcome: {}",
+                out.output
+            );
+        }
+    });
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn round81_p2_2_operator_ticket_pre_body_reset_and_summary_pending_reset_barrier() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tower::ServiceExt;
+
+    struct DelayedBodyStream {
+        started: Option<Arc<tokio::sync::Notify>>,
+        gate: tokio::sync::oneshot::Receiver<()>,
+        emitted: bool,
+    }
+    impl futures_util::Stream for DelayedBodyStream {
+        type Item = Result<axum::body::Bytes, std::io::Error>;
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            if let Some(notify) = self.started.take() {
+                notify.notify_one();
+            }
+            if self.emitted {
+                return Poll::Ready(None);
+            }
+            match Pin::new(&mut self.gate).poll(cx) {
+                Poll::Ready(_) => {
+                    self.emitted = true;
+                    Poll::Ready(Some(Ok(axum::body::Bytes::from_static(b"{}"))))
+                }
+                Poll::Pending => Poll::Pending,
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let chamber_id = make_chamber(&ws, "reset-barrier", vec![]);
+    let ch = ws.join("reset-barrier");
+
+    let recorded = Arc::new(MockRecorded::default());
+    let voice_hub = Arc::new(VoiceHub::with_factory(
+        Arc::new(MockVoiceFactory {
+            recorded,
+            scenario: MockScenario::ReadyOnly,
+        }),
+        VoiceConfig::default(),
+    ));
+    let app = Arc::new(AppState::local_only(ws.clone()).with_voice(voice_hub));
+    app.refresh();
+    let router = cryochamber::hub::build_router_with_config(app.clone(), HubConfig::default());
+
+    // 1. Operator-initiated `POST /api/chambers/{id}/voice/ticket` with a
+    //    delayed body: `CapturedVoiceTicketTarget` runs BEFORE body polling,
+    //    then chamber resets mid-body -> handler MUST reject with 409 Conflict!
+    let body_started = Arc::new(tokio::sync::Notify::new());
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
+    let stream = DelayedBodyStream {
+        started: Some(body_started.clone()),
+        gate: gate_rx,
+        emitted: false,
+    };
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("/api/chambers/{chamber_id}/voice/ticket"))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from_stream(stream))
+        .unwrap();
+    let router_for_req = router.clone();
+    let resp_task = tokio::spawn(async move { router_for_req.oneshot(req).await.unwrap() });
+
+    tokio::time::timeout(Duration::from_secs(3), body_started.notified())
+        .await
+        .expect("handler must finish FromRequestParts and begin reading body");
+
+    // Reset chamber while request body is in flight!
+    cryochamber::lifecycle::archive_runtime(&ch).unwrap();
+    let _ = gate_tx.send(());
+
+    let resp = tokio::time::timeout(Duration::from_secs(3), resp_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::CONFLICT,
+        "operator voice ticket whose body crossed a chamber reset MUST return 409 Conflict"
+    );
+
+    // 2. Pending `.cryo/reset-in-progress.json` marker blocks:
+    //    - fresh ticket minting (409)
+    //    - WS admission for an already-minted ticket (409)
+    //    - post-call `finalize_call` transcript + summary publication (`Ok(None)`,
+    //      zero outbox message, zero SSE).
+    app.refresh();
+    let (st_ok, ticket_json) = http_req(
+        &router,
+        "POST",
+        &format!("/api/chambers/{chamber_id}/voice/ticket"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK);
+    let minted_ticket = ticket_json["ticket"].as_str().unwrap().to_string();
+
+    let cur_gen = cryochamber::lifecycle::chamber_generation_checked(&ch).unwrap();
+    let pin = cryochamber::lifecycle::ChamberDirPin::capture(&ch).unwrap();
+    std::fs::create_dir_all(ch.join(".cryo")).unwrap();
+    std::fs::write(
+        ch.join(".cryo").join("reset-in-progress.json"),
+        r#"{"archive_name":"2026-06-01_12-00-00","generation_rotated":false}"#,
+    )
+    .unwrap();
+
+    let (st_mint_blocked, _) = http_req(
+        &router,
+        "POST",
+        &format!("/api/chambers/{chamber_id}/voice/ticket"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_mint_blocked, StatusCode::CONFLICT);
+
+    let (st_ws_blocked, _) = http_req(
+        &router,
+        "GET",
+        &format!("/api/chambers/{chamber_id}/voice?ticket={minted_ticket}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_ws_blocked, StatusCode::CONFLICT);
+
+    let mut sse_rx = app.tx.subscribe();
+    let record = cryochamber::hub::voice::summary::CallRecord {
+        call_id: "call-r81-p2-2".into(),
+        chamber_id: chamber_id.clone(),
+        chamber_dir: ch.clone(),
+        chamber_dir_pin: Some(pin),
+        chamber_name: "reset-barrier".into(),
+        chamber_generation: cur_gen.clone(),
+        caller: "Owner".into(),
+        started_at: chrono::Local::now().naive_local(),
+        duration_secs: 12,
+        turns: vec![cryochamber::hub::voice::summary::TranscriptTurn {
+            speaker: "Owner".into(),
+            text: "Must not write into half-reset chamber".into(),
+            timestamp: chrono::Local::now().naive_local(),
+        }],
+        cited_files: vec![],
+        cited_urls: vec![],
+        delegated_tasks: vec![],
+        created_todos: vec![],
+        call_request_id: None,
+        call_request_subject: None,
+    };
+    let summary_res = cryochamber::hub::voice::summary::finalize_call(record, None, app.tx.clone())
+        .await
+        .unwrap();
+    assert!(
+        summary_res.is_none(),
+        "finalize_call must skip writing when reset-in-progress.json is pending"
+    );
+    assert!(
+        !ch.join("calls").exists(),
+        "finalize_call must not write transcript into half-reset chamber"
+    );
+    assert!(
+        cryochamber::channel::MessageStore::new(ch.clone())
+            .read_outbox_named()
+            .unwrap_or_default()
+            .is_empty(),
+        "finalize_call must not publish summary into half-reset outbox"
+    );
+    assert!(sse_rx.try_recv().is_err());
+
+    // 3. R82-P2-3: Removing the reset marker and isolating `cryo.toml` while
+    //    `.cryo/.config.lock` is held MUST cause `finalize_call` to return `Err`
+    //    (never silently returning `Ok(None)` and discarding the transcript!).
+    //    Once `.config.lock` is released, `finalize_call` recovers `cryo.toml`
+    //    and publishes both transcript and summary cleanly!
+    std::fs::remove_file(ch.join(".cryo").join("reset-in-progress.json")).unwrap();
+    let pin2 = cryochamber::lifecycle::ChamberDirPin::capture(&ch).unwrap();
+    let cfg_lock = cryochamber::persistence::FileLock::lock_exclusive_in_existing_dir(
+        &ch,
+        &ch.join(".cryo").join(".config.lock"),
+    )
+    .unwrap();
+    let iso_cfg = ch.join(cryochamber::lifecycle::cas_isolation_dir_name("cryo.toml"));
+    std::fs::create_dir_all(&iso_cfg).unwrap();
+    std::fs::rename(ch.join("cryo.toml"), iso_cfg.join("item")).unwrap();
+
+    let mk_record = || cryochamber::hub::voice::summary::CallRecord {
+        call_id: "call-r82-p2-3".into(),
+        chamber_id: chamber_id.clone(),
+        chamber_dir: ch.clone(),
+        chamber_dir_pin: Some(pin2.clone()),
+        chamber_name: "reset-barrier".into(),
+        chamber_generation: cur_gen.clone(),
+        caller: "Owner".into(),
+        started_at: chrono::Local::now().naive_local(),
+        duration_secs: 15,
+        turns: vec![cryochamber::hub::voice::summary::TranscriptTurn {
+            speaker: "Owner".into(),
+            text: "Must survive concurrent settings CAS update".into(),
+            timestamp: chrono::Local::now().naive_local(),
+        }],
+        cited_files: vec![],
+        cited_urls: vec![],
+        delegated_tasks: vec![],
+        created_todos: vec![],
+        call_request_id: None,
+        call_request_subject: None,
+    };
+    let contended_res =
+        cryochamber::hub::voice::summary::finalize_call(mk_record(), None, app.tx.clone()).await;
+    assert!(
+        contended_res.is_err(),
+        "finalize_call must return Err instead of silently discarding transcript while .config.lock is held: {contended_res:?}"
+    );
+    drop(cfg_lock);
+    let recovered_res =
+        cryochamber::hub::voice::summary::finalize_call(mk_record(), None, app.tx.clone())
+            .await
+            .unwrap();
+    assert!(
+        recovered_res.is_some(),
+        "finalize_call must recover isolated cryo.toml once .config.lock releases and publish summary"
+    );
+    assert!(ch.join("cryo.toml").is_file());
+    assert!(!iso_cfg.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn round81_p2_3_cancelled_voice_mutation_exits_promptly_with_pending_reset_marker_and_held_lock(
+) {
+    use cryochamber::hub::voice::config::SearchConfig;
+    use cryochamber::hub::voice::tools::{execute_tool, ToolExecCtx, VoiceMutationTracker};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let chamber_id = make_chamber(&ws, "cancel-reset", vec![]);
+    let ch = ws.join("cancel-reset").canonicalize().unwrap();
+
+    let app = Arc::new(AppState::local_only(ws.clone()));
+    app.refresh();
+    let pin = cryochamber::lifecycle::ChamberDirPin::capture(&ch).unwrap();
+    let gen = cryochamber::lifecycle::chamber_generation_checked(&ch).unwrap();
+
+    // Plant an interrupted reset marker AND hold `.cryo/.call-requests.lock`
+    // exclusively so interrupted-reset recovery cannot proceed while the lock
+    // is held!
+    std::fs::create_dir_all(ch.join(".cryo")).unwrap();
+    std::fs::write(
+        ch.join(".cryo").join("reset-in-progress.json"),
+        r#"{"archive_name":"2026-06-01_12-00-00","generation_rotated":false}"#,
+    )
+    .unwrap();
+    let _held_call_lock =
+        cryochamber::persistence::FileLock::lock_exclusive(&ch.join(".cryo/.call-requests.lock"))
+            .unwrap();
+
+    let tracker = Arc::new(VoiceMutationTracker::default());
+    let mk_ctx = || ToolExecCtx {
+        chamber_id: chamber_id.clone(),
+        chamber_dir_pin: Some(pin.clone()),
+        chamber_generation: gen.clone(),
+        caller_name: "Owner".into(),
+        call_id: "call-r81-p2-3".into(),
+        is_owner: true,
+        can_act: true,
+        auth_role: None,
+        auth_ctx: None,
+        bearer: None,
+        delegated_log: Arc::new(Mutex::new(Vec::new())),
+        created_todos_log: Arc::new(Mutex::new(Vec::new())),
+        mutation_tracker: tracker.clone(),
+        project: Arc::new(ProjectContext::load(ch.clone(), "cancel-reset".into())),
+        search: SearchConfig::default(),
+        app: app.clone(),
+    };
+
+    let ctx_del = mk_ctx();
+    let ctx_todo = mk_ctx();
+    let t_del = tokio::spawn(async move {
+        execute_tool(
+            &ctx_del,
+            "delegate_to_agent",
+            r#"{"summary":"Cancel me","instruction":"Should abort promptly"}"#,
+        )
+        .await
+    });
+    let t_todo = tokio::spawn(async move {
+        execute_tool(
+            &ctx_todo,
+            "add_todo",
+            r#"{"text":"Cancel todo","at":"+10 minutes"}"#,
+        )
+        .await
+    });
+
+    // Give both blocking workers a moment to enter the lock wait, then cancel
+    // session teardown!
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    tracker.cancel();
+
+    let started_drain = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let _ = t_del.await.unwrap();
+        let _ = t_todo.await.unwrap();
+        tracker.drain().await;
+    })
+    .await
+    .expect("cancelled voice mutations must abort interrupted-reset lock wait promptly");
+
+    assert!(
+        started_drain.elapsed() < Duration::from_secs(2),
+        "drain should complete rapidly upon cancellation"
+    );
+    assert!(cryochamber::channel::MessageStore::new(ch.clone())
+        .read_inbox_readonly_named()
+        .unwrap_or_default()
+        .is_empty());
+    assert!(cryochamber::chamber_status::todos(&ch).is_empty());
 }

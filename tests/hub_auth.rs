@@ -628,18 +628,12 @@ async fn matrix_attachment_routes() {
 /// alpha is the chamber the invite *is* scoped to, so a 403 here is about the
 /// role, never about the scope.
 const OWNER_ONLY: &[(&str, &str)] = &[
-    // Sync actions drive a background daemon for the whole chamber; an invite
-    // has no business starting or stopping one. The guard runs outside the
-    // router, so a non-owner is rejected before `post_sync_action` can act —
-    // which is why listing it here triggers no side effect.
-    ("POST", "/api/chambers/{id}/sync/zulip/pull"),
     ("POST", "/api/chambers/{id}/start"),
     ("POST", "/api/chambers/{id}/stop"),
     ("POST", "/api/chambers/{id}/restart"),
     ("POST", "/api/chambers/{id}/reset"),
     ("POST", "/api/chambers/{id}/archive"),
     ("POST", "/api/chambers/{id}/unarchive"),
-    ("GET", "/api/chambers/{id}/sync"),
     // Working state — log tail, plan/notes, settings, todos — is the owner's,
     // even for a chamber the invite can chat in.
     ("GET", "/api/chambers/{id}/status"),

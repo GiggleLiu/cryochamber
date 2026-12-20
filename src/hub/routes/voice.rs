@@ -19,14 +19,12 @@ use axum::{
     response::{IntoResponse, Json, Response},
     Extension,
 };
-use chrono::Local;
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::call_request::{
-    decline_call_request_with_notify, dismiss_call_request, is_valid_request_id, list_ringing,
-    release_call_request_reservation, reserve_call_request, ClaimOutcome, DeclineOutcome,
-    ReleaseOutcome,
+    is_valid_request_id, reserve_call_request_leased_checked_with_pin,
+    CallRequestChamberChangedError, ClaimOutcome, ClockPair, DeclineOutcome, ReleaseOutcome,
 };
 use crate::hub::auth::{AuthCtx, BearerToken};
 use crate::hub::config::OwnerName;
@@ -52,17 +50,63 @@ struct VoiceTicketBody {
 /// Accepts an optional JSON body `{ "call_request_id": "...", "callback": false }`
 /// (owner-only) to claim an agent-initiated call request so the voice session
 /// opens with the agent's brief and speaks first.
-pub async fn post_voice_ticket(
+/// Pre-body voice ticket extractor: captures BOTH the discovery-retained open
+/// directory pin AND the live pre-body chamber generation BEFORE Axum collects
+/// `body: Bytes`, rejecting pending interrupted resets so a delayed request
+/// body can never cross a reset or admit a session onto a half-reset mailbox
+/// (Round 81 P2-2).
+pub(crate) struct CapturedVoiceTicketTarget {
+    pub target: crate::hub::routes::chamber::CapturedChamberTarget,
+    pub pre_body_generation: String,
+}
+
+impl axum::extract::FromRequestParts<Arc<AppState>> for CapturedVoiceTicketTarget {
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let target =
+            crate::hub::routes::chamber::CapturedChamberTarget::from_request_parts(parts, state)
+                .await?;
+        let pin = target.dir_pin.clone();
+        let pre_body_generation = tokio::task::spawn_blocking(move || {
+            if !pin
+                .verify_checked("before reading voice ticket body")
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            {
+                return Err(StatusCode::CONFLICT);
+            }
+            if crate::lifecycle::has_pending_reset_marker_in_pin(&pin)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            {
+                return Err(StatusCode::CONFLICT);
+            }
+            crate::lifecycle::chamber_generation_checked(pin.canonical_path())
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+        Ok(Self {
+            target,
+            pre_body_generation,
+        })
+    }
+}
+
+pub(crate) async fn post_voice_ticket(
     State(app): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
+    captured: CapturedVoiceTicketTarget,
     role: Option<Extension<Role>>,
     owner_name: Option<Extension<OwnerName>>,
     bearer: Option<Extension<BearerToken>>,
     body: Bytes,
 ) -> Response {
-    let Some((chamber_path, entry)) = app.resolve(&id) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+    let target = captured.target;
+    let pre_body_generation = captured.pre_body_generation;
+    let chamber_path = target.path;
+    let entry = target.entry;
     if !app.voice_enabled() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -110,10 +154,73 @@ pub async fn post_voice_ticket(
         return mint_error_response(err);
     }
 
-    let chamber_generation = crate::lifecycle::chamber_generation(&chamber_path);
+    // Verify the open directory pin AND that generation did NOT rotate while
+    // collecting `body: Bytes` (and no interrupted reset marker is pending).
+    // For outbound call-request reservations, also require the generation to
+    // match discovery; for fresh operator-initiated calls, bind strictly to
+    // `pre_body_generation` captured BEFORE body collection so fresh
+    // post-reset tickets still work while delayed bodies across a reset are
+    // rejected with 409 Conflict (Round 68 P2-14, Round 81 P2-2).
+    let chamber_dir_pin = target.dir_pin;
+    if let Err(err) = chamber_dir_pin.verify("before minting voice ticket") {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": format!("Chamber directory unavailable: {err}") })),
+        )
+            .into_response();
+    }
+    match crate::lifecycle::has_pending_reset_marker_in_pin(&chamber_dir_pin) {
+        Ok(false) => {}
+        Ok(true) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "Chamber has a pending interrupted reset; retry after recovery." })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Failed to inspect chamber reset state: {err}") })),
+            )
+                .into_response();
+        }
+    }
+    let chamber_generation =
+        match crate::lifecycle::chamber_generation_checked(chamber_dir_pin.canonical_path()) {
+            Ok(gen) => gen,
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(
+                        json!({ "error": format!("Failed to inspect chamber generation: {err}") }),
+                    ),
+                )
+                    .into_response();
+            }
+        };
+    if chamber_generation != pre_body_generation {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "Chamber was reset while preparing voice call." })),
+        )
+            .into_response();
+    }
+    if parsed_body
+        .call_request_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        && chamber_generation != target.generation
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "Chamber was reset; refresh before answering a call." })),
+        )
+            .into_response();
+    }
     let reservation_ttl_secs = VOICE_TICKET_TTL.as_secs() + 5;
 
-    let reserved_request = if let Some(req_id) = parsed_body
+    let (reserved_request, reserved_lease) = if let Some(req_id) = parsed_body
         .call_request_id
         .as_deref()
         .map(str::trim)
@@ -133,15 +240,25 @@ pub async fn post_voice_ticket(
             )
                 .into_response();
         }
-        match reserve_call_request(
-            &chamber_path,
-            req_id,
-            Local::now().naive_local(),
-            reservation_ttl_secs,
-            parsed_body.callback,
-        ) {
-            Ok(ClaimOutcome::Claimed(req)) => Some(*req),
-            Ok(ClaimOutcome::AlreadyClaimed) => {
+        let reserve_path = chamber_path.clone();
+        let reserve_pin = chamber_dir_pin.clone();
+        let reserve_req_id = req_id.to_string();
+        let reserve_gen = chamber_generation.clone();
+        let reserve_callback = parsed_body.callback;
+        let reserve_res = tokio::task::spawn_blocking(move || {
+            reserve_call_request_leased_checked_with_pin(
+                &reserve_path,
+                &reserve_pin,
+                &reserve_req_id,
+                Some(&reserve_gen),
+                reservation_ttl_secs,
+                reserve_callback,
+            )
+        })
+        .await;
+        match reserve_res {
+            Ok(Ok((ClaimOutcome::Claimed(req), lease))) => (Some(*req), lease),
+            Ok(Ok((ClaimOutcome::AlreadyClaimed, _))) => {
                 return (
                     StatusCode::CONFLICT,
                     Json(json!({
@@ -150,52 +267,83 @@ pub async fn post_voice_ticket(
                 )
                     .into_response();
             }
-            Ok(ClaimOutcome::Declined) => {
+            Ok(Ok((ClaimOutcome::Declined, _))) => {
                 return (
                     StatusCode::CONFLICT,
                     Json(json!({ "error": "This call request was already declined." })),
                 )
                     .into_response();
             }
-            Ok(ClaimOutcome::NotFound) => {
+            Ok(Ok((ClaimOutcome::NotFound, _))) => {
                 return (
                     StatusCode::NOT_FOUND,
                     Json(json!({ "error": "Call request not found." })),
                 )
                     .into_response();
             }
-            Err(err) => {
+            Ok(Err(err))
+                if err
+                    .downcast_ref::<CallRequestChamberChangedError>()
+                    .is_some() =>
+            {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({ "error": format!("{err}") })),
+                )
+                    .into_response();
+            }
+            Ok(Err(err)) => {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(json!({ "error": format!("Failed to reserve call request: {err}") })),
                 )
                     .into_response();
             }
+            Err(join_err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("Call reservation task failed: {join_err}") })),
+                )
+                    .into_response();
+            }
         }
     } else {
-        None
+        (None, None)
     };
 
-    let ticket = match app.voice.mint_ticket_with_request(
+    let ticket = match app.voice.mint_ticket_with_leased_request(
         entry.id.clone(),
         chamber_path.clone(),
-        chamber_generation,
+        Some(chamber_dir_pin.clone()),
+        Some(chamber_generation.clone()),
         resolved_role.clone(),
         auth_role,
         caller_name,
         bearer_str,
         reserved_request.clone(),
+        reserved_lease.clone(),
     ) {
         Ok(t) => t,
         Err(err) => {
-            if let Some(ref req) = reserved_request {
-                if let Some(ref res_id) = req.reservation_id {
-                    let _ = release_call_request_reservation(
-                        &chamber_path,
-                        &req.id,
-                        res_id,
-                        Local::now().naive_local(),
-                    );
+            if let Some(req) = reserved_request {
+                if let Some(res_id) = req.reservation_id {
+                    let rel_path = chamber_path.clone();
+                    let rel_pin = chamber_dir_pin.clone();
+                    let rel_gen = chamber_generation.clone();
+                    let rel_id = req.id.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ =
+                            crate::call_request::release_call_request_reservation_checked_with_pin(
+                                &rel_path,
+                                Some(&rel_pin),
+                                &rel_id,
+                                &res_id,
+                                Some(&rel_gen),
+                                None,
+                            );
+                        drop(reserved_lease);
+                    })
+                    .await;
                 }
             }
             return mint_error_response(err);
@@ -270,16 +418,110 @@ pub async fn get_voice_ws(
 
     // Re-check live token revocation between ticket mint and WS upgrade.
     let auth_ctx = auth_ctx.map(|Extension(ctx)| ctx);
+    let release_ticket_async = |ticket: crate::hub::voice::VoiceTicket,
+                                app: Arc<AppState>,
+                                cid: String,
+                                cname: String| async move {
+        let outcome = tokio::task::spawn_blocking(move || release_ticket_reservation(&ticket))
+            .await
+            .ok()
+            .flatten();
+        broadcast_release_outcome(&app, &cid, &cname, outcome);
+    };
     if let (Some(ref ctx), Some(ref bearer)) = (&auth_ctx, &ticket.bearer) {
         if ctx.resolve(bearer).is_none() {
             eprintln!("[voice:ws] rejected room={}: bearer revoked", entry.name);
-            broadcast_release_outcome(
-                &app,
-                &entry.id,
-                &entry.name,
-                release_ticket_reservation(&ticket),
-            );
+            release_ticket_async(ticket, app.clone(), entry.id.clone(), entry.name.clone()).await;
             return StatusCode::UNAUTHORIZED.into_response();
+        }
+    }
+
+    // Verify pinned chamber directory identity and checked generation
+    // (including legitimate empty initial generation `Some("")`) BEFORE
+    // admitting the WebSocket so a ticket minted before the first reset or
+    // same-path replacement cannot cross into the new chamber (Round 68 P2-14).
+    if let Some(ref pin) = ticket.chamber_dir_pin {
+        if let Err(err) = pin.verify("admitting voice WebSocket ticket") {
+            eprintln!(
+                "[voice:ws] rejected room={}: chamber directory replaced or deleted since ticket issuance ({err:#})",
+                entry.name
+            );
+            release_ticket_async(ticket, app.clone(), entry.id.clone(), entry.name.clone()).await;
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "Chamber directory was deleted or replaced; request a fresh voice ticket."
+                })),
+            )
+                .into_response();
+        }
+        match crate::lifecycle::has_pending_reset_marker_in_pin(pin) {
+            Ok(false) => {}
+            Ok(true) => {
+                eprintln!(
+                    "[voice:ws] rejected room={}: chamber has a pending interrupted reset",
+                    entry.name
+                );
+                release_ticket_async(ticket, app.clone(), entry.id.clone(), entry.name.clone())
+                    .await;
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "error": "Chamber has a pending interrupted reset; retry after recovery."
+                    })),
+                )
+                    .into_response();
+            }
+            Err(err) => {
+                eprintln!(
+                    "[voice:ws] rejected room={}: failed to inspect chamber reset state ({err:#})",
+                    entry.name
+                );
+                release_ticket_async(ticket, app.clone(), entry.id.clone(), entry.name.clone())
+                    .await;
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({
+                        "error": "Chamber reset state is unreadable."
+                    })),
+                )
+                    .into_response();
+            }
+        }
+        if let Some(ref expected_gen) = ticket.chamber_generation {
+            match crate::lifecycle::chamber_generation_checked(pin.canonical_path()) {
+                Ok(cur_gen) if cur_gen == *expected_gen => {}
+                Ok(_) => {
+                    eprintln!(
+                        "[voice:ws] rejected room={}: chamber generation rotated since ticket issuance",
+                        entry.name
+                    );
+                    release_ticket_async(ticket, app.clone(), entry.id.clone(), entry.name.clone())
+                        .await;
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({
+                            "error": "Chamber was reset since ticket issuance; request a fresh voice ticket."
+                        })),
+                    )
+                        .into_response();
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[voice:ws] rejected room={}: chamber generation unreadable ({err:#})",
+                        entry.name
+                    );
+                    release_ticket_async(ticket, app.clone(), entry.id.clone(), entry.name.clone())
+                        .await;
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({
+                            "error": "Chamber generation state is unreadable."
+                        })),
+                    )
+                        .into_response();
+                }
+            }
         }
     }
 
@@ -288,12 +530,7 @@ pub async fn get_voice_ws(
             "[voice:ws] rejected room={}: active call concurrency cap reached",
             entry.name
         );
-        broadcast_release_outcome(
-            &app,
-            &entry.id,
-            &entry.name,
-            release_ticket_reservation(&ticket),
-        );
+        release_ticket_async(ticket, app.clone(), entry.id.clone(), entry.name.clone()).await;
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(json!({
@@ -310,12 +547,7 @@ pub async fn get_voice_ws(
                 "[voice:ws] rejected room={}: websocket upgrade failed ({rejection})",
                 entry.name
             );
-            broadcast_release_outcome(
-                &app,
-                &entry.id,
-                &entry.name,
-                release_ticket_reservation(&ticket),
-            );
+            release_ticket_async(ticket, app.clone(), entry.id.clone(), entry.name.clone()).await;
             return rejection.into_response();
         }
     };
@@ -362,41 +594,108 @@ pub async fn get_voice_ws(
 
 /// Owner-only `GET /api/calls/ringing` — returns all currently ringing
 /// agent-initiated call requests across active chambers, expiring any stale
-/// rings along the way.
+/// rings along the way. Blocking call-request locks/IO run on Tokio's blocking
+/// pool so a slow reset or clean never stalls async workers (Round 77 P2-5).
 pub async fn get_ringing_calls(State(app): State<Arc<AppState>>) -> Response {
+    let require_registered = app.discovery_options.include_registry;
     let entries: Vec<_> = {
         let idx = app.chambers.read().unwrap_or_else(|e| e.into_inner());
         idx.values()
             .filter(|e| !e.archived)
-            .map(|e| (e.id.clone(), e.name.clone(), e.path.clone()))
+            .filter_map(|e| {
+                let pin = e.dir_pin.clone()?;
+                let gen = e.generation.clone()?;
+                Some((e.id.clone(), e.name.clone(), e.path.clone(), pin, gen))
+            })
             .collect()
     };
-    let now = Local::now().naive_local();
+    let app_for_poll = app.clone();
+    let polled = tokio::task::spawn_blocking(move || {
+        let mut results = Vec::with_capacity(entries.len());
+        for (chamber_id, chamber_name, path, pin, expected_gen) in entries {
+            let still_eligible = || -> anyhow::Result<bool> {
+                if !app_for_poll.is_active_unarchived_chamber(
+                    &chamber_id,
+                    &path,
+                    &pin,
+                    &expected_gen,
+                ) {
+                    return Ok(false);
+                }
+                crate::registry::check_chamber_membership_with_pin(&pin, require_registered, true)
+            };
+            if let Ok(Some((ringing, expired, now, poll_utc_ms))) =
+                crate::call_request::list_ringing_now_with_utc_checked_with_pin(
+                    &path,
+                    Some(&pin),
+                    Some(expected_gen.as_str()),
+                    Some(&still_eligible),
+                )
+            {
+                if !app_for_poll.is_active_unarchived_chamber(
+                    &chamber_id,
+                    &path,
+                    &pin,
+                    &expected_gen,
+                ) {
+                    continue;
+                }
+                // Use the paired UTC sample captured alongside `now` inside
+                // `list_ringing_now_with_utc_checked_with_pin` so slow lock
+                // waits on later chambers never extend earlier chambers'
+                // advertised deadlines (Round 78 P2-10, Round 86 P2-17).
+                let ringing_with_deadlines: Vec<_> = ringing
+                    .into_iter()
+                    .map(|req| {
+                        let deadline_ms = req.expires_at_utc_ms_at(now, poll_utc_ms);
+                        (req, deadline_ms)
+                    })
+                    .collect();
+                results.push((
+                    chamber_id,
+                    chamber_name,
+                    path,
+                    pin,
+                    expected_gen,
+                    ringing_with_deadlines,
+                    expired,
+                ));
+            }
+        }
+        results
+    })
+    .await
+    .unwrap_or_default();
+
+    let emit_utc_ms = chrono::Utc::now().timestamp_millis();
     let mut calls = Vec::new();
-    for (chamber_id, chamber_name, path) in entries {
-        if let Ok((ringing, expired)) = list_ringing(&path, now) {
-            for req in expired {
-                let _ = app.tx.send(SseEvent::CallClaimed {
-                    chamber_id: chamber_id.clone(),
-                    request_id: req.id,
-                    reason: "expired".to_string(),
-                });
+    for (chamber_id, chamber_name, path, pin, expected_gen, ringing, expired) in polled {
+        if !app.is_active_unarchived_chamber(&chamber_id, &path, &pin, &expected_gen) {
+            continue;
+        }
+        for req in expired {
+            let _ = app.tx.send(SseEvent::CallClaimed {
+                chamber_id: chamber_id.clone(),
+                request_id: req.id,
+                reason: "expired".to_string(),
+            });
+        }
+        for (req, expires_at_ms) in ringing {
+            if expires_at_ms <= emit_utc_ms {
+                continue;
             }
-            for req in ringing {
-                let expires_at_ms = req.expires_at_utc_ms(now);
-                calls.push(json!({
-                    "chamber_id": chamber_id,
-                    "chamber_name": chamber_name,
-                    "request_id": req.id,
-                    "subject": req.subject,
-                    "brief": req.brief,
-                    "files": req.files,
-                    "urgency": req.urgency.as_str(),
-                    "created_at": req.created_at,
-                    "expires_at": req.expires_at,
-                    "expires_at_ms": expires_at_ms,
-                }));
-            }
+            calls.push(json!({
+                "chamber_id": chamber_id,
+                "chamber_name": chamber_name,
+                "request_id": req.id,
+                "subject": req.subject,
+                "brief": req.brief,
+                "files": req.files,
+                "urgency": req.urgency.as_str(),
+                "created_at": req.created_at,
+                "expires_at": req.expires_at,
+                "expires_at_ms": expires_at_ms,
+            }));
         }
     }
     (StatusCode::OK, Json(json!({ "calls": calls }))).into_response()
@@ -409,9 +708,11 @@ pub async fn post_decline_call_request(
     State(app): State<Arc<AppState>>,
     AxumPath((id, req_id)): AxumPath<(String, String)>,
 ) -> Response {
-    let Some((chamber_path, entry)) = app.resolve(&id) else {
-        return StatusCode::NOT_FOUND.into_response();
+    let target = match crate::hub::routes::chamber::CapturedChamberTarget::resolve(&app, &id) {
+        Ok(target) => target,
+        Err(status) => return status.into_response(),
     };
+    let entry = target.entry;
     if !is_valid_request_id(&req_id) {
         return (
             StatusCode::BAD_REQUEST,
@@ -419,9 +720,19 @@ pub async fn post_decline_call_request(
         )
             .into_response();
     }
-    let now = Local::now().naive_local();
-    match decline_call_request_with_notify(&chamber_path, &req_id, now) {
-        Ok((DeclineOutcome::Declined(req), written_msg)) => {
+    let dir_pin = target.dir_pin;
+    let expected_gen = target.generation;
+    let result = tokio::task::spawn_blocking(move || {
+        crate::call_request::decline_call_request_with_notify_checked_with_pin(
+            dir_pin.canonical_path(),
+            &dir_pin,
+            &req_id,
+            &expected_gen,
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok((DeclineOutcome::Declined(req), written_msg))) => {
             let _ = app.tx.send(SseEvent::CallClaimed {
                 chamber_id: entry.id.clone(),
                 request_id: req.id.clone(),
@@ -450,19 +761,24 @@ pub async fn post_decline_call_request(
             });
             (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
         }
-        Ok((DeclineOutcome::NotRinging, _)) => (
+        Ok(Ok((DeclineOutcome::NotRinging, _))) => (
             StatusCode::CONFLICT,
             Json(json!({ "error": "This call request is no longer ringing." })),
         )
             .into_response(),
-        Ok((DeclineOutcome::NotFound, _)) => (
+        Ok(Ok((DeclineOutcome::NotFound, _))) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "Call request not found." })),
         )
             .into_response(),
-        Err(err) => (
+        Ok(Err(err)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": format!("Failed to decline call request: {err}") })),
+        )
+            .into_response(),
+        Err(join_err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Decline task failed: {join_err}") })),
         )
             .into_response(),
     }
@@ -475,9 +791,11 @@ pub async fn post_dismiss_call_request(
     State(app): State<Arc<AppState>>,
     AxumPath((id, req_id)): AxumPath<(String, String)>,
 ) -> Response {
-    let Some((chamber_path, entry)) = app.resolve(&id) else {
-        return StatusCode::NOT_FOUND.into_response();
+    let target = match crate::hub::routes::chamber::CapturedChamberTarget::resolve(&app, &id) {
+        Ok(target) => target,
+        Err(status) => return status.into_response(),
     };
+    let entry = target.entry;
     if !is_valid_request_id(&req_id) {
         return (
             StatusCode::BAD_REQUEST,
@@ -485,22 +803,37 @@ pub async fn post_dismiss_call_request(
         )
             .into_response();
     }
-    let now = Local::now().naive_local();
-    match dismiss_call_request(&chamber_path, &req_id, now) {
-        Ok(true) => {
+    let dir_pin = target.dir_pin;
+    let expected_gen = target.generation;
+    let result = tokio::task::spawn_blocking(move || {
+        crate::call_request::dismiss_call_request_checked_with_pin(
+            dir_pin.canonical_path(),
+            &dir_pin,
+            &req_id,
+            &expected_gen,
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok(true)) => {
             let _ = app.tx.send(SseEvent::StatusChange {
                 chamber_id: entry.id,
             });
             (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
         }
-        Ok(false) => (
+        Ok(Ok(false)) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "Call request not found." })),
         )
             .into_response(),
-        Err(err) => (
+        Ok(Err(err)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": format!("Failed to dismiss call request: {err}") })),
+        )
+            .into_response(),
+        Err(join_err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Dismiss task failed: {join_err}") })),
         )
             .into_response(),
     }
@@ -536,22 +869,24 @@ fn broadcast_release_outcome(
     chamber_name: &str,
     outcome: Option<ReleaseOutcome>,
 ) {
-    let now = Local::now().naive_local();
+    let clock = ClockPair::now();
     match outcome {
         Some(ReleaseOutcome::RestoredRinging(req)) => {
-            let expires_at_ms = req.expires_at_utc_ms(now);
-            let _ = app.tx.send(SseEvent::CallRing {
-                chamber_id: chamber_id.to_string(),
-                chamber_name: chamber_name.to_string(),
-                request_id: req.id,
-                subject: req.subject,
-                brief: req.brief,
-                files: req.files,
-                urgency: req.urgency.as_str().to_string(),
-                created_at: req.created_at,
-                expires_at: req.expires_at,
-                expires_at_ms,
-            });
+            let expires_at_ms = req.expires_at_utc_ms_pair(clock);
+            if expires_at_ms > clock.utc_ms {
+                let _ = app.tx.send(SseEvent::CallRing {
+                    chamber_id: chamber_id.to_string(),
+                    chamber_name: chamber_name.to_string(),
+                    request_id: req.id,
+                    subject: req.subject,
+                    brief: req.brief,
+                    files: req.files,
+                    urgency: req.urgency.as_str().to_string(),
+                    created_at: req.created_at,
+                    expires_at: req.expires_at,
+                    expires_at_ms,
+                });
+            }
             let _ = app.tx.send(SseEvent::StatusChange {
                 chamber_id: chamber_id.to_string(),
             });

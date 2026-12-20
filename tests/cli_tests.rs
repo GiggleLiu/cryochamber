@@ -305,13 +305,7 @@ fn test_clean_preserves_sync_configuration() {
     fs::write(dir.path().join("cryo.log"), "log").unwrap();
     fs::write(dir.path().join("cryo-agent.log"), "agent log").unwrap();
     fs::write(dir.path().join("todo.json"), "[]").unwrap();
-    fs::write(dir.path().join("cryo-zulip-sync.log"), "zulip log").unwrap();
-    fs::write(dir.path().join("cryo-zulip-sync.pid"), "456").unwrap();
-    fs::write(
-        dir.path().join("zulip-sync.json"),
-        r#"{"site":"https://zulip.example.com","stream":"ops","stream_id":7,"self_email":"bot@example.com"}"#,
-    )
-    .unwrap();
+    fs::write(dir.path().join("zulip-sync.json"), "legacy config").unwrap();
     fs::create_dir_all(dir.path().join(".cryo")).unwrap();
     fs::write(dir.path().join(".cryo/cryo.sock"), "").unwrap();
     fs::write(
@@ -319,11 +313,7 @@ fn test_clean_preserves_sync_configuration() {
         r#"{"id":"x","filenames":[]}"#,
     )
     .unwrap();
-    fs::write(
-        dir.path().join(".cryo/zuliprc"),
-        "[api]\nemail=bot@example.com\nkey=secret\nsite=https://zulip.example.com\n",
-    )
-    .unwrap();
+    fs::write(dir.path().join(".cryo/zuliprc"), "legacy credentials").unwrap();
 
     cmd()
         .args(["clean", "--force"])
@@ -331,15 +321,19 @@ fn test_clean_preserves_sync_configuration() {
         .assert()
         .success();
 
-    assert!(dir.path().join("zulip-sync.json").exists());
-    assert!(dir.path().join(".cryo/zuliprc").exists());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("zulip-sync.json")).unwrap(),
+        "legacy config"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".cryo/zuliprc")).unwrap(),
+        "legacy credentials"
+    );
     assert!(!dir.path().join(".cryo/cryo.sock").exists());
     assert!(!dir.path().join(".cryo/reply-obligation.json").exists());
     assert!(!dir.path().join("todo.json").exists());
     assert!(!dir.path().join("messages").exists());
     assert!(!dir.path().join("timer.json").exists());
-    assert!(!dir.path().join("cryo-zulip-sync.pid").exists());
-    assert!(!dir.path().join("cryo-zulip-sync.log").exists());
 }
 
 // --- Start ---
@@ -760,4 +754,231 @@ fn test_agent_hibernate_no_daemon() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("Cannot connect"));
+}
+
+const ZULIP_STOP_NOTICE: &str = "note: Zulip sync has been removed. If you previously enabled it, run `cryo-zulip unsync` in this chamber to stop the legacy service before deleting zulip-sync.json and .cryo/zuliprc.";
+
+fn assert_legacy_zulip_notice(already_running: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    init_dir(dir.path());
+    let project = dir.path();
+    fs::create_dir_all(project.join(".cryo")).unwrap();
+    for (name, data) in [
+        ("zulip-sync.json", "legacy config"),
+        (".cryo/zuliprc", "legacy credentials"),
+    ] {
+        fs::write(project.join(name), data).unwrap();
+    }
+    let _daemon_lock = already_running.then(|| {
+        cryochamber::persistence::FileLock::try_lock_exclusive_in_existing_dir(
+            project,
+            &cryochamber::lifecycle::daemon_lock_path(project),
+        )
+        .unwrap()
+        .unwrap()
+    });
+    let out = cmd()
+        .arg(if already_running { "start" } else { "status" })
+        .env("CRYO_NO_SERVICE", "1")
+        .current_dir(project)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.success(), !already_running, "{stderr}");
+    if already_running {
+        assert!(stderr.contains("daemon is already running"), "{stderr}");
+    }
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| *line == ZULIP_STOP_NOTICE)
+            .count(),
+        1,
+        "{stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(project.join("zulip-sync.json")).unwrap(),
+        "legacy config"
+    );
+    assert_eq!(
+        fs::read_to_string(project.join(".cryo/zuliprc")).unwrap(),
+        "legacy credentials"
+    );
+}
+
+#[test]
+fn round76_start_already_running_prints_actionable_zulip_migration_notice() {
+    assert_legacy_zulip_notice(true);
+}
+
+#[test]
+fn round76_status_prints_actionable_zulip_migration_notice() {
+    assert_legacy_zulip_notice(false);
+}
+
+#[test]
+fn round76_failed_clean_keeps_committed_claim_finalizable() {
+    use cryochamber::call_request::*;
+    use cryochamber::hub::voice::config::OutboundCallConfig;
+    use cryochamber::lifecycle::chamber_generation_checked;
+    for partial in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let chamber = dir.path();
+        init_dir(chamber);
+        let now = chrono::Local::now().naive_local();
+        let request = create_call_request(
+            chamber,
+            "Call",
+            "Details",
+            &[],
+            CallUrgency::Normal,
+            now,
+            &OutboundCallConfig::default(),
+        )
+        .unwrap();
+        let ClaimOutcome::Claimed(reserved) =
+            reserve_call_request(chamber, &request.id, now, 60, false).unwrap()
+        else {
+            panic!("expected reservation");
+        };
+        let reservation = reserved.reservation_id.as_deref().unwrap();
+        assert!(commit_call_request_claim_at(chamber, &request.id, reservation, now).unwrap());
+        let generation = chamber_generation_checked(chamber).unwrap();
+        let timer = chamber.join("timer.json");
+        if partial {
+            fs::write(&timer, r#"{"session_number":1,"pid":null}"#).unwrap();
+        }
+        // A directory at the first existing runtime filename makes remove_file
+        // fail deterministically, even when tests run as root.
+        fs::create_dir(chamber.join("todo.json")).unwrap();
+        let result = cmd()
+            .args(["clean", "--force"])
+            .current_dir(chamber)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(!timer.exists());
+        assert_eq!(
+            String::from_utf8_lossy(&result.stdout).contains("Removed timer.json"),
+            partial
+        );
+        assert_eq!(chamber_generation_checked(chamber).unwrap(), generation);
+        let outcome = finish_call_request_checked_with_pin_outcome(
+            chamber,
+            None,
+            &request.id,
+            Some(reservation),
+            CallRequestStatus::Completed,
+            Some(&generation),
+            now,
+        )
+        .unwrap();
+        assert!(matches!(outcome, FinishCallRequestOutcome::Finalized(None)));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn round81_p1_1_and_p1_2_cryo_init_and_clean_reconcile_cas_isolation() {
+    // 1. R81-P1-1: `cryo init` MUST refuse to overwrite an interrupted CAS
+    //    isolation directory for `cryo.toml` (`.cryo-cas-iso-cryo.toml/item`).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let ch = dir.path();
+        let iso = ch.join(cryochamber::lifecycle::cas_isolation_dir_name("cryo.toml"));
+        fs::create_dir_all(&iso).unwrap();
+        fs::write(iso.join("item"), "agent = \"/bin/true\"\n").unwrap();
+
+        let out = cmd().arg("init").current_dir(ch).output().unwrap();
+        assert!(
+            !out.status.success(),
+            "cryo init must refuse to scaffold fresh cryo.toml over interrupted CAS isolation"
+        );
+        assert!(
+            !ch.join("cryo.toml").exists(),
+            "cryo init must not write default cryo.toml over isolated original"
+        );
+        assert!(iso.join("item").is_file());
+    }
+
+    // 2. R81-P1-2: `cryo clean --force` reconciles both pre-publish and
+    //    post-publish `.cryo-cas-iso-todo.json` (and `.cryo-cas-iso-timer.json`)
+    //    so isolated predecessors can NEVER resurrect into the clean chamber.
+    for post_publish in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let ch = dir.path();
+        init_dir(ch);
+        if post_publish {
+            fs::write(
+                ch.join("todo.json"),
+                r#"[{"id":1,"text":"newer canonical","done":false,"claimed":false,"at":"2099-01-01T00:00","created":"unknown"}]"#,
+            )
+            .unwrap();
+        }
+        let todo_iso = ch.join(cryochamber::lifecycle::cas_isolation_dir_name("todo.json"));
+        fs::create_dir_all(&todo_iso).unwrap();
+        fs::write(
+            todo_iso.join("item"),
+            r#"[{"id":1,"text":"isolated old todo","done":false,"claimed":false,"at":"2099-01-01T00:00","created":"unknown"}]"#,
+        )
+        .unwrap();
+        let timer_iso = ch.join(cryochamber::lifecycle::cas_isolation_dir_name("timer.json"));
+        fs::create_dir_all(&timer_iso).unwrap();
+        fs::write(timer_iso.join("item"), r#"{"session_number":1,"pid":null}"#).unwrap();
+
+        let out = cmd()
+            .args(["clean", "--force"])
+            .current_dir(ch)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "cryo clean --force should reconcile isolated runtime files cleanly: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!todo_iso.exists(), "todo.json isolation dir must be gone");
+        assert!(!timer_iso.exists(), "timer.json isolation dir must be gone");
+        assert!(!ch.join("todo.json").exists());
+        assert!(!ch.join("timer.json").exists());
+        assert!(cryochamber::todo::TodoFile::new(ch.join("todo.json"))
+            .items()
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn round82_p2_1_cryo_cancel_reconciles_pre_and_post_publish_isolated_timer() {
+    for post_publish in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let ch = dir.path();
+        init_dir(ch);
+        if post_publish {
+            fs::write(ch.join("timer.json"), r#"{"session_number":7,"pid":null}"#).unwrap();
+        }
+        let timer_iso = ch.join(cryochamber::lifecycle::cas_isolation_dir_name("timer.json"));
+        fs::create_dir_all(&timer_iso).unwrap();
+        fs::write(timer_iso.join("item"), r#"{"session_number":6,"pid":null}"#).unwrap();
+
+        let out = cmd()
+            .arg("cancel")
+            .env("CRYO_NO_SERVICE", "1")
+            .current_dir(ch)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "cryo cancel (post_publish={post_publish}) must reconcile isolated timer cleanly: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !ch.join("timer.json").exists(),
+            "canonical timer.json must be removed"
+        );
+        assert!(
+            !timer_iso.exists(),
+            "isolated timer predecessor must be removed so next start cannot resurrect it"
+        );
+    }
 }

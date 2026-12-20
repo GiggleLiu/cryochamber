@@ -6,6 +6,8 @@ Cryochamber uses three TOML files:
 - **`cryohub.toml`** — host-wide Cryohub settings (`~/.config/cryo/cryohub.toml`).
 - **`cryohub-voice.toml`** — host-wide Voice Room & outbound-call secrets/settings (`~/.config/cryo/cryohub-voice.toml`, mode `0600`).
 
+Existing configs can still contain `zulip_poll_interval`. [Stop the legacy sync service](/deploy/self-hosting#zulip-migration) before deleting `zulip-sync.json` and `.cryo/zuliprc`.
+
 ## `cryo.toml`
 
 Created by `cryo init` or the Console's **+ New chamber** sheet:
@@ -15,7 +17,6 @@ agent = "pi"                     # Agent command (pi, claude, codex, opencode, k
 max_session_duration = 3600      # Session timeout in seconds (0 = no timeout)
 watch_dirs = ["messages/inbox"]  # Directories watched for reactive wake ([] disables)
 project_dirs = []                # External repos/folders exposed read-only to voice & prompt
-zulip_poll_interval = 5          # Zulip sync poll interval in seconds
 
 # Optional environment injected into every spawned agent session
 [provider]
@@ -29,11 +30,10 @@ env = { ANTHROPIC_API_KEY = "sk-ant-..." }
 | `max_session_duration` | `3600` | Maximum duration in seconds per session (`0` disables timeout). Paused while a `hibernate --linger` reply window is parked. |
 | `watch_dirs` | `["messages/inbox"]` | Directories watched via OS filesystem notifications to wake the agent reactively. Relative to the chamber directory unless absolute; `[]` disables reactive wake. |
 | `project_dirs` | `[]` | External codebases or project paths associated with this chamber. Visible to the chamber agent prompt and exposed strictly read-only (`.gitignore` + secret-file filtered) to the Voice Room assistant for both owners and invited guests (Git snapshots remain owner-only). Shown read-only in Chamber Settings. |
-| `zulip_poll_interval` | `5` | Poll interval in seconds for `cryo-zulip sync`. |
 
 ### `[provider]` {#provider}
 
-Single active provider profile whose `env` map is injected into every spawned agent process:
+Single active provider profile whose `env` map is injected into every spawned agent process (note: `PATH` is reserved and ignored in `[provider].env` so the daemon always resolves agent binaries from the host/service `PATH`):
 
 ```toml
 [provider]

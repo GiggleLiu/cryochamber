@@ -78,6 +78,7 @@ fn resolve_agent(agent_cmd: &str) -> Result<(AgentKind, String, Vec<String>)> {
         "kimi" => Ok((AgentKind::Kimi, program.clone(), args)),
         "agy" => Ok((AgentKind::Agy, program.clone(), args)),
         "mock" => Ok((AgentKind::Mock, "cryo-mock".to_string(), vec![])),
+        "cryo-mock" => Ok((AgentKind::Mock, program.clone(), vec![])),
         _ => Ok((AgentKind::Custom, program.clone(), args)),
     }
 }
@@ -338,17 +339,23 @@ fn spawn_agent_with_dir(
         cmd.stdout(log).stderr(err);
     }
 
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(bin_dir) = exe.parent() {
-            let path = std::env::var("PATH").unwrap_or_default();
-            let new_path = format!("{}:{}", bin_dir.display(), path);
-            cmd.env("PATH", new_path);
+    if let Some(bin_dir) = crate::process::startup_exe_dir() {
+        let mut new_path = bin_dir.as_os_str().to_os_string();
+        if let Some(path) = std::env::var_os("PATH").filter(|p| !p.is_empty()) {
+            new_path.push(":");
+            new_path.push(path);
         }
+        cmd.env("PATH", new_path);
     }
 
-    // Inject provider-specific environment variables
-    if !provider_env.is_empty() {
-        cmd.envs(provider_env);
+    // Inject provider-specific environment variables (reserving `PATH` so
+    // provider credential maps cannot shadow the validated runner or
+    // `cryo-agent` search path; Round 62 P2-5).
+    for (k, v) in provider_env {
+        if k == "PATH" {
+            continue;
+        }
+        cmd.env(k, v);
     }
 
     // Provider env is for user-selected model/provider credentials. The

@@ -19,7 +19,7 @@ pub const DEFAULT_SUMMARIZER_TIMEOUT_SECS: u64 = 15;
 pub const DEFAULT_OUTBOUND_RING_TIMEOUT_SECS: u64 = 90;
 pub const DEFAULT_OUTBOUND_MIN_INTERVAL_SECS: u64 = 300;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoiceConfig {
     #[serde(default = "default_provider")]
     pub provider: String,
@@ -81,8 +81,9 @@ impl VoiceConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoubaoVoiceConfig {
+    #[serde(default)]
     pub api_key: String,
     #[serde(default = "default_doubao_ws_url")]
     pub ws_url: String,
@@ -105,7 +106,24 @@ pub struct DoubaoVoiceConfig {
     pub volc_websearch_api_key: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl DoubaoVoiceConfig {
+    /// Construct a Doubao-Seed-Realtime config with default endpoint, model, and voice.
+    pub fn with_api_key(api_key: String) -> Self {
+        Self {
+            api_key,
+            ws_url: default_doubao_ws_url(),
+            model: default_doubao_model(),
+            voice: default_doubao_voice(),
+            speed: 0,
+            loudness: 0,
+            enable_websearch: false,
+            volc_websearch_type: None,
+            volc_websearch_api_key: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchConfig {
     /// `"duckduckgo"` (zero-key default), `"tavily"`, or `"brave"`.
     #[serde(default = "default_search_provider")]
@@ -126,7 +144,7 @@ impl Default for SearchConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SummarizerConfig {
     /// OpenAI-compatible base URL, e.g. `https://ark.cn-beijing.volces.com/api/v3`.
     pub base_url: String,
@@ -137,7 +155,7 @@ pub struct SummarizerConfig {
 }
 
 /// Guardrails for agent-initiated outbound calls (`cryo-agent call`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboundCallConfig {
     /// Master switch for agent-initiated calls (default: `true`).
     #[serde(default = "default_outbound_enabled")]
@@ -231,15 +249,41 @@ pub fn load_voice_config() -> Result<Option<VoiceConfig>> {
 }
 
 /// Load `cryohub-voice.toml` from an explicit path.
+/// Parse errors are sanitized so raw source lines (which may contain API keys)
+/// are never echoed into terminal or log output.
 pub fn load_voice_config_at(path: &Path) -> Result<Option<VoiceConfig>> {
-    if !path.exists() {
+    let Some((bytes, _)) = crate::persistence::read_regular_file_bounded(
+        path,
+        "cryohub-voice.toml",
+        crate::persistence::MAX_CONFIG_FILE_BYTES,
+    )
+    .with_context(|| format!("reading voice config {}", path.display()))?
+    else {
         return Ok(None);
-    }
+    };
     warn_if_world_readable(path);
-    let raw = std::fs::read_to_string(path)
+    let raw = String::from_utf8(bytes)
         .with_context(|| format!("reading voice config {}", path.display()))?;
-    let cfg: VoiceConfig =
-        toml::from_str(&raw).with_context(|| format!("parsing voice config {}", path.display()))?;
+    let cfg: VoiceConfig = toml::from_str(&raw).map_err(|e| {
+        let line_hint = e
+            .span()
+            .map(|span| {
+                let line_no = raw[..span.start.min(raw.len())]
+                    .bytes()
+                    .filter(|&b| b == b'\n')
+                    .count()
+                    + 1;
+                format!(" near line {line_no}")
+            })
+            .unwrap_or_default();
+        // Use a fixed message: serde/toml error messages can echo offending
+        // string values (such as API keys on type mismatches).
+        anyhow::anyhow!(
+            "invalid TOML syntax or field type in {}{} (details omitted to avoid exposing secrets)",
+            path.display(),
+            line_hint
+        )
+    })?;
     if let Some(ref window) = cfg.outbound_calls.quiet_hours {
         let trimmed = window.trim();
         if !trimmed.is_empty() {
@@ -251,10 +295,110 @@ pub fn load_voice_config_at(path: &Path) -> Result<Option<VoiceConfig>> {
     Ok(Some(cfg))
 }
 
+/// Persist `cryohub-voice.toml` atomically (mode `0600`) at the default host path.
+pub fn save_voice_config(cfg: &VoiceConfig) -> Result<()> {
+    save_voice_config_at(&crate::hub::paths::hub_voice_config_path(), cfg)
+}
+
+/// Persist `cryohub-voice.toml` atomically (mode `0600`) at an explicit path.
+pub fn save_voice_config_at(path: &Path, cfg: &VoiceConfig) -> Result<()> {
+    validate_voice_config_for_write(path, cfg)?;
+    let raw = toml::to_string_pretty(cfg)
+        .with_context(|| format!("serializing voice config {}", path.display()))?;
+    if raw.len() as u64 > crate::persistence::MAX_CONFIG_FILE_BYTES {
+        anyhow::bail!(
+            "refusing to write voice config {}: serialized size ({} bytes) exceeds maximum allowed ({} bytes)",
+            path.display(),
+            raw.len(),
+            crate::persistence::MAX_CONFIG_FILE_BYTES
+        );
+    }
+    crate::persistence::write_durable(path, raw)
+        .with_context(|| format!("writing voice config {}", path.display()))?;
+    Ok(())
+}
+
+/// Raw serialized bytes plus staging-FD `(dev, ino)` identity (`None` on
+/// non-Unix) returned when exclusively creating `cryohub-voice.toml`.
+pub type CreatedVoiceConfig = (Vec<u8>, Option<(u64, u64)>);
+
+/// Create a brand-new `cryohub-voice.toml` atomically (mode `0600`) ONLY when
+/// no file already exists at the default host path, returning exact bytes plus
+/// the staging-FD `(dev, ino)` identity (`None` on non-Unix) so rollback can
+/// prove creation ownership before removing it (Round 28 P2-7).
+pub fn create_voice_config_exclusive_with_id(
+    cfg: &VoiceConfig,
+) -> Result<Option<CreatedVoiceConfig>> {
+    create_voice_config_exclusive_at_with_id(&crate::hub::paths::hub_voice_config_path(), cfg)
+}
+
+/// Create a brand-new `cryohub-voice.toml` atomically (mode `0600`) ONLY when
+/// no file already exists at the default host path. Returns `Ok(Some(bytes))`
+/// containing the exact bytes published if created, or `Ok(None)` if another
+/// process created the file concurrently.
+pub fn create_voice_config_exclusive(cfg: &VoiceConfig) -> Result<Option<Vec<u8>>> {
+    Ok(create_voice_config_exclusive_with_id(cfg)?.map(|(bytes, _)| bytes))
+}
+
+/// Create a brand-new `cryohub-voice.toml` atomically (mode `0600`) ONLY when
+/// `path` does not already exist (no-replacement publication via `hard_link`),
+/// returning both the exact bytes written and the staging-FD `(dev, ino)`
+/// identity (Round 28 P2-7).
+pub fn create_voice_config_exclusive_at_with_id(
+    path: &Path,
+    cfg: &VoiceConfig,
+) -> Result<Option<CreatedVoiceConfig>> {
+    validate_voice_config_for_write(path, cfg)?;
+    let raw = toml::to_string_pretty(cfg)
+        .with_context(|| format!("serializing voice config {}", path.display()))?;
+    if raw.len() as u64 > crate::persistence::MAX_CONFIG_FILE_BYTES {
+        anyhow::bail!(
+            "refusing to write voice config {}: serialized size ({} bytes) exceeds maximum allowed ({} bytes)",
+            path.display(),
+            raw.len(),
+            crate::persistence::MAX_CONFIG_FILE_BYTES
+        );
+    }
+    match crate::persistence::write_file_checked_no_follow(
+        path,
+        "cryohub-voice.toml",
+        raw.as_bytes(),
+        crate::persistence::MAX_CONFIG_FILE_BYTES,
+        Some(0o600),
+        crate::persistence::ExpectedFileState::MustBeAbsent,
+    ) {
+        Ok(file_id) => Ok(Some((raw.into_bytes(), file_id))),
+        Err(e) if crate::persistence::is_file_identity_mismatch(&e) => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("publishing voice config {}", path.display())),
+    }
+}
+
+/// Create a brand-new `cryohub-voice.toml` atomically (mode `0600`) ONLY when
+/// `path` does not already exist (no-replacement publication via `hard_link`).
+/// Returns the exact bytes written when created, or `Ok(None)` if already present.
+pub fn create_voice_config_exclusive_at(path: &Path, cfg: &VoiceConfig) -> Result<Option<Vec<u8>>> {
+    Ok(create_voice_config_exclusive_at_with_id(path, cfg)?.map(|(bytes, _)| bytes))
+}
+
+fn validate_voice_config_for_write(path: &Path, cfg: &VoiceConfig) -> Result<()> {
+    if let Some(ref window) = cfg.outbound_calls.quiet_hours {
+        let trimmed = window.trim();
+        if !trimmed.is_empty() {
+            crate::call_request::validate_quiet_hours(trimmed).with_context(|| {
+                format!(
+                    "invalid [outbound_calls].quiet_hours for {}",
+                    path.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn warn_if_world_readable(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    if let Ok(meta) = std::fs::metadata(path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
         let mode = meta.permissions().mode() & 0o777;
         if mode & 0o077 != 0 {
             eprintln!(

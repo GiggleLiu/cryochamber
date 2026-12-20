@@ -4,8 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use notify::{
     event::{ModifyKind, RenameMode},
@@ -14,11 +13,95 @@ use notify::{
 
 use crate::hub::state::SseEvent;
 
-/// Stored handle per chamber: the watcher (kept alive by the thread) and the
-/// stop flag for the background log/state poll thread.
+/// Cooperative stop signal shared between a `WatcherRegistry` entry and its
+/// background polling thread so teardown wakes immediately instead of waiting
+/// out a full sleep interval (Round 77 P2-4).
+struct StopSignal {
+    stopped: Mutex<bool>,
+    cvar: Condvar,
+}
+
+impl StopSignal {
+    fn new() -> Self {
+        Self {
+            stopped: Mutex::new(false),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        *self.stopped.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn signal(&self) {
+        let mut stopped = self.stopped.lock().unwrap_or_else(|e| e.into_inner());
+        *stopped = true;
+        self.cvar.notify_all();
+    }
+
+    /// Sleep for up to `duration`, returning `true` immediately if signaled.
+    fn wait_stop(&self, duration: std::time::Duration) -> bool {
+        let guard = self.stopped.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard {
+            return true;
+        }
+        let (guard, _) = self
+            .cvar
+            .wait_timeout_while(guard, duration, |stopped| !*stopped)
+            .unwrap_or_else(|e| e.into_inner());
+        *guard
+    }
+}
+
+/// Identity snapshot of the chamber directory, generation, and mailbox
+/// directories that a live watcher is attached to. Any divergence (e.g.
+/// external `cryo clean` or `cryo reset`) marks the watcher stale so
+/// reconciliation quiesces and replaces it cleanly (Round 80 P2-7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WatcherTargetIdentity {
+    pub dir_id: Option<(u64, u64)>,
+    pub generation: String,
+    pub inbox_id: Option<(u64, u64)>,
+    pub outbox_id: Option<(u64, u64)>,
+}
+
+pub(crate) type MailboxDirIds = (Option<(u64, u64)>, Option<(u64, u64)>);
+
+/// Inspect the live mailbox `(inbox, outbox)` directory identities anchored to
+/// `dir_pin` without creating directories (Round 80 P2-7).
+pub(crate) fn mailbox_dir_ids_in_pin(dir_pin: &crate::lifecycle::ChamberDirPin) -> MailboxDirIds {
+    let Ok(Some(messages_pin)) = dir_pin.open_existing_child_dir_pin("messages") else {
+        return (None, None);
+    };
+    let inbox_id = messages_pin
+        .open_existing_child_dir_pin("inbox")
+        .ok()
+        .flatten()
+        .and_then(|p| p.dir_id());
+    let outbox_id = messages_pin
+        .open_existing_child_dir_pin("outbox")
+        .ok()
+        .flatten()
+        .and_then(|p| p.dir_id());
+    (inbox_id, outbox_id)
+}
+
+/// Stored handle per chamber: the watcher (kept alive by the thread), the
+/// cooperative stop signal, the attached chamber/mailbox identity, and the
+/// poll thread handle so destructive or external lifecycle paths can quiesce
+/// outstanding watcher work before replacing or deleting files (Round 77 P2-4,
+/// Round 80 P2-7).
 struct Handle {
     _watcher: notify::RecommendedWatcher,
-    _stop: Arc<AtomicBool>,
+    stop: Arc<StopSignal>,
+    identity: WatcherTargetIdentity,
+    poll_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.stop.signal();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,14 +179,59 @@ fn classify_message_event_paths(
         .collect()
 }
 
+struct SuppressionState {
+    count: usize,
+    /// Shared readiness watch flipped to `true` once the removed watcher's
+    /// poll thread has actually joined so overlapping suppressors all wait for
+    /// poll-thread quiescence before proceeding (Round 79 P2-4).
+    quiesce_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+#[derive(Default)]
+struct WatcherState {
+    handles: HashMap<PathBuf, Handle>,
+    /// Per-path suppression states held across destructive lifecycle operations
+    /// (reset / delete + index refresh) so concurrent `app.refresh()` passes
+    /// cannot recreate directories or reinstall watchers for a deleted chamber
+    /// (Round 78 P2-3, Round 79 P2-4).
+    suppressed: HashMap<PathBuf, SuppressionState>,
+}
+
+/// RAII guard suppressing watcher registration for `path` until dropped.
+pub struct WatcherSuppressionGuard {
+    state: Arc<Mutex<WatcherState>>,
+    path: PathBuf,
+}
+
+impl Drop for WatcherSuppressionGuard {
+    fn drop(&mut self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = st.suppressed.get_mut(&self.path) {
+            entry.count = entry.count.saturating_sub(1);
+            if entry.count == 0 {
+                st.suppressed.remove(&self.path);
+            }
+        }
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct WatcherRegistry {
-    inner: Arc<Mutex<HashMap<PathBuf, Handle>>>,
+    state: Arc<Mutex<WatcherState>>,
 }
 
 impl WatcherRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .handles
+            .len()
     }
 
     /// Start a watcher for `dir` if we don't already have one.
@@ -120,44 +248,215 @@ impl WatcherRegistry {
         self.ensure_watching_named(chamber_id, chamber_name, dir, tx);
     }
 
-    /// Start a watcher for `dir` with an explicit display name.
+    /// Return true if watcher registration is currently suppressed for `dir`.
+    pub(crate) fn is_suppressed(&self, dir: &Path) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .suppressed
+            .contains_key(dir)
+    }
+
+    /// Return the identity of the watcher currently registered for `dir`, if any.
+    pub(crate) fn watched_identity(&self, dir: &Path) -> Option<WatcherTargetIdentity> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .handles
+            .get(dir)
+            .map(|h| h.identity.clone())
+    }
+
+    /// Start (or replace if stale after an external reset/clean/replacement) a
+    /// watcher for `dir` with an explicit display name. Returns `true` if a
+    /// live up-to-date watcher is installed (or registration is deliberately
+    /// suppressed), and `false` if watcher installation failed so callers can
+    /// schedule a retry without waiting for registry changes (Round 78 P2-3,
+    /// Round 80 P2-7, Round 81 P2-9).
     pub fn ensure_watching_named(
         &self,
         chamber_id: String,
         chamber_name: String,
         dir: &Path,
         tx: tokio::sync::broadcast::Sender<SseEvent>,
-    ) {
-        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if map.contains_key(dir) {
-            return;
+    ) -> bool {
+        self.ensure_watching_named_with_policy(chamber_id, chamber_name, dir, tx, false)
+    }
+
+    /// Registry-policy-aware variant of [`Self::ensure_watching_named`] used by
+    /// `AppState` so watcher call-request sweeps enforce active, unarchived
+    /// membership under `.lifecycle.lock` before mutating claims (Round 85 P2-18).
+    pub(crate) fn ensure_watching_named_with_policy(
+        &self,
+        chamber_id: String,
+        chamber_name: String,
+        dir: &Path,
+        tx: tokio::sync::broadcast::Sender<SseEvent>,
+        require_registered: bool,
+    ) -> bool {
+        let existing_identity = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.suppressed.contains_key(dir) {
+                return true;
+            }
+            st.handles.get(dir).map(|h| h.identity.clone())
+        };
+
+        if let Some(existing_id) = existing_identity {
+            let live_matches = crate::lifecycle::ChamberDirPin::capture(dir)
+                .ok()
+                .and_then(|pin| {
+                    let generation =
+                        crate::lifecycle::chamber_generation_checked(pin.canonical_path()).ok()?;
+                    let (inbox_id, outbox_id) = mailbox_dir_ids_in_pin(&pin);
+                    Some(
+                        inbox_id.is_some()
+                            && outbox_id.is_some()
+                            && existing_id.dir_id == pin.dir_id()
+                            && existing_id.generation == generation
+                            && existing_id.inbox_id == inbox_id
+                            && existing_id.outbox_id == outbox_id,
+                    )
+                })
+                .unwrap_or(false);
+            if live_matches {
+                return true;
+            }
+            // Existing watcher is attached to a stale generation or replaced
+            // mailbox directory: remove, signal, and quiesce its poll thread
+            // outside the registry lock before installing a fresh watcher
+            // (Round 80 P2-7).
+            let stale = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let removed = st.handles.remove(dir);
+                if let Some(ref h) = removed {
+                    h.stop.signal();
+                }
+                removed
+            };
+            if let Some(mut handle) = stale {
+                if let Some(join) = handle.poll_thread.take() {
+                    let _ = join.join();
+                }
+            }
         }
-        if let Some(handle) = spawn_watcher(chamber_id, chamber_name, dir, tx) {
-            map.insert(dir.to_path_buf(), handle);
+
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.suppressed.contains_key(dir) || st.handles.contains_key(dir) {
+            return true;
+        }
+        if let Some(handle) = spawn_watcher(chamber_id, chamber_name, dir, tx, require_registered) {
+            st.handles.insert(dir.to_path_buf(), handle);
+            true
+        } else {
+            false
         }
     }
 
     /// Drop watchers for any chamber whose path is not in `keep`.
     pub fn retain(&self, keep: &std::collections::BTreeSet<PathBuf>) {
-        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        // Signal poll threads to stop before dropping their handles.
-        for (p, handle) in map.iter() {
-            if !keep.contains(p) {
-                handle._stop.store(true, Ordering::Relaxed);
+        let removed: Vec<Handle> = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut removed = Vec::new();
+            let to_remove: Vec<PathBuf> = st
+                .handles
+                .keys()
+                .filter(|p| !keep.contains(*p))
+                .cloned()
+                .collect();
+            for p in to_remove {
+                if let Some(handle) = st.handles.remove(&p) {
+                    handle.stop.signal();
+                    removed.push(handle);
+                }
             }
-        }
-        map.retain(|p, _| keep.contains(p));
+            removed
+        };
+        drop(removed);
     }
 
-    /// Drop the watcher for a single chamber path so the next `ensure_watching`
-    /// rebuilds it. Needed after reset: `archive_runtime` renames `messages/`
-    /// out from under the notify handle, leaving it tied to the archived dir
-    /// instead of the freshly re-created one.
-    pub fn drop_watcher(&self, dir: &Path) {
-        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(handle) = map.remove(dir) {
-            handle._stop.store(true, Ordering::Relaxed);
+    fn take_and_signal_watcher(&self, dir: &Path) -> Option<Handle> {
+        let handle = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.handles.remove(dir)
+        };
+        if let Some(ref h) = handle {
+            h.stop.signal();
         }
+        handle
+    }
+
+    /// Drop the watcher for a single chamber path and wait synchronously for
+    /// its background poll thread to finish so no trailing poll can recreate
+    /// metadata or race reset/deletion (Round 77 P2-4).
+    pub fn drop_watcher(&self, dir: &Path) {
+        if let Some(mut handle) = self.take_and_signal_watcher(dir) {
+            if let Some(join) = handle.poll_thread.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    /// Async-safe variant of [`Self::drop_watcher`] that removes and signals
+    /// the watcher immediately, then joins the background poll thread on
+    /// Tokio's blocking pool without stalling async workers (Round 77 P2-4).
+    pub async fn drop_watcher_quiesced(&self, dir: &Path) {
+        if let Some(mut handle) = self.take_and_signal_watcher(dir) {
+            if let Some(join) = handle.poll_thread.take() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = join.join();
+                })
+                .await;
+            }
+        }
+    }
+
+    /// Atomically block future watcher installations for `dir`, remove and
+    /// signal any existing watcher, and await shared poll-thread exit on
+    /// Tokio's blocking pool (including when multiple suppressors overlap on
+    /// the same `dir`). Hold the returned guard across destructive reset/delete
+    /// and index refresh, then reconcile watchers after dropping the guard so
+    /// surviving chambers are never left unwatched (Round 78 P2-3, Round 79 P2-4).
+    pub async fn suppress_and_quiesce(&self, dir: &Path) -> WatcherSuppressionGuard {
+        let mut quiesce_rx = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = st.suppressed.get_mut(dir) {
+                existing.count += 1;
+                existing.quiesce_rx.clone()
+            } else {
+                let removed = st.handles.remove(dir);
+                if let Some(ref h) = removed {
+                    h.stop.signal();
+                }
+                let (tx, rx) = tokio::sync::watch::channel(false);
+                if let Some(mut handle) = removed {
+                    if let Some(join) = handle.poll_thread.take() {
+                        tokio::task::spawn_blocking(move || {
+                            let _ = join.join();
+                            let _ = tx.send(true);
+                        });
+                    } else {
+                        let _ = tx.send(true);
+                    }
+                } else {
+                    let _ = tx.send(true);
+                }
+                st.suppressed.insert(
+                    dir.to_path_buf(),
+                    SuppressionState {
+                        count: 1,
+                        quiesce_rx: rx.clone(),
+                    },
+                );
+                rx
+            }
+        };
+        let guard = WatcherSuppressionGuard {
+            state: Arc::clone(&self.state),
+            path: dir.to_path_buf(),
+        };
+        let _ = quiesce_rx.wait_for(|&done| done).await;
+        guard
     }
 }
 
@@ -185,25 +484,39 @@ fn file_identity(meta: &std::fs::Metadata) -> (u64, u64) {
     (meta.dev(), meta.ino())
 }
 
+const MAX_STATE_POLL_BYTES: u64 = 1024 * 1024;
+
+/// Non-blocking, symlink-rejecting, bounded regular-file read for `timer.json`
+/// polling so a FIFO or special file can never block watcher teardown
+/// (Round 78 P3-2).
+fn read_regular_text_nonblocking(path: &Path, kind: &str) -> Option<String> {
+    let (bytes, _) =
+        crate::persistence::read_regular_file_bounded(path, kind, MAX_STATE_POLL_BYTES).ok()??;
+    String::from_utf8(bytes).ok()
+}
+
 impl LogTailer {
     fn from_existing(log_path: &Path) -> Self {
-        match std::fs::metadata(log_path) {
-            Ok(meta) => Self {
+        match std::fs::symlink_metadata(log_path) {
+            Ok(meta) if meta.file_type().is_file() => Self {
                 #[cfg(unix)]
                 identity: Some(file_identity(&meta)),
                 offset: meta.len(),
                 pending: Vec::new(),
             },
-            Err(_) => Self::default(),
+            _ => Self::default(),
         }
     }
 
     fn poll_delta(&mut self, log_path: &Path) -> (bool, Vec<String>) {
         use std::io::{Read, Seek, SeekFrom};
 
-        let Ok(stat) = std::fs::metadata(log_path) else {
+        let Ok(stat) = std::fs::symlink_metadata(log_path) else {
             return (false, Vec::new());
         };
+        if !stat.file_type().is_file() {
+            return (false, Vec::new());
+        }
         #[cfg(unix)]
         let same_identity = self
             .identity
@@ -215,12 +528,22 @@ impl LogTailer {
             return (false, Vec::new());
         }
 
-        let Ok(mut file) = std::fs::File::open(log_path) else {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        }
+        let Ok(mut file) = opts.open(log_path) else {
             return (false, Vec::new());
         };
         let Ok(meta) = file.metadata() else {
             return (false, Vec::new());
         };
+        if !meta.file_type().is_file() {
+            return (false, Vec::new());
+        }
         let size = meta.len();
         #[cfg(unix)]
         let replaced = self
@@ -306,14 +629,44 @@ fn utf8_safe_flush_len(buf: &[u8]) -> usize {
     buf.len()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// When set, the next `spawn_watcher` call returns `None` so tests can
+    /// verify failed watcher replacement self-heals without registry changes
+    /// (Round 81 P2-9).
+    pub(crate) static TEST_FAIL_NEXT_WATCHER_SPAWN: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 fn spawn_watcher(
     chamber_id: String,
     chamber_name: String,
     dir: &Path,
     tx: tokio::sync::broadcast::Sender<SseEvent>,
+    require_registered: bool,
 ) -> Option<Handle> {
-    let inbox = dir.join("messages").join("inbox");
-    let outbox = dir.join("messages").join("outbox");
+    #[cfg(test)]
+    if TEST_FAIL_NEXT_WATCHER_SPAWN.with(|f| f.replace(false)) {
+        return None;
+    }
+    // Require an existing pinned chamber and create mailbox directories ONLY
+    // through that retained descriptor BEFORE deriving watcher paths so a
+    // concurrent deletion can never be resurrected by pathname `create_dir_all`
+    // and canonical paths match OS watcher events on macOS (Round 78 P2-3).
+    let dir_pin = crate::lifecycle::ChamberDirPin::capture(dir).ok()?;
+    crate::channel::MessageStore::ensure_dirs_in_pin(&dir_pin).ok()?;
+    dir_pin.verify("before attaching chamber watcher").ok()?;
+    let generation = crate::lifecycle::chamber_generation_checked(dir_pin.canonical_path()).ok()?;
+    let (inbox_id, outbox_id) = mailbox_dir_ids_in_pin(&dir_pin);
+    let identity = WatcherTargetIdentity {
+        dir_id: dir_pin.dir_id(),
+        generation,
+        inbox_id,
+        outbox_id,
+    };
+    let canonical_dir = dir_pin.canonical_path();
+    let inbox = canonical_dir.join("messages").join("inbox");
+    let outbox = canonical_dir.join("messages").join("outbox");
 
     // File watcher: messages
     let tx_msg = tx.clone();
@@ -321,13 +674,15 @@ fn spawn_watcher(
     // return a symlink (e.g. /var/folders/… → /private/var/folders/…).
     let inbox_for_cb = inbox.canonicalize().unwrap_or_else(|_| inbox.clone());
     let outbox_for_cb = outbox.canonicalize().unwrap_or_else(|_| outbox.clone());
-    let dir_for_cb = dir.to_path_buf();
+    let dir_for_cb = canonical_dir.to_path_buf();
     let id_for_cb = chamber_id.clone();
     let mut watcher = recommended_watcher(move |res: Result<NotifyEvent, _>| {
         if let Ok(event) = res {
             for message_path in classify_message_event_paths(&event, &inbox_for_cb, &outbox_for_cb)
             {
-                if let Ok(msg) = crate::message::parse_message_file(&message_path.path) {
+                if let Ok(msg) =
+                    crate::channel::MessageStore::parse_message_file(&message_path.path)
+                {
                     // The watched dirs are `messages/inbox` and
                     // `messages/outbox`, non-recursively, so the direction
                     // is also the mailbox source the messages list uses.
@@ -358,32 +713,36 @@ fn spawn_watcher(
     })
     .ok()?;
 
-    let _ = std::fs::create_dir_all(&inbox);
-    let _ = std::fs::create_dir_all(&outbox);
+    dir_pin.verify("before registering notify watches").ok()?;
     watcher.watch(&inbox, RecursiveMode::NonRecursive).ok()?;
     watcher.watch(&outbox, RecursiveMode::NonRecursive).ok()?;
 
     // Background poll: log tail + timer.json change + outbound call requests.
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(StopSignal::new());
     let stop_clone = stop.clone();
     let tx_log = tx.clone();
     let tx_state = tx.clone();
     let tx_calls = tx;
     let log_path = crate::log::log_path(dir);
     let state_path = crate::state::state_path(dir);
-    let calls_dir_root = dir.to_path_buf();
+    let calls_dir_root = dir_pin.canonical_path().to_path_buf();
+    let dir_pin_poll = dir_pin.clone();
+    let gen_poll = identity.generation.clone();
     let id_log = chamber_id.clone();
     let id_state = chamber_id.clone();
     let id_calls = chamber_id;
-    std::thread::spawn(move || {
+    let poll_thread = std::thread::spawn(move || {
         let mut log_tailer = LogTailer::from_existing(&log_path);
-        let mut last_state = std::fs::read_to_string(&state_path).unwrap_or_default();
+        let mut last_state =
+            read_regular_text_nonblocking(&state_path, "timer.json").unwrap_or_default();
         let mut known_ringing: HashSet<String> = HashSet::new();
         loop {
-            if stop_clone.load(Ordering::Relaxed) {
+            if stop_clone.wait_stop(std::time::Duration::from_millis(500)) {
                 return;
             }
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            if stop_clone.is_stopped() {
+                return;
+            }
             let (rotated, new_lines) = log_tailer.poll_delta(&log_path);
             if rotated {
                 let _ = tx_log.send(SseEvent::LogLine {
@@ -397,7 +756,10 @@ fn spawn_watcher(
                     line: text,
                 });
             }
-            if let Ok(content) = std::fs::read_to_string(&state_path) {
+            if stop_clone.is_stopped() {
+                return;
+            }
+            if let Some(content) = read_regular_text_nonblocking(&state_path, "timer.json") {
                 if content != last_state {
                     let _ = tx_state.send(SseEvent::StatusChange {
                         chamber_id: id_state.clone(),
@@ -405,15 +767,39 @@ fn spawn_watcher(
                     last_state = content;
                 }
             }
-            let now_calls = chrono::Local::now().naive_local();
-            if let Ok((ringing, expired)) =
-                crate::call_request::list_ringing(&calls_dir_root, now_calls)
+            if stop_clone.is_stopped() {
+                return;
+            }
+            let still_eligible = || -> anyhow::Result<bool> {
+                if stop_clone.is_stopped() {
+                    return Ok(false);
+                }
+                crate::registry::check_chamber_membership_with_pin(
+                    &dir_pin_poll,
+                    require_registered,
+                    true,
+                )
+            };
+            if let Ok(Some((ringing, expired, now_calls, now_utc_ms))) =
+                crate::call_request::list_ringing_now_with_utc_checked_with_pin(
+                    &calls_dir_root,
+                    Some(&dir_pin_poll),
+                    Some(gen_poll.as_str()),
+                    Some(&still_eligible),
+                )
             {
+                if stop_clone.is_stopped() {
+                    return;
+                }
+                let emit_utc_ms = chrono::Utc::now().timestamp_millis();
                 let active_ids: HashSet<String> = ringing.iter().map(|r| r.id.clone()).collect();
                 let mut expired_ids: HashSet<String> = HashSet::new();
                 for req in ringing {
+                    let expires_at_ms = req.expires_at_utc_ms_at(now_calls, now_utc_ms);
+                    if expires_at_ms <= emit_utc_ms {
+                        continue;
+                    }
                     if known_ringing.insert(req.id.clone()) {
-                        let expires_at_ms = req.expires_at_utc_ms(now_calls);
                         let _ = tx_calls.send(SseEvent::CallRing {
                             chamber_id: id_calls.clone(),
                             chamber_name: chamber_name.clone(),
@@ -449,6 +835,9 @@ fn spawn_watcher(
                     .cloned()
                     .collect();
                 for id in disappeared {
+                    if stop_clone.is_stopped() {
+                        return;
+                    }
                     known_ringing.remove(&id);
                     let reason =
                         crate::call_request::peek_call_request(&calls_dir_root, &id, now_calls)
@@ -474,7 +863,9 @@ fn spawn_watcher(
 
     Some(Handle {
         _watcher: watcher,
-        _stop: stop,
+        stop,
+        identity,
+        poll_thread: Some(poll_thread),
     })
 }
 

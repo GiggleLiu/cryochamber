@@ -55,7 +55,6 @@ fn classification_matches_spec_matrix() {
         (Method::POST, "/api/chambers/x1/stop", OwnerOnly),
         (Method::POST, "/api/chambers/x1/reset", OwnerOnly),
         (Method::POST, "/api/chambers/x1/delete", OwnerOnly),
-        (Method::GET, "/api/chambers/x1/sync", OwnerOnly),
         // Working state, not conversation: owner-only even in scope.
         (Method::GET, "/api/chambers/x1/status", OwnerOnly),
         (Method::GET, "/api/chambers/x1/todos", OwnerOnly),
@@ -404,4 +403,276 @@ async fn an_in_scope_invite_can_fetch_a_chamber_file() {
         .await
         .unwrap();
     assert_eq!(body.to_vec(), b"%PDF-fake");
+}
+
+#[cfg(unix)]
+#[test]
+fn round52_p2_5_ensure_owner_token_with_receipt_finalization_rollback() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // (a) Previously absent token store + parent-dir sync EIO -> immediate
+    //     rollback removes the newly published owner WHILE the exclusive token
+    //     lock is still held!
+    {
+        let dir = tmp.path().join("absent");
+        std::fs::create_dir_all(&dir).unwrap();
+        let tokens_path = dir.join("cryohub-tokens.json");
+        let lock_path = crate::hub::tokens::tokens_lock_path(&tokens_path);
+        let lock_observed_held = Arc::new(AtomicBool::new(false));
+        let flag = lock_observed_held.clone();
+        let tp_hook = tokens_path.clone();
+        crate::persistence::set_test_fail_parent_dir_sync(true);
+        crate::persistence::set_test_pre_mutate_hook(Some(Box::new(move |p| {
+            if p == tp_hook {
+                assert!(
+                    crate::persistence::FileLock::try_lock_exclusive(&lock_path)
+                        .unwrap()
+                        .is_none(),
+                    "Round 52 P2-5 (absent): token lock MUST still be held during immediate finalization rollback"
+                );
+                flag.store(true, Ordering::SeqCst);
+            }
+        })));
+        let err = crate::hub::ensure_owner_token_with_receipt_at(&tokens_path).unwrap_err();
+        crate::persistence::set_test_pre_mutate_hook(None);
+        crate::persistence::set_test_fail_parent_dir_sync(false);
+        assert!(
+            format!("{err:#}").contains("failed to sync parent directory"),
+            "Round 52 P2-5 (absent): expected parent-dir sync error, got: {err:#}"
+        );
+        assert!(
+            lock_observed_held.load(Ordering::SeqCst),
+            "Round 52 P2-5 (absent): immediate finalization rollback hook must have fired under lock"
+        );
+        assert!(
+            !tokens_path.exists(),
+            "Round 52 P2-5 (absent): newly published owner must be removed on finalization failure"
+        );
+    }
+
+    // (b) Recovered invite-only store (from `.cryohub-tokens.json.cryo-tx/orig`)
+    //     + parent-dir sync EIO -> immediate rollback restores the recovered
+    //     invite-only store WHILE the exclusive token lock is still held!
+    {
+        let dir = tmp.path().join("recovered");
+        std::fs::create_dir_all(&dir).unwrap();
+        let tokens_path = dir.join("cryohub-tokens.json");
+        let lock_path = crate::hub::tokens::tokens_lock_path(&tokens_path);
+        let tx_dir = crate::hub::tokens::tokens_tx_dir(&tokens_path);
+        std::fs::create_dir_all(&tx_dir).unwrap();
+        let invite_only = r#"{"owner":null,"invites":[{"name":"alice","token":"inv-r52","chambers":["lab"],"access":"collaborator"}]}"#;
+        std::fs::write(tx_dir.join("orig"), invite_only).unwrap();
+
+        let lock_observed_held = Arc::new(AtomicBool::new(false));
+        let flag = lock_observed_held.clone();
+        let tp_hook = tokens_path.clone();
+        // First hook fires on `save_tokens_checked_returning_receipt` (AFTER
+        // interrupted-tx recovery succeeded): inject one-shot parent-dir sync
+        // EIO AND arm second hook for immediate finalization rollback!
+        crate::persistence::set_test_pre_mutate_hook(Some(Box::new(move |p| {
+            if p == tp_hook {
+                crate::persistence::set_test_fail_parent_dir_sync(true);
+                let tp2 = tp_hook.clone();
+                let lp2 = lock_path.clone();
+                let f2 = flag.clone();
+                crate::persistence::set_test_pre_mutate_hook(Some(Box::new(move |q| {
+                    if q == tp2 {
+                        assert!(
+                            crate::persistence::FileLock::try_lock_exclusive(&lp2)
+                                .unwrap()
+                                .is_none(),
+                            "Round 52 P2-5 (recovered): token lock MUST still be held during immediate finalization rollback"
+                        );
+                        f2.store(true, Ordering::SeqCst);
+                    }
+                })));
+            }
+        })));
+        let err = crate::hub::ensure_owner_token_with_receipt_at(&tokens_path).unwrap_err();
+        crate::persistence::set_test_pre_mutate_hook(None);
+        crate::persistence::set_test_fail_parent_dir_sync(false);
+        assert!(
+            format!("{err:#}").contains("failed to sync parent directory"),
+            "Round 52 P2-5 (recovered): expected parent-dir sync error, got: {err:#}"
+        );
+        assert!(
+            lock_observed_held.load(Ordering::SeqCst),
+            "Round 52 P2-5 (recovered): immediate rollback hook must have fired under lock"
+        );
+        let restored = crate::hub::tokens::load_tokens(&tokens_path).unwrap();
+        assert!(
+            restored.owner.is_none(),
+            "Round 52 P2-5 (recovered): newly published owner must be rolled back"
+        );
+        assert_eq!(restored.invites.len(), 1);
+        assert_eq!(restored.invites[0].name, "alice");
+    }
+
+    // (c) Concurrent replacement arriving before immediate finalization rollback
+    //     MUST be preserved untouched (never overwritten or deleted)!
+    {
+        let dir = tmp.path().join("concurrent");
+        std::fs::create_dir_all(&dir).unwrap();
+        let tokens_path = dir.join("cryohub-tokens.json");
+        let external_store = r#"{"owner":"external-owner-keep","invites":[{"name":"carol","token":"inv-carol","chambers":["lab"],"access":"visitor"}]}"#;
+        let tp_hook = tokens_path.clone();
+        crate::persistence::set_test_fail_parent_dir_sync(true);
+        crate::persistence::set_test_pre_mutate_hook(Some(Box::new(move |p| {
+            if p == tp_hook {
+                // Simulate concurrent replacement before immediate finalization
+                // rollback removes the newly published file.
+                let fresh = tp_hook.with_extension("ext");
+                std::fs::write(&fresh, external_store).unwrap();
+                std::fs::rename(&fresh, &tp_hook).unwrap();
+            }
+        })));
+        let err = crate::hub::ensure_owner_token_with_receipt_at(&tokens_path).unwrap_err();
+        crate::persistence::set_test_pre_mutate_hook(None);
+        crate::persistence::set_test_fail_parent_dir_sync(false);
+        assert!(
+            format!("{err:#}").contains("also failed to roll back published token store"),
+            "Round 52 P2-5 (concurrent): expected refused rollback error, got: {err:#}"
+        );
+        let preserved = crate::hub::tokens::load_tokens(&tokens_path).unwrap();
+        assert_eq!(preserved.owner.as_deref(), Some("external-owner-keep"));
+        assert!(preserved.invites.iter().any(|i| i.name == "carol"));
+    }
+
+    // (d) & (e) Round 53 P2-1: `set_test_fail_aside_file_remove` AND
+    //     `set_test_fail_aside_dir_remove` against an existing invite-only
+    //     store leave `.cryohub-tokens.json.cryo-tx/` present after clean
+    //     publication -> immediate rollback MUST clear the verified leftover
+    //     transaction artifacts first (avoiding `ScopedAsideDir::create_at_exact`
+    //     EEXIST collision!) and restore the invite-only store cleanly with
+    //     zero leftover `.cryohub-tokens.json.cryo-tx/`!
+    for (case_name, fail_file) in [("aside_file_remove", true), ("aside_dir_remove", false)] {
+        let dir = tmp.path().join(case_name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tokens_path = dir.join("cryohub-tokens.json");
+        let tx_dir = crate::hub::tokens::tokens_tx_dir(&tokens_path);
+        let invite_only = r#"{"owner":null,"invites":[{"name":"alice","token":"inv-r53","chambers":["lab"],"access":"collaborator"}]}"#;
+        std::fs::write(&tokens_path, invite_only).unwrap();
+
+        if fail_file {
+            crate::persistence::set_test_fail_aside_file_remove(true);
+        } else {
+            crate::persistence::set_test_fail_aside_dir_remove(true);
+        }
+        let err = crate::hub::ensure_owner_token_with_receipt_at(&tokens_path).unwrap_err();
+        crate::persistence::set_test_fail_aside_file_remove(false);
+        crate::persistence::set_test_fail_aside_dir_remove(false);
+        let msg = format!("{err:#}");
+        assert!(
+            !msg.contains("also failed to roll back published token store"),
+            "Round 53 P2-1 ({case_name}): immediate rollback must not collide with leftover tx_dir:\n{msg}"
+        );
+        assert!(
+            !tx_dir.exists(),
+            "Round 53 P2-1 ({case_name}): leftover tx_dir must be cleaned up"
+        );
+        let restored = crate::hub::tokens::load_tokens(&tokens_path).unwrap();
+        assert!(
+            restored.owner.is_none(),
+            "Round 53 P2-1 ({case_name}): newly published owner must be rolled back"
+        );
+        assert_eq!(restored.invites.len(), 1);
+        assert_eq!(restored.invites[0].name, "alice");
+    }
+}
+
+/// Round 54 P2-4: Two independent `AuthCtx` instances on the same token file —
+/// an interrupted publication from one writer (leaving BOTH the live file AND
+/// nonempty `.cryo-tx/orig`) MUST cause the second live `AuthCtx` to fail
+/// closed on reload (rejecting BOTH old and new tokens, matching startup
+/// rejection), and recover automatically once `.cryo-tx` is cleared!
+#[test]
+fn round54_p2_4_live_auth_ctx_rejects_interrupted_tx_from_peer_writer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tokens_path = tmp.path().join("cryohub-tokens.json");
+    let tx_dir = crate::hub::tokens::tokens_tx_dir(&tokens_path);
+    std::fs::write(
+        &tokens_path,
+        r#"{"owner":"owner-old","invites":[{"name":"alice","token":"inv-old","chambers":["lab"],"access":"collaborator"}]}"#,
+    )
+    .unwrap();
+
+    let ctx_writer = AuthCtx::load(&tokens_path).unwrap();
+    let ctx_reader = AuthCtx::load(&tokens_path).unwrap();
+    assert_eq!(ctx_reader.resolve("owner-old"), Some(Role::Owner));
+
+    // Simulate an interrupted publication from `ctx_writer` where the new file
+    // published cleanly but removing `.cryo-tx/orig` failed, leaving BOTH the
+    // regular destination AND nonempty `.cryo-tx/orig` on disk.
+    crate::persistence::set_test_fail_aside_file_remove(true);
+    let mut_err = ctx_writer
+        .mutate(|store| {
+            store.owner = Some("owner-new".to_string());
+            Ok(())
+        })
+        .unwrap_err();
+    crate::persistence::set_test_fail_aside_file_remove(false);
+    assert!(
+        matches!(mut_err, crate::hub::auth::MutateError::Persist(_)),
+        "expected Persist error on aside file removal failure"
+    );
+    assert!(
+        tx_dir.join("orig").exists() && tokens_path.exists(),
+        "test setup must leave both live file and nonempty .cryo-tx/orig"
+    );
+
+    // Startup rejects this ambiguous store...
+    assert!(
+        AuthCtx::load(&tokens_path).is_err(),
+        "fresh startup AuthCtx::load must reject ambiguous interrupted tx"
+    );
+    // ...and the independent live `ctx_reader` MUST ALSO fail closed!
+    assert_eq!(
+        ctx_reader.resolve("owner-old"),
+        None,
+        "Round 54 P2-4: live AuthCtx must fail closed for old owner token on ambiguous interrupted tx"
+    );
+    assert_eq!(
+        ctx_reader.resolve("owner-new"),
+        None,
+        "Round 54 P2-4: live AuthCtx must fail closed for new owner token on ambiguous interrupted tx"
+    );
+    assert_eq!(
+        ctx_reader.resolve("inv-old"),
+        None,
+        "Round 54 P2-4: live AuthCtx must fail closed for invite token on ambiguous interrupted tx"
+    );
+
+    // Round 55 P2-5: Even if `ctx_reader` ALSO attempts a mutation while the
+    // peer's `.cryo-tx/orig` is present (failing pre-publication recovery),
+    // clearing `.cryo-tx` WITHOUT rewriting the live file MUST allow `ctx_reader`
+    // to recover automatically instead of staying permanently locked in Conflict!
+    let peer_mut_err = ctx_reader
+        .mutate(|store| {
+            store.owner = Some("bob-attempt".to_string());
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(
+        matches!(peer_mut_err, crate::hub::auth::MutateError::Persist(_)),
+        "Round 55 P2-5: peer mutation during unresolved .cryo-tx must fail with Persist"
+    );
+    assert_eq!(
+        ctx_reader.resolve("owner-new"),
+        None,
+        "Round 55 P2-5: ctx_reader must remain failed closed while .cryo-tx persists"
+    );
+
+    // Once the operator resolves the interrupted transaction marker WITHOUT
+    // modifying the live file, `ctx_reader` automatically recovers on next sync!
+    std::fs::remove_dir_all(&tx_dir).unwrap();
+    assert_eq!(
+        ctx_reader.resolve("owner-new"),
+        Some(Role::Owner),
+        "Round 54 P2-4 & Round 55 P2-5: live AuthCtx must recover cleanly once .cryo-tx is resolved"
+    );
 }

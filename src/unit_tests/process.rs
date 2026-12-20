@@ -44,7 +44,14 @@ fn send_signal_group_kills_group_leader() {
 
     // Spawn a child in its own process group (pgid == child pid), exactly how
     // `spawn_agent` launches the agent. Signaling the group must reach it.
-    let mut child = Command::new("sleep")
+    // Use an absolute binary path so parallel tests that isolate process-wide
+    // PATH never cause scheduling-dependent ENOENT flakes (Round 52 P3-4).
+    let sleep_bin = if std::path::Path::new("/bin/sleep").exists() {
+        "/bin/sleep"
+    } else {
+        "/usr/bin/sleep"
+    };
+    let mut child = Command::new(sleep_bin)
         .arg("30")
         .process_group(0)
         .spawn()
@@ -65,4 +72,110 @@ fn send_signal_group_kills_group_leader() {
         Some(libc::SIGKILL),
         "group SIGKILL should terminate the group leader"
     );
+}
+
+#[test]
+fn round31_command_capture_limit_kills_descendant_process_group() {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let pid_file = tmp.path().join("descendant.pid");
+    // Spawn a background descendant that closes stdout (so stdout hits EOF as
+    // soon as dd exits) while holding stderr open, then emit > MAX_CMD_OUTPUT_BYTES
+    // to stdout so `drain_pipe` hits the capture-limit error (Round 31 P2-11).
+    let script = format!(
+        "sleep 30 >/dev/null &\nprintf '%s\\n' \"$!\" > '{}'\ndd if=/dev/zero bs=65536 count=20 2>/dev/null\n",
+        pid_file.display()
+    );
+    let mut cmd = Command::new("/bin/sh");
+    cmd.env("PATH", "/usr/bin:/bin");
+    cmd.args(["-c", &script]);
+
+    let start = Instant::now();
+    let err = run_command_with_timeout(
+        &mut cmd,
+        Duration::from_secs(10),
+        false,
+        false,
+        "oversized-output-with-descendant",
+    )
+    .err()
+    .expect("oversized stdout must fail capture limit");
+    assert!(
+        format!("{err:#}").contains("capture limit"),
+        "P2-11: expected capture limit error, got: {err:#}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "P2-11: oversized output with live stderr-holding descendant must not hang: {:?}",
+        start.elapsed()
+    );
+
+    let descendant_pid: u32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let reap_deadline = Instant::now() + Duration::from_secs(2);
+    while is_pid_alive(descendant_pid) && Instant::now() < reap_deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !is_pid_alive(descendant_pid),
+        "P2-11: background descendant pid {descendant_pid} must be terminated on capture-limit failure"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn round57_p3_3_pipe_drain_honors_shared_deadline_and_kills_descendant() {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let pid_file = tmp.path().join("holder.pid");
+    // Child exits immediately while a background descendant holds stdout open
+    // for 10s. With a 300ms timeout, `run_command_with_timeout` must fail
+    // promptly under the SAME 300ms deadline instead of granting an extra 1s+
+    // per pipe after exit (Round 57 P3-3)!
+    let script = format!(
+        "sleep 10 &\nprintf '%s\\n' \"$!\" > '{}'\necho early-exit\nexit 0\n",
+        pid_file.display()
+    );
+    let mut cmd = Command::new("/bin/sh");
+    cmd.env("PATH", "/usr/bin:/bin");
+    cmd.args(["-c", &script]);
+
+    let started = Instant::now();
+    let err = run_command_with_timeout(
+        &mut cmd,
+        Duration::from_millis(300),
+        false,
+        false,
+        "descendant-holds-pipe",
+    )
+    .err()
+    .expect("descendant holding stdout past 300ms deadline must fail");
+    let elapsed = started.elapsed();
+    assert!(
+        format!("{err:#}").contains("timed out draining"),
+        "R57-P3-3: expected drain timeout error, got: {err:#}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(900),
+        "R57-P3-3: pipe drain must share the 300ms deadline instead of adding 1s+ per pipe (took {elapsed:?})"
+    );
+    if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+        if let Ok(dpid) = raw.trim().parse::<u32>() {
+            let dl = Instant::now() + Duration::from_secs(2);
+            while is_pid_alive(dpid) && Instant::now() < dl {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                !is_pid_alive(dpid),
+                "R57-P3-3: descendant pid {dpid} holding pipe open must be killed on drain timeout"
+            );
+        }
+    }
 }

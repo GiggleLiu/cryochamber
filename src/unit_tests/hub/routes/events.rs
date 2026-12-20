@@ -347,13 +347,30 @@ async fn a_live_owner_stream_still_receives_log_lines() {
 #[tokio::test]
 async fn call_ring_and_claimed_events_are_owner_only() {
     let dir = tempfile::tempdir().unwrap();
+    let mine_dir = dir.path().join("mine");
+    std::fs::create_dir_all(mine_dir.join(".cryo")).unwrap();
+    std::fs::write(mine_dir.join("cryo.toml"), "agent = \"/bin/sh\"\n").unwrap();
+    let mine_canon = mine_dir.canonicalize().unwrap();
+    let mine_id = crate::hub::discovery::encode_id(&mine_canon);
+    let now = chrono::Local::now().naive_local();
+    let req = crate::call_request::create_call_request(
+        &mine_canon,
+        "Owner secret topic",
+        "Private brief",
+        &[],
+        crate::call_request::CallUrgency::Urgent,
+        now,
+        &crate::hub::voice::config::OutboundCallConfig::default(),
+    )
+    .unwrap();
     let app = Arc::new(AppState::local_only(dir.path().to_path_buf()));
+    app.refresh();
     let (ctx, owner) = owner_live(dir.path());
     let guest_response = get_events(
         State(app.clone()),
         Some(axum::Extension(crate::hub::tokens::Role::Invite {
             name: "guest".into(),
-            chambers: vec!["mine".into()],
+            chambers: vec![mine_id.clone()],
             access: crate::hub::tokens::InviteAccess::Collaborator,
         })),
         None,
@@ -372,26 +389,26 @@ async fn call_ring_and_claimed_events_are_owner_only() {
 
     app.tx
         .send(SseEvent::CallRing {
-            chamber_id: "mine".into(),
+            chamber_id: mine_id.clone(),
             chamber_name: "mine".into(),
-            request_id: "req-1".into(),
-            subject: "Owner secret topic".into(),
-            brief: "Private brief".into(),
+            request_id: req.id.clone(),
+            subject: req.subject.clone(),
+            brief: req.brief.clone(),
             files: vec![],
             urgency: "urgent".into(),
-            created_at: "2026-06-01T10:00:00".into(),
-            expires_at: "2026-06-01T10:01:30".into(),
-            expires_at_ms: 1_800_000_090_000,
+            created_at: req.created_at.clone(),
+            expires_at: req.expires_at.clone(),
+            expires_at_ms: chrono::Utc::now().timestamp_millis() + 90_000,
         })
         .unwrap();
     app.tx
         .send(SseEvent::CallClaimed {
-            chamber_id: "mine".into(),
-            request_id: "req-1".into(),
+            chamber_id: mine_id.clone(),
+            request_id: req.id.clone(),
             reason: "answered".into(),
         })
         .unwrap();
-    app.tx.send(new_message("mine", "PUBLIC-MSG")).unwrap();
+    app.tx.send(new_message(&mine_id, "PUBLIC-MSG")).unwrap();
 
     let guest_text = drain(guest_response, 1).await;
     assert!(guest_text.contains("PUBLIC-MSG"));
@@ -439,5 +456,265 @@ async fn owner_sse_connect_immediately_receives_already_ringing_calls() {
     assert!(
         text.contains("event: call_ring") && text.contains(&req.id),
         "owner SSE connect should snapshot active ring: {text}"
+    );
+}
+
+#[tokio::test]
+async fn round81_p3_1_expired_sse_ring_dropped_without_poisoning_dedup() {
+    let dir = tempfile::tempdir().unwrap();
+    let ch = dir.path().join("mine");
+    std::fs::create_dir_all(ch.join(".cryo")).unwrap();
+    std::fs::write(ch.join("cryo.toml"), "agent = \"/bin/sh\"\n").unwrap();
+    let canon = ch.canonicalize().unwrap();
+    let now = chrono::Local::now().naive_local();
+    let req = crate::call_request::create_call_request(
+        &canon,
+        "LIVE-ACTIVE-RING",
+        "Should be delivered",
+        &[],
+        crate::call_request::CallUrgency::Urgent,
+        now,
+        &crate::hub::voice::config::OutboundCallConfig::default(),
+    )
+    .unwrap();
+    let chamber_id = crate::hub::discovery::encode_id(&canon);
+    let app = Arc::new(AppState::local_only(dir.path().to_path_buf()));
+    app.refresh();
+    let (ctx, owner) = owner_live(dir.path());
+    let response = get_events(
+        State(app.clone()),
+        Some(axum::Extension(crate::hub::tokens::Role::Owner)),
+        Some(axum::Extension(ctx)),
+        Some(axum::Extension(crate::hub::auth::BearerToken(owner))),
+    )
+    .await
+    .into_response();
+
+    app.tx
+        .send(SseEvent::CallClaimed {
+            chamber_id: chamber_id.clone(),
+            request_id: req.id.clone(),
+            reason: "released".into(),
+        })
+        .unwrap();
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    // 1. Send an already-expired ring for `req.id` -> MUST be dropped AND
+    //    must NOT insert `req.id` into the per-connection dedup set.
+    app.tx
+        .send(SseEvent::CallRing {
+            chamber_id: chamber_id.clone(),
+            chamber_name: "mine".into(),
+            request_id: req.id.clone(),
+            subject: "STALE-EXPIRED-RING".into(),
+            brief: "Should be dropped".into(),
+            files: vec![],
+            urgency: "urgent".into(),
+            created_at: req.created_at.clone(),
+            expires_at: req.expires_at.clone(),
+            expires_at_ms: now_ms - 5_000,
+        })
+        .unwrap();
+
+    // 2. Follow with a live ring for the same `req.id` -> MUST be delivered!
+    app.tx
+        .send(SseEvent::CallRing {
+            chamber_id,
+            chamber_name: "mine".into(),
+            request_id: req.id.clone(),
+            subject: "LIVE-ACTIVE-RING-2".into(),
+            brief: "Should be delivered".into(),
+            files: vec![],
+            urgency: "urgent".into(),
+            created_at: req.created_at,
+            expires_at: req.expires_at,
+            expires_at_ms: now_ms + 90_000,
+        })
+        .unwrap();
+
+    let text = drain(response, 3).await;
+    assert!(
+        !text.contains("STALE-EXPIRED-RING"),
+        "already-expired SSE ring must be dropped: {text}"
+    );
+    assert!(
+        text.contains("LIVE-ACTIVE-RING-2"),
+        "live ring with same request_id must not be poisoned by dropped expired ring: {text}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn round84_p2_8_sse_initial_snapshot_revalidates_before_emitting_queued_ring() {
+    let dir = tempfile::tempdir().unwrap();
+    let ch_a = dir.path().join("alpha");
+    let ch_b = dir.path().join("beta");
+    for ch in [&ch_a, &ch_b] {
+        std::fs::create_dir_all(ch.join(".cryo")).unwrap();
+        std::fs::write(ch.join("cryo.toml"), "agent = \"/bin/sh\"\n").unwrap();
+    }
+    let canon_a = ch_a.canonicalize().unwrap();
+    let canon_b = ch_b.canonicalize().unwrap();
+    let now = chrono::Local::now().naive_local();
+    let req_a = crate::call_request::create_call_request(
+        &canon_a,
+        "PRE-RESET-ALPHA-RING",
+        "Should be suppressed after reset starts mid-scan",
+        &[],
+        crate::call_request::CallUrgency::Urgent,
+        now,
+        &crate::hub::voice::config::OutboundCallConfig::default(),
+    )
+    .unwrap();
+    let req_b = crate::call_request::create_call_request(
+        &canon_b,
+        "LIVE-BETA-RING",
+        "Must still be emitted",
+        &[],
+        crate::call_request::CallUrgency::Urgent,
+        now,
+        &crate::hub::voice::config::OutboundCallConfig::default(),
+    )
+    .unwrap();
+
+    let app = Arc::new(AppState::local_only(dir.path().to_path_buf()));
+    app.refresh();
+
+    // Pause right after collecting `alpha` (first in sorted order) and start a
+    // reset on `alpha` BEFORE `beta` is collected and BEFORE queued rings emit!
+    let alpha_for_hook = canon_a.clone();
+    super::TEST_AFTER_COLLECT_ONE_CHAMBER_HOOKS
+        .lock()
+        .unwrap()
+        .insert(
+            canon_a.clone(),
+            Box::new(move |collected| {
+                assert_eq!(collected, alpha_for_hook.as_path());
+                std::fs::write(
+                    alpha_for_hook.join(".cryo/reset-in-progress.json"),
+                    r#"{"archive_name":"2026-06-01_12-00-00","generation_rotated":false}"#,
+                )
+                .unwrap();
+            }),
+        );
+
+    let response = get_events(State(app.clone()), None, None, None)
+        .await
+        .into_response();
+    let text = drain(response, 1).await;
+
+    assert!(
+        text.contains(&req_b.id) && text.contains("LIVE-BETA-RING"),
+        "active chamber B ring must be emitted: {text}"
+    );
+    assert!(
+        !text.contains(&req_a.id) && !text.contains("PRE-RESET-ALPHA-RING"),
+        "queued initial SSE ring for chamber A must be suppressed once reset begins: {text}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn round85_p2_12_p2_13_live_sse_revalidates_reset_and_archive() {
+    let state_home = tempfile::tempdir().unwrap();
+    let _state = crate::test_support::EnvVarGuard::set_path("XDG_STATE_HOME", state_home.path());
+    let ws = tempfile::tempdir().unwrap();
+
+    let ch_reset = ws.path().join("live-reset");
+    let ch_arch = ws.path().join("live-archive");
+    let ch_ok = ws.path().join("live-active");
+    for ch in [&ch_reset, &ch_arch, &ch_ok] {
+        std::fs::create_dir_all(ch.join(".cryo")).unwrap();
+        std::fs::write(ch.join("cryo.toml"), "agent = \"/bin/sh\"\n").unwrap();
+        crate::registry::remember_chamber(ch).unwrap();
+    }
+    let canon_reset = ch_reset.canonicalize().unwrap();
+    let canon_arch = ch_arch.canonicalize().unwrap();
+    let canon_ok = ch_ok.canonicalize().unwrap();
+
+    let app = Arc::new(AppState::with_discovery_options(
+        ws.path().to_path_buf(),
+        crate::hub::discovery::DiscoveryOptions::all_chambers(),
+    ));
+    app.refresh();
+
+    // Open owner SSE stream BEFORE any rings exist so initial snapshot is empty
+    // and all subsequent `CallRing` broadcasts enter the live broadcast stream.
+    let response = get_events(State(app.clone()), None, None, None)
+        .await
+        .into_response();
+
+    let now = chrono::Local::now().naive_local();
+    let future_ms = chrono::Utc::now().timestamp_millis() + 60_000;
+    let req_reset = crate::call_request::create_call_request(
+        &canon_reset,
+        "STALE-LIVE-RESET-RING",
+        "Must be suppressed after completed reset",
+        &[],
+        crate::call_request::CallUrgency::Urgent,
+        now,
+        &crate::hub::voice::config::OutboundCallConfig::default(),
+    )
+    .unwrap();
+    let req_arch = crate::call_request::create_call_request(
+        &canon_arch,
+        "STALE-LIVE-ARCHIVE-RING",
+        "Must be suppressed after archive",
+        &[],
+        crate::call_request::CallUrgency::Urgent,
+        now,
+        &crate::hub::voice::config::OutboundCallConfig::default(),
+    )
+    .unwrap();
+    let req_ok = crate::call_request::create_call_request(
+        &canon_ok,
+        "VALID-LIVE-ACTIVE-RING",
+        "Must still be emitted",
+        &[],
+        crate::call_request::CallUrgency::Urgent,
+        now,
+        &crate::hub::voice::config::OutboundCallConfig::default(),
+    )
+    .unwrap();
+
+    for (canon, name, req) in [
+        (&canon_reset, "live-reset", &req_reset),
+        (&canon_arch, "live-archive", &req_arch),
+        (&canon_ok, "live-active", &req_ok),
+    ] {
+        let _ = app.tx.send(SseEvent::CallRing {
+            chamber_id: crate::hub::discovery::encode_id(canon),
+            chamber_name: name.into(),
+            request_id: req.id.clone(),
+            subject: req.subject.clone(),
+            brief: req.brief.clone(),
+            files: vec![],
+            urgency: "urgent".into(),
+            created_at: req.created_at.clone(),
+            expires_at: req.expires_at.clone(),
+            expires_at_ms: future_ms,
+        });
+    }
+
+    // BEFORE polling the response stream:
+    // (a) complete a full chamber reset on `live-reset`, and
+    // (b) archive `live-archive` and refresh the index!
+    crate::lifecycle::reset_chamber(&canon_reset).unwrap();
+    crate::hub::lifecycle::archive_chamber(&canon_arch).unwrap();
+    app.refresh();
+
+    // Drain until the valid active ring arrives (1 emitted event).
+    let text = drain(response, 1).await;
+    assert!(
+        text.contains(&req_ok.id) && text.contains("VALID-LIVE-ACTIVE-RING"),
+        "active chamber's live CallRing must be emitted: {text}"
+    );
+    assert!(
+        !text.contains(&req_reset.id) && !text.contains("STALE-LIVE-RESET-RING"),
+        "R85-P2-12: queued live CallRing for reset chamber must be suppressed: {text}"
+    );
+    assert!(
+        !text.contains(&req_arch.id) && !text.contains("STALE-LIVE-ARCHIVE-RING"),
+        "R85-P2-13: queued live CallRing for archived chamber must be suppressed: {text}"
     );
 }

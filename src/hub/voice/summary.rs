@@ -13,13 +13,12 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{Local, NaiveDateTime};
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
 use crate::chamber_status::{call_summary_meta, message_id_for_path};
-use crate::channel::store::MessageStore;
 use crate::hub::state::SseEvent;
 use crate::hub::voice::config::SummarizerConfig;
 use crate::hub::voice::context::truncate_chars;
@@ -43,6 +42,11 @@ pub struct CallRecord {
     pub call_id: String,
     pub chamber_id: String,
     pub chamber_dir: PathBuf,
+    /// Open directory identity pinned when the voice call started so late
+    /// post-call finalization can never recreate a deleted chamber or publish
+    /// a stale transcript/summary into a newly created same-name replacement
+    /// (Round 64 P2-9).
+    pub chamber_dir_pin: Option<crate::lifecycle::ChamberDirPin>,
     pub chamber_name: String,
     /// Chamber reset generation observed when the call started. Finalization
     /// commits transcript + summary only if the chamber is still in this same
@@ -102,13 +106,106 @@ pub async fn finalize_call(
                 None => fallback_summary(&rec_for_blocking),
             };
             // Neutralize any non-HTTP(S) markdown links in the summary so
-            // caller-supplied notes or transcripts can never trigger local
-            // file attachment uploads on Zulip-synced chambers.
-            let summary_body = neutralize_local_markdown_links(&raw_summary);
+            // caller-supplied notes or transcripts do not link to local files,
+            // and bound summary body size well under `MAX_SUMMARY_RECEIPT_BYTES`
+            // so every published summary is guaranteed recognizable by the
+            // checked outbox receipt reader on retry (Round 85 P2-9).
+            let summary_body = bound_summary_body(neutralize_local_markdown_links(&raw_summary));
 
-            let _reset_lock =
-                crate::lifecycle::chamber_reset_lock(&rec_for_blocking.chamber_dir)?;
-            let current_gen = crate::lifecycle::chamber_generation(&rec_for_blocking.chamber_dir);
+            // Verify chamber identity and project existence BEFORE and AFTER
+            // acquiring `.cryo/.reset.lock` without ever recreating a deleted
+            // chamber directory so late post-call summaries never resurrect a
+            // deleted chamber or leak into a recreated same-name replacement
+            // (Round 64 P2-9). Use `verify_checked` so transient I/O errors
+            // propagate into bounded retry instead of permanently discarding
+            // the summary (Round 84 P2-5).
+            if let Some(ref pin) = rec_for_blocking.chamber_dir_pin {
+                if !pin.verify_checked("before acquiring reset lock for voice summary")? {
+                    eprintln!(
+                        "[voice] chamber {} was deleted or replaced during call {}; skipping stale summary publication",
+                        rec_for_blocking.chamber_name, rec_for_blocking.call_id
+                    );
+                    return Ok(None);
+                }
+            }
+            let target_dir = rec_for_blocking
+                .chamber_dir_pin
+                .as_ref()
+                .map(|pin| pin.canonical_path())
+                .unwrap_or(rec_for_blocking.chamber_dir.as_path());
+            let Some(_reset_lock) =
+                crate::lifecycle::chamber_reset_lock_in_existing_dir(target_dir)?
+            else {
+                eprintln!(
+                    "[voice] chamber {} disappeared before voice summary lock; skipping stale summary publication",
+                    rec_for_blocking.chamber_name
+                );
+                return Ok(None);
+            };
+            let pinned = match rec_for_blocking.chamber_dir_pin.as_ref() {
+                Some(pin) => {
+                    if !pin.verify_checked("under reset lock for voice summary")? {
+                        eprintln!(
+                            "[voice] chamber {} changed identity during call {}; skipping stale summary publication",
+                            rec_for_blocking.chamber_name, rec_for_blocking.call_id
+                        );
+                        return Ok(None);
+                    }
+                    pin.clone()
+                }
+                None => match crate::lifecycle::ChamberDirPin::capture(target_dir) {
+                    Ok(pin) => pin,
+                    Err(err) => {
+                        if err.chain().any(|c| {
+                            c.downcast_ref::<std::io::Error>().is_some_and(
+                                crate::lifecycle::is_confirmed_dir_absence_or_type_mismatch,
+                            )
+                        }) {
+                            eprintln!(
+                                "[voice] chamber {} disappeared before voice summary pin; skipping stale summary publication",
+                                rec_for_blocking.chamber_name
+                            );
+                            return Ok(None);
+                        }
+                        return Err(err).context("capture chamber pin for voice summary");
+                    }
+                },
+            };
+            if !crate::lifecycle::verify_chamber_config_present_under_reset_lock(
+                &pinned,
+                &_reset_lock,
+            )? {
+                eprintln!(
+                    "[voice] chamber {} lost cryo.toml during call {}; skipping stale summary publication",
+                    rec_for_blocking.chamber_name, rec_for_blocking.call_id
+                );
+                return Ok(None);
+            }
+            // Enforce the shared reset recovery barrier under `.reset.lock` so
+            // a voice summary can NEVER be written or broadcast onto a chamber
+            // with an interrupted reset whose old mailbox is still pending
+            // archival (Round 81 P2-2).
+            if crate::lifecycle::has_pending_reset_marker_in_pin(&pinned)? {
+                eprintln!(
+                    "[voice] chamber {} has a pending interrupted reset during call {}; skipping summary publication",
+                    rec_for_blocking.chamber_name, rec_for_blocking.call_id
+                );
+                return Ok(None);
+            }
+            // Use `chamber_generation_checked` so unreadable/corrupt
+            // `.cryo/generation` fails closed instead of collapsing to `""`
+            // (Round 68 P2-15).
+            let current_gen =
+                match crate::lifecycle::chamber_generation_checked(pinned.canonical_path()) {
+                    Ok(g) => g,
+                    Err(err) => {
+                        eprintln!(
+                            "[voice] chamber {} generation unreadable during call {} ({err:#}); refusing summary publication",
+                            rec_for_blocking.chamber_name, rec_for_blocking.call_id
+                        );
+                        return Err(err);
+                    }
+                };
             if current_gen != rec_for_blocking.chamber_generation {
                 eprintln!(
                     "[voice] chamber {} was reset during call {}; skipping stale summary publication",
@@ -117,7 +214,36 @@ pub async fn finalize_call(
                 return Ok(None);
             }
 
-            let transcript_rel = write_transcript(&rec_for_blocking)?;
+            // Write transcript strictly through the retained directory FD so a
+            // concurrent replacement can never redirect or recreate a removed
+            // chamber (Round 68 P2-16).
+            let transcript_rel = write_transcript_in_pinned_dir(&pinned, &rec_for_blocking)?;
+
+            // Re-verify chamber pin and generation immediately before
+            // publishing the associated summary message (Round 68 P2-16,
+            // Round 84 P2-5).
+            if !pinned.verify_checked("before publishing voice call summary message")?
+                || !crate::lifecycle::verify_chamber_config_present_under_reset_lock(
+                    &pinned,
+                    &_reset_lock,
+                )?
+            {
+                eprintln!(
+                    "[voice] chamber {} changed identity after transcript write for call {}; skipping summary publication",
+                    rec_for_blocking.chamber_name, rec_for_blocking.call_id
+                );
+                return Ok(None);
+            }
+            if crate::lifecycle::has_pending_reset_marker_in_pin(&pinned)?
+                || crate::lifecycle::chamber_generation_checked(pinned.canonical_path())?
+                    != rec_for_blocking.chamber_generation
+            {
+                eprintln!(
+                    "[voice] chamber {} was reset after transcript write for call {}; skipping summary publication",
+                    rec_for_blocking.chamber_name, rec_for_blocking.call_id
+                );
+                return Ok(None);
+            }
 
             let mut metadata = BTreeMap::new();
             metadata.insert("kind".into(), "call_summary".into());
@@ -153,8 +279,39 @@ pub async fn finalize_call(
                 is_question: false,
             };
 
-            let store = MessageStore::new(rec_for_blocking.chamber_dir.clone());
-            let written = store.send_out(&msg)?;
+            // Checked, pinned idempotency on `(kind == "call_summary", call_id)`:
+            // scans `messages/outbox` and `messages/outbox/archive` through
+            // retained directory pins, propagates inspection errors (never
+            // failing open into a duplicate summary), and durably syncs the
+            // containing directory before confirming a reused summary receipt
+            // (Round 83 P2-5, Round 84 P2-6, P2-7).
+            let existing_outbox = crate::channel::MessageStore::find_outbox_receipt_in_pin(
+                &pinned,
+                MAX_SUMMARY_RECEIPT_BYTES,
+                Some(sync_summary_receipt_dir),
+                |m| {
+                    m.metadata.get("kind").map(String::as_str) == Some("call_summary")
+                        && m.metadata.get("call_id").map(String::as_str)
+                            == Some(rec_for_blocking.call_id.as_str())
+                },
+            )?;
+            if let Some((existing_path, existing_msg)) = existing_outbox {
+                if !pinned.verify_checked("after confirming reused voice call summary")?
+                    || !crate::lifecycle::verify_chamber_config_present_under_reset_lock(
+                        &pinned,
+                        &_reset_lock,
+                    )?
+                    || crate::lifecycle::has_pending_reset_marker_in_pin(&pinned)?
+                    || crate::lifecycle::chamber_generation_checked(pinned.canonical_path())?
+                        != rec_for_blocking.chamber_generation
+                {
+                    return Ok(None);
+                }
+                let id = message_id_for_path("outbox", &existing_path);
+                return Ok(Some((id, existing_msg)));
+            }
+
+            let written = crate::channel::MessageStore::write_outbox_in_pin(&pinned, &msg)?;
             let id = message_id_for_path("outbox", &written);
             Ok(Some((id, msg)))
         },
@@ -183,19 +340,198 @@ pub async fn finalize_call(
     Ok(Some(id))
 }
 
-fn write_transcript(record: &CallRecord) -> Result<String> {
-    let calls_dir = record.chamber_dir.join("calls");
-    std::fs::create_dir_all(&calls_dir)?;
+/// Default bounded backoff schedule for deferred voice call summary retries
+/// when immediate post-call finalization hits a transient contention or I/O
+/// error (such as a concurrent `.config.lock` settings update) (Round 83 P2-5).
+pub(crate) const DEFAULT_SUMMARY_RETRY_DELAYS: &[Duration] = &[
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+];
+
+/// Maximum bytes read when verifying an existing outbox summary receipt, and
+/// matching summary body cap (far below the read limit) so no summary written
+/// by `finalize_call` can ever be skipped by its receipt reader (Round 85 P2-9).
+const MAX_SUMMARY_RECEIPT_BYTES: u64 = 1024 * 1024;
+const MAX_SUMMARY_BODY_BYTES: usize = 256 * 1024;
+/// Bounded header prefix inspected when verifying a transcript's full
+/// `- **Call ID:**` line so arbitrarily large transcripts (> 4 MiB) are always
+/// recognized in O(1) without rejecting them for size (Round 85 P2-9).
+const TRANSCRIPT_HEADER_PREFIX_BYTES: u64 = 8 * 1024;
+
+fn bound_summary_body(body: String) -> String {
+    if body.len() <= MAX_SUMMARY_BODY_BYTES {
+        return body;
+    }
+    const SUFFIX: &str = "\n\n_…summary truncated; see full call transcript._";
+    let cap = MAX_SUMMARY_BODY_BYTES.saturating_sub(SUFFIX.len());
+    let mut end = cap.min(body.len());
+    while end > 0 && !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = body[..end].trim_end().to_string();
+    out.push_str(SUFFIX);
+    out
+}
+
+#[cfg(test)]
+pub(crate) static TEST_SUMMARY_REUSE_SYNC_CALLS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+pub(crate) static TEST_SUMMARY_REUSE_SYNC_FAILURES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+pub(crate) static TEST_DEFERRED_FINALIZE_ATTEMPTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, usize>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+pub(crate) static TEST_DEFERRED_FINALIZE_FIRST_FAILURE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Notify>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+type SummaryReuseSyncHook = Box<dyn FnOnce(&std::path::Path) + Send>;
+
+#[cfg(test)]
+pub(crate) static TEST_ON_SUMMARY_REUSE_SYNC_HOOKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, SummaryReuseSyncHook>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn sync_summary_receipt_dir(dir_pin: &crate::lifecycle::ChamberDirPin) -> Result<()> {
+    #[cfg(test)]
+    {
+        let dir_path = dir_pin.canonical_path().to_path_buf();
+        if let Ok(mut calls) = TEST_SUMMARY_REUSE_SYNC_CALLS.lock() {
+            *calls.entry(dir_path.clone()).or_insert(0) += 1;
+        }
+        let hook = TEST_ON_SUMMARY_REUSE_SYNC_HOOKS
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&dir_path));
+        if let Some(hook) = hook {
+            hook(&dir_path);
+        }
+        let should_fail = TEST_SUMMARY_REUSE_SYNC_FAILURES
+            .lock()
+            .ok()
+            .and_then(|mut map| {
+                let remaining = map.get_mut(&dir_path)?;
+                if *remaining > 0 {
+                    *remaining -= 1;
+                    let rem = *remaining;
+                    if rem == 0 {
+                        map.remove(&dir_path);
+                    }
+                    Some(true)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(false);
+        if should_fail {
+            #[cfg(unix)]
+            return Err(std::io::Error::from_raw_os_error(libc::EIO))
+                .context("injected summary receipt reuse dir sync failure");
+            #[cfg(not(unix))]
+            return Err(std::io::Error::other(
+                "injected summary receipt reuse dir sync failure",
+            ))
+            .context("injected summary receipt reuse dir sync failure");
+        }
+    }
+    dir_pin
+        .sync_dir()
+        .context("sync pinned directory for reused voice call receipt")
+}
+
+/// Spawn a bounded background retry task for [`finalize_call`] retaining the
+/// `CallRecord` across transient pre-publication errors (revalidating pin,
+/// generation, pending reset marker, and `call_id` idempotency on every
+/// attempt) so transcripts and summaries are never silently discarded during
+/// transient settings contention (Round 83 P2-5).
+pub(crate) fn spawn_deferred_finalize_call(
+    record: CallRecord,
+    summarizer: Option<SummarizerConfig>,
+    tx: broadcast::Sender<SseEvent>,
+    retry_delays: Vec<Duration>,
+) -> tokio::task::JoinHandle<Option<String>> {
+    tokio::spawn(async move {
+        let short_id = record.call_id.chars().take(8).collect::<String>();
+        for delay in retry_delays {
+            tokio::time::sleep(delay).await;
+            #[cfg(test)]
+            if let Ok(mut attempts) = TEST_DEFERRED_FINALIZE_ATTEMPTS.lock() {
+                *attempts.entry(record.call_id.clone()).or_insert(0) += 1;
+            }
+            match finalize_call(record.clone(), summarizer.clone(), tx.clone()).await {
+                Ok(Some(id)) => {
+                    eprintln!("[voice:{short_id}] deferred voice call summary finalized ({id})");
+                    return Some(id);
+                }
+                Ok(None) => return None,
+                Err(err) => {
+                    eprintln!(
+                        "[voice:{short_id}] deferred voice call summary retry failed: {err:#}"
+                    );
+                    #[cfg(test)]
+                    if let Ok(mut map) = TEST_DEFERRED_FINALIZE_FIRST_FAILURE.lock() {
+                        if let Some(notify) = map.remove(&record.call_id) {
+                            notify.notify_waiters();
+                        }
+                    }
+                }
+            }
+        }
+        None
+    })
+}
+
+fn transcript_matches_call_id(bytes: &[u8], call_id: &str) -> bool {
+    let text = match std::str::from_utf8(bytes) {
+        Ok(s) => s,
+        // A bounded prefix read of a multi-megabyte UTF-8 transcript can slice
+        // a multibyte codepoint at the exact `TRANSCRIPT_HEADER_PREFIX_BYTES`
+        // cutoff (`error_len().is_none()`); inspect the complete UTF-8 prefix.
+        Err(e) if e.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or("")
+        }
+        Err(_) => return false,
+    };
+    let expected_line = format!("- **Call ID:** {call_id}");
+    text.lines()
+        .take(16)
+        .any(|line| line.trim() == expected_line)
+}
+
+fn write_transcript_in_pinned_dir(
+    dir_pin: &crate::lifecycle::ChamberDirPin,
+    record: &CallRecord,
+) -> Result<String> {
+    let calls_pin = dir_pin.open_or_create_child_dir_pin("calls")?;
+    dir_pin.verify_child_dir_pin(&calls_pin, "calls", "preparing voice call transcript")?;
     let ts = record.started_at.format("%Y-%m-%dT%H-%M-%S");
     let safe_caller = sanitize_slug(&record.caller);
-    let short_id: String = record
+    let full_sanitized_id: String = record
         .call_id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
-        .take(8)
         .collect();
-    let filename = format!("{ts}_{safe_caller}_{short_id}.md");
-    let full_path = calls_dir.join(&filename);
+    let short_id: String = full_sanitized_id.chars().take(8).collect();
+    let primary_name = format!("{ts}_{safe_caller}_{short_id}.md");
+    let fallback_name = format!("{ts}_{safe_caller}_{full_sanitized_id}.md");
+    let candidates: Vec<String> = if fallback_name == primary_name {
+        vec![primary_name]
+    } else {
+        vec![primary_name, fallback_name]
+    };
 
     let mut doc = format!(
         "# Voice Call Transcript — {}\n\n- **Caller:** {}\n- **Started:** {}\n- **Duration:** {}\n- **Call ID:** {}\n\n",
@@ -248,8 +584,77 @@ fn write_transcript(record: &CallRecord) -> Result<String> {
         ));
     }
 
-    crate::persistence::write_durable(&full_path, doc)?;
-    Ok(format!("calls/{filename}"))
+    // For each candidate filename (8-char short ID first, then full-ID
+    // fallback): inspect header prefix in O(1) (never failing on large
+    // transcripts, Round 85 P2-9), reuse ONLY after syncing `calls/` and
+    // re-verifying BOTH `(dev, ino)` AND the full `- **Call ID:**` header
+    // (Round 85 P2-11), and publish via expected-absence CAS (`expected_prior:
+    // None`) so a concurrent writer creating a colliding file right before
+    // rename can NEVER be overwritten (Round 85 P2-10).
+    for candidate in &candidates {
+        for attempt in 0..2 {
+            match calls_pin
+                .read_child_file_prefix_with_id(candidate, TRANSCRIPT_HEADER_PREFIX_BYTES)?
+            {
+                Some((prefix, file_id)) => {
+                    if transcript_matches_call_id(&prefix, &record.call_id) {
+                        sync_summary_receipt_dir(&calls_pin)?;
+                        dir_pin.verify_child_dir_pin(
+                            &calls_pin,
+                            "calls",
+                            "after syncing reused voice call transcript",
+                        )?;
+                        let Some((current_prefix, current_id)) = calls_pin
+                            .read_child_file_prefix_with_id(
+                                candidate,
+                                TRANSCRIPT_HEADER_PREFIX_BYTES,
+                            )?
+                        else {
+                            // Vanished concurrently; retry this candidate once.
+                            continue;
+                        };
+                        if current_id == file_id
+                            && transcript_matches_call_id(&current_prefix, &record.call_id)
+                        {
+                            return Ok(format!("calls/{candidate}"));
+                        }
+                        if attempt == 1 {
+                            anyhow::bail!(
+                                "transcript receipt at calls/{candidate} changed concurrently during durability confirmation"
+                            );
+                        }
+                        continue;
+                    }
+                    // Existing file belongs to a different call_id; never
+                    // overwrite it — advance to the next candidate filename.
+                    break;
+                }
+                None => {
+                    if calls_pin
+                        .publish_child_file_if_matches_with_sync(
+                            candidate,
+                            None,
+                            doc.as_bytes(),
+                            0o600,
+                            &crate::lifecycle::ChamberDirPin::sync_dir,
+                        )?
+                        .is_some()
+                    {
+                        return Ok(format!("calls/{candidate}"));
+                    }
+                    // Expected-absence CAS conflicted (a file appeared right
+                    // before rename): loop once to inspect the newly present
+                    // file and either reuse a verified receipt or fall back to
+                    // the full-ID filename.
+                }
+            }
+        }
+    }
+
+    anyhow::bail!(
+        "refusing to overwrite unrelated transcript object at calls/{}",
+        candidates.last().map(String::as_str).unwrap_or("")
+    )
 }
 
 fn summarize_via_llm(cfg: &SummarizerConfig, record: &CallRecord) -> Result<String> {
@@ -433,11 +838,11 @@ fn ensure_created_todos_section(summary: String, todos: &[CreatedTodo]) -> Strin
 /// Break any inline markdown link whose destination is not an `http://` or
 /// `https://` URL (inserting a space between `]` and `(`) so untrusted voice
 /// call transcripts or pasted notes can never be parsed as local chamber
-/// attachment links by Zulip sync or other downstream renderers.
+/// attachment links by downstream renderers.
 pub fn neutralize_local_markdown_links(body: &str) -> String {
     let mut out = body.to_string();
     for _ in 0..8 {
-        let links = crate::channel::zulip::markdown_links(&out);
+        let links = crate::attachments::markdown_links(&out);
         let mut break_positions: Vec<usize> = Vec::new();
         for link in links {
             let target = out[link.span.clone()].trim();

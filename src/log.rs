@@ -42,29 +42,185 @@ fn sanitize_event(text: &str) -> String {
         .replace(['\r', '\n'], "⏎")
 }
 
-pub fn read_latest_session(log_path: &Path) -> Result<Option<String>> {
-    if !log_path.exists() {
-        return Ok(None);
+/// Byte offsets where byte `marker` begins at the start of a line (offset 0 or
+/// right after `b'\n'`), operating directly on raw bytes so invalid UTF-8 in
+/// ancient sessions never disrupts locating the latest session (Round 68 P2-5).
+fn line_anchored_byte_indices(bytes: &[u8], marker: &[u8]) -> Vec<usize> {
+    if marker.is_empty() || bytes.len() < marker.len() {
+        return Vec::new();
     }
-
-    let contents = fs::read_to_string(log_path)?;
-    if contents.trim().is_empty() {
-        return Ok(None);
-    }
-
-    let last_start = line_anchored_indices(&contents, SESSION_START)
-        .last()
-        .copied();
-    let last_end = line_anchored_indices(&contents, SESSION_END)
-        .last()
-        .copied();
-
-    match (last_start, last_end) {
-        (Some(start), Some(end)) if end > start => {
-            let session_text = &contents[start..end + SESSION_END.len()];
-            Ok(Some(session_text.to_string()))
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        if bytes[pos..].starts_with(marker) {
+            out.push(pos);
         }
-        _ => Ok(None),
+        match bytes[pos..].iter().position(|&b| b == b'\n') {
+            Some(rel_nl) => {
+                pos += rel_nl + 1;
+                if pos + marker.len() > bytes.len() {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+/// Open `log_path` non-blockingly without following symlinks and verify it is a
+/// regular file (`Ok(None)` iff missing) (Round 67 P2-8, Round 68 P2-5).
+fn open_regular_log_file(log_path: &Path) -> Result<Option<fs::File>> {
+    use anyhow::Context;
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::FromRawFd;
+
+        let c_path = CString::new(log_path.as_os_str().as_bytes())
+            .with_context(|| format!("invalid cryo.log path {}", log_path.display()))?;
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(err)
+                .with_context(|| format!("failed to open cryo.log {}", log_path.display()));
+        }
+        let file = unsafe { fs::File::from_raw_fd(fd) };
+        let meta = file
+            .metadata()
+            .with_context(|| format!("failed to stat cryo.log {}", log_path.display()))?;
+        if !meta.is_file() {
+            anyhow::bail!("cryo.log {} is not a regular file", log_path.display());
+        }
+        Ok(Some(file))
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = match fs::symlink_metadata(log_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("failed to stat cryo.log {}", log_path.display()))
+            }
+        };
+        if !meta.is_file() {
+            anyhow::bail!("cryo.log {} is not a regular file", log_path.display());
+        }
+        let file = fs::File::open(log_path)
+            .with_context(|| format!("failed to open cryo.log {}", log_path.display()))?;
+        Ok(Some(file))
+    }
+}
+
+pub fn read_latest_session(log_path: &Path) -> Result<Option<String>> {
+    // Open through a validated nonblocking regular-file descriptor (rejecting
+    // FIFOs/symlinks) and scan from the tail in bounded growing windows so
+    // large append-only historical logs (> 64 MiB) still work normally while
+    // keeping peak memory bounded and strictly decoding the selected session as
+    // valid UTF-8 (Round 67 P2-8, Round 68 P2-5, Round 69 P2-6).
+    let Some(mut file) = open_regular_log_file(log_path)? else {
+        return Ok(None);
+    };
+    read_latest_session_from_file(&mut file, log_path)
+}
+
+/// Read the latest COMPLETED session from an already-opened regular `cryo.log`
+/// descriptor using a bounded growing tail scan (64 KiB..64 MiB), enabling
+/// FD-pinned callers to read without reopening by pathname (Round 68 P2-5,
+/// Round 69 P2-1, Round 69 P2-6).
+pub fn read_latest_session_from_file(
+    file: &mut std::fs::File,
+    display_path: &Path,
+) -> Result<Option<String>> {
+    use anyhow::Context;
+    use std::io::{Read, Seek, SeekFrom};
+
+    const MAX_TAIL_SCAN_BYTES: u64 = 64 * 1024 * 1024;
+    let file_len = file
+        .metadata()
+        .with_context(|| format!("failed to stat cryo.log {}", display_path.display()))?
+        .len();
+    if file_len == 0 {
+        return Ok(None);
+    }
+
+    let start_marker = SESSION_START.as_bytes();
+    let end_marker = SESSION_END.as_bytes();
+    let mut window: u64 = 64 * 1024;
+    loop {
+        let clamped_window = window.min(MAX_TAIL_SCAN_BYTES);
+        let start = file_len.saturating_sub(clamped_window);
+        let to_read = file_len.saturating_sub(start);
+        file.seek(SeekFrom::Start(start))
+            .with_context(|| format!("failed to seek cryo.log {}", display_path.display()))?;
+        let mut buf = Vec::with_capacity(to_read as usize);
+        std::io::Read::by_ref(file)
+            .take(to_read)
+            .read_to_end(&mut buf)
+            .with_context(|| format!("failed to read cryo.log {}", display_path.display()))?;
+
+        // When reading mid-file (`start > 0`), advance past the first newline so
+        // matched delimiters are genuinely line-anchored.
+        let slice = if start > 0 {
+            match buf.iter().position(|&b| b == b'\n') {
+                Some(nl) => &buf[nl + 1..],
+                None => &[][..],
+            }
+        } else {
+            &buf[..]
+        };
+
+        let last_end = line_anchored_byte_indices(slice, end_marker)
+            .last()
+            .copied();
+        let last_start = line_anchored_byte_indices(slice, start_marker)
+            .last()
+            .copied();
+
+        match (last_start, last_end) {
+            (Some(s), Some(e)) if e > s => {
+                let session_bytes = &slice[s..e + end_marker.len()];
+                let session_text = std::str::from_utf8(session_bytes).with_context(|| {
+                    format!(
+                        "latest session in cryo.log {} contains invalid UTF-8",
+                        display_path.display()
+                    )
+                })?;
+                return Ok(Some(session_text.to_string()));
+            }
+            // Latest session started AFTER the previous session ended and has
+            // not finished yet (or has no END marker at all) -> return
+            // `Ok(None)` immediately without expanding past 64 MiB
+            // (Round 69 P2-6).
+            (Some(s), Some(e)) if s >= e => return Ok(None),
+            (Some(_), None) => return Ok(None),
+            (None, Some(_)) if start > 0 && clamped_window < MAX_TAIL_SCAN_BYTES => {
+                // Found a session end without its preceding start in this tail
+                // window; expand up to MAX_TAIL_SCAN_BYTES.
+                window = window.saturating_mul(4);
+            }
+            (None, Some(_)) if start > 0 => {
+                anyhow::bail!(
+                    "latest session in cryo.log {} exceeds the {MAX_TAIL_SCAN_BYTES}-byte tail scan limit",
+                    display_path.display()
+                );
+            }
+            (None, None) if start > 0 && clamped_window < MAX_TAIL_SCAN_BYTES => {
+                window = window.saturating_mul(4);
+            }
+            _ => return Ok(None),
+        }
     }
 }
 
@@ -90,8 +246,22 @@ pub(crate) fn current_session(contents: &str) -> Option<&str> {
 pub(crate) fn read_current_session_tail(log_path: &Path) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
 
-    let mut file = fs::File::open(log_path).ok()?;
-    let file_len = file.metadata().ok()?.len();
+    // Open non-following and non-blocking and require a regular file so a
+    // planted FIFO or special file at `cryo.log` can never hang overview
+    // discovery or `refresh()` (Round 79 P2-13).
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let mut file = opts.open(log_path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let file_len = meta.len();
     if file_len == 0 {
         return None;
     }

@@ -44,10 +44,37 @@ pub struct TodoItem {
     pub at: String,
     #[serde(default = "default_created")]
     pub created: String,
+    /// Optional caller-supplied idempotency / reconciliation token (used by
+    /// voice tools to confirm whether an ambiguous IPC or post-publish error
+    /// actually persisted on disk) (Round 79 P2-11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_id: Option<String>,
+}
+
+#[cfg(test)]
+type BeforePinnedTodoSaveHook = Box<dyn FnOnce(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook fired right between reading `todo.json` and publishing the
+    /// CAS update inside `TodoFile::add_in_pin` (Round 79 P2-12).
+    pub(crate) static TEST_BEFORE_PINNED_TODO_SAVE_HOOK: std::cell::RefCell<
+        Option<BeforePinnedTodoSaveHook>,
+    > = const { std::cell::RefCell::new(None) };
 }
 
 fn default_created() -> String {
     "unknown".to_string()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Optional test override for the new-TODO admission limit so unit
+    /// tests can deterministically exercise the exact boundary transition
+    /// (add -> claim -> crash retry -> complete) without allocating 64 MiB
+    /// (Round 81 P1-3).
+    pub(crate) static TEST_MAX_TODO_ADMIT_BYTES: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// File-backed TODO operations. This is the single entry point for reading and
@@ -234,30 +261,130 @@ impl TodoFile {
             .min())
     }
 
+    fn todo_admit_limit() -> u64 {
+        #[cfg(test)]
+        if let Some(limit) = TEST_MAX_TODO_ADMIT_BYTES.with(|c| c.get()) {
+            return limit;
+        }
+        crate::persistence::MAX_TODO_ADMIT_BYTES
+    }
+
     pub fn add(&self, text: String, at: String) -> Result<u32> {
-        self.update(|items| {
-            if let Some(existing) = items
-                .iter()
-                .find(|i| !i.done && !i.claimed && i.text == text && i.at == at)
-            {
-                return Ok(existing.id);
+        self.add_with_op_id(text, at, None)
+    }
+
+    pub fn add_with_op_id(&self, text: String, at: String, op_id: Option<String>) -> Result<u32> {
+        let mut items = load_items(&self.path)?;
+        let (id, inserted) = add_item_in_vec(&mut items, text, at, op_id);
+        // Idempotent replay of an already-recorded `op_id` or pending duplicate
+        // returns immediately without re-serializing, writing, or enforcing the
+        // new-item admission cap (Round 82 P3-1).
+        if !inserted {
+            return Ok(id);
+        }
+        let content = serde_json::to_string(&items)?;
+        let max_bytes = Self::todo_admit_limit();
+        if content.len() as u64 > max_bytes {
+            anyhow::bail!(
+                "todo.json {} serialized size ({} bytes) exceeds {max_bytes}-byte admission limit; \
+                 run `cryo clean` or archive historical TODOs before adding more",
+                self.path.display(),
+                content.len()
+            );
+        }
+        crate::persistence::write_atomic(&self.path, content)
+            .with_context(|| format!("Failed to write {}", self.path.display()))?;
+        Ok(id)
+    }
+
+    /// Descriptor-anchored, CAS-guarded TODO addition strictly relative to
+    /// `dir_pin` so an offline voice fallback can never overwrite a
+    /// replacement chamber's `todo.json` or recreate a deleted chamber
+    /// directory (Round 79 P2-12, Round 81 P1-3).
+    pub fn add_in_pin(
+        dir_pin: &crate::lifecycle::ChamberDirPin,
+        text: String,
+        at: String,
+        op_id: Option<String>,
+    ) -> Result<u32> {
+        let _ = dir_pin.recover_interrupted_cas_in_pin("todo.json")?;
+        let existing = dir_pin.read_child_file_with_id_and_mode_bounded("todo.json", u64::MAX)?;
+        let (mut items, prior_owned, mode) = match existing {
+            Some((raw_bytes, file_id, mode)) => {
+                let parsed =
+                    parse_todo_bytes(&raw_bytes, &dir_pin.canonical_path().join("todo.json"))?;
+                (parsed, Some((file_id, raw_bytes)), mode)
             }
-            let id = items.iter().map(|i| i.id).max().unwrap_or(0) + 1;
-            let created = chrono::Local::now()
-                .naive_local()
-                .format("%Y-%m-%dT%H:%M:%S")
-                .to_string();
-            items.push(TodoItem {
-                id,
-                text,
-                done: false,
-                claimed: false,
-                claim_owner: None,
-                at,
-                created,
-            });
-            Ok(id)
-        })
+            None => (Vec::new(), None, 0o644),
+        };
+        let (id, inserted) = add_item_in_vec(&mut items, text, at, op_id);
+        if !inserted {
+            return Ok(id);
+        }
+        let content = serde_json::to_string(&items)?;
+        let max_bytes = Self::todo_admit_limit();
+        if content.len() as u64 > max_bytes {
+            anyhow::bail!(
+                "todo.json {} serialized size ({} bytes) exceeds {max_bytes}-byte admission limit; \
+                 preserving previous file (run `cryo clean` or archive historical TODOs)",
+                dir_pin.canonical_path().join("todo.json").display(),
+                content.len()
+            );
+        }
+        #[cfg(test)]
+        if let Some(hook) = TEST_BEFORE_PINNED_TODO_SAVE_HOOK.with(|cell| cell.borrow_mut().take())
+        {
+            hook(dir_pin.canonical_path());
+        }
+        dir_pin.verify("before publishing pinned todo.json")?;
+        let prior = prior_owned
+            .as_ref()
+            .map(|(file_id, bytes)| (*file_id, bytes.as_slice()));
+        let published = dir_pin.publish_child_file_if_matches_with_sync(
+            "todo.json",
+            prior,
+            content.as_bytes(),
+            mode,
+            &crate::lifecycle::ChamberDirPin::sync_dir,
+        )?;
+        if published.is_none() {
+            anyhow::bail!(
+                "todo.json in {} changed concurrently while adding TODO",
+                dir_pin.canonical_path().display()
+            );
+        }
+        dir_pin.verify("after publishing pinned todo.json")?;
+        Ok(id)
+    }
+
+    /// Look up a persisted TODO item by its caller-supplied `op_id` strictly
+    /// through `dir_pin` to reconcile ambiguous IPC or post-publish outcomes.
+    /// Treats an existing but empty/whitespace-only `todo.json` as an uncertain
+    /// inspection error rather than confirmed absence (Round 79 P2-11, Round 80
+    /// P1-3, Round 81 P1-3, Round 82 P2-14).
+    pub fn find_by_op_id_in_pin(
+        dir_pin: &crate::lifecycle::ChamberDirPin,
+        op_id: &str,
+    ) -> Result<Option<TodoItem>> {
+        let Some((raw_bytes, _, _)) =
+            dir_pin.read_child_file_with_id_and_mode_bounded("todo.json", u64::MAX)?
+        else {
+            return Ok(None);
+        };
+        let path = dir_pin.canonical_path().join("todo.json");
+        let text = std::str::from_utf8(&raw_bytes)
+            .with_context(|| format!("{} is not valid UTF-8", path.display()))?;
+        if text.trim().is_empty() {
+            anyhow::bail!(
+                "{} exists but is empty; TODO receipt inspection is uncertain",
+                path.display()
+            );
+        }
+        let items: Vec<TodoItem> = serde_json::from_str(text)
+            .with_context(|| format!("Failed to parse {}", path.display()))?;
+        Ok(items
+            .into_iter()
+            .find(|item| item.op_id.as_deref() == Some(op_id)))
     }
 
     pub fn done(&self, id: u32) -> Result<()> {
@@ -403,6 +530,7 @@ impl TodoFile {
                     claim_owner: None,
                     at: at_str,
                     created,
+                    op_id: None,
                 });
                 ids.push(id);
             }
@@ -419,12 +547,51 @@ impl TodoFile {
     }
 }
 
-fn load_items(path: &Path) -> Result<Vec<TodoItem>> {
-    if !path.exists() {
-        return Ok(Vec::new());
+/// Insert a TODO item into `items` unless an identical `op_id` or pending
+/// `(text, at)` already exists. Returns `(id, inserted)` so callers can return
+/// immediately on idempotent replays without rewriting or re-checking admission
+/// limits (Round 82 P3-1).
+fn add_item_in_vec(
+    items: &mut Vec<TodoItem>,
+    text: String,
+    at: String,
+    op_id: Option<String>,
+) -> (u32, bool) {
+    if let Some(ref oid) = op_id {
+        if let Some(existing) = items
+            .iter()
+            .find(|i| i.op_id.as_deref() == Some(oid.as_str()))
+        {
+            return (existing.id, false);
+        }
     }
-    let content = std::fs::read_to_string(path)
-        .with_context(|| format!("Failed to read {}", path.display()))?;
+    if let Some(existing) = items
+        .iter()
+        .find(|i| !i.done && !i.claimed && i.text == text && i.at == at)
+    {
+        return (existing.id, false);
+    }
+    let id = items.iter().map(|i| i.id).max().unwrap_or(0) + 1;
+    let created = chrono::Local::now()
+        .naive_local()
+        .format("%Y-%m-%dT%H:%M:%S")
+        .to_string();
+    items.push(TodoItem {
+        id,
+        text,
+        done: false,
+        claimed: false,
+        claim_owner: None,
+        at,
+        created,
+        op_id,
+    });
+    (id, true)
+}
+
+fn parse_todo_bytes(bytes: &[u8], path: &Path) -> Result<Vec<TodoItem>> {
+    let content = std::str::from_utf8(bytes)
+        .with_context(|| format!("{} is not valid UTF-8", path.display()))?;
     if content.trim().is_empty() {
         // File exists but is empty — likely caught mid-write (truncate-then-write
         // race). Treat as no items rather than hard-erroring, which would
@@ -432,10 +599,26 @@ fn load_items(path: &Path) -> Result<Vec<TodoItem>> {
         // `state::load_state`.
         return Ok(Vec::new());
     }
-    serde_json::from_str(&content).with_context(|| format!("Failed to parse {}", path.display()))
+    serde_json::from_str(content).with_context(|| format!("Failed to parse {}", path.display()))
+}
+
+fn load_items(path: &Path) -> Result<Vec<TodoItem>> {
+    // Use non-blocking, symlink-rejecting regular-file reads without a fixed
+    // byte cutoff so FIFOs/special files never block AND existing large
+    // histories plus mandatory claim/retry transitions at or above the
+    // admission cap always remain readable (Round 79 P2-13, Round 81 P1-3).
+    let Some((bytes, _)) = crate::persistence::read_regular_file_nonblocking(path, "todo.json")?
+    else {
+        return Ok(Vec::new());
+    };
+    parse_todo_bytes(&bytes, path)
 }
 
 fn save_items(path: &Path, items: &[TodoItem]) -> Result<()> {
+    // Mandatory state transitions (`claim_due`, `complete_claimed`,
+    // `reschedule_claimed_after_crash`, `done`, `remove`) are never blocked by
+    // the new-TODO admission cap so acknowledged work can always be claimed
+    // and retried (CLAUDE.md invariant 3, Round 81 P1-3).
     let content = serde_json::to_string(items)?;
     crate::persistence::write_atomic(path, content)
         .with_context(|| format!("Failed to write {}", path.display()))?;

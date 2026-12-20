@@ -367,6 +367,7 @@ impl FakeSessionEffects {
             claim_owner: None,
             at: "2099-12-31T23:59".to_string(),
             created: "unknown".to_string(),
+            op_id: None,
         });
         effects.next_todo_id = 2;
         effects
@@ -385,6 +386,7 @@ impl FakeSessionEffects {
             claim_owner: None,
             at: "2099-12-31T23:59".to_string(),
             created: "unknown".to_string(),
+            op_id: None,
         });
         effects.next_todo_id = 2;
         effects
@@ -474,6 +476,7 @@ impl SessionEffects for FakeSessionEffects {
             unanswered_reason: None,
             unanswered_notified: false,
             dismissed: false,
+            claim_leased: false,
         };
         self.call_requests.push(req.clone());
         Ok(req)
@@ -490,6 +493,7 @@ impl SessionEffects for FakeSessionEffects {
             claim_owner: None,
             at: at.to_string(),
             created: "unknown".to_string(),
+            op_id: None,
         });
         Ok(id)
     }
@@ -1256,6 +1260,7 @@ fn test_daemon_request_classification_groups_todo_variants() {
     let request = DaemonRequest::from(crate::socket::Request::TodoAdd {
         text: "Check inbox".into(),
         at: "2026-03-01T13:00".into(),
+        op_id: None,
     });
 
     assert_eq!(
@@ -1263,6 +1268,7 @@ fn test_daemon_request_classification_groups_todo_variants() {
         DaemonRequest::Todo(TodoRequest::Add {
             text: "Check inbox".into(),
             at: "2026-03-01T13:00".into(),
+            op_id: None,
         })
     );
     assert_eq!(
@@ -1283,6 +1289,7 @@ fn test_handle_todo_request_returns_response_and_log_event() {
         TodoRequest::Add {
             text: "Check inbox".into(),
             at: "2026-03-01T13:00".into(),
+            op_id: None,
         },
         &mut effects,
         chrono::NaiveDate::from_ymd_opt(2026, 3, 1)
@@ -1965,6 +1972,7 @@ fn test_linger_todo_due_release_respond_failure_is_logged() {
         claim_owner: None,
         at: "2020-01-01T00:00".to_string(),
         created: "unknown".to_string(),
+        op_id: None,
     });
     effects.next_todo_id = 2;
 
@@ -2257,6 +2265,7 @@ fn test_hibernate_linger_releases_on_due_todo() {
         claim_owner: None,
         at: "2026-03-01T12:00".to_string(),
         created: "unknown".to_string(),
+        op_id: None,
     });
     effects.next_todo_id = 2;
 
@@ -2791,6 +2800,7 @@ fn test_drive_active_session_complete_refused_while_todo_is_due() {
         claim_owner: None,
         at: "2020-01-01T00:00".to_string(),
         created: "unknown".to_string(),
+        op_id: None,
     });
     effects.next_todo_id = 2;
 
@@ -3038,6 +3048,7 @@ fn test_drive_active_session_todo_requests_use_effects() {
             Ok(Some(crate::socket::Request::TodoAdd {
                 text: "Check inbox".into(),
                 at: "2026-03-01T13:00".into(),
+                op_id: None,
             })),
             Ok(Some(crate::socket::Request::TodoList)),
             Ok(Some(crate::socket::Request::TodoDone { id: 1 })),
@@ -3045,6 +3056,7 @@ fn test_drive_active_session_todo_requests_use_effects() {
             Ok(Some(crate::socket::Request::TodoAdd {
                 text: "Next session".into(),
                 at: "2026-03-01T14:00".into(),
+                op_id: None,
             })),
             Ok(Some(crate::socket::Request::Hibernate {
                 complete: false,
@@ -5992,6 +6004,7 @@ fn test_idle_todo_add_refreshes_next_wake_and_fires_promptly() {
             &crate::socket::Request::TodoAdd {
                 text: "urgent wake".into(),
                 at: "2026-03-01T12:00".into(),
+                op_id: None,
             },
             Some("idle-todo"),
         )

@@ -23,7 +23,7 @@ pub const README_TEMPLATE: &str = include_str!("../templates/README.md");
 pub const NOTES_TEMPLATE: &str = include_str!("../templates/notes.md");
 
 /// `.gitignore` written by `cryo init` if none exists. The critical entry is
-/// `.cryo/`, which holds sync credentials (`.cryo/zuliprc`) and the IPC socket
+/// `.cryo/`, which holds private state and the IPC socket
 /// and must never be committed; the rest are per-chamber runtime artifacts.
 pub const GITIGNORE_CONTENT: &str = "\
 # Cryochamber runtime state and credentials (never commit)
@@ -80,7 +80,15 @@ pub fn write_config_file(dir: &Path, agent_cmd: &str) -> Result<bool> {
     let path = dir.join("cryo.toml");
     let encoded = toml::Value::String(agent_cmd.to_string()).to_string();
     let content = CONFIG_TEMPLATE.replace("\"{{agent}}\"", &encoded);
-    write_file_if_missing(&path, &content)
+    let max_bytes = crate::persistence::MAX_CONFIG_FILE_BYTES;
+    if content.len() as u64 > max_bytes {
+        anyhow::bail!(
+            "cryo.toml {} serialized size ({} bytes) exceeds {max_bytes}-byte safety limit",
+            path.display(),
+            content.len()
+        );
+    }
+    crate::lifecycle::create_chamber_config_if_missing_locked(dir, &content)
 }
 
 /// Write README.md if none exists. Returns true if written.
@@ -103,19 +111,36 @@ pub fn write_notes_file(dir: &Path) -> Result<bool> {
 
 /// Write `.gitignore` if none exists. Returns true if written. Keeps the
 /// credential/socket dir `.cryo/` out of git along with other runtime state.
-/// No-clobber: a hand-authored `.gitignore` is kept untouched (`cryo-zulip
-/// init` separately ensures `.cryo/` is present in that case).
+/// A hand-authored `.gitignore` is kept untouched.
 pub fn write_gitignore(dir: &Path) -> Result<bool> {
     let path = dir.join(".gitignore");
     write_file_if_missing(&path, GITIGNORE_CONTENT)
 }
 
 fn write_file_if_missing(path: &Path, content: &str) -> Result<bool> {
-    if path.exists() {
-        return Ok(false);
+    use std::io::Write;
+    // Refuse to scaffold over an unresolved interrupted CAS replacement
+    // (Round 81 P1-1) and use atomic `create_new` (`O_EXCL | O_NOFOLLOW`) so
+    // concurrent creation never clobbers an existing file (Round 82 P1-1).
+    crate::persistence::check_no_interrupted_cas_isolation(path, "chamber file")?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
     }
-    std::fs::write(path, content)?;
-    Ok(true)
+    match opts.open(path) {
+        Ok(mut file) => {
+            file.write_all(content.as_bytes())?;
+            file.sync_all()?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[cfg(test)]

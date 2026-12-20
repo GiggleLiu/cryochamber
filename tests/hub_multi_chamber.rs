@@ -8,7 +8,7 @@ use cryochamber::hub::{build_router_with_config, discovery, state::AppState};
 use tower::ServiceExt;
 
 /// Global lock serializing env-var mutation so parallel tests don't race on
-/// `CRYO_NO_SERVICE`. Matches the pattern in `src/unit_tests/sync_common.rs`.
+/// `CRYO_NO_SERVICE`.
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 /// RAII guard: sets an env var on construction, removes it on drop — even on
