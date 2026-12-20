@@ -3080,8 +3080,22 @@ exec '{real_str}' "$@"
         let sub_hit = sub_shim.path().join("same-len-subsec-hit");
         let sub_cnt = sub_shim.path().join("same-len-cnt");
         std::fs::write(&sub_cnt, "0").unwrap();
-        // Disable `python3` and `Time::HiRes` Perl for the installer!
-        std::fs::write(sub_shim.path().join("python3"), "#!/bin/sh\nexit 127\n").unwrap();
+        // Disable ONLY the subsecond metadata query in `python3` and
+        // `Time::HiRes` in `perl` (keeping `renamex_np`/`rename`/`link` intact
+        // on macOS/BSD so `file_stat_sig` exercises `stat -c`/`stat -f %Fm`)!
+        std::fs::write(
+            sub_shim.path().join("python3"),
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+  *st_mtime_ns*) exit 1 ;;
+esac
+exec '{}' "$@"
+"#,
+                real_py.display()
+            ),
+        )
+        .unwrap();
         std::fs::set_permissions(
             sub_shim.path().join("python3"),
             std::fs::Permissions::from_mode(0o755),
