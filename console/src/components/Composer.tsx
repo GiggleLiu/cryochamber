@@ -34,7 +34,7 @@ interface StagedFile {
   state: 'queued' | 'uploading' | 'ready' | 'failed'
 }
 
-function hasHardwareKeyboard(): boolean {
+export function hasHardwareKeyboard(): boolean {
   return typeof window.matchMedia === 'function' && window.matchMedia('(hover: hover) and (pointer: fine)').matches
 }
 

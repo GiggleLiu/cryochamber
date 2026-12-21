@@ -83,5 +83,5 @@ cryo-agent hibernate          ← 可选短暂等待回复（--linger），随�
 
 在任意休眠舱顶部点击 **⋯ Chamber controls**（仅所有者可见），可执行生命周期操作（**Start**、**Stop**、**Restart**、**Archive**、**Delete**），并打开两个视图：
 
-- **Workspace（工作区）：** 单页四标签页——**Plan**（可编辑 `plan.md`）、**Notes**（只读 `NOTES.md`）、**Todos**（待办/进行中/已完成）和 **Log**（会话计数、上次摘要、每日汇总与实时日志）。
+- **Workspace（工作区）：** 单页五标签页——**Plan**（可编辑 `plan.md`）、**Notes**（只读 `NOTES.md`）、**Todos**（待办/进行中/已完成）、**Feedback**（访客反馈，支持一键转为待办或忽略）和 **Log**（会话计数、上次摘要、每日汇总与实时日志）。
 - **Settings（设置）：** 切换该休眠舱的 **Agent** 运行器（下次重启生效）并只读查看关联的 **Project folders**（`project_dirs`）。

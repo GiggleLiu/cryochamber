@@ -5,6 +5,7 @@ pub mod chambers;
 pub mod config;
 pub mod console;
 pub mod events;
+pub mod feedback;
 pub mod files;
 pub mod push;
 pub mod tokens_api;

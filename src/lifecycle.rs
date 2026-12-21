@@ -6980,8 +6980,8 @@ fn finish_reset_archive_items(
 ) -> Result<()> {
     // Reconcile runtime CAS isolation directories BEFORE archiving canonical
     // runtime files so neither pre-publish nor post-publish leftover isolation
-    // dirs can resurrect old-generation TODOs or timer state after reset
-    // (Round 81 P1-2).
+    // dirs can resurrect old-generation TODOs, feedback, or timer state after
+    // reset (Round 81 P1-2).
     let _ = dir_pin.recover_interrupted_cas_in_pin("todo.json")?;
     let _ = dir_pin.recover_interrupted_cas_in_pin("timer.json")?;
     for name in [
@@ -7001,11 +7001,20 @@ fn finish_reset_archive_items(
     if TEST_FAIL_RESET_BEFORE_OBLIGATION_MOVE.with(|f| f.replace(false)) {
         anyhow::bail!("injected reset interruption before archiving reply-obligation.json");
     }
-    // Archive any pending reply-obligation journal alongside `messages/` under
-    // the durable reset transaction marker so a crash between these moves is
-    // finished cleanly before daemon inbox recovery runs (Round 79 P2-6).
+    // Archive `.cryo/feedback.json` and any pending reply-obligation journal
+    // alongside `messages/` under the durable reset transaction marker so a
+    // crash between these moves is finished cleanly before daemon recovery runs
+    // (Round 79 P2-6), without ever touching unrelated root project files.
     dir_pin.verify("before finalizing chamber reset")?;
     dir_pin.verify_child_dir_pin(cryo_pin, ".cryo", "before archiving reply obligation")?;
+    let _ = cryo_pin.recover_interrupted_cas_in_pin(crate::feedback::FEEDBACK_FILENAME)?;
+    if !archive_pin.child_exists_nofollow(crate::feedback::FEEDBACK_FILENAME)? {
+        cryo_pin.rename_child_to(
+            crate::feedback::FEEDBACK_FILENAME,
+            archive_pin,
+            crate::feedback::FEEDBACK_FILENAME,
+        )?;
+    }
     cryo_pin.rename_child_to(
         "reply-obligation.json",
         archive_pin,

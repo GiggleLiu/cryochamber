@@ -84,5 +84,5 @@ When Voice Rooms are enabled, each chamber separates **low-latency conversation*
 
 Inside any chamber, **⋯ Chamber controls** (owner-only) gives you lifecycle actions (**Start**, **Stop**, **Restart**, **Archive**, **Delete**) plus two views:
 
-- **Workspace** — unified four-tab page: **Plan** (editable `plan.md`), **Notes** (read-only `NOTES.md`), **Todos** (pending, active, completed), and **Log** (session count, last summary, daily digests, live log tail).
+- **Workspace** — unified five-tab page: **Plan** (editable `plan.md`), **Notes** (read-only `NOTES.md`), **Todos** (pending, active, completed), **Feedback** (visitor suggestions with one-click promote to TODO or dismiss), and **Log** (session count, last summary, daily digests, live log tail).
 - **Settings** — switch the chamber's **Agent** runner (takes effect on next restart) and inspect linked **Project folders** (`project_dirs`, read-only).

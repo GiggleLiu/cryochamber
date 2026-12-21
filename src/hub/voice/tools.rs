@@ -194,6 +194,21 @@ pub fn tool_definitions(is_owner: bool, can_act: bool) -> Vec<ToolDef> {
                 "required": ["summary", "instruction"]
             }),
         });
+    } else {
+        tools.push(ToolDef {
+            name: "submit_feedback".into(),
+            description: "Record structured feedback, bug reports, questions, or feature suggestions from this visitor for the room owner to review later. Does NOT wake the background coding agent or modify project code or TODOs.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "text": {
+                        "type": "string",
+                        "description": "Concise, actionable summary of the visitor's feedback or suggestion"
+                    }
+                },
+                "required": ["text"]
+            }),
+        });
     }
 
     tools
@@ -219,6 +234,7 @@ pub fn tool_status_label(name: &str, args_json: &str) -> String {
         },
         "show_card" => "Preparing visual card…".into(),
         "add_todo" => "Adding TODO…".into(),
+        "submit_feedback" => "Recording feedback…".into(),
         "delegate_to_agent" => "Handing task to chamber agent…".into(),
         other => format!("Running {other}…"),
     }
@@ -710,6 +726,109 @@ pub async fn execute_tool_with_ipc_timeout(
                 },
             }
         }
+        "submit_feedback" => {
+            // Hard server-side role gate matching `tool_definitions` and the
+            // documented Discuss-only contract: Owners and Collaborators use
+            // `add_todo` / `delegate_to_agent`, never `submit_feedback`.
+            if ctx.can_act {
+                return ToolOutcome {
+                    output: "Permission denied: submit_feedback is only available on discuss-only visitor links.".into(),
+                    ..Default::default()
+                };
+            }
+            if !is_live_visitor_feedback_authorized(
+                ctx.auth_ctx.as_deref(),
+                ctx.bearer.as_deref(),
+                &ctx.chamber_id,
+            ) {
+                return ToolOutcome {
+                    output: "Permission denied: access token was revoked.".into(),
+                    ..Default::default()
+                };
+            }
+            let raw_text = args.get("text").and_then(Value::as_str).unwrap_or("");
+            let text = match crate::feedback::validate_feedback_text(raw_text) {
+                Ok(validated) => validated,
+                Err(err) => {
+                    return ToolOutcome {
+                        output: format!("Error: {err}"),
+                        ..Default::default()
+                    };
+                }
+            };
+            if ctx
+                .app
+                .write_limiter
+                .refuse(ctx.auth_role.as_ref())
+                .is_some()
+            {
+                return ToolOutcome {
+                    output: "Rate limit reached: too many submissions recently. Wait a moment before recording more feedback.".into(),
+                    ..Default::default()
+                };
+            }
+
+            let chamber_dir = ctx.project.chamber_dir.clone();
+            let dir_pin = ctx.chamber_dir_pin.clone();
+            let expected_gen = ctx.chamber_generation.clone();
+            let author = ctx.caller_name.clone();
+            let call_id = ctx.call_id.clone();
+            let text_clone = text.clone();
+            let app_tx = ctx.app.tx.clone();
+            let chamber_id = ctx.chamber_id.clone();
+            let auth_ctx = ctx.auth_ctx.clone();
+            let bearer = ctx.bearer.clone();
+            let op_id = uuid::Uuid::new_v4().simple().to_string();
+            let tracker = Arc::clone(&ctx.mutation_tracker);
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                let res = record_voice_feedback_blocking(
+                    &chamber_dir,
+                    dir_pin.as_ref(),
+                    &expected_gen,
+                    &chamber_id,
+                    auth_ctx.as_deref(),
+                    bearer.as_deref(),
+                    &author,
+                    &text_clone,
+                    &call_id,
+                    &op_id,
+                    || tracker.is_cancelled(),
+                );
+                if res.is_ok() {
+                    let _ = app_tx.send(SseEvent::StatusChange { chamber_id });
+                }
+                let _ = done_tx.send(res);
+            });
+            ctx.mutation_tracker.track(worker);
+            let add_res = done_rx
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("feedback task cancelled")));
+
+            match add_res {
+                Ok(item) => {
+                    let card = VisualCard {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        kind: "markdown".into(),
+                        title: format!("Feedback ({})", item.id),
+                        body: text,
+                        source: None,
+                    };
+                    ToolOutcome {
+                        output: format!(
+                            "Recorded feedback {} for the room owner to review later (no coding agent was woken).",
+                            item.id
+                        ),
+                        cards: vec![card],
+                        ..Default::default()
+                    }
+                }
+                Err(err) => ToolOutcome {
+                    output: format!("Failed to record feedback: {err}"),
+                    ..Default::default()
+                },
+            }
+        }
         "delegate_to_agent" => {
             // Hard server-side permission gate — never trust the model alone,
             // and re-check live token revocation before committing inbox work.
@@ -1145,6 +1264,178 @@ fn find_delegated_message_by_op_id_in_pin(
     )
 }
 
+/// Complete any pending interrupted reset before acquiring `.reset.lock` for a
+/// voice tool mutation, respecting session cancellation and the bounded timeout.
+fn complete_interrupted_reset_for_voice_mutation(
+    chamber_dir: &std::path::Path,
+    dir_pin: Option<&crate::lifecycle::ChamberDirPin>,
+    stage: &str,
+    action: &str,
+    is_cancelled: &impl Fn() -> bool,
+) -> anyhow::Result<()> {
+    if let Some(pin) = dir_pin {
+        pin.verify(stage).map_err(|_| {
+            anyhow::anyhow!(
+                "Chamber was deleted or replaced during this call; refusing to {action}."
+            )
+        })?;
+        let _ = crate::lifecycle::complete_interrupted_reset_if_any_in_pin_cancellable(
+            pin,
+            VOICE_MUTATION_LOCK_TIMEOUT,
+            is_cancelled,
+        )?;
+    } else if let Ok(pin) = crate::lifecycle::ChamberDirPin::capture(chamber_dir) {
+        let _ = crate::lifecycle::complete_interrupted_reset_if_any_in_pin_cancellable(
+            &pin,
+            VOICE_MUTATION_LOCK_TIMEOUT,
+            is_cancelled,
+        )?;
+    }
+    Ok(())
+}
+
+/// Acquire the bounded, cancellation-aware chamber `.reset.lock` and verify
+/// directory identity, `cryo.toml` presence, absence of pending reset markers,
+/// and matching chamber generation. Shared across voice inbox delegation,
+/// TODO creation, and visitor feedback recording so every voice mutation holds
+/// identical lifecycle and teardown guarantees.
+fn acquire_voice_chamber_reset_lock(
+    chamber_dir: &std::path::Path,
+    dir_pin: Option<&crate::lifecycle::ChamberDirPin>,
+    expected_generation: &str,
+    stage: &str,
+    action: &str,
+    is_cancelled: &impl Fn() -> bool,
+) -> anyhow::Result<(
+    crate::persistence::FileLock,
+    crate::lifecycle::ChamberDirPin,
+)> {
+    if is_cancelled() {
+        anyhow::bail!("voice call ended before {action}");
+    }
+    if let Some(pin) = dir_pin {
+        pin.verify(stage)?;
+    }
+    let target_dir = dir_pin.map(|p| p.canonical_path()).unwrap_or(chamber_dir);
+    if !crate::config::config_path(target_dir).is_file() {
+        anyhow::bail!(
+            "chamber {} no longer has cryo.toml; refusing to {action}",
+            target_dir.display()
+        );
+    }
+    let lock = crate::lifecycle::chamber_reset_lock_in_existing_dir_with_timeout_and_cancel(
+        target_dir,
+        VOICE_MUTATION_LOCK_TIMEOUT,
+        is_cancelled,
+    )?
+    .ok_or_else(|| {
+        anyhow::anyhow!(
+            "chamber {} was deleted during this call; refusing to {action}",
+            target_dir.display()
+        )
+    })?;
+    if is_cancelled() {
+        anyhow::bail!("voice call ended before {action}");
+    }
+    let active_pin = match dir_pin {
+        Some(pin) => {
+            pin.verify(stage)?;
+            pin.clone()
+        }
+        None => crate::lifecycle::ChamberDirPin::capture(target_dir)?,
+    };
+    if !active_pin.child_is_regular_file("cryo.toml")? {
+        anyhow::bail!(
+            "chamber {} no longer has cryo.toml; refusing to {action}",
+            target_dir.display()
+        );
+    }
+    if crate::lifecycle::has_pending_reset_marker_in_pin(&active_pin)? {
+        anyhow::bail!(
+            "chamber {} has a pending interrupted reset; refusing to {action}",
+            target_dir.display()
+        );
+    }
+    let current_gen = crate::lifecycle::chamber_generation_checked(active_pin.canonical_path())
+        .with_context(|| format!("Error inspecting chamber generation before {action}"))?;
+    if current_gen != expected_generation {
+        anyhow::bail!(
+            "chamber was reset during this call; refusing to {action} into the new generation"
+        );
+    }
+    Ok((lock, active_pin))
+}
+
+fn is_live_visitor_feedback_authorized(
+    auth_ctx: Option<&crate::hub::auth::AuthCtx>,
+    bearer: Option<&str>,
+    chamber_id: &str,
+) -> bool {
+    let (Some(auth_ctx), Some(bearer)) = (auth_ctx, bearer) else {
+        return true;
+    };
+    match auth_ctx.resolve(bearer) {
+        Some(Role::Invite {
+            chambers, access, ..
+        }) => !access.can_act() && crate::hub::auth::scope_covers(&chambers, chamber_id),
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_voice_feedback_blocking(
+    chamber_dir: &std::path::Path,
+    dir_pin: Option<&crate::lifecycle::ChamberDirPin>,
+    expected_generation: &str,
+    chamber_id: &str,
+    auth_ctx: Option<&crate::hub::auth::AuthCtx>,
+    bearer: Option<&str>,
+    author: &str,
+    text: &str,
+    call_id: &str,
+    op_id: &str,
+    is_cancelled: impl Fn() -> bool,
+) -> anyhow::Result<crate::feedback::FeedbackItem> {
+    if is_cancelled() {
+        anyhow::bail!("voice call ended before recording feedback");
+    }
+    complete_interrupted_reset_for_voice_mutation(
+        chamber_dir,
+        dir_pin,
+        "before checking pending reset for voice feedback",
+        "record feedback",
+        &is_cancelled,
+    )?;
+    let (_reset_lock, active_pin) = acquire_voice_chamber_reset_lock(
+        chamber_dir,
+        dir_pin,
+        expected_generation,
+        "under reset lock recording voice feedback",
+        "record feedback",
+        &is_cancelled,
+    )?;
+    if is_cancelled() {
+        anyhow::bail!("voice call ended before recording feedback");
+    }
+    // Revalidate live credential & chamber scope right before commit (under
+    // `.reset.lock`) so a token revoked while waiting on the lock cannot write.
+    if !is_live_visitor_feedback_authorized(auth_ctx, bearer, chamber_id) {
+        anyhow::bail!("Permission denied: access token was revoked.");
+    }
+    let now = chrono::Local::now().naive_local();
+    let item = crate::feedback::FeedbackFile::add_with_op_id_in_pin(
+        &active_pin,
+        author,
+        text,
+        crate::feedback::FeedbackSource::Voice,
+        Some(call_id.to_string()),
+        Some(op_id.to_string()),
+        now,
+    )?;
+    active_pin.verify("after recording voice feedback")?;
+    Ok(item)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn delegate_to_chamber_blocking(
     chamber_dir: &std::path::Path,
@@ -1159,111 +1450,23 @@ fn delegate_to_chamber_blocking(
     if is_cancelled() {
         return Err("Voice call ended before task could be queued.".into());
     }
-    if let Some(pin) = dir_pin {
-        if pin.verify("before delegating voice task").is_err() {
-            return Err(
-                "Chamber was deleted or replaced during this call; refusing to delegate task."
-                    .into(),
-            );
-        }
-        if let Err(err) = crate::lifecycle::complete_interrupted_reset_if_any_in_pin_cancellable(
-            pin,
-            VOICE_MUTATION_LOCK_TIMEOUT,
-            &is_cancelled,
-        ) {
-            return Err(format!(
-                "Error completing interrupted chamber reset before delegating task: {err}"
-            ));
-        }
-    } else if let Ok(pin) = crate::lifecycle::ChamberDirPin::capture(chamber_dir) {
-        if let Err(err) = crate::lifecycle::complete_interrupted_reset_if_any_in_pin_cancellable(
-            &pin,
-            VOICE_MUTATION_LOCK_TIMEOUT,
-            &is_cancelled,
-        ) {
-            return Err(format!(
-                "Error completing interrupted chamber reset before delegating task: {err}"
-            ));
-        }
-    }
-    let target_dir = dir_pin.map(|p| p.canonical_path()).unwrap_or(chamber_dir);
-    if !crate::config::config_path(target_dir).is_file() {
-        return Err("Chamber no longer exists; refusing to delegate task.".into());
-    }
-    // Use bounded, cancellation-aware reset lock so a cancelled session waiting
-    // on a held reset lock exits promptly during teardown instead of hanging
-    // `VoiceMutationTracker::drain()` indefinitely (Round 79 P2-10).
-    let _reset_lock =
-        match crate::lifecycle::chamber_reset_lock_in_existing_dir_with_timeout_and_cancel(
-            target_dir,
-            VOICE_MUTATION_LOCK_TIMEOUT,
-            &is_cancelled,
-        ) {
-            Ok(Some(lock)) => lock,
-            Ok(None) => {
-                return Err(
-                    "Chamber was deleted during this call; refusing to delegate task.".into(),
-                );
-            }
-            Err(err) => {
-                return Err(format!("Error locking chamber for task delegation: {err}"));
-            }
-        };
-    if is_cancelled() {
-        return Err("Voice call ended before task could be queued.".into());
-    }
-    let pinned = match dir_pin {
-        Some(pin) => {
-            if pin
-                .verify("under reset lock delegating voice task")
-                .is_err()
-            {
-                return Err(
-                    "Chamber was deleted or replaced during this call; refusing to delegate task."
-                        .into(),
-                );
-            }
-            pin.clone()
-        }
-        None => match crate::lifecycle::ChamberDirPin::capture(target_dir) {
-            Ok(pin) => pin,
-            Err(_) => {
-                return Err(
-                    "Chamber was deleted during this call; refusing to delegate task.".into(),
-                );
-            }
-        },
-    };
-    if !pinned.child_is_regular_file("cryo.toml").unwrap_or(false) {
-        return Err("Chamber no longer exists; refusing to delegate task.".into());
-    }
-    match crate::lifecycle::has_pending_reset_marker_in_pin(&pinned) {
-        Ok(false) => {}
-        Ok(true) => {
-            return Err(
-                "Chamber has a pending interrupted reset; refusing to delegate task.".into(),
-            );
-        }
-        Err(err) => {
-            return Err(format!(
-                "Error checking chamber reset state before delegating task: {err}"
-            ));
-        }
-    }
-    match crate::lifecycle::chamber_generation_checked(pinned.canonical_path()) {
-        Ok(gen) if gen == expected_generation => {}
-        Ok(_) => {
-            return Err(
-                "Chamber was reset during this call; refusing to queue stale task into the new chamber generation."
-                    .into(),
-            );
-        }
-        Err(err) => {
-            return Err(format!(
-                "Error inspecting chamber generation before delegating task: {err}"
-            ));
-        }
-    }
+    complete_interrupted_reset_for_voice_mutation(
+        chamber_dir,
+        dir_pin,
+        "before delegating voice task",
+        "delegate task",
+        &is_cancelled,
+    )
+    .map_err(|err| format!("{err}"))?;
+    let (_reset_lock, pinned) = acquire_voice_chamber_reset_lock(
+        chamber_dir,
+        dir_pin,
+        expected_generation,
+        "under reset lock delegating voice task",
+        "delegate task",
+        &is_cancelled,
+    )
+    .map_err(|err| format!("Failed to lock chamber for task delegation: {err}"))?;
     let op_id = uuid::Uuid::new_v4().simple().to_string();
     let mut metadata = BTreeMap::new();
     metadata.insert("origin".into(), "voice_call".into());
@@ -1305,82 +1508,50 @@ fn add_chamber_todo(
     ipc_timeout: Duration,
     is_cancelled: impl Fn() -> bool,
 ) -> anyhow::Result<(u32, bool)> {
+    add_chamber_todo_with_op_id(
+        chamber_dir,
+        dir_pin,
+        expected_generation,
+        text,
+        normalized_at,
+        None,
+        ipc_timeout,
+        is_cancelled,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_chamber_todo_with_op_id(
+    chamber_dir: &std::path::Path,
+    dir_pin: Option<&crate::lifecycle::ChamberDirPin>,
+    expected_generation: &str,
+    text: &str,
+    normalized_at: &str,
+    op_id: Option<String>,
+    ipc_timeout: Duration,
+    is_cancelled: impl Fn() -> bool,
+) -> anyhow::Result<(u32, bool)> {
     if is_cancelled() {
         anyhow::bail!("voice call ended before TODO was committed");
     }
-    if let Some(pin) = dir_pin {
-        pin.verify("before checking pending reset for voice TODO")?;
-        let _ = crate::lifecycle::complete_interrupted_reset_if_any_in_pin_cancellable(
-            pin,
-            VOICE_MUTATION_LOCK_TIMEOUT,
-            &is_cancelled,
-        )?;
-    } else if let Ok(pin) = crate::lifecycle::ChamberDirPin::capture(chamber_dir) {
-        let _ = crate::lifecycle::complete_interrupted_reset_if_any_in_pin_cancellable(
-            &pin,
-            VOICE_MUTATION_LOCK_TIMEOUT,
-            &is_cancelled,
-        )?;
-    }
-    let op_id = uuid::Uuid::new_v4().simple().to_string();
+    complete_interrupted_reset_for_voice_mutation(
+        chamber_dir,
+        dir_pin,
+        "before checking pending reset for voice TODO",
+        "add TODO",
+        &is_cancelled,
+    )?;
+    let op_id = op_id.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
     let target_dir = dir_pin.map(|p| p.canonical_path()).unwrap_or(chamber_dir);
-    let verify_target_under_reset_lock = |stage: &str| -> anyhow::Result<(
-        crate::persistence::FileLock,
-        crate::lifecycle::ChamberDirPin,
-    )> {
-        if is_cancelled() {
-            anyhow::bail!("voice call ended before TODO was committed");
-        }
-        if let Some(pin) = dir_pin {
-            pin.verify(stage)?;
-        }
-        if !crate::config::config_path(target_dir).is_file() {
-            anyhow::bail!(
-                "chamber {} no longer has cryo.toml; refusing to add TODO",
-                target_dir.display()
-            );
-        }
-        let lock = crate::lifecycle::chamber_reset_lock_in_existing_dir_with_timeout_and_cancel(
-            target_dir,
-            VOICE_MUTATION_LOCK_TIMEOUT,
+    let verify_target_under_reset_lock = |stage: &str| {
+        acquire_voice_chamber_reset_lock(
+            chamber_dir,
+            dir_pin,
+            expected_generation,
+            stage,
+            "add TODO",
             &is_cancelled,
-        )?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "chamber {} was deleted during this call; refusing to add TODO",
-                target_dir.display()
-            )
-        })?;
-        if is_cancelled() {
-            anyhow::bail!("voice call ended before TODO was committed");
-        }
-        let active_pin = match dir_pin {
-            Some(pin) => {
-                pin.verify(stage)?;
-                pin.clone()
-            }
-            None => crate::lifecycle::ChamberDirPin::capture(target_dir)?,
-        };
-        if !active_pin.child_is_regular_file("cryo.toml")? {
-            anyhow::bail!(
-                "chamber {} no longer has cryo.toml; refusing to add TODO",
-                target_dir.display()
-            );
-        }
-        if crate::lifecycle::has_pending_reset_marker_in_pin(&active_pin)? {
-            anyhow::bail!(
-                "chamber {} has a pending interrupted reset; refusing to add TODO",
-                target_dir.display()
-            );
-        }
-        let current_gen = crate::lifecycle::chamber_generation_checked(active_pin.canonical_path())
-            .context("failed to read chamber generation before adding voice TODO")?;
-        if current_gen != expected_generation {
-            anyhow::bail!(
-                "chamber was reset during this call; refusing to add TODO into the new generation"
-            );
-        }
-        Ok((lock, active_pin))
+        )
     };
 
     let try_daemon_ipc = |pinned_instance_id: &str,

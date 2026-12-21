@@ -25,6 +25,7 @@ Capabilities and context visibility depend on your access tier. **Owners** conne
 | Private chamber context (`plan.md`, `NOTES.md`, TODOs, live status, Git snapshot) | Yes | — | — |
 | Live web search (`web_search`) | Yes | Yes | Yes |
 | Record follow-up TODOs (`add_todo`) | Yes | — | — |
+| Record visitor feedback (`submit_feedback`) | — | — | Yes |
 | Delegate tasks to chamber agent (`delegate_to_agent`) | Yes | Yes | — |
 | Call duration limit | Uncapped | `max_collaborator_call_secs` (default 60 min) | `max_visitor_call_secs` (default 15 min) |
 

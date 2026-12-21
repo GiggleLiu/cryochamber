@@ -25,6 +25,7 @@ function makeHub(s: ChamberStatus = status()): HubClient {
   const client = new HubClient({ token: creds.token, fetch: vi.fn() })
   vi.spyOn(client, 'chamberStatus').mockResolvedValue(s)
   vi.spyOn(client, 'chamberTodos').mockResolvedValue([])
+  vi.spyOn(client, 'chamberFeedback').mockResolvedValue([])
   vi.spyOn(client, 'lifecycle').mockResolvedValue({ ok: true, message: 'Started' })
   return client
 }
@@ -377,7 +378,7 @@ describe('detail sections', () => {
    * Settings opens its own sheet. */
   const open = (name: 'Workspace' | 'Settings') =>
     userEvent.click(screen.getByRole('button', { name: new RegExp(`^${name}`) }))
-  const selectTab = (name: 'Plan' | 'Notes' | 'Todos' | 'Log') =>
+  const selectTab = (name: 'Plan' | 'Notes' | 'Todos' | 'Feedback' | 'Log') =>
     userEvent.click(screen.getByRole('tab', { name }))
   const closeTop = () => userEvent.click(screen.getAllByRole('button', { name: /close/i }).at(-1)!)
 
@@ -416,6 +417,9 @@ describe('detail sections', () => {
 
     await selectTab('Todos')
     expect(await screen.findByText('No todos in this chamber.')).toBeInTheDocument()
+
+    await selectTab('Feedback')
+    expect(await screen.findByText('No visitor feedback yet.')).toBeInTheDocument()
 
     await selectTab('Log')
     expect(await screen.findByText(/boot line one/)).toBeInTheDocument()

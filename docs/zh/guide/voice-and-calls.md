@@ -25,6 +25,7 @@
 | 休眠舱私有上下文（`plan.md`、`NOTES.md`、TODOs、实时状态、Git 快照） | 支持 | — | — |
 | 实时联网搜索（`web_search`） | 支持 | 支持 | 支持 |
 | 登记后续待办（`add_todo`） | 支持 | — | — |
+| 记录访客反馈（`submit_feedback`） | — | — | 支持 |
 | 派发后台任务（`delegate_to_agent`） | 支持 | 支持 | — |
 | 单次通话时长上限 | 不限 | `max_collaborator_call_secs`（默认 60 分钟） | `max_visitor_call_secs`（默认 15 分钟） |
 

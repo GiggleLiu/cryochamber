@@ -590,6 +590,12 @@ fn cmd_clean(force: bool) -> Result<()> {
         if cryo_pin.remove_child_file_if_exists("reply-obligation.json")? {
             println!("Removed .cryo/reply-obligation.json");
         }
+        dir_pin.verify("before removing visitor feedback store")?;
+        let _ =
+            cryo_pin.recover_interrupted_cas_in_pin(cryochamber::feedback::FEEDBACK_FILENAME)?;
+        if cryo_pin.remove_child_file_if_exists(cryochamber::feedback::FEEDBACK_FILENAME)? {
+            println!("Removed .cryo/{}", cryochamber::feedback::FEEDBACK_FILENAME);
+        }
     }
     // Keep `.cryo/.lifecycle.lock`, `.cryo/.daemon.lock`, `.cryo/.reset.lock`,
     // and `.cryo/.call-requests.lock` in place — unlinking advisory lock files

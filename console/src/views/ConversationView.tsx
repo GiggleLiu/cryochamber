@@ -24,6 +24,7 @@ import { MessageBody } from '../components/MessageBody'
 import { CallRequestCard } from '../components/CallRequestCard'
 import { CallSummaryCard } from '../components/CallSummaryCard'
 import { Composer, hasSavedDraft, type VoiceDockProps } from '../components/Composer'
+import { VisitorFeedbackBox } from '../components/VisitorFeedbackBox'
 import { TranscriptSheet, type TranscriptState } from '../components/TranscriptSheet'
 import {
   AlertCircle,
@@ -826,7 +827,9 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
                   ? canAct
                     ? t('conv.emptyVoiceCanAct')
                     : t('conv.emptyVoiceReadOnly')
-                  : t('conv.emptyTextOnly')}
+                  : canAct
+                    ? t('conv.emptyTextOnly')
+                    : t('conv.emptyVisitorTextOnly')}
               </p>
             </div>
           )}
@@ -990,6 +993,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
               {t('conv.visitorNoVoice')}
             </p>
           )}
+          <VisitorFeedbackBox chamberId={chamberId} />
         </div>
       )}
 
