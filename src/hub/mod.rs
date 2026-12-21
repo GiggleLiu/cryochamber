@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod config;
 pub mod discovery;
+pub mod ipc;
 pub mod lifecycle;
 pub mod mime;
 pub mod paths;

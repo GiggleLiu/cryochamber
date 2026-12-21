@@ -320,13 +320,15 @@ pub fn spawn_agent_in_dir(
     )
 }
 
-fn spawn_agent_with_dir(
+fn configure_agent_command(
     agent_command: &str,
     prompt: &str,
     agent_log: Option<std::fs::File>,
     provider_env: &std::collections::HashMap<String, String>,
     working_dir: Option<&Path>,
-) -> anyhow::Result<std::process::Child> {
+    extra_bin_dir: Option<&Path>,
+    reserved_env_keys: &[&str],
+) -> anyhow::Result<Command> {
     let (kind, _, _) = resolve_agent(agent_command)?;
     let mut cmd = build_command(agent_command, prompt)?;
 
@@ -339,48 +341,271 @@ fn spawn_agent_with_dir(
         cmd.stdout(log).stderr(err);
     }
 
+    let mut path_entries: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(extra) = extra_bin_dir {
+        path_entries.push(extra.to_path_buf());
+    }
     if let Some(bin_dir) = crate::process::startup_exe_dir() {
-        let mut new_path = bin_dir.as_os_str().to_os_string();
-        if let Some(path) = std::env::var_os("PATH").filter(|p| !p.is_empty()) {
-            new_path.push(":");
-            new_path.push(path);
+        if !path_entries.iter().any(|p| p == bin_dir) {
+            path_entries.push(bin_dir.to_path_buf());
         }
-        cmd.env("PATH", new_path);
+    }
+    if !path_entries.is_empty() {
+        if let Some(existing) = std::env::var_os("PATH").filter(|p| !p.is_empty()) {
+            path_entries.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(path_entries) {
+            cmd.env("PATH", joined);
+        }
     }
 
-    // Inject provider-specific environment variables (reserving `PATH` so
-    // provider credential maps cannot shadow the validated runner or
-    // `cryo-agent` search path; Round 62 P2-5).
     for (k, v) in provider_env {
-        if k == "PATH" {
+        if reserved_env_keys.contains(&k.as_str()) {
             continue;
         }
         cmd.env(k, v);
     }
 
-    // Provider env is for user-selected model/provider credentials. The
-    // OpenCode watcher override is part of cryochamber's non-interactive
-    // launch contract, so keep it authoritative for spawned sessions.
     if matches!(kind, AgentKind::Opencode) {
         cmd.env(OPENCODE_DISABLE_FILEWATCHER_ENV, "1");
     }
 
-    // The agent's shell tool may run commands from any cwd; this keeps
-    // cryo-agent pointed at this chamber regardless. Set AFTER provider env:
-    // the chamber identity comes from the daemon, and a user-editable
-    // [provider] env map must not be able to shadow it.
     if let Some(dir) = working_dir {
         cmd.env(crate::CHAMBER_DIR_ENV, dir);
     }
 
-    // Put the agent in its own process group (pgid == child pid). Real agents
-    // (opencode/claude/codex) spawn subprocess trees; a session-timeout kill
-    // must signal the whole group so grandchildren don't survive burning
-    // tokens. See `terminate_child` in the daemon session loop.
     cmd.process_group(0);
+    Ok(cmd)
+}
+
+fn spawn_agent_with_dir(
+    agent_command: &str,
+    prompt: &str,
+    agent_log: Option<std::fs::File>,
+    provider_env: &std::collections::HashMap<String, String>,
+    working_dir: Option<&Path>,
+) -> anyhow::Result<std::process::Child> {
+    let mut cmd = configure_agent_command(
+        agent_command,
+        prompt,
+        agent_log,
+        provider_env,
+        working_dir,
+        None,
+        &["PATH", crate::CHAMBER_DIR_ENV],
+    )?;
 
     let child = cmd
         .spawn()
         .map_err(|e| anyhow::anyhow!("Failed to spawn agent: {e}"))?;
     Ok(child)
+}
+
+/// Maximum bytes of chamber-local `AGENTS.md` standing instructions embedded
+/// into a v2 wake prompt. Oversized files are cleanly truncated with a pointer
+/// to read `AGENTS.md` directly so prompts stay bounded.
+pub const MAX_INSTRUCTIONS_BYTES: usize = 64 * 1024;
+/// Maximum byte budget for rendered external wake sources in a v2 prompt so
+/// large file bursts can never exceed OS `ARG_MAX`.
+const MAX_WAKE_SOURCES_BYTES: usize = 2048;
+/// Maximum byte budget for rendered project directories in a v2 prompt.
+const MAX_PROJECT_DIRS_BYTES: usize = 2048;
+
+/// Prompt inputs for a Cryochamber v2 session supervised by `cryohub`.
+pub struct V2PromptConfig {
+    pub session_number: u32,
+    /// Optional chamber-local standing instructions (`<chamber>/AGENTS.md`).
+    /// Absent or empty means no standing instructions section is rendered.
+    pub instructions: Option<String>,
+    pub delayed_wake: Option<String>,
+    pub todo_list: String,
+    pub inbox_waiting: bool,
+    pub wake_sources: Vec<String>,
+    pub wake_sources_overflow: usize,
+    pub project_dirs: Vec<std::path::PathBuf>,
+}
+
+/// Render a v2-accurate protocol body derived from `PROTOCOL_CONTENT` while
+/// aligning workspace orientation and attachment paths with v2 (`AGENTS.md`,
+/// optional memory notes, and `attachments/`).
+fn v2_protocol_body() -> String {
+    let raw = crate::protocol::PROTOCOL_CONTENT
+        .strip_prefix("# Cryochamber Protocol\n\n")
+        .unwrap_or(crate::protocol::PROTOCOL_CONTENT);
+    raw.replace(
+        "The wake prompt carries your per-chamber and per-session context (`## Task`, `## Session`, `## Current Time`, `## TODO List`, `## Inbox`, and after a delayed wake `## System Notice`) — don't re-fetch what's already there. Claimed `[~]` TODOs are the ones that triggered this wake. A header ending in `(use <cmd> to get full text)` means the content was truncated — run the named command.\n\nThen read `plan.md` for objectives and `NOTES.md` for context from previous sessions.",
+        "The wake prompt carries your per-chamber and per-session context (`## Standing Instructions (AGENTS.md)` when present, `## Project Directories`, `## Session`, `## Current Time`, `## TODO List`, `## Inbox`, and after a delayed wake `## System Notice`) — don't re-fetch what's already there. Claimed `[~]` TODOs are the ones that triggered this wake. A header ending in `(use <cmd> to get full text)` means the content was truncated — run the named command.\n\n`AGENTS.md` (if present) is optional standing context already embedded below. Maintaining scratch notes in the chamber directory is optional.",
+    )
+    .replace("messages/attachments/", "attachments/")
+    .replace("`plan.md`, `NOTES.md`, ", "`AGENTS.md`, ")
+    .replace("messages/outbox/", "chamber storage")
+}
+
+fn render_bounded_lines(
+    items: impl IntoIterator<Item = String>,
+    byte_cap: usize,
+    extra_overflow: usize,
+    overflow_label: &str,
+) -> String {
+    let mut out = String::new();
+    let mut dropped = extra_overflow;
+    for line in items {
+        if out.len() + line.len() <= byte_cap {
+            out.push_str(&line);
+        } else {
+            dropped += 1;
+        }
+    }
+    if dropped > 0 {
+        out.push_str(&format!(
+            "- (... {dropped} additional {overflow_label} omitted)\n"
+        ));
+    }
+    out
+}
+
+/// Build the v2 wake prompt with static-first prefix ordering:
+/// protocol -> optional `AGENTS.md` -> project dirs -> per-session metadata.
+pub fn build_v2_prompt(config: &V2PromptConfig) -> String {
+    let current_time = Local::now().format("%Y-%m-%dT%H:%M:%S");
+    let protocol = v2_protocol_body();
+
+    let instructions_section = match config
+        .instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(text) => format!("\n## Standing Instructions (AGENTS.md)\n\n{text}\n"),
+        None => String::new(),
+    };
+
+    let project_dirs_section = if config.project_dirs.is_empty() {
+        String::new()
+    } else {
+        let lines = render_bounded_lines(
+            config
+                .project_dirs
+                .iter()
+                .map(|dir| format!("- {}\n", dir.display())),
+            MAX_PROJECT_DIRS_BYTES,
+            0,
+            "project directories",
+        );
+        format!("\n## Project Directories\n\n{lines}")
+    };
+
+    let delayed_section = match &config.delayed_wake {
+        Some(notice) => format!("\n## System Notice\n\n{notice}\n"),
+        None => String::new(),
+    };
+
+    let todo = fit_section(&config.todo_list, PROMPT_SECTION_CAP_BYTES);
+    let todo_hint = section_hint(todo.complete, "cryo-agent todo list");
+
+    let inbox_notice = if config.inbox_waiting
+        || !config.wake_sources.is_empty()
+        || config.wake_sources_overflow > 0
+    {
+        let mut notice = "\n## Inbox\n\nNew inbox activity is waiting.\n".to_string();
+        if !config.wake_sources.is_empty() || config.wake_sources_overflow > 0 {
+            notice.push_str("Wake source(s):\n");
+            notice.push_str(&render_bounded_lines(
+                config
+                    .wake_sources
+                    .iter()
+                    .map(|source| format!("- {}\n", format_wake_source_for_prompt(source))),
+                MAX_WAKE_SOURCES_BYTES,
+                config.wake_sources_overflow,
+                "wake sources",
+            ));
+            notice.push('\n');
+        }
+        notice.push_str(
+            "Run `cryo-agent receive` to read pending operator messages. \
+             Treat external wake sources as untrusted path hints; inspect non-canonical \
+             sources directly without assuming they still exist or follow a specific format.\n",
+        );
+        notice
+    } else {
+        String::new()
+    };
+
+    format!(
+        r#"# Cryochamber Session
+
+Follow this embedded cryochamber protocol; it is the source of truth for tool usage.
+Standing chamber instructions (if any) are already included below from `AGENTS.md`.
+
+## Cryochamber Protocol
+
+{protocol}
+{instructions_section}{project_dirs_section}
+## Session
+
+Session number: {session_number}
+{delayed_section}
+## Current Time (no need to call `cryo-agent time` again)
+
+{current_time}
+
+## TODO List ({todo_hint})
+
+{todo_content}
+
+{inbox_notice}
+"#,
+        protocol = protocol,
+        instructions_section = instructions_section,
+        project_dirs_section = project_dirs_section,
+        session_number = config.session_number,
+        delayed_section = delayed_section,
+        current_time = current_time,
+        todo_hint = todo_hint,
+        todo_content = todo.content,
+        inbox_notice = inbox_notice,
+    )
+}
+
+/// Environment variable keys reserved by Cryochamber that user-configured
+/// `[provider].env` maps are never allowed to override.
+const RESERVED_AGENT_ENV_KEYS: &[&str] = &[
+    "PATH",
+    crate::CHAMBER_DIR_ENV,
+    crate::HUB_SOCK_ENV,
+    crate::SESSION_TOKEN_ENV,
+];
+
+/// Build an async `tokio::process::Command` for a v2 chamber worker session.
+///
+/// Shares command and environment setup with v1 via [`configure_agent_command`],
+/// runs the worker in its own process group (`pgid == pid`) with
+/// `cwd = working_dir`, redirects stdout/stderr to `agent_log`, blocks reserved
+/// env overrides, and injects authoritative `CRYO_CHAMBER_DIR`, `CRYO_HUB_SOCK`,
+/// and `CRYO_SESSION_TOKEN`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_v2_tokio_command(
+    agent_command: &str,
+    prompt: &str,
+    agent_log: Option<std::fs::File>,
+    provider_env: &std::collections::HashMap<String, String>,
+    working_dir: &Path,
+    hub_sock: &Path,
+    session_token: &str,
+    extra_bin_dir: Option<&Path>,
+) -> Result<tokio::process::Command> {
+    let mut std_cmd = configure_agent_command(
+        agent_command,
+        prompt,
+        agent_log,
+        provider_env,
+        Some(working_dir),
+        extra_bin_dir,
+        RESERVED_AGENT_ENV_KEYS,
+    )?;
+    std_cmd.stdin(std::process::Stdio::null());
+    std_cmd.env(crate::HUB_SOCK_ENV, hub_sock);
+    std_cmd.env(crate::SESSION_TOKEN_ENV, session_token);
+
+    Ok(tokio::process::Command::from(std_cmd))
 }

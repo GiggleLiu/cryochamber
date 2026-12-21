@@ -22,14 +22,23 @@ pub mod service;
 pub mod session;
 pub mod socket;
 pub mod state;
+pub mod supervisor;
 pub mod todo;
 
-/// Environment variable naming the chamber directory. The daemon injects it
-/// into every spawned agent session, so `cryo-agent` resolves the right
-/// chamber no matter what cwd the agent's shell tool happens to use (agent
-/// runners have been observed running commands from `~`, which used to route
-/// IPC to a different chamber's socket).
+/// Environment variable naming the chamber directory. The daemon/supervisor
+/// injects it into every spawned agent session, so `cryo-agent` resolves the
+/// right chamber no matter what cwd the agent's shell tool happens to use.
 pub const CHAMBER_DIR_ENV: &str = "CRYO_CHAMBER_DIR";
+
+/// Environment variable naming the v2 Cryohub Unix domain socket (`hub.sock`).
+/// Set by the in-process `Supervisor` on every spawned v2 agent session so
+/// `cryo-agent` talks to the hub over `hub.sock` instead of a per-chamber v1 socket.
+pub const HUB_SOCK_ENV: &str = "CRYO_HUB_SOCK";
+
+/// Environment variable carrying the per-session 256-bit random capability token
+/// injected by the v2 `Supervisor`. Scopes every `cryo-agent` IPC request to
+/// exactly one live `(chamber_id, session_id)` and is revoked on session end.
+pub const SESSION_TOKEN_ENV: &str = "CRYO_SESSION_TOKEN";
 
 /// Resolve the chamber directory: `CRYO_CHAMBER_DIR` when set, else cwd.
 pub fn work_dir() -> anyhow::Result<std::path::PathBuf> {

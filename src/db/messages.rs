@@ -429,6 +429,24 @@ impl Db {
         })
     }
 
+    /// Return the highest SQLite `rowid` among unconsumed inbound messages in
+    /// `chamber_id` (`None` when inbox is empty). Used to distinguish genuinely
+    /// new inbound arrivals from stale wake permits during crash backoff.
+    pub fn latest_pending_inbox_rowid(&self, chamber_id: &str) -> DbResult<Option<i64>> {
+        self.read(|conn| {
+            let max_id: Option<i64> = conn
+                .query_row(
+                    "SELECT MAX(rowid) FROM messages
+                     WHERE chamber_id = ?1 AND direction = 'in' AND consumed = 0",
+                    [chamber_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            Ok(max_id)
+        })
+    }
+
     /// Atomically claim the next unconsumed inbound conversation for `session_id`,
     /// returning **only the newly claimed messages** (never re-delivering messages
     /// already claimed earlier in the same conversation).
@@ -684,6 +702,34 @@ impl Db {
                 params![now, chamber_id],
             )?;
             Ok(changed as u64)
+        })
+    }
+
+    /// Atomically fetch up to `limit` chronological messages and mark ONLY the
+    /// returned unread outbound messages as read in the same transaction.
+    pub fn list_messages_and_mark_read(
+        &self,
+        chamber_id: &str,
+        limit: Option<usize>,
+    ) -> DbResult<Vec<MessageRecord>> {
+        let now = now_timestamp();
+        let filter = match limit {
+            Some(n) => DialogFilter::LastN { count: n as u32 },
+            None => DialogFilter::All,
+        };
+        self.write_tx(|tx| {
+            let mut rows = query_messages_filtered(tx, chamber_id, false, None, &filter, None)?;
+            for msg in &mut rows {
+                if msg.direction == MessageDirection::Out && msg.read_at.is_none() {
+                    tx.execute(
+                        "UPDATE messages SET read_at = ?1
+                         WHERE id = ?2 AND chamber_id = ?3 AND read_at IS NULL",
+                        params![now, msg.id, chamber_id],
+                    )?;
+                    msg.read_at = Some(now.clone());
+                }
+            }
+            Ok(rows)
         })
     }
 }
