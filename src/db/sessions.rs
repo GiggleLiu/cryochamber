@@ -10,8 +10,13 @@ use crate::db::messages::{
     insert_message_conn, session_sent_outbox_conn, settle_unanswered_claims_with_fallback_tx,
     MessageKind, MessageRecord, NewMessage,
 };
-use crate::db::todos::{complete_claimed_todos_tx, reschedule_claimed_on_crash_tx, TodoRecord};
-use crate::db::{decode_enum_col, decode_u32_col, now_timestamp, query_vec, Db, DbError, DbResult};
+use crate::db::todos::{
+    claim_due_todos_tx, complete_claimed_todos_tx, reschedule_claimed_on_crash_tx, TodoRecord,
+};
+use crate::db::{
+    decode_enum_col, decode_u32_col, now_timestamp, query_vec, Db, DbError, DbResult,
+    DB_TIMESTAMP_FMT,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -96,6 +101,16 @@ pub struct SessionRecord {
     pub active_thread_id: Option<String>,
     pub started_at: String,
     pub ended_at: Option<String>,
+}
+
+/// Atomic outcome of [`Db::finish_session_clean_checked`].
+#[derive(Debug, Clone)]
+pub struct CleanFinalization {
+    pub session: SessionRecord,
+    pub fallback_message: Option<MessageRecord>,
+    /// True iff `request_plan_complete` was requested AND no unread inbox
+    /// message or due TODO arrived before finalization committed.
+    pub completed_chamber: bool,
 }
 
 /// Atomic outcome of [`Db::finish_session_crash`].
@@ -251,6 +266,95 @@ impl Db {
         })
     }
 
+    /// Atomically check demand (when `require_demand` is true), allocate the
+    /// next session row, and claim all past-due TODOs in ONE `BEGIN IMMEDIATE`
+    /// transaction so a failed TODO claim can never strand an active session.
+    ///
+    /// Returns `Ok(None)` when `require_demand == true` and neither a due TODO
+    /// nor a pending inbound message exists.
+    pub fn start_session_and_claim_todos(
+        &self,
+        chamber_id: &str,
+        trigger_kind: TriggerKind,
+        now: NaiveDateTime,
+        require_demand: bool,
+    ) -> DbResult<Option<(SessionRecord, Vec<TodoRecord>)>> {
+        let now_str = now.format(DB_TIMESTAMP_FMT).to_string();
+        let started_at = now_timestamp();
+        self.write_tx(|tx| {
+            let chamber = get_chamber_conn(tx, chamber_id)?
+                .ok_or_else(|| DbError::NotFound(format!("chamber '{chamber_id}' not found")))?;
+            if chamber.status == ChamberStatus::Archived {
+                return Err(DbError::Conflict(
+                    "Unarchive the chamber before starting a session".into(),
+                ));
+            }
+            if require_demand {
+                let has_inbox: bool = tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM messages
+                        WHERE chamber_id = ?1 AND direction = 'in' AND consumed = 0
+                     )",
+                    [chamber_id],
+                    |r| r.get(0),
+                )?;
+                let has_due_todo: bool = tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM todos
+                        WHERE chamber_id = ?1 AND status = 'pending'
+                          AND due_at IS NOT NULL AND due_at <= ?2
+                     )",
+                    params![chamber_id, now_str],
+                    |r| r.get(0),
+                )?;
+                if !has_inbox && !has_due_todo {
+                    return Ok(None);
+                }
+            }
+
+            let max_num: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(session_num), 0) FROM sessions WHERE chamber_id = ?1",
+                [chamber_id],
+                |row| row.get(0),
+            )?;
+            let next_num = u32::try_from(max_num)
+                .ok()
+                .and_then(|n| n.checked_add(1))
+                .ok_or_else(|| {
+                    DbError::StoreFull(format!(
+                        "chamber '{chamber_id}' reached maximum session number ({})",
+                        u32::MAX
+                    ))
+                })?;
+
+            let res = tx.execute(
+                "INSERT INTO sessions (
+                    chamber_id, session_num, trigger_kind, status, pgid, started_at
+                 ) VALUES (?1, ?2, ?3, 'running', NULL, ?4)",
+                params![
+                    chamber_id,
+                    i64::from(next_num),
+                    trigger_kind.as_str(),
+                    started_at
+                ],
+            );
+            if let Err(err) = res {
+                if is_unique_violation(&err) {
+                    return Err(DbError::Conflict(format!(
+                        "chamber '{chamber_id}' already has an active session"
+                    )));
+                }
+                return Err(DbError::from(err));
+            }
+            let session_id = tx.last_insert_rowid();
+            let claimed = claim_due_todos_tx(tx, chamber_id, &now_str, session_id)?;
+            let session = get_session_conn(tx, session_id)?.ok_or_else(|| {
+                DbError::Internal(anyhow::anyhow!("inserted session disappeared"))
+            })?;
+            Ok(Some((session, claimed)))
+        })
+    }
+
     /// Record the spawned subprocess PGID after process launch (active sessions only).
     pub fn set_session_pgid(&self, session_id: i64, pgid: i64) -> DbResult<()> {
         self.write_tx(|tx| {
@@ -268,11 +372,24 @@ impl Db {
         })
     }
 
+    /// Clear the recorded subprocess PGID after an attempt exits (so retry
+    /// backoff never retains an exited PGID).
+    pub fn clear_session_pgid(&self, session_id: i64) -> DbResult<()> {
+        self.write_tx(|tx| {
+            tx.execute(
+                "UPDATE sessions SET pgid = NULL
+                 WHERE id = ?1 AND status IN ('running', 'lingering')",
+                [session_id],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Transition an active `running` session into `lingering` during a reply window.
     pub fn set_session_lingering(&self, session_id: i64, summary: Option<&str>) -> DbResult<()> {
         self.write_tx(|tx| {
             let changed = tx.execute(
-                "UPDATE sessions SET status = 'lingering', summary = COALESCE(?1, summary)
+                "UPDATE sessions SET status = 'lingering', summary = ?1
                  WHERE id = ?2 AND status = 'running'",
                 params![summary, session_id],
             )?;
@@ -285,13 +402,29 @@ impl Db {
         })
     }
 
-    /// Re-activate a `lingering` session when follow-up mail wakes it inside the reply window.
+    /// Re-activate a `lingering` session when follow-up mail wakes it inside
+    /// the reply window, clearing the rejected provisional hibernate summary.
     pub fn resume_lingering_session(&self, session_id: i64) -> DbResult<()> {
+        self.resume_lingering_session_mode(session_id, true)
+    }
+
+    /// Re-activate a `lingering` session with explicit control over whether
+    /// the provisional hibernate summary is cleared (`true` on inbox rejection,
+    /// `false` on client disconnect / accepted release where the hibernate stands).
+    pub fn resume_lingering_session_mode(
+        &self,
+        session_id: i64,
+        clear_summary: bool,
+    ) -> DbResult<()> {
         self.write_tx(|tx| {
-            let changed = tx.execute(
-                "UPDATE sessions SET status = 'running' WHERE id = ?1 AND status = 'lingering'",
-                [session_id],
-            )?;
+            let sql = if clear_summary {
+                "UPDATE sessions SET status = 'running', summary = NULL
+                 WHERE id = ?1 AND status = 'lingering'"
+            } else {
+                "UPDATE sessions SET status = 'running'
+                 WHERE id = ?1 AND status = 'lingering'"
+            };
+            let changed = tx.execute(sql, [session_id])?;
             if changed == 0 {
                 return Err(DbError::Conflict(format!(
                     "session {session_id} is not lingering"
@@ -313,7 +446,32 @@ impl Db {
         summary: Option<&str>,
         fallback_if_silent: Option<&str>,
     ) -> DbResult<SessionRecord> {
-        let now = now_timestamp();
+        let res = self.finish_session_clean_checked(
+            session_id,
+            exit_code,
+            summary,
+            fallback_if_silent,
+            false,
+            chrono::Local::now().naive_local(),
+        )?;
+        Ok(res.session)
+    }
+
+    /// Atomically complete a clean session, returning the actual committed
+    /// fallback message (if inserted) and conditionally stopping/completing
+    /// the chamber ONLY if `request_plan_complete` is true AND no unread inbox
+    /// mail or due TODO arrived while the worker was exiting.
+    pub fn finish_session_clean_checked(
+        &self,
+        session_id: i64,
+        exit_code: Option<i32>,
+        summary: Option<&str>,
+        fallback_if_silent: Option<&str>,
+        request_plan_complete: bool,
+        now: NaiveDateTime,
+    ) -> DbResult<CleanFinalization> {
+        let now_str = now_timestamp();
+        let due_cutoff = now.format(DB_TIMESTAMP_FMT).to_string();
         self.write_tx(|tx| {
             let session = require_active_session(tx, session_id)?;
             let (unanswered_mail, _) = has_outstanding_obligations(tx, session_id)?;
@@ -322,7 +480,7 @@ impl Db {
                     "cannot cleanly complete session {session_id} with unanswered claimed messages"
                 )));
             }
-            if !session_sent_outbox_conn(tx, session_id)? {
+            let fallback_message = if !session_sent_outbox_conn(tx, session_id)? {
                 let Some(body) = fallback_if_silent else {
                     return Err(DbError::Conflict(format!(
                         "cannot finalize silent session {session_id} with no visible outbound message (Chamber Invariant #1); pass fallback_if_silent or send an outbox message first"
@@ -335,17 +493,63 @@ impl Db {
                 }
                 let mut notice = NewMessage::outbound(&session.chamber_id, "cryochamber", body);
                 notice.kind = MessageKind::Fallback;
-                let _ = insert_message_conn(tx, &notice, true, true, Some(session_id), None, None)?;
-            }
-            let _ = complete_claimed_todos_tx(tx, session_id, &now)?;
+                Some(insert_message_conn(
+                    tx,
+                    &notice,
+                    true,
+                    true,
+                    Some(session_id),
+                    None,
+                    None,
+                )?)
+            } else {
+                None
+            };
+            let _ = complete_claimed_todos_tx(tx, session_id, &now_str)?;
             tx.execute(
                 "UPDATE sessions
-                 SET status = 'completed', exit_code = ?1, summary = COALESCE(?2, summary), ended_at = ?3
+                 SET status = 'completed', pgid = NULL, exit_code = ?1, summary = ?2, ended_at = ?3
                  WHERE id = ?4 AND status IN ('running', 'lingering')",
-                params![exit_code, summary, now, session_id],
+                params![exit_code, summary, now_str, session_id],
             )?;
-            get_session_conn(tx, session_id)?
-                .ok_or_else(|| DbError::NotFound(format!("session {session_id} not found")))
+
+            let mut completed_chamber = false;
+            if request_plan_complete {
+                let has_inbox: bool = tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM messages
+                        WHERE chamber_id = ?1 AND direction = 'in' AND consumed = 0
+                     )",
+                    [&session.chamber_id],
+                    |r| r.get(0),
+                )?;
+                let has_due_todo: bool = tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM todos
+                        WHERE chamber_id = ?1 AND status = 'pending'
+                          AND due_at IS NOT NULL AND due_at <= ?2
+                     )",
+                    params![&session.chamber_id, due_cutoff],
+                    |r| r.get(0),
+                )?;
+                if !has_inbox && !has_due_todo {
+                    tx.execute(
+                        "UPDATE chambers
+                         SET completed = 1, status = 'stopped', updated_at = ?1
+                         WHERE id = ?2 AND status = 'running'",
+                        params![now_str, &session.chamber_id],
+                    )?;
+                    completed_chamber = true;
+                }
+            }
+
+            let updated = get_session_conn(tx, session_id)?
+                .ok_or_else(|| DbError::NotFound(format!("session {session_id} not found")))?;
+            Ok(CleanFinalization {
+                session: updated,
+                fallback_message,
+                completed_chamber,
+            })
         })
     }
 
@@ -396,7 +600,7 @@ impl Db {
 
             tx.execute(
                 "UPDATE sessions
-                 SET status = ?1, exit_code = ?2, summary = COALESCE(?3, summary), ended_at = ?4
+                 SET status = ?1, pgid = NULL, exit_code = ?2, summary = COALESCE(?3, summary), ended_at = ?4
                  WHERE id = ?5 AND status IN ('running', 'lingering')",
                 params![status.as_str(), exit_code, summary, now_str, session_id],
             )?;

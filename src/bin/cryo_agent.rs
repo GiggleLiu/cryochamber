@@ -2,7 +2,7 @@
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 use std::io::Read;
-use std::path::Path;
+use std::path::PathBuf;
 
 use cryochamber::socket::Request;
 use cryochamber::todo::normalize_wake_input;
@@ -124,9 +124,59 @@ enum TodoAction {
     },
 }
 
-/// Send a request to the daemon and print the response. Bail on failure.
-fn send(dir: &Path, req: &Request) -> Result<()> {
-    let resp = cryochamber::daemon_client::send_checked_request(dir, req)?;
+/// Transport selected for `cryo-agent` IPC:
+/// - v2 (`Hub`): `CRYO_HUB_SOCK` + `CRYO_SESSION_TOKEN` injected by `Supervisor`.
+/// - v1 (`LegacyDaemon`): per-chamber `.cryo/cryo.sock` + `timer.json` (kept until Stage 4).
+enum AgentTransport {
+    Hub {
+        sock_path: PathBuf,
+        session_token: String,
+    },
+    LegacyDaemon {
+        dir: PathBuf,
+    },
+}
+
+fn resolve_transport() -> Result<AgentTransport> {
+    let hub_sock = std::env::var_os(cryochamber::HUB_SOCK_ENV).filter(|v| !v.is_empty());
+    let session_token = std::env::var_os(cryochamber::SESSION_TOKEN_ENV).filter(|v| !v.is_empty());
+
+    match (hub_sock, session_token) {
+        (Some(sock), Some(tok)) => {
+            let token = tok
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("CRYO_SESSION_TOKEN is not valid UTF-8"))?;
+            Ok(AgentTransport::Hub {
+                sock_path: PathBuf::from(sock),
+                session_token: token,
+            })
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            anyhow::bail!(
+                "Incomplete Cryochamber v2 session environment: both {} and {} must be set.",
+                cryochamber::HUB_SOCK_ENV,
+                cryochamber::SESSION_TOKEN_ENV
+            );
+        }
+        (None, None) => {
+            let dir = cryochamber::work_dir()?;
+            cryochamber::ensure_chamber_dir(&dir)?;
+            Ok(AgentTransport::LegacyDaemon { dir })
+        }
+    }
+}
+
+/// Send a request to the hub or legacy daemon and print the response. Bail on failure.
+fn send(transport: &AgentTransport, req: &Request) -> Result<()> {
+    let resp = match transport {
+        AgentTransport::Hub {
+            sock_path,
+            session_token,
+        } => cryochamber::hub::ipc::send_agent_request(sock_path, session_token, req)?,
+        AgentTransport::LegacyDaemon { dir } => {
+            cryochamber::daemon_client::send_checked_request(dir, req)?
+        }
+    };
     if resp.ok {
         println!("{}", resp.message);
         Ok(())
@@ -138,14 +188,12 @@ fn send(dir: &Path, req: &Request) -> Result<()> {
 fn main() -> Result<()> {
     cryochamber::process::init_startup_exe();
     let cli = Cli::parse();
-    let dir = cryochamber::work_dir()?;
 
-    // Every command except the purely local `time` talks to this chamber's
-    // daemon; fail with the real reason before any IPC produces a misleading
-    // socket or instance-mismatch error.
-    if !matches!(cli.command, Commands::Time { .. }) {
-        cryochamber::ensure_chamber_dir(&dir)?;
+    if let Commands::Time { offset } = cli.command {
+        return cmd_time(offset.as_deref());
     }
+
+    let transport = resolve_transport()?;
 
     match cli.command {
         Commands::Hibernate {
@@ -154,7 +202,7 @@ fn main() -> Result<()> {
             summary,
             linger,
         } => send(
-            &dir,
+            &transport,
             &Request::Hibernate {
                 complete,
                 exit_code: exit,
@@ -168,7 +216,7 @@ fn main() -> Result<()> {
             question,
         } => {
             let text = resolve_send_text(text, stdin)?;
-            send(&dir, &Request::Send { text, question })
+            send(&transport, &Request::Send { text, question })
         }
         Commands::Call {
             subject,
@@ -186,7 +234,7 @@ fn main() -> Result<()> {
                 .as_str()
                 .to_string();
             send(
-                &dir,
+                &transport,
                 &Request::Call {
                     subject,
                     brief,
@@ -195,13 +243,13 @@ fn main() -> Result<()> {
                 },
             )
         }
-        Commands::Receive => send(&dir, &Request::Receive),
+        Commands::Receive => send(&transport, &Request::Receive),
         Commands::Dialog(args) => {
             let filter = dialog_filter_from_args(args)?;
-            send(&dir, &Request::Dialog { filter })
+            send(&transport, &Request::Dialog { filter })
         }
-        Commands::Time { offset } => cmd_time(offset.as_deref()),
-        Commands::Todo { action } => cmd_todo(&dir, action),
+        Commands::Time { .. } => unreachable!(),
+        Commands::Todo { action } => cmd_todo(&transport, action),
     }
 }
 
@@ -262,12 +310,12 @@ fn resolve_at_arg(at: &str) -> Result<String> {
         .map_err(|e| anyhow::anyhow!("invalid --at value: {e}"))
 }
 
-fn cmd_todo(dir: &Path, action: TodoAction) -> Result<()> {
+fn cmd_todo(transport: &AgentTransport, action: TodoAction) -> Result<()> {
     match action {
         TodoAction::Add { text, at } => {
             let at = resolve_at_arg(&at)?;
             send(
-                dir,
+                transport,
                 &Request::TodoAdd {
                     text,
                     at,
@@ -275,9 +323,9 @@ fn cmd_todo(dir: &Path, action: TodoAction) -> Result<()> {
                 },
             )
         }
-        TodoAction::List => send(dir, &Request::TodoList),
-        TodoAction::Done { id } => send(dir, &Request::TodoDone { id }),
-        TodoAction::Remove { id } => send(dir, &Request::TodoRemove { id }),
+        TodoAction::List => send(transport, &Request::TodoList),
+        TodoAction::Done { id } => send(transport, &Request::TodoDone { id }),
+        TodoAction::Remove { id } => send(transport, &Request::TodoRemove { id }),
     }
 }
 

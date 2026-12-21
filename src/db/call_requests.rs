@@ -230,7 +230,7 @@ fn insert_call_request_tx(
         require_active_session_for_chamber(tx, chamber_id, sid)?;
     }
 
-    let _ = expire_stale_in_tx(tx, &created_at)?;
+    let _ = expire_stale_in_tx(tx, Some(chamber_id), &created_at)?;
 
     let has_active: bool = tx.query_row(
         "SELECT EXISTS(
@@ -413,7 +413,7 @@ impl Db {
             .to_string();
 
         self.write_tx(|tx| {
-            let _ = expire_stale_in_tx(tx, &now_str)?;
+            let _ = expire_stale_in_tx(tx, Some(chamber_id), &now_str)?;
             let Some(current) = get_call_request_conn(tx, chamber_id, call_id)? else {
                 return Ok(Err(DbError::NotFound(format!(
                     "call request '{call_id}' not found"
@@ -501,7 +501,7 @@ impl Db {
     ) -> DbResult<CallRequestRecord> {
         let now_str = now.format(CALL_TIMESTAMP_FMT).to_string();
         self.write_tx(|tx| {
-            let _ = expire_stale_in_tx(tx, &now_str)?;
+            let _ = expire_stale_in_tx(tx, Some(chamber_id), &now_str)?;
             let changed = tx.execute(
                 "UPDATE call_requests
                  SET committed = 1, reservation_expires_at = NULL
@@ -748,7 +748,7 @@ impl Db {
     ) -> DbResult<CallRequestRecord> {
         let now_str = now.format(CALL_TIMESTAMP_FMT).to_string();
         self.write_tx(|tx| {
-            let _ = expire_stale_in_tx(tx, &now_str)?;
+            let _ = expire_stale_in_tx(tx, Some(chamber_id), &now_str)?;
             let changed = tx.execute(
                 "UPDATE call_requests
                  SET status = 'declined',
@@ -780,7 +780,7 @@ impl Db {
     ) -> DbResult<CallRequestRecord> {
         let now_str = now.format(CALL_TIMESTAMP_FMT).to_string();
         self.write_tx(|tx| {
-            let _ = expire_stale_in_tx(tx, &now_str)?;
+            let _ = expire_stale_in_tx(tx, Some(chamber_id), &now_str)?;
             let Some(target) = get_call_request_conn(tx, chamber_id, call_id)? else {
                 return Ok(Err(DbError::NotFound(format!(
                     "call request '{call_id}' not found"
@@ -894,7 +894,19 @@ impl Db {
         now: NaiveDateTime,
     ) -> DbResult<Vec<CallRequestRecord>> {
         let now_str = now.format(CALL_TIMESTAMP_FMT).to_string();
-        self.write_tx(|tx| expire_stale_in_tx(tx, &now_str))
+        self.write_tx(|tx| expire_stale_in_tx(tx, None, &now_str))
+    }
+
+    /// Expire overdue `ringing` calls and timed-out reservations strictly
+    /// within `chamber_id` so one chamber's sweep never consumes another
+    /// chamber's expiry wakeup.
+    pub fn expire_stale_call_requests_for_chamber(
+        &self,
+        chamber_id: &str,
+        now: NaiveDateTime,
+    ) -> DbResult<Vec<CallRequestRecord>> {
+        let now_str = now.format(CALL_TIMESTAMP_FMT).to_string();
+        self.write_tx(|tx| expire_stale_in_tx(tx, Some(chamber_id), &now_str))
     }
 
     /// List recent call requests for a chamber (newest first).
@@ -910,35 +922,44 @@ impl Db {
     }
 }
 
-fn expire_stale_in_tx(tx: &Connection, now_str: &str) -> DbResult<Vec<CallRequestRecord>> {
+fn expire_stale_in_tx(
+    tx: &Connection,
+    chamber_id: Option<&str>,
+    now_str: &str,
+) -> DbResult<Vec<CallRequestRecord>> {
     let sql_res_missed = format!(
         "SELECT {CALL_COLUMNS} FROM call_requests
-         WHERE status = 'claimed'
+         WHERE (?1 IS NULL OR chamber_id = ?1)
+           AND status = 'claimed'
            AND committed = 0
            AND reservation_expires_at IS NOT NULL
-           AND reservation_expires_at <= ?1
+           AND reservation_expires_at <= ?2
            AND prior_status = 'ringing'
-           AND expires_at <= ?1"
+           AND expires_at <= ?2"
     );
-    let mut newly_missed: Vec<CallRequestRecord> =
-        query_vec(tx, &sql_res_missed, [now_str], decode_call_request)?;
+    let mut newly_missed: Vec<CallRequestRecord> = query_vec(
+        tx,
+        &sql_res_missed,
+        params![chamber_id, now_str],
+        decode_call_request,
+    )?;
 
     tx.execute(
         "UPDATE call_requests
          SET status = CASE
-                 WHEN prior_status = 'ringing' AND expires_at > ?1 THEN 'ringing'
+                 WHEN prior_status = 'ringing' AND expires_at > ?2 THEN 'ringing'
                  ELSE COALESCE(NULLIF(prior_status, 'ringing'), 'missed')
              END,
              unanswered_reason = CASE
-                 WHEN prior_status = 'ringing' AND expires_at <= ?1 THEN COALESCE(unanswered_reason, ?2)
+                 WHEN prior_status = 'ringing' AND expires_at <= ?2 THEN COALESCE(unanswered_reason, ?3)
                  ELSE unanswered_reason
              END,
              ended_at = CASE
-                 WHEN prior_status = 'ringing' AND expires_at <= ?1 THEN COALESCE(prior_ended_at, expires_at)
+                 WHEN prior_status = 'ringing' AND expires_at <= ?2 THEN COALESCE(prior_ended_at, expires_at)
                  ELSE prior_ended_at
              END,
              claimed_at = CASE
-                 WHEN prior_status = 'ringing' AND expires_at <= ?1 THEN NULL
+                 WHEN prior_status = 'ringing' AND expires_at <= ?2 THEN NULL
                  ELSE prior_claimed_at
              END,
              dismissed = COALESCE(prior_dismissed, dismissed),
@@ -948,11 +969,16 @@ fn expire_stale_in_tx(tx: &Connection, now_str: &str) -> DbResult<Vec<CallReques
              prior_claimed_at = NULL,
              prior_ended_at = NULL,
              prior_dismissed = NULL
-         WHERE status = 'claimed'
+         WHERE (?1 IS NULL OR chamber_id = ?1)
+           AND status = 'claimed'
            AND committed = 0
            AND reservation_expires_at IS NOT NULL
-           AND reservation_expires_at <= ?1",
-        params![now_str, unanswered_str(UnansweredReason::Missed)],
+           AND reservation_expires_at <= ?2",
+        params![
+            chamber_id,
+            now_str,
+            unanswered_str(UnansweredReason::Missed)
+        ],
     )?;
 
     for item in &mut newly_missed {
@@ -967,18 +993,28 @@ fn expire_stale_in_tx(tx: &Connection, now_str: &str) -> DbResult<Vec<CallReques
 
     let sql_ringing = format!(
         "SELECT {CALL_COLUMNS} FROM call_requests
-         WHERE status = 'ringing' AND expires_at <= ?1"
+         WHERE (?1 IS NULL OR chamber_id = ?1)
+           AND status = 'ringing' AND expires_at <= ?2"
     );
-    let ringing_expired: Vec<CallRequestRecord> =
-        query_vec(tx, &sql_ringing, [now_str], decode_call_request)?;
+    let ringing_expired: Vec<CallRequestRecord> = query_vec(
+        tx,
+        &sql_ringing,
+        params![chamber_id, now_str],
+        decode_call_request,
+    )?;
     if !ringing_expired.is_empty() {
         tx.execute(
             "UPDATE call_requests
              SET status = 'missed',
-                 unanswered_reason = ?1,
+                 unanswered_reason = ?2,
                  ended_at = expires_at
-             WHERE status = 'ringing' AND expires_at <= ?2",
-            params![unanswered_str(UnansweredReason::Missed), now_str],
+             WHERE (?1 IS NULL OR chamber_id = ?1)
+               AND status = 'ringing' AND expires_at <= ?3",
+            params![
+                chamber_id,
+                unanswered_str(UnansweredReason::Missed),
+                now_str
+            ],
         )?;
         for mut item in ringing_expired {
             item.status = CallRequestStatus::Missed;

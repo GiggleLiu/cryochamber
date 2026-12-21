@@ -232,6 +232,37 @@ pub(crate) fn schedule_retry_todo_conn(
     )
 }
 
+pub(crate) fn claim_due_todos_tx(
+    conn: &Connection,
+    chamber_id: &str,
+    now_str: &str,
+    session_id: i64,
+) -> DbResult<Vec<TodoRecord>> {
+    let select_sql = format!(
+        "SELECT {TODO_COLUMNS} FROM todos
+         WHERE chamber_id = ?1 AND status = 'pending'
+           AND due_at IS NOT NULL AND due_at <= ?2
+         ORDER BY seq_id ASC"
+    );
+    let mut newly_claimed =
+        query_vec(conn, &select_sql, params![chamber_id, now_str], decode_todo)?;
+    if newly_claimed.is_empty() {
+        return Ok(Vec::new());
+    }
+    conn.execute(
+        "UPDATE todos
+         SET status = 'claimed', claimed_session_id = ?1
+         WHERE chamber_id = ?2 AND status = 'pending'
+           AND due_at IS NOT NULL AND due_at <= ?3",
+        params![session_id, chamber_id, now_str],
+    )?;
+    for item in &mut newly_claimed {
+        item.status = TodoStatus::Claimed;
+        item.claimed_session_id = Some(session_id);
+    }
+    Ok(newly_claimed)
+}
+
 pub(crate) fn complete_claimed_todos_tx(
     conn: &Connection,
     session_id: i64,
@@ -400,29 +431,7 @@ impl Db {
         let now_str = now.format(DB_TIMESTAMP_FMT).to_string();
         self.write_tx(|tx| {
             require_active_session_for_chamber(tx, chamber_id, session_id)?;
-            let select_sql = format!(
-                "SELECT {TODO_COLUMNS} FROM todos
-                 WHERE chamber_id = ?1 AND status = 'pending'
-                   AND due_at IS NOT NULL AND due_at <= ?2
-                 ORDER BY seq_id ASC"
-            );
-            let mut newly_claimed =
-                query_vec(tx, &select_sql, params![chamber_id, now_str], decode_todo)?;
-            if newly_claimed.is_empty() {
-                return Ok(Vec::new());
-            }
-            tx.execute(
-                "UPDATE todos
-                 SET status = 'claimed', claimed_session_id = ?1
-                 WHERE chamber_id = ?2 AND status = 'pending'
-                   AND due_at IS NOT NULL AND due_at <= ?3",
-                params![session_id, chamber_id, now_str],
-            )?;
-            for item in &mut newly_claimed {
-                item.status = TodoStatus::Claimed;
-                item.claimed_session_id = Some(session_id);
-            }
-            Ok(newly_claimed)
+            claim_due_todos_tx(tx, chamber_id, &now_str, session_id)
         })
     }
 
@@ -455,18 +464,34 @@ impl Db {
     }
 
     /// Soft-remove a TODO by its per-chamber `seq_id`.
+    ///
+    /// Rejects removing a `claimed` TODO (Invariant #3: explicit `todo done` is
+    /// the only way to stop crash-retry accounting for a claimed item).
     pub fn remove_todo(&self, chamber_id: &str, seq_id: u32) -> DbResult<()> {
         self.write_tx(|tx| {
-            let changed = tx.execute(
+            let status_raw: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM todos
+                     WHERE chamber_id = ?1 AND seq_id = ?2 AND status != 'removed'",
+                    params![chamber_id, i64::from(seq_id)],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(status_raw) = status_raw else {
+                return Err(DbError::NotFound(format!(
+                    "TODO #{seq_id} not found in chamber '{chamber_id}'"
+                )));
+            };
+            if status_raw == "claimed" {
+                return Err(DbError::Conflict(format!(
+                    "cannot remove claimed TODO #{seq_id}; use `cryo-agent todo done {seq_id}` to mark it complete"
+                )));
+            }
+            tx.execute(
                 "UPDATE todos SET status = 'removed'
                  WHERE chamber_id = ?1 AND seq_id = ?2 AND status != 'removed'",
                 params![chamber_id, i64::from(seq_id)],
             )?;
-            if changed == 0 {
-                return Err(DbError::NotFound(format!(
-                    "TODO #{seq_id} not found in chamber '{chamber_id}'"
-                )));
-            }
             Ok(())
         })
     }
