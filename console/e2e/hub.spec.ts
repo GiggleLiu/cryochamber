@@ -127,11 +127,17 @@ async function mockHub(page: Page, opts: HubOptions = {}): Promise<HubMock> {
         agent_running: running,
         session: 7,
         agent: 'opencode',
+        config_agent: 'opencode',
         log_tail: 'session 7 started',
         daily_digests: [{ date: '2026-08-15', total_sessions: 2, failed_sessions: 0, latest_session: 7 }],
         next_wake: running ? 'in 2 h' : null,
         notes_html: '<p>agent notes</p>',
         plan_html: '<p>the plan</p>',
+        plan_content: 'the plan',
+        instructions_html: '<p>the plan</p>',
+        instructions_content: 'the plan',
+        instructions_editable: true,
+        open_feedback_count: 0,
         has_config: true,
         settings_rows: [{ key: 'agent', value: '"opencode"', kind: 'scalar' }],
         task: null,
@@ -142,6 +148,7 @@ async function mockHub(page: Page, opts: HubOptions = {}): Promise<HubMock> {
     }),
   )
   await page.route('**/api/chambers/cham-a/todos', (r) => r.fulfill({ json: [] }))
+  await page.route('**/api/chambers/cham-a/feedback', (r) => r.fulfill({ json: [] }))
   await page.route('**/api/chambers/cham-a/start', (r) => {
     mock.actions.push('cham-a/start')
     running = true
@@ -303,16 +310,26 @@ test('an owner launches a chamber from Controls and sees it working', async ({ p
   // The pill moves because the refetched status says so, not because we clicked.
   await expect(page.getByText('Working')).toBeVisible()
 
-  // The unified Workspace sheet reads the same status payload across its tabs.
+  // Workspace now focuses on Todos + Feedback; Instructions and Diagnostics live under Settings.
   await page.getByRole('button', { name: /Workspace/ }).click()
   const workspace = page.locator('.sheet[role="dialog"]').last()
-  await expect(workspace).toContainText('the plan')
+  await expect(workspace).toContainText('No todos in this chamber.')
+  await workspace.getByRole('tab', { name: 'Feedback' }).click()
+  await expect(workspace).toContainText('No visitor feedback yet.')
+  await workspace.getByRole('button', { name: 'Close' }).click()
 
-  await workspace.getByRole('tab', { name: 'Log' }).click()
+  await page.getByRole('button', { name: /^Settings/ }).click()
+  const settings = page.locator('.sheet[role="dialog"]').last()
+  await settings.getByRole('button', { name: /Instructions \(AGENTS\.md\)/ }).click()
+  const instructions = page.locator('.sheet[role="dialog"]').last()
+  await expect(instructions).toContainText('the plan')
+  await instructions.getByRole('button', { name: 'Close' }).click()
+
+  await settings.getByRole('button', { name: /Diagnostics \(agent\.log\)/ }).click()
   // The session number heads the log now, above the raw tail.
   await expect(page.getByText('Session #7')).toBeVisible()
   await expect(page.getByRole('log')).toContainText('session 7 started')
-  await workspace.getByRole('button', { name: 'Close' }).click()
+  await page.locator('.sheet[role="dialog"]').last().getByRole('button', { name: 'Close' }).click()
 })
 
 test('an owner sees the owner-only affordances on the projects list and in Settings', async ({
