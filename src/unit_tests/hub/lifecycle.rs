@@ -57,7 +57,7 @@ fn archive_logs_moves_existing_logs_and_skips_missing() {
     // cryo-agent.log intentionally absent
 
     let archive = archive_logs(dir.path()).unwrap();
-    assert!(archive.starts_with(dir.path().join("history")));
+    assert!(archive.starts_with(dir.path().canonicalize().unwrap().join("history")));
     assert!(archive.join("cryo.log").exists());
     assert!(!archive.join("cryo-agent.log").exists());
     assert!(!cryo_log.exists(), "original cryo.log should be moved");
@@ -116,9 +116,7 @@ fn archive_runtime_moves_todo_notes_and_messages() {
 fn reset_chamber_leaves_chamber_stopped_with_fresh_messages_dir() {
     // Reset must not auto-start the daemon (previously confusing UX: the
     // operator pressed reset and was left staring at only a Stop button).
-    // Reset must also re-create `messages/` so a still-running sync daemon
-    // (e.g. cryo-zulip) keeps delivering into the live directory instead of
-    // the archived one.
+    // Reset also re-creates the live message directories.
     let dir = tempfile::tempdir().unwrap();
     let cfg = crate::config::CryoConfig::default();
     crate::config::save_config(&crate::config::config_path(dir.path()), &cfg).unwrap();
@@ -179,6 +177,9 @@ fn resolve_cryo_exe_prefers_sibling_of_current_exe() {
 
 #[test]
 fn resolve_cryo_exe_from_test_binary_prefers_target_debug_cryo() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
     let dir = tempfile::tempdir().unwrap();
     let debug = dir.path().join("target").join("debug");
     let deps = debug.join("deps");
@@ -188,8 +189,43 @@ fn resolve_cryo_exe_from_test_binary_prefers_target_debug_cryo() {
     let cryo = debug.join("cryo");
     std::fs::write(&cryo, "cryo binary").unwrap();
 
+    // R68-P2-18: Non-executable `cryo` file must NOT be selected.
+    #[cfg(unix)]
+    {
+        std::fs::set_permissions(&cryo, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            resolve_cryo_exe_from(&test_bin, || None).is_err(),
+            "R68-P2-18: non-executable cryo candidate must be rejected"
+        );
+        std::fs::set_permissions(&cryo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     let resolved = resolve_cryo_exe_from(&test_bin, || None).unwrap();
-    assert_eq!(resolved, cryo);
+    assert_eq!(resolved, cryo.canonicalize().unwrap_or(cryo));
+
+    // R69-P2-12: Symlinked sibling `A/cryo -> B/cryo` MUST canonicalize to
+    // `B/cryo` so runner sibling lookup matches the Linux daemon's
+    // `std::env::current_exe()`.
+    #[cfg(unix)]
+    {
+        let dir_a = dir.path().join("bin-a");
+        let dir_b = dir.path().join("bin-b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let hub_a = dir_a.join("cryohub");
+        let cryo_b = dir_b.join("cryo");
+        std::fs::write(&hub_a, "#!/bin/sh\n").unwrap();
+        std::fs::write(&cryo_b, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&hub_a, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&cryo_b, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&cryo_b, dir_a.join("cryo")).unwrap();
+        let resolved_sym = resolve_cryo_exe_from(&hub_a, || None).unwrap();
+        assert_eq!(
+            resolved_sym,
+            cryo_b.canonicalize().unwrap(),
+            "R69-P2-12: symlinked sibling cryo must resolve to canonical target B/cryo"
+        );
+    }
 }
 
 #[test]
@@ -300,6 +336,8 @@ fn validate_agent_command_still_judges_the_runner_when_cryo_is_missing() {
 
 #[test]
 fn resolve_cryo_exe_from_build_dir_test_binary_finds_profile_cryo() {
+    use std::os::unix::fs::PermissionsExt;
+
     let dir = tempfile::tempdir().unwrap();
     let profile_dir = dir.path().join("target").join("debug");
     let test_out_dir = profile_dir
@@ -309,9 +347,21 @@ fn resolve_cryo_exe_from_build_dir_test_binary_finds_profile_cryo() {
         .join("out");
     std::fs::create_dir_all(&test_out_dir).unwrap();
     let cryo_bin = profile_dir.join("cryo");
-    std::fs::write(&cryo_bin, "binary").unwrap();
+    std::fs::write(&cryo_bin, "#!/bin/sh\nexit 0\n").unwrap();
     let test_bin = test_out_dir.join("hub_multi_chamber-4f95a0afd2b8ca8e");
 
+    // R68-P2-18: Non-executable `cryo` (mode 0644) MUST be rejected!
+    std::fs::set_permissions(&cryo_bin, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        resolve_cryo_exe_from(&test_bin, || None).is_err(),
+        "R68-P2-18: non-executable sibling cryo must be rejected"
+    );
+
+    // Executable `cryo` (mode 0755) succeeds.
+    std::fs::set_permissions(&cryo_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     let resolved = resolve_cryo_exe_from(&test_bin, || None).unwrap();
-    assert_eq!(resolved, cryo_bin);
+    assert_eq!(
+        resolved.canonicalize().unwrap(),
+        cryo_bin.canonicalize().unwrap()
+    );
 }

@@ -8,7 +8,15 @@
 
 ## Option 1: Tailscale Serve (zero domain)
 
-If your workstation and phone/laptop are on the same [Tailscale](https://tailscale.com) tailnet, `tailscale serve` terminates a trusted HTTPS certificate automatically with no domain registration, no Caddyfile, and no open firewall ports:
+If your workstation and phone/laptop are on the same [Tailscale](https://tailscale.com) tailnet, `tailscale serve` terminates a trusted HTTPS certificate automatically with no domain registration, no Caddyfile, and no open firewall ports.
+
+The fastest path is `cryohub setup --tailscale`, which verifies HTTP `401` auth on loopback, runs `tailscale serve --bg`, adds your MagicDNS hostname to `public_hosts`, restarts Cryohub, and prints a scannable QR code.
+
+::: warning Tailscale Serve persists across Cryohub restarts
+`tailscale serve --bg` stays active independently of Cryohub. Before ever opting out of authentication (`cryohub start --no-public`), inspect `tailscale serve status` first and remove the exact HTTPS port forwarding to Cryohub (for example `tailscale serve --https=443 off` for the default port, or `tailscale serve --https=<port> off` for a custom port such as `8443` — use `tailscale serve reset` only if you want to clear every Serve mapping on this machine), and remove remote entries from `public_hosts` in `cryohub.toml` (`cryohub start --no-public` refuses to run while remote `public_hosts` remain configured).
+:::
+
+To run the Tailscale Serve steps manually instead:
 
 1. Start Cryohub explicitly in authenticated public mode (a prior `--no-public` run persists `public = false`, so always pass `--public` before exposing it) and verify that unauthenticated API calls are rejected with `401`:
 
@@ -84,29 +92,72 @@ If you manage DNS with Cloudflare, **DNS-only** (grey cloud) gives direct TLS to
 
 ## Security model & rate limits
 
-- **Default-authenticated `/api`:** In public mode (the default), REST and SSE `/api/*` routes require `Authorization: Bearer <token>`; browser Voice Room WebSocket upgrades authenticate with a 30-second single-use ticket minted over the bearer-authenticated API (so do not configure your proxy to reject WebSocket upgrades lacking an `Authorization` header). The Console's HTML/JS assets stay unauthenticated because they render the login screen.
+- **Default-authenticated `/api`:** In public mode (the default), REST and SSE `/api/*` routes require `Authorization: Bearer <token>`; browser Voice Room WebSocket upgrades authenticate with a 30-second single-use ticket minted over the bearer-authenticated API (so do not configure your proxy to reject WebSocket upgrades lacking an `Authorization` header). The Console's HTML/JS assets stay unauthenticated because they render the login screen. Because a TLS-terminating reverse proxy decrypts traffic and forwards bearer headers, the reverse proxy itself (Caddy, Tailscale Serve, etc.) is part of your trusted boundary — route the entire hub origin (`/` and `/api/*`) to the same Cryohub backend.
 - **Open loopback mode:** `cryohub start --no-public` disables auth on loopback only (non-loopback binds are refused and invite links are disabled).
 - **Rate limits:** In public mode, every credential (owner and guests alike) is rate-limited on sends and uploads to a burst of 5 and 10 requests per minute (`429` with `Retry-After`) so a leaked invite link cannot run up unbounded agent sessions or disk usage.
 - **Host header guard:** Requests whose `Host` header is neither loopback, the bind `host`, nor in `public_hosts` are rejected.
 
 ## Upgrading Cryohub
 
+For a same-path upgrade of an existing XDG-pinned service installed via the prebuilt installer (`~/.local/bin`):
+
 ```bash
-cargo install cryochamber
-cryohub restart
+(set -o pipefail; curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -LsSf https://giggleliu.github.io/cryochamber/install.sh | sh) && "${HOME}/.local/bin/cryohub" restart
 ```
 
+*(If installed from crates.io via Cargo, run `cargo install cryochamber && "${HOME}/.cargo/bin/cryohub" restart`.)*
+
+If you are upgrading from an older Cryohub release whose OS service definition did not pin XDG paths (`XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME`) — or if you are switching install paths (for example, moving from Cargo's `~/.cargo/bin` to the installer's default `~/.local/bin`) — run a one-time reinstall using the new executable so the service unit/plist records both the pinned XDG paths and the current binary path:
+
+```bash
+(set -o pipefail; curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -LsSf https://giggleliu.github.io/cryochamber/install.sh | sh) && "${HOME}/.local/bin/cryohub" start
+```
+
+*(Or stop the old service with `cryohub stop` and re-run `"${HOME}/.local/bin/cryohub" setup`.)*
+
 Because the Agent Console is embedded inside `cryohub`, upgrading the binary upgrades the web UI automatically. Open browser tabs detect the new Service Worker build and display an **Update available · Reload** banner.
+
+## Migrate from Zulip sync {#zulip-migration}
+
+The legacy `zulip-sync` user service can keep forwarding and archiving outbox messages after an upgrade or reboot. In each chamber directory where you enabled Zulip sync, including chambers you normally manage through Cryohub, run the retained `cryo-zulip unsync` command before deleting `zulip-sync.json` and `.cryo/zuliprc`.
+
+If the old `cryo-zulip` command is unavailable, find the chamber's legacy user service, confirm it belongs to the intended chamber, and then stop, disable, and remove it:
+
+- **macOS (`launchd`):** Check `~/Library/LaunchAgents/com.cryo.zulip-sync.<hash>.plist` (label `com.cryo.zulip-sync.<hash>`) and inspect its `WorkingDirectory` entry to verify it matches the chamber directory before removing it:
+
+  ```bash
+  # List matching plists and inspect WorkingDirectory
+  ls ~/Library/LaunchAgents/com.cryo.zulip-sync.*.plist
+  grep -A1 '<key>WorkingDirectory</key>' ~/Library/LaunchAgents/com.cryo.zulip-sync.<hash>.plist
+
+  # Unload and remove only the matching chamber's plist
+  launchctl unload ~/Library/LaunchAgents/com.cryo.zulip-sync.<hash>.plist
+  rm ~/Library/LaunchAgents/com.cryo.zulip-sync.<hash>.plist
+  ```
+
+- **Linux (`systemd --user`):** Check `~/.config/systemd/user/com.cryo.zulip-sync.<hash>.service` (unit `com.cryo.zulip-sync.<hash>.service`; if `XDG_CONFIG_HOME` is set, also check `$XDG_CONFIG_HOME/systemd/user/`) and inspect its `WorkingDirectory=` line to verify it matches the chamber directory before disabling and removing it:
+
+  ```bash
+  # List matching units and inspect WorkingDirectory=
+  ls ~/.config/systemd/user/com.cryo.zulip-sync.*.service
+  grep '^WorkingDirectory=' ~/.config/systemd/user/com.cryo.zulip-sync.<hash>.service
+
+  # Stop, disable, remove only the matching unit, and reload systemd
+  systemctl --user disable --now com.cryo.zulip-sync.<hash>.service
+  rm ~/.config/systemd/user/com.cryo.zulip-sync.<hash>.service
+  systemctl --user daemon-reload
+  ```
+
+After the service stops, new replies stay in `messages/outbox/`.
 
 ## Backup and restore {#backup-and-restore}
 
 Back up a **stopped** system so mailbox moves and config writes cannot race the archive:
 
 ```bash
-# 1. Stop Cryohub and each running chamber (plus Zulip sync if used)
+# 1. Stop Cryohub and each running chamber
 cryohub stop
 cd /path/to/my-chamber && cryo cancel
-# cryo-zulip unsync   # if configured
 
 # 2. Archive the chamber (excluding the runtime Unix socket)
 cd /path/to

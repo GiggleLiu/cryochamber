@@ -438,6 +438,35 @@ async fn chamber_file_serves_an_articles_pdf() {
     assert_eq!(body.to_vec(), b"%PDF-fake");
 }
 
+#[tokio::test]
+async fn chamber_file_serves_existing_nested_attachments() {
+    let (tmp, router, id) = setup();
+    let chamber = tmp.path().join("alpha");
+    let attachments = chamber.join("messages/attachments/imported");
+    std::fs::create_dir_all(&attachments).unwrap();
+    std::fs::write(attachments.join("diagram.png"), b"image bytes").unwrap();
+
+    let url =
+        format!("/api/chambers/{id}/file?path=messages%2Fattachments%2Fimported%2Fdiagram.png");
+    let response = get(&router, &url).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(&bytes[..], b"image bytes");
+
+    #[cfg(unix)]
+    {
+        let article = chamber.join("articles/diagram.png");
+        std::fs::create_dir(article.parent().unwrap()).unwrap();
+        std::fs::write(&article, b"other directory").unwrap();
+        std::fs::remove_file(attachments.join("diagram.png")).unwrap();
+        std::os::unix::fs::symlink(&article, attachments.join("diagram.png")).unwrap();
+        assert_eq!(get(&router, &url).await.status(), StatusCode::NOT_FOUND);
+    }
+}
+
 /// Traversal must not work: `..` components, absolute paths and escapes
 /// outside the chamber all 404, as does anything outside the shareable
 /// directories (config, notes, the mailbox).
@@ -528,5 +557,226 @@ async fn chamber_file_encodes_a_non_ascii_disposition_filename() {
     assert!(
         cd.contains("filename*=UTF-8''%E7%BB%BC%E8%BF%B0.pdf"),
         "header: {cd:?}"
+    );
+}
+
+#[test]
+fn round67_p3_5_attachments_quota_counts_nested_site_subdirectories_without_symlinks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let att_dir = tmp.path().join("attachments");
+    let site_dir = att_dir.join("0123456789abcdef");
+    std::fs::create_dir_all(&site_dir).unwrap();
+    std::fs::write(att_dir.join("flat.bin"), vec![0u8; 100]).unwrap();
+    std::fs::write(site_dir.join("42-0_plot.png"), vec![1u8; 250]).unwrap();
+    #[cfg(unix)]
+    {
+        let outside = tmp.path().join("outside.bin");
+        std::fs::write(&outside, vec![2u8; 999]).unwrap();
+        std::os::unix::fs::symlink(&outside, site_dir.join("escape.bin")).unwrap();
+    }
+    assert_eq!(
+        attachments_bytes(&att_dir),
+        350,
+        "R67-P3-5: attachment quota must count nested site-namespaced files while ignoring symlinks"
+    );
+}
+
+#[test]
+fn round78_p2_4_store_attachment_pinned_after_delete_or_reset_returns_conflict() {
+    // 1. Deleted chamber: `store_attachment_pinned` returns 409 Conflict and
+    //    never recreates the deleted directory or `.cryo/`.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let chamber = tmp.path().join("alpha");
+        std::fs::create_dir_all(&chamber).unwrap();
+        std::fs::write(chamber.join("cryo.toml"), "agent = \"/bin/sh\"\n").unwrap();
+
+        let dir_pin = crate::lifecycle::ChamberDirPin::capture(&chamber).unwrap();
+        let gen0 = crate::lifecycle::chamber_generation_checked(dir_pin.canonical_path()).unwrap();
+
+        std::fs::remove_dir_all(&chamber).unwrap();
+        let err = store_attachment_pinned(&dir_pin, &gen0, "deadbeef_a.bin", b"data").unwrap_err();
+        assert_eq!(err, StatusCode::CONFLICT);
+        assert!(
+            !chamber.exists(),
+            "store_attachment_pinned must not recreate a deleted chamber directory"
+        );
+    }
+
+    // 2. Generation rotated by reset: `store_attachment_pinned` returns 409
+    //    Conflict and writes nothing into the new generation's attachments dir.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let chamber = tmp.path().join("beta");
+        std::fs::create_dir_all(&chamber).unwrap();
+        std::fs::write(chamber.join("cryo.toml"), "agent = \"/bin/sh\"\n").unwrap();
+
+        let dir_pin = crate::lifecycle::ChamberDirPin::capture(&chamber).unwrap();
+        let gen0 = crate::lifecycle::chamber_generation_checked(dir_pin.canonical_path()).unwrap();
+
+        crate::lifecycle::archive_runtime(&chamber).unwrap();
+        let err = store_attachment_pinned(&dir_pin, &gen0, "deadbeef_b.bin", b"data").unwrap_err();
+        assert_eq!(err, StatusCode::CONFLICT);
+        assert!(
+            !chamber.join("messages/attachments/deadbeef_b.bin").exists(),
+            "store_attachment_pinned must not write across a generation boundary"
+        );
+    }
+}
+
+#[tokio::test]
+async fn round79_p2_5_and_p3_3_upload_across_semaphore_reset_and_quota_depth_overflow_fail_closed()
+{
+    // 1. R79-P2-5: Hold all upload concurrency permits so an incoming HTTP
+    //    upload queues BEFORE acquiring a permit; reset the chamber on disk
+    //    while it is waiting; release permits -> upload MUST fail with 409
+    //    Conflict without writing into the new generation.
+    {
+        let (tmp, router, id) = setup();
+        let chamber = tmp.path().join("alpha");
+
+        let p1 = upload_slots().acquire().await.unwrap();
+        let p2 = upload_slots().acquire().await.unwrap();
+
+        let router_clone = router.clone();
+        let id_clone = id.clone();
+        let upload_task = tokio::spawn(async move {
+            upload(
+                &router_clone,
+                &id_clone,
+                multipart_body(BOUNDARY, "queued.bin", b"queued-bytes"),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert!(
+            !upload_task.is_finished(),
+            "upload should be waiting on the upload concurrency semaphore"
+        );
+
+        // Reset chamber on disk while upload is queued behind the semaphore.
+        crate::lifecycle::archive_runtime(&chamber).unwrap();
+        drop(p1);
+        drop(p2);
+
+        let (status, _) = upload_task.await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "upload queued across a reset must fail with 409 Conflict"
+        );
+        assert!(
+            !chamber.join("messages/attachments").exists(),
+            "rejected upload must not create attachments in the new generation"
+        );
+    }
+
+    // 2. R79-P3-3: Deeply nested subdirectory exceeding `MAX_ATTACHMENTS_SCAN_DEPTH`
+    //    causes fallible quota scan to fail closed instead of silently returning 0.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let att_dir = tmp.path().join("attachments");
+        let deep = att_dir.join("d1/d2/d3/d4/d5");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("hidden.bin"), b"12345").unwrap();
+
+        let pin = crate::lifecycle::ChamberDirPin::capture(&att_dir).unwrap();
+        assert!(
+            attachments_bytes_in_pin(&pin).is_err(),
+            "attachments quota scan must fail closed when nesting exceeds scan depth"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn round81_upload_cancellation_retains_memory_permit_until_blocking_worker_exits() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct CleanupTestUploadGuards(PathBuf);
+    impl Drop for CleanupTestUploadGuards {
+        fn drop(&mut self) {
+            if let Ok(mut m) = TEST_UPLOAD_STORE_HOOKS.lock() {
+                m.remove(&self.0);
+            }
+            if let Ok(mut m) = TEST_UPLOAD_SLOTS_OVERRIDES.lock() {
+                m.remove(&self.0);
+            }
+        }
+    }
+
+    let (tmp, router, id) = setup();
+    let chamber = tmp.path().join("alpha");
+    let canon = chamber.canonicalize().unwrap();
+    let _cleanup = CleanupTestUploadGuards(canon.clone());
+
+    // Use a test-private 1-permit semaphore keyed by this chamber's canonical
+    // path so concurrent upload tests can NEVER cause a false positive
+    // (Round 85 P3-6).
+    let private_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    TEST_UPLOAD_SLOTS_OVERRIDES
+        .lock()
+        .unwrap()
+        .insert(canon.clone(), private_slots.clone());
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let exited = Arc::new(tokio::sync::Notify::new());
+    let exited_flag = Arc::new(AtomicBool::new(false));
+    TEST_UPLOAD_STORE_HOOKS.lock().unwrap().insert(
+        canon,
+        (entered.clone(), exited.clone(), exited_flag.clone()),
+    );
+
+    // Hold `.reset.lock` so the upload's blocking publication worker blocks
+    // AFTER reading the multipart body and taking ownership of `OwnedSemaphorePermit`.
+    let reset_lock = crate::lifecycle::chamber_reset_lock(&chamber).unwrap();
+    let router_clone = router.clone();
+    let id_clone = id.clone();
+    let upload_task = tokio::spawn(async move {
+        upload(
+            &router_clone,
+            &id_clone,
+            multipart_body(BOUNDARY, "held.bin", b"owned-permit-bytes"),
+        )
+        .await
+    });
+
+    // Wait deterministically until the blocking worker has taken ownership of
+    // `_slot` and is blocked on `.reset.lock`.
+    tokio::time::timeout(std::time::Duration::from_secs(3), entered.notified())
+        .await
+        .expect("upload blocking worker must enter store_attachment_pinned");
+    assert_eq!(
+        private_slots.available_permits(),
+        0,
+        "upload worker must hold the sole test-private upload permit"
+    );
+
+    // Abort the HTTP handler task while the blocking worker is still blocked!
+    upload_task.abort();
+    let _ = upload_task.await;
+    tokio::task::yield_now().await;
+    assert!(
+        !exited_flag.load(Ordering::SeqCst),
+        "blocking worker holding the upload permit must still be alive while .reset.lock is held"
+    );
+    assert_eq!(
+        private_slots.available_permits(),
+        0,
+        "aborting HTTP handler must NOT release memory permit while blocking worker still owns payload"
+    );
+
+    // Release `.reset.lock` -> blocking worker finishes, drops `_slot`, and
+    // notifies `exited`.
+    let exit_fut = exited.notified();
+    drop(reset_lock);
+    tokio::time::timeout(std::time::Duration::from_secs(3), exit_fut)
+        .await
+        .expect("blocking worker must finish and release permit once .reset.lock drops");
+    assert!(exited_flag.load(Ordering::SeqCst));
+    assert_eq!(
+        private_slots.available_permits(),
+        1,
+        "test-private upload permit must be released once blocking worker exits"
     );
 }

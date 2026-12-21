@@ -42,14 +42,14 @@ fn parse_frontmatter_fields_keeps_metadata_and_invalid_timestamp_fallback() {
 
 #[test]
 fn parse_frontmatter_fields_accepts_legacy_dash_timestamp() {
-    // The legacy Zulip bridge wrote `2026-08-14T15-20-19` (dashes). It must
+    // Older records used `2026-08-14T15-20-19` (dashes). It must
     // keep that time instead of falling back to `now`, which would make the
     // message resurface as "new" at the bottom on every refetch.
     let fallback =
         NaiveDateTime::parse_from_str("2026-03-01T12:00:00", "%Y-%m-%dT%H:%M:%S").unwrap();
 
     let fields = parse_frontmatter_fields(
-        "\nfrom: zulip:flash-bot@example.com\nsubject: test\ntimestamp: 2026-08-14T15-20-19\n",
+        "\nfrom: flash@example.com\nsubject: test\ntimestamp: 2026-08-14T15-20-19\n",
         fallback,
     );
 
@@ -176,32 +176,39 @@ fn read_message_dir_skips_malformed_messages() {
 }
 
 #[test]
-fn archive_outbox_messages_moves_files_to_outbox_archive() {
+fn legacy_outbox_history_remains_readable_through_mailbox_ids() {
     let dir = tempfile::tempdir().unwrap();
-    let msg = test_message("agent", "Reply", "Done", "2026-03-01T12:00:00");
-    write_message(dir.path(), "outbox", &msg).unwrap();
-
-    let outbox = read_outbox(dir.path()).unwrap();
-    assert_eq!(outbox.len(), 1);
-    let filename = outbox[0].0.clone();
-
-    archive_outbox_messages(dir.path(), std::slice::from_ref(&filename)).unwrap();
-
-    assert!(read_outbox(dir.path()).unwrap().is_empty());
-    let archived = read_outbox_archive(dir.path()).unwrap();
-    assert_eq!(archived.len(), 1);
-    assert_eq!(archived[0].0, filename);
-    assert_eq!(archived[0].1.body, "Done");
-}
-
-#[test]
-fn archive_outbox_messages_ignores_missing_files_and_creates_archive_dir() {
-    let dir = tempfile::tempdir().unwrap();
-
-    archive_outbox_messages(dir.path(), &["missing.md".to_string()]).unwrap();
-
-    assert!(dir.path().join("messages/outbox/archive").is_dir());
-    assert!(read_outbox_archive(dir.path()).unwrap().is_empty());
+    let store = crate::channel::store::MessageStore::new(dir.path().to_path_buf());
+    let outbox = dir.path().join("messages/outbox");
+    for mailbox in ["archive", "failed"] {
+        let msg = test_message("agent", mailbox, "Historical reply", "2026-03-01T12:00:00");
+        let live = store.send_out(&msg).unwrap();
+        let historical = outbox.join(mailbox);
+        std::fs::create_dir_all(&historical).unwrap();
+        let name = live.file_name().unwrap().to_str().unwrap();
+        std::fs::rename(&live, historical.join(name)).unwrap();
+        assert_eq!(
+            store.get(&format!("outbox/{name}")).unwrap().subject,
+            mailbox
+        );
+    }
+    store
+        .send_out(&test_message(
+            "agent",
+            "Current",
+            "Local reply",
+            "2026-03-01T12:01:00",
+        ))
+        .unwrap();
+    assert_eq!(store.read_outbox_named().unwrap()[0].1.subject, "Current");
+    assert_eq!(
+        store.read_outbox_archive_named().unwrap()[0].1.subject,
+        "archive"
+    );
+    assert_eq!(
+        store.read_outbox_failed_named().unwrap()[0].1.subject,
+        "failed"
+    );
 }
 
 #[test]
@@ -402,7 +409,7 @@ fn parse_message_file_falls_back_to_file_mtime_not_now() {
     let path = tmp.path().join("legacy.md");
     std::fs::write(
         &path,
-        "---\nfrom: zulip:flash-bot@example.com\nsubject: test\ntimestamp: not-a-time\n---\n\n@flash status\n",
+        "---\nfrom: flash@example.com\nsubject: test\ntimestamp: not-a-time\n---\n\n@flash status\n",
     )
     .unwrap();
     let target = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
@@ -432,4 +439,38 @@ fn parse_message_without_file_uses_stable_fallback_not_now() {
     let msg = parse_message("---\nfrom: x\nsubject: y\ntimestamp: garbage\n---\n\nbody\n").unwrap();
     assert_eq!(msg.timestamp, NaiveDateTime::default());
     assert_ne!(msg.timestamp, Local::now().naive_local());
+}
+
+#[cfg(unix)]
+#[test]
+fn round71_p2_10_write_message_in_pinned_dir_rejects_replaced_inbox() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ch = tmp.path().join("r71-p2-10-inbox-swap");
+    let inbox = ch.join("messages/inbox");
+    let moved_inbox = ch.join("messages/inbox.detached");
+    std::fs::create_dir_all(&inbox).unwrap();
+
+    let dir_pin = crate::lifecycle::ChamberDirPin::capture(&ch).unwrap();
+    let inbox_hook = inbox.clone();
+    let moved_hook = moved_inbox.clone();
+    crate::lifecycle::TEST_BEFORE_PINNED_RENAME_HOOK.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(move |_dir, _fname| {
+            // Simulate concurrent `messages/inbox` replacement during staging
+            // sync/rename!
+            std::fs::rename(&inbox_hook, &moved_hook).unwrap();
+            std::fs::create_dir_all(&inbox_hook).unwrap();
+        }));
+    });
+
+    let msg = test_message("alice", "Hello", "Body 42", "2026-03-01T12:00:00");
+    let err = write_message_in_pinned_dir(&dir_pin, "inbox", &msg).unwrap_err();
+    let err_str = format!("{err:#}");
+    assert!(
+        err_str.contains("changed identity") || err_str.contains("replaced"),
+        "R71-P2-10: write_message_in_pinned_dir MUST fail when messages/inbox is replaced during publication so receipts/cursors are not advanced, got: {err_str}"
+    );
+    assert!(
+        list_inbox(&ch).unwrap().is_empty(),
+        "R71-P2-10: replacement inbox is empty and caller receives Err so next pull redelivers"
+    );
 }

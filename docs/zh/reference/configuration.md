@@ -6,6 +6,8 @@ Cryochamber 使用三个 TOML 配置文件：
 - **`cryohub.toml`** —— 宿主机全局中心配置（`~/.config/cryo/cryohub.toml`）。
 - **`cryohub-voice.toml`** —— 宿主机语音房间与主动来电密钥/配置（`~/.config/cryo/cryohub-voice.toml`，权限 `0600`）。
 
+旧版 `zulip_poll_interval` 字段仍可读取。删除 `zulip-sync.json` 和 `.cryo/zuliprc` 前，请先[停用旧版同步服务](/zh/deploy/self-hosting#zulip-migration)。
+
 ## `cryo.toml`
 
 由 `cryo init` 或控制台的 **+ New chamber** 表单自动创建：
@@ -15,7 +17,6 @@ agent = "pi"                     # 智能体命令（pi, claude, codex, opencode
 max_session_duration = 3600      # 单次会话超时秒数（0 表示不限）
 watch_dirs = ["messages/inbox"]  # 触发即时唤醒的监控目录（[] 关闭监听）
 project_dirs = []                # 关联的外部代码目录（语音助手与提示词只读可见）
-zulip_poll_interval = 5          # Zulip 同步轮询间隔（秒）
 
 # 可选：注入到每次智能体会话进程的环境变量
 [provider]
@@ -29,11 +30,10 @@ env = { ANTHROPIC_API_KEY = "sk-ant-..." }
 | `max_session_duration` | `3600` | 单次会话最长运行秒数（`0` 不限）。在 `hibernate --linger` 回复窗口停留期间暂停计时。 |
 | `watch_dirs` | `["messages/inbox"]` | 通过操作系统文件事件监听的目录列表，出现新文件即唤醒智能体。非绝对路径相对休眠舱目录解析；设为 `[]` 关闭即时唤醒。 |
 | `project_dirs` | `[]` | 关联的外部项目或代码仓库路径。会出现在后台智能体提示词中，并以严格只读模式（遵循 `.gitignore` 与敏感文件过滤）同时开放给所有者及受邀访客的语音助手（Git 快照仅所有者可见）。在休眠舱设置页只读展示。 |
-| `zulip_poll_interval` | `5` | `cryo-zulip sync` 的轮询秒数。 |
 
 ### `[provider]` {#provider}
 
-单个活动 Provider 配置，其 `env` 映射会在每次派生智能体进程时注入环境：
+单个活动 Provider 配置，其 `env` 映射会在每次派生智能体进程时注入环境（注意：`PATH` 为保留变量，在 `[provider].env` 中会被忽略，守护进程始终使用宿主机/服务的 `PATH` 解析智能体可执行文件）：
 
 ```toml
 [provider]

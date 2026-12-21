@@ -54,12 +54,6 @@ pub fn canonical_scope(reference: &str) -> String {
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
-pub struct SyncBadge {
-    pub backend: String,
-    pub running: bool,
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
 pub struct ChamberEntry {
     pub id: String,
     pub name: String,
@@ -83,7 +77,27 @@ pub struct ChamberEntry {
     /// the dashboard's "Archived" section and cannot be launched until
     /// unarchived. Not a runtime field — `populate_runtime` leaves it untouched.
     pub archived: bool,
-    pub sync: Vec<SyncBadge>,
+    /// Retained open directory pin captured at discovery time (holding an open
+    /// non-following `O_DIRECTORY` FD so the kernel cannot recycle the inode
+    /// across deletion/recreation). Discovery never publishes an entry without
+    /// a valid pin; mutating handlers fail closed if absent (Round 80 P1-1).
+    #[serde(skip)]
+    pub dir_pin: Option<crate::lifecycle::ChamberDirPin>,
+    /// Retained open workspace root pin captured alongside `dir_pin`, required
+    /// before any managed chamber deletion (Round 80 P1-1).
+    #[serde(skip)]
+    pub workspace_pin: Option<crate::lifecycle::ChamberDirPin>,
+    /// Chamber generation fingerprint captured at discovery time so in-flight
+    /// sends/uploads/edits queued across a reset fail with 409 Conflict
+    /// (Round 79 P2-5, Round 80 P1-1).
+    #[serde(skip)]
+    pub generation: Option<String>,
+}
+
+impl ChamberEntry {
+    pub fn dir_id(&self) -> Option<(u64, u64)> {
+        self.dir_pin.as_ref().and_then(|p| p.dir_id())
+    }
 }
 
 /// A map from chamber id → entry.
@@ -119,24 +133,94 @@ impl DiscoveryOptions {
 /// skipped entirely. Runtime fields (`running`, `session`, `next_wake`,
 /// `has_open_question`) are filled in by `populate_runtime`, not here.
 pub fn scan_workspace(dir: &Path) -> ChamberIndex {
+    scan_workspace_checked(dir).0
+}
+
+/// Detailed outcome of [`discover_with_options_detailed`] preserving exact
+/// per-chamber uncertainty and the lock-held post-repair registry fingerprint
+/// so partial refreshes never resurrect deliberately forgotten chambers and
+/// registry polls advance strictly to the snapshot actually discovered
+/// (Round 81 P2-6, P2-7).
+pub struct DiscoveryOutcome {
+    pub index: ChamberIndex,
+    pub had_error: bool,
+    pub unknown_missing: bool,
+    pub uncertain_paths: std::collections::HashSet<PathBuf>,
+    pub registry_fingerprint: Option<u64>,
+}
+
+fn scan_workspace_checked(
+    dir: &Path,
+) -> (ChamberIndex, bool, bool, std::collections::HashSet<PathBuf>) {
     let mut out = ChamberIndex::new();
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return out;
+    let mut uncertain = std::collections::HashSet::new();
+    let workspace_pin = match crate::lifecycle::ChamberDirPin::capture(dir) {
+        Ok(pin) => pin,
+        Err(err) => {
+            let is_absent = err
+                .chain()
+                .filter_map(|c| c.downcast_ref::<std::io::Error>())
+                .any(crate::lifecycle::is_confirmed_dir_absence_or_type_mismatch);
+            return (out, !is_absent, !is_absent, uncertain);
+        }
     };
-    for entry in rd.flatten() {
+    let rd = match std::fs::read_dir(workspace_pin.canonical_path()) {
+        Ok(rd) => rd,
+        Err(err) => {
+            let err_flag = !crate::lifecycle::is_confirmed_dir_absence_or_type_mismatch(&err);
+            return (out, err_flag, err_flag, uncertain);
+        }
+    };
+    let mut had_error = false;
+    let mut unknown_missing = false;
+    for entry_res in rd {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(_) => {
+                had_error = true;
+                unknown_missing = true;
+                continue;
+            }
+        };
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(".cryo-del-"))
+        {
+            continue;
+        }
         let path = entry.path();
-        if !path.is_dir() {
+        let Ok(ft) = entry.file_type() else {
+            had_error = true;
+            uncertain.insert(path.canonicalize().unwrap_or(path));
+            continue;
+        };
+        if !ft.is_dir() {
             continue;
         }
-        let canonical = path.canonicalize().unwrap_or(path.clone());
-        let cryo_toml = canonical.join("cryo.toml");
-        if !cryo_toml.exists() {
+        let Ok(dir_pin) = crate::lifecycle::ChamberDirPin::capture(&path) else {
+            had_error = true;
+            uncertain.insert(path.canonicalize().unwrap_or(path));
             continue;
-        }
+        };
+        let canonical = dir_pin.canonical_path().to_path_buf();
+        let config_error = match crate::lifecycle::load_chamber_config_coordinated(&dir_pin, false)
+        {
+            Ok(crate::lifecycle::CoordinatedConfigRead::Loaded(_)) => None,
+            Ok(crate::lifecycle::CoordinatedConfigRead::ConfigError(err)) => Some(err),
+            Ok(crate::lifecycle::CoordinatedConfigRead::ConfirmedAbsent) => continue,
+            Ok(crate::lifecycle::CoordinatedConfigRead::ContendedOrUncertain) | Err(_) => {
+                had_error = true;
+                uncertain.insert(canonical);
+                continue;
+            }
+        };
+        let Ok(generation) = crate::lifecycle::chamber_generation_checked(&canonical) else {
+            had_error = true;
+            uncertain.insert(canonical);
+            continue;
+        };
         let name = chamber_display_name(&canonical);
-        let config_error = crate::config::load_config(&cryo_toml)
-            .err()
-            .map(|e| e.to_string());
         let id = encode_id(&canonical);
         out.insert(
             id.clone(),
@@ -159,11 +243,13 @@ pub fn scan_workspace(dir: &Path) -> ChamberIndex {
                 last_message_preview: None,
                 completed: false,
                 archived: false,
-                sync: vec![],
+                dir_pin: Some(dir_pin),
+                workspace_pin: Some(workspace_pin.clone()),
+                generation: Some(generation),
             },
         );
     }
-    out
+    (out, had_error, unknown_missing, uncertain)
 }
 
 fn chamber_display_name(path: &Path) -> String {
@@ -181,23 +267,57 @@ fn chamber_display_name(path: &Path) -> String {
         .unwrap_or_else(|| "(unknown)".into())
 }
 
-fn registry_entry_for_path(workspace: &Path, path: PathBuf) -> Option<ChamberEntry> {
-    let canonical = path.canonicalize().unwrap_or(path);
-    let cryo_toml = crate::config::config_path(&canonical);
-    if !cryo_toml.exists() {
-        return None;
+enum RegistryEntryLookup {
+    Entry(Box<ChamberEntry>),
+    Absent,
+    Error,
+}
+
+fn registry_entry_for_path(
+    workspace: &Path,
+    workspace_pin: Option<&crate::lifecycle::ChamberDirPin>,
+    path: PathBuf,
+) -> RegistryEntryLookup {
+    let dir_pin = match crate::lifecycle::ChamberDirPin::capture(&path) {
+        Ok(pin) => pin,
+        Err(err) => {
+            let is_absent = err
+                .chain()
+                .filter_map(|c| c.downcast_ref::<std::io::Error>())
+                .any(crate::lifecycle::is_confirmed_dir_absence_or_type_mismatch);
+            return if is_absent {
+                RegistryEntryLookup::Absent
+            } else {
+                RegistryEntryLookup::Error
+            };
+        }
+    };
+    let canonical = dir_pin.canonical_path().to_path_buf();
+    let config_error = match crate::lifecycle::load_chamber_config_coordinated(&dir_pin, false) {
+        Ok(crate::lifecycle::CoordinatedConfigRead::Loaded(_)) => None,
+        Ok(crate::lifecycle::CoordinatedConfigRead::ConfigError(err)) => Some(err),
+        Ok(crate::lifecycle::CoordinatedConfigRead::ConfirmedAbsent) => {
+            return RegistryEntryLookup::Absent;
+        }
+        Ok(crate::lifecycle::CoordinatedConfigRead::ContendedOrUncertain) | Err(_) => {
+            return RegistryEntryLookup::Error;
+        }
+    };
+    let Ok(generation) = crate::lifecycle::chamber_generation_checked(&canonical) else {
+        return RegistryEntryLookup::Error;
+    };
+    let under_workspace = canonical.starts_with(workspace);
+    if under_workspace && workspace_pin.is_none() {
+        return RegistryEntryLookup::Error;
     }
     let name = chamber_display_name(&canonical);
-    let config_error = crate::config::load_config(&cryo_toml)
-        .err()
-        .map(|e| e.to_string());
     let id = encode_id(&canonical);
-    let path_hint = if canonical.starts_with(workspace) {
+    let path_hint = if under_workspace {
         None
     } else {
         canonical.parent().map(|p| p.display().to_string())
     };
-    Some(ChamberEntry {
+    RegistryEntryLookup::Entry(Box::new(ChamberEntry {
         id,
         name,
         path: canonical,
@@ -216,26 +336,56 @@ fn registry_entry_for_path(workspace: &Path, path: PathBuf) -> Option<ChamberEnt
         last_message_preview: None,
         completed: false,
         archived: false,
-        sync: vec![],
-    })
+        dir_pin: Some(dir_pin),
+        workspace_pin: workspace_pin.cloned(),
+        generation: Some(generation),
+    }))
 }
 
-fn merge_registry(workspace: &Path, idx: &mut ChamberIndex) {
-    let Ok(entries) = crate::registry::list() else {
-        return;
+fn merge_registry(
+    workspace: &Path,
+    idx: &mut ChamberIndex,
+    unknown_missing: &mut bool,
+    uncertain_paths: &mut std::collections::HashSet<PathBuf>,
+) -> (bool, Option<u64>) {
+    let listing = match crate::registry::list_checked_detailed() {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("[hub] failed to read chamber registry during discovery: {err:#}");
+            *unknown_missing = true;
+            return (true, None);
+        }
     };
-    let workspace = workspace
-        .canonicalize()
-        .unwrap_or_else(|_| workspace.to_path_buf());
-    for registered in entries {
+    let mut had_error = listing.had_error;
+    if listing.unknown_missing {
+        *unknown_missing = true;
+    }
+    uncertain_paths.extend(listing.uncertain_paths);
+    let workspace_pin = crate::lifecycle::ChamberDirPin::capture(workspace).ok();
+    let workspace_canon = workspace_pin
+        .as_ref()
+        .map(|p| p.canonical_path().to_path_buf())
+        .unwrap_or_else(|| {
+            workspace
+                .canonicalize()
+                .unwrap_or_else(|_| workspace.to_path_buf())
+        });
+    for registered in listing.entries {
         let archived = registered.archived;
         let path = PathBuf::from(registered.dir);
-        let Some(mut entry) = registry_entry_for_path(&workspace, path) else {
-            continue;
-        };
-        entry.archived = archived;
-        idx.entry(entry.id.clone()).or_insert(entry);
+        match registry_entry_for_path(&workspace_canon, workspace_pin.as_ref(), path.clone()) {
+            RegistryEntryLookup::Entry(mut entry) => {
+                entry.archived = archived;
+                idx.entry(entry.id.clone()).or_insert(*entry);
+            }
+            RegistryEntryLookup::Absent => {}
+            RegistryEntryLookup::Error => {
+                had_error = true;
+                uncertain_paths.insert(path.canonicalize().unwrap_or(path));
+            }
+        }
     }
+    (had_error, listing.post_repair_fingerprint)
 }
 
 /// Fill in runtime fields on each entry from its on-disk state.
@@ -254,14 +404,6 @@ pub fn populate_runtime(idx: &mut ChamberIndex) {
         entry.task = overview.task;
         entry.last_message_preview = overview.last_message_preview;
         entry.completed = overview.completed;
-        entry.sync = overview
-            .sync
-            .into_iter()
-            .map(|badge| SyncBadge {
-                backend: badge.backend,
-                running: badge.running,
-            })
-            .collect();
     }
 }
 
@@ -271,16 +413,82 @@ pub fn discover(workspace: &Path) -> ChamberIndex {
 }
 
 pub fn discover_with_options(workspace: &Path, options: DiscoveryOptions) -> ChamberIndex {
-    let mut idx = if options.scan_workspace {
-        scan_workspace(workspace)
-    } else {
-        ChamberIndex::new()
-    };
+    discover_with_options_detailed(workspace, options).index
+}
+
+/// Like [`discover_with_options`], returning `(index, registry_had_error)`.
+pub fn discover_with_options_checked(
+    workspace: &Path,
+    options: DiscoveryOptions,
+) -> (ChamberIndex, bool) {
+    let outcome = discover_with_options_detailed(workspace, options);
+    (outcome.index, outcome.had_error)
+}
+
+fn discover_pass(workspace: &Path, options: DiscoveryOptions) -> DiscoveryOutcome {
+    // Reap any verified `.cryo-del-*.json` managed-deletion tombstones in the
+    // Hub workspace regardless of whether workspace chamber scanning is enabled
+    // (production `all_chambers()` sets `scan_workspace: false`) (Round 86 P2-1).
+    if let Ok(workspace_pin) = crate::lifecycle::ChamberDirPin::capture(workspace) {
+        let _ = workspace_pin.reap_pending_deletion_tombstones();
+    }
+    let (mut idx, mut had_error, mut unknown_missing, mut uncertain_paths) =
+        if options.scan_workspace {
+            scan_workspace_checked(workspace)
+        } else {
+            (
+                ChamberIndex::new(),
+                false,
+                false,
+                std::collections::HashSet::new(),
+            )
+        };
+    let mut registry_fingerprint = None;
     if options.include_registry {
-        merge_registry(workspace, &mut idx);
+        let (reg_err, reg_fp) = merge_registry(
+            workspace,
+            &mut idx,
+            &mut unknown_missing,
+            &mut uncertain_paths,
+        );
+        if reg_err {
+            had_error = true;
+        }
+        registry_fingerprint = reg_fp;
     }
     populate_runtime(&mut idx);
-    idx
+    DiscoveryOutcome {
+        index: idx,
+        had_error,
+        unknown_missing,
+        uncertain_paths,
+        registry_fingerprint,
+    }
+}
+
+/// Full discovery pass returning exact per-chamber uncertainty and the
+/// lock-held post-repair registry fingerprint. When uncertain candidates
+/// include a crashed `cryo.toml` CAS isolation directory, performs non-blocking
+/// descriptor-anchored recovery outside `.registry.lock` and re-runs discovery
+/// once so cold Hub restarts self-heal immediately without ever clobbering a
+/// live settings writer (Round 81 P2-6, P2-7, Round 82 P2-2).
+pub fn discover_with_options_detailed(
+    workspace: &Path,
+    options: DiscoveryOptions,
+) -> DiscoveryOutcome {
+    let outcome = discover_pass(workspace, options);
+    if !outcome.uncertain_paths.is_empty() {
+        let mut recovered_any = false;
+        for path in &outcome.uncertain_paths {
+            if crate::lifecycle::try_recover_chamber_config_cas_nonblocking(path).unwrap_or(false) {
+                recovered_any = true;
+            }
+        }
+        if recovered_any {
+            return discover_pass(workspace, options);
+        }
+    }
+    outcome
 }
 
 #[cfg(test)]

@@ -227,8 +227,12 @@ pub(super) fn send(dir: &Path, mut message: crate::message::Message) -> Result<(
 
 /// Complete interrupted claims and write one visible notice on restart.
 /// A durable reply receipt closes the crash window between sending and clearing
-/// the journal, including when a bridge already moved the reply to archive.
+/// the journal, including when a reply is already in the outbox archive.
 pub(super) fn recover(dir: &Path) -> Result<()> {
+    // Finish any reset interrupted between moving `messages/` and
+    // `.cryo/reply-obligation.json` BEFORE reading the obligation journal so a
+    // crashed reset never emits a false interruption notice (Round 79 P2-6).
+    let _ = crate::lifecycle::complete_interrupted_reset_if_any(dir)?;
     let Some(pending) = load(dir)? else {
         return Ok(());
     };
@@ -425,7 +429,12 @@ mod recovery_tests {
             .into_iter()
             .map(|(name, _)| name)
             .collect();
-        store.archive_outbox(&replies).unwrap();
+        let outbox = dir.path().join("messages/outbox");
+        let archive = outbox.join("archive");
+        std::fs::create_dir_all(&archive).unwrap();
+        for filename in replies {
+            std::fs::rename(outbox.join(&filename), archive.join(&filename)).unwrap();
+        }
         // Crash after the reply persisted but before the journal was removed.
         crate::persistence::write_durable(&journal_path(dir.path()), journal).unwrap();
         recover(dir.path()).unwrap();
@@ -736,6 +745,50 @@ mod recovery_tests {
         assert_eq!(
             outbox[0].1.metadata.get(RECEIPT).map(String::as_str),
             Some("undelivered-a")
+        );
+    }
+
+    #[test]
+    fn round79_p2_6_interrupted_reset_between_mailbox_and_obligation_recovers_without_false_notice()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("cryo.toml"), "agent = \"/bin/sh\"\n").unwrap();
+        let store = MessageStore::new(dir.path().into());
+        store.ensure_dirs().unwrap();
+
+        // Claim an inbox message so `.cryo/reply-obligation.json` is persisted.
+        store
+            .send_in(&threaded_message("operator task", None))
+            .unwrap();
+        let claimed = claim(dir.path()).unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert!(load(dir.path()).unwrap().is_some());
+
+        // Inject a crash right between moving `messages/` and moving
+        // `.cryo/reply-obligation.json` during `archive_runtime`.
+        crate::lifecycle::TEST_FAIL_RESET_BEFORE_OBLIGATION_MOVE.with(|f| f.set(true));
+        assert!(crate::lifecycle::archive_runtime(dir.path()).is_err());
+        assert!(
+            !dir.path().join("messages").exists(),
+            "messages/ was already moved before the simulated crash"
+        );
+        assert!(
+            journal_path(dir.path()).exists(),
+            "reply-obligation.json remained in .cryo/ across the simulated crash"
+        );
+
+        // Next daemon startup calls `inbox::recover(dir)`: it MUST finish the
+        // interrupted reset transaction before reading `reply-obligation.json`
+        // so ZERO false "Interrupted conversation" notice is emitted!
+        recover(dir.path()).unwrap();
+        assert!(load(dir.path()).unwrap().is_none());
+        assert!(
+            store.read_outbox_named().unwrap().is_empty(),
+            "interrupted reset must NOT emit a false interruption notice on restart"
+        );
+        assert!(
+            !dir.path().join(".cryo/reset-in-progress.json").exists(),
+            "reset transaction marker must be cleared after recovery"
         );
     }
 }

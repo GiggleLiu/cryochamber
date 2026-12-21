@@ -121,3 +121,16 @@ fn unknown_config_key_is_ignored() {
     let out = toml::to_string(&config).unwrap();
     assert!(!out.contains("no_such_key"));
 }
+
+#[test]
+fn legacy_zulip_poll_interval_is_ignored_when_loading_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = config_path(dir.path());
+    std::fs::write(&path, "agent = \"claude\"\nzulip_poll_interval = 30\n").unwrap();
+
+    let config = load_config(&path).unwrap().unwrap();
+    assert_eq!(config.agent, "claude");
+    assert!(!toml::to_string(&config)
+        .unwrap()
+        .contains("zulip_poll_interval"));
+}

@@ -637,3 +637,36 @@ fn provider_env_cannot_override_chamber_dir() {
     let probe = std::fs::read_to_string(dir.path().join("probe.txt")).unwrap();
     assert_eq!(probe.trim(), dir.path().to_string_lossy());
 }
+
+#[test]
+fn round62_p2_5_provider_env_cannot_override_path() {
+    // Provider env maps hold model/API credentials; reserving PATH ensures a
+    // chamber's [provider.env] cannot diverge from validated runner resolution
+    // or shadow `cryo-agent`.
+    let dir = tempfile::tempdir().unwrap();
+    let mut provider_env = std::collections::HashMap::new();
+    provider_env.insert(
+        "PATH".to_string(),
+        "/definitely-not-a-real-path".to_string(),
+    );
+    let mut child = cryochamber::agent::spawn_agent_in_dir(
+        "sh -c \"printenv PATH > probe.txt\"",
+        "unused prompt",
+        None,
+        &provider_env,
+        dir.path(),
+    )
+    .unwrap();
+    let status = child.wait().unwrap();
+    assert!(status.success(), "spawned probe should exit cleanly");
+    let probe = std::fs::read_to_string(dir.path().join("probe.txt")).unwrap();
+    assert_ne!(
+        probe.trim(),
+        "/definitely-not-a-real-path",
+        "R62-P2-5: provider_env must not override PATH"
+    );
+    assert!(
+        !probe.trim().is_empty(),
+        "R62-P2-5: spawned agent must keep non-empty validated PATH"
+    );
+}

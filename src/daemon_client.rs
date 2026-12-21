@@ -48,6 +48,61 @@ fn ensure_protocol_compatible(dir: &Path, instance_id: Option<&str>) -> Result<(
     }
 }
 
+/// Outcome of a deadline- and cancellation-aware daemon readiness probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    Ready,
+    NotReady,
+    Cancelled,
+    TimedOut,
+}
+
+/// Deadline- and cancellation-aware daemon IPC probe bound explicitly to
+/// `instance_id` (without reloading a potentially newer `timer.json` from disk)
+/// so shutdown verification can never validate a replacement daemon while
+/// signaling an older PID (Round 57 P2-7).
+pub fn daemon_responding_for_instance_until(
+    dir: &Path,
+    instance_id: Option<&str>,
+    deadline: std::time::Instant,
+    is_cancelled: impl Fn() -> bool,
+) -> ProbeOutcome {
+    if is_cancelled() {
+        return ProbeOutcome::Cancelled;
+    }
+    let now = std::time::Instant::now();
+    if now >= deadline {
+        return ProbeOutcome::TimedOut;
+    }
+    let probe_deadline = deadline.min(now + crate::socket::PROBE_CLIENT_IO_TIMEOUT);
+    let res = crate::socket::send_request_with_deadline(
+        dir,
+        &Request::Ping,
+        instance_id,
+        probe_deadline,
+        &is_cancelled,
+    );
+    if is_cancelled() {
+        return ProbeOutcome::Cancelled;
+    }
+    if std::time::Instant::now() > deadline {
+        return ProbeOutcome::TimedOut;
+    }
+    match res {
+        Ok(resp) if resp.ok => ProbeOutcome::Ready,
+        _ => ProbeOutcome::NotReady,
+    }
+}
+
+pub fn daemon_responding_until(
+    dir: &Path,
+    deadline: std::time::Instant,
+    is_cancelled: impl Fn() -> bool,
+) -> ProbeOutcome {
+    let instance_id = current_instance_id(dir);
+    daemon_responding_for_instance_until(dir, instance_id.as_deref(), deadline, is_cancelled)
+}
+
 pub fn daemon_responding(dir: &Path) -> bool {
     let instance_id = current_instance_id(dir);
     let timeout = Some(crate::socket::PROBE_CLIENT_IO_TIMEOUT);

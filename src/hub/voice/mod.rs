@@ -40,8 +40,15 @@ pub const MAX_PENDING_TICKETS_PER_CRED: usize = 4;
 pub struct VoiceTicket {
     pub chamber_id: String,
     pub chamber_path: PathBuf,
-    /// Chamber reset generation observed when the ticket was minted.
-    pub chamber_generation: String,
+    /// Retained directory identity captured when the ticket was minted so a
+    /// same-path directory replacement between ticket issuance and WebSocket
+    /// admission is rejected (Round 68 P2-14).
+    pub chamber_dir_pin: Option<crate::lifecycle::ChamberDirPin>,
+    /// Checked chamber reset generation observed when the ticket was minted
+    /// (`Some("")` represents a legitimate initialized chamber that has never
+    /// been reset, distinct from `None` for unpinned test tickets)
+    /// (Round 68 P2-14).
+    pub chamber_generation: Option<String>,
     pub role: Role,
     /// Exact `Role` attached by auth middleware (`None` in loopback open mode).
     pub auth_role: Option<Role>,
@@ -52,6 +59,10 @@ pub struct VoiceTicket {
     /// Optional agent-initiated outbound call request reserved when this ticket
     /// was minted.
     pub call_request: Option<crate::call_request::CallRequest>,
+    /// Process-lifetime advisory `flock` lease for the reserved call claim,
+    /// transferred into `OutboundCallGuard` on WS upgrade and dropped only
+    /// after reservation release or finalization completes (Round 79 P2-1..3).
+    pub call_claim_lease: Option<crate::call_request::CallClaimLease>,
 }
 
 #[derive(Debug)]
@@ -241,12 +252,12 @@ impl VoiceHub {
             let pending = guard.values().filter(|t| t.cred_key == cred_key).count();
             if pending >= MAX_PENDING_TICKETS_PER_CRED {
                 drop(guard);
-                release_expired_ticket_reservations(&expired);
+                release_expired_ticket_reservations(expired);
                 return Err(MintTicketError::TooManyPendingTickets);
             }
             expired
         };
-        release_expired_ticket_reservations(&expired);
+        release_expired_ticket_reservations(expired);
         Ok(())
     }
 
@@ -264,7 +275,8 @@ impl VoiceHub {
         self.mint_ticket_with_request(
             chamber_id,
             PathBuf::new(),
-            String::new(),
+            None,
+            None,
             role,
             auth_role,
             caller_name,
@@ -280,12 +292,44 @@ impl VoiceHub {
         &self,
         chamber_id: String,
         chamber_path: PathBuf,
-        chamber_generation: String,
+        chamber_dir_pin: Option<crate::lifecycle::ChamberDirPin>,
+        chamber_generation: Option<String>,
         role: Role,
         auth_role: Option<Role>,
         caller_name: String,
         bearer: Option<String>,
         call_request: Option<crate::call_request::CallRequest>,
+    ) -> std::result::Result<String, MintTicketError> {
+        self.mint_ticket_with_leased_request(
+            chamber_id,
+            chamber_path,
+            chamber_dir_pin,
+            chamber_generation,
+            role,
+            auth_role,
+            caller_name,
+            bearer,
+            call_request,
+            None,
+        )
+    }
+
+    /// Mint a single-use WebSocket ticket carrying both a reserved call request
+    /// and its kernel-enforced [`crate::call_request::CallClaimLease`]
+    /// (Round 79 P2-1..3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mint_ticket_with_leased_request(
+        &self,
+        chamber_id: String,
+        chamber_path: PathBuf,
+        chamber_dir_pin: Option<crate::lifecycle::ChamberDirPin>,
+        chamber_generation: Option<String>,
+        role: Role,
+        auth_role: Option<Role>,
+        caller_name: String,
+        bearer: Option<String>,
+        call_request: Option<crate::call_request::CallRequest>,
+        call_claim_lease: Option<crate::call_request::CallClaimLease>,
     ) -> std::result::Result<String, MintTicketError> {
         let cred_key = credential_key(auth_role.as_ref());
         let max_active = max_active_sessions_for(&role);
@@ -312,6 +356,7 @@ impl VoiceHub {
                         let ticket = VoiceTicket {
                             chamber_id,
                             chamber_path,
+                            chamber_dir_pin,
                             chamber_generation,
                             role,
                             auth_role,
@@ -320,6 +365,7 @@ impl VoiceHub {
                             cred_key,
                             expires_at: now + VOICE_TICKET_TTL,
                             call_request,
+                            call_claim_lease,
                         };
                         guard.insert(token.clone(), ticket);
                         (Ok(token), expired)
@@ -328,8 +374,19 @@ impl VoiceHub {
                 }
             }
         };
-        release_expired_ticket_reservations(&expired);
+        release_expired_ticket_reservations(expired);
         result
+    }
+
+    /// Test helper: backdate a minted ticket's expiration into the past so
+    /// integration tests can deterministically exercise expired-ticket cleanup
+    /// without waiting for `VOICE_TICKET_TTL` (Round 70 P2-19).
+    #[doc(hidden)]
+    pub fn expire_ticket_for_test(&self, token: &str) {
+        let mut guard = self.tickets.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(ticket) = guard.get_mut(token) {
+            ticket.expires_at = Instant::now() - Duration::from_secs(1);
+        }
     }
 
     /// Atomically consume a ticket, verifying it has not expired and matches
@@ -342,14 +399,14 @@ impl VoiceHub {
             let entry = guard.remove(token);
             (entry, expired)
         };
-        release_expired_ticket_reservations(&expired);
+        release_expired_ticket_reservations(expired);
         let entry = entry?;
         if entry.expires_at <= now {
-            release_ticket_reservation(&entry);
+            release_expired_ticket_reservations(vec![entry]);
             return None;
         }
         if entry.chamber_id != resolved_chamber_id {
-            release_ticket_reservation(&entry);
+            release_expired_ticket_reservations(vec![entry]);
             return None;
         }
         Some(entry)
@@ -390,13 +447,43 @@ fn drain_expired_tickets(map: &mut HashMap<String, VoiceTicket>, now: Instant) -
     expired
 }
 
-fn release_expired_ticket_reservations(expired: &[VoiceTicket]) {
-    for ticket in expired {
-        release_ticket_reservation(ticket);
+fn release_expired_ticket_reservations(expired: Vec<VoiceTicket>) {
+    let to_release: Vec<VoiceTicket> = expired
+        .into_iter()
+        .filter(|t| {
+            t.call_request
+                .as_ref()
+                .and_then(|r| r.reservation_id.as_deref())
+                .is_some()
+                && !t.chamber_path.as_os_str().is_empty()
+        })
+        .collect();
+    if to_release.is_empty() {
+        return;
+    }
+    // Offload blocking filesystem lock + reservation cleanup onto Tokio's
+    // blocking pool so an expired ticket for chamber A (e.g. while A's
+    // `.reset.lock` is held) NEVER blocks Tokio async worker threads or
+    // unrelated chamber B admission (Round 70 P2-19).
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || {
+            for ticket in &to_release {
+                let _ = release_ticket_reservation(ticket);
+            }
+        });
+    } else {
+        for ticket in &to_release {
+            let _ = release_ticket_reservation(ticket);
+        }
     }
 }
 
-/// Release any outbound call reservation attached to an un-upgraded ticket.
+/// Release any outbound call reservation attached to an un-upgraded ticket,
+/// strictly conditioned on the ticket's pinned chamber directory identity and
+/// checked generation, sampling effective time AFTER lock acquisition so
+/// rejecting or expiring a stale ticket can NEVER mutate a replacement or
+/// reset chamber or revive an already-expired ringing call (Round 69 P2-13,
+/// Round 70 P2-17, Round 70 P2-18).
 pub fn release_ticket_reservation(
     ticket: &VoiceTicket,
 ) -> Option<crate::call_request::ReleaseOutcome> {
@@ -405,11 +492,13 @@ pub fn release_ticket_reservation(
     if ticket.chamber_path.as_os_str().is_empty() {
         return None;
     }
-    crate::call_request::release_call_request_reservation(
+    crate::call_request::release_call_request_reservation_checked_with_pin(
         &ticket.chamber_path,
+        ticket.chamber_dir_pin.as_ref(),
         &req.id,
         res_id,
-        chrono::Local::now().naive_local(),
+        ticket.chamber_generation.as_deref(),
+        None,
     )
     .ok()
 }

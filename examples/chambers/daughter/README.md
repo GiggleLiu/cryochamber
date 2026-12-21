@@ -8,10 +8,8 @@ A [cryochamber](https://github.com/GiggleLiu/cryochamber) application.
 cryo start                                                    # start the daemon
 ```
 
-Depending on the way you interact with your agent, start the corresponding service with:
+To use the Agent Console, start Cryohub:
 ```bash
-cryo-zulip init --config ./zuliprc --stream "my-stream"       # if using Zulip (recommended remote channel)
-cryo-zulip sync
 cd <chambers-parent-dir> && cryohub start                     # if using the web UI
 ```
 
@@ -32,15 +30,6 @@ cryo restart      # stop and restart the daemon
 cryo cancel       # stop the daemon and clean up state
 cryo ps           # list all running cryochamber daemons on this machine
 ```
-
-## Messaging Channels
-
-Cryochamber supports external messaging channels that sync between a remote service and the local inbox/outbox directories. The cryo daemon and agent remain unaware of the channel — all sync is handled by a dedicated binary. These are configured automatically when using `/make-plan`.
-
-| Channel | Binary | Backend | Docs |
-|---------|--------|---------|------|
-| Hub (Web UI) | `cryohub` | Built-in HTTP server | [Cryohub](https://giggleliu.github.io/cryochamber/reference/cli.html#hub-cryohub) |
-| Zulip | `cryo-zulip` | Zulip REST API | [Zulip](https://giggleliu.github.io/cryochamber/reference/cli.html#zulip-sync-cryo-zulip) |
 
 ## Troubleshooting
 

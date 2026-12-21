@@ -15,6 +15,28 @@ use serde_json::Value;
 use crate::hub::state::AppState;
 use crate::hub::tokens::Role;
 
+#[cfg(test)]
+type CreateRememberHook = Box<dyn FnOnce(&std::path::Path)>;
+
+#[cfg(test)]
+thread_local! {
+    /// One-shot test hook firing in `create_chamber_inner` immediately AFTER
+    /// `remember_chamber` + `rollback.disarm()` so tests can deterministically
+    /// inject an external in-place reset right after registry publication
+    /// (Round 85 P2-16).
+    pub(crate) static TEST_AFTER_CREATE_REMEMBER_HOOK: std::cell::RefCell<
+        Option<CreateRememberHook>,
+    > = const { std::cell::RefCell::new(None) };
+
+    /// One-shot test hook firing in `create_chamber_inner` AFTER scaffolding
+    /// and BEFORE capturing `created_generation` so tests can reproduce an
+    /// external pre-registration clean/reset without deleting the newer
+    /// generation on rollback (Round 86 P1-2).
+    pub(crate) static TEST_BEFORE_CREATE_GEN_CHECK_HOOK: std::cell::RefCell<
+        Option<CreateRememberHook>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
 /// Validate a user-supplied chamber name. Returns `Ok(())` if safe to use as
 /// a directory name under the configured chamber root, otherwise a one-line reason string
 /// suitable for the `error` field of a 400 response.
@@ -270,17 +292,27 @@ pub async fn get_chambers_http(
 }
 
 pub async fn post_refresh(State(app): State<Arc<AppState>>) -> Json<Value> {
-    app.refresh();
+    app.refresh_async().await;
     let idx = app.chambers.read().unwrap_or_else(|e| e.into_inner());
     let list: Vec<&crate::hub::discovery::ChamberEntry> = idx.values().collect();
     Json(serde_json::to_value(&list).unwrap_or(Value::Array(vec![])))
 }
 
-struct RemoveDirOnDrop(Option<std::path::PathBuf>);
+struct RemoveDirOnDrop(
+    Option<(
+        crate::lifecycle::ChamberDirPin,
+        crate::lifecycle::ChamberDirPin,
+        String,
+    )>,
+);
 
 impl RemoveDirOnDrop {
-    fn new(path: std::path::PathBuf) -> Self {
-        Self(Some(path))
+    fn new(
+        parent_pin: crate::lifecycle::ChamberDirPin,
+        child_pin: crate::lifecycle::ChamberDirPin,
+        name: String,
+    ) -> Self {
+        Self(Some((parent_pin, child_pin, name)))
     }
 
     fn disarm(&mut self) {
@@ -290,10 +322,52 @@ impl RemoveDirOnDrop {
 
 impl Drop for RemoveDirOnDrop {
     fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = std::fs::remove_dir_all(path);
+        if let Some((parent_pin, child_pin, name)) = self.0.take() {
+            // Generation-aware rollback: refuse destructive cleanup if
+            // ownership is uncertain or an external clean/reset already
+            // adopted the directory and started or completed a newer
+            // generation (Round 86 P1-2).
+            let safe_to_remove = matches!(
+                crate::lifecycle::chamber_generation_checked(child_pin.canonical_path()),
+                Ok(ref g) if g.is_empty()
+            ) && matches!(
+                crate::lifecycle::has_pending_reset_marker_in_pin(&child_pin),
+                Ok(false)
+            );
+            if !safe_to_remove {
+                return;
+            }
+            // Recursively remove strictly relative to `parent_pin`'s retained
+            // directory FD after confirming the entry still matches
+            // `child_pin`'s retained `(dev, ino)` without ever following
+            // symlinks (Round 62 P1-1, Round 63 P1-1).
+            let _ = parent_pin.remove_owned_child_dir_all(&child_pin, &name);
         }
     }
+}
+
+/// Returns `true` when `agent_cmd`'s executable lookup depends on the target
+/// chamber's working directory (relative runner path with separator, or a
+/// relative/empty entry on `extra_bin_dir` / `PATH`). Used to validate ordinary
+/// commands early BEFORE cloning/scaffolding while deferring only genuinely
+/// chamber-relative commands until after creation (Round 62 P3-1).
+fn agent_needs_chamber_dir_resolution(agent_cmd: &str) -> anyhow::Result<bool> {
+    let program = crate::agent::agent_program(agent_cmd)?;
+    let has_sep = program.contains('/') || program.contains(std::path::MAIN_SEPARATOR);
+    if has_sep {
+        return Ok(!std::path::Path::new(&program).is_absolute());
+    }
+    if crate::hub::lifecycle::cryo_bin_dir()
+        .is_some_and(|d| d.as_os_str().is_empty() || !d.is_absolute())
+    {
+        return Ok(true);
+    }
+    let path_has_rel = std::env::var_os("PATH")
+        .filter(|p| !p.is_empty())
+        .is_some_and(|raw| {
+            std::env::split_paths(&raw).any(|d| d.as_os_str().is_empty() || !d.is_absolute())
+        });
+    Ok(path_has_rel)
 }
 
 pub async fn post_new(
@@ -309,6 +383,49 @@ pub async fn post_new(
 pub(crate) async fn post_new_with_cloner<F, Fut>(
     app: Arc<AppState>,
     payload: NewChamberPayload,
+    clone_fn: F,
+) -> (StatusCode, Json<Value>)
+where
+    F: FnOnce(String, std::path::PathBuf) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    post_new_inner(app, payload, None, None, clone_fn).await
+}
+
+#[cfg(test)]
+pub(crate) async fn post_new_with_hooks<F, Fut>(
+    app: Arc<AppState>,
+    payload: NewChamberPayload,
+    after_mkdir: Option<&(dyn Fn(&std::path::Path) + Sync)>,
+    clone_fn: F,
+) -> (StatusCode, Json<Value>)
+where
+    F: FnOnce(String, std::path::PathBuf) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    post_new_inner(app, payload, after_mkdir, None, clone_fn).await
+}
+
+#[cfg(test)]
+pub(crate) async fn post_new_with_all_hooks<F, Fut>(
+    app: Arc<AppState>,
+    payload: NewChamberPayload,
+    after_mkdir: Option<&(dyn Fn(&std::path::Path) + Sync)>,
+    before_auto_start: Option<&(dyn Fn(&std::path::Path) + Sync)>,
+    clone_fn: F,
+) -> (StatusCode, Json<Value>)
+where
+    F: FnOnce(String, std::path::PathBuf) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    post_new_inner(app, payload, after_mkdir, before_auto_start, clone_fn).await
+}
+
+async fn post_new_inner<F, Fut>(
+    app: Arc<AppState>,
+    payload: NewChamberPayload,
+    after_mkdir: Option<&(dyn Fn(&std::path::Path) + Sync)>,
+    before_auto_start: Option<&(dyn Fn(&std::path::Path) + Sync)>,
     clone_fn: F,
 ) -> (StatusCode, Json<Value>)
 where
@@ -361,20 +478,38 @@ where
         }
     }
     if payload.start || explicit_agent.is_some() {
-        if let Err(error) = crate::hub::lifecycle::validate_agent_command(&chosen_agent) {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "error": format!("cannot start chamber: {error}")
-                })),
-            );
+        // Validate syntax and non-cwd-dependent executables (absolute paths and
+        // cwd-independent PATH lookups) BEFORE creating directories or cloning;
+        // defer only genuinely chamber-relative resolution (`./worker` or
+        // relative PATH entries) until after cloning/scaffolding and BEFORE
+        // disarming rollback (Round 61 P3-1, Round 62 P3-1).
+        match agent_needs_chamber_dir_resolution(&chosen_agent) {
+            Err(error) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!("cannot start chamber: {error}")
+                    })),
+                );
+            }
+            Ok(false) => {
+                if let Err(error) = crate::hub::lifecycle::validate_agent_command(&chosen_agent) {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "error": format!("cannot start chamber: {error}")
+                        })),
+                    );
+                }
+            }
+            Ok(true) => {}
         }
     }
 
     let workspace = app.workspace_dir.clone();
-    let target = workspace.join(&payload.name);
+    let target_check = workspace.join(&payload.name);
 
-    if !path_under(&workspace, &target) {
+    if !path_under(&workspace, &target_check) {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
@@ -392,32 +527,80 @@ where
         );
     }
 
-    match std::fs::create_dir(&target) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+    // Pin the canonical workspace identity BEFORE creating the chamber directory,
+    // create the chamber exclusively inside that canonical workspace, and pin
+    // the created chamber's identity BEFORE awaiting async git clone so a
+    // workspace symlink retarget during cloning can NEVER cause rollback to
+    // delete an unrelated directory (Round 62 P1-1).
+    let ws_pin = match crate::lifecycle::ChamberDirPin::capture(&workspace) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": format!("failed to pin chamber root: {e}")
+                })),
+            );
+        }
+    };
+    let target = ws_pin.canonical_path().join(&payload.name);
+    if !path_under(ws_pin.canonical_path(), &target) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "name resolves outside the chamber root"
+            })),
+        );
+    }
+
+    #[cfg(test)]
+    let create_res = ws_pin.create_exclusive_child_with_hook(
+        &payload.name,
+        after_mkdir.map(|f| f as &dyn Fn(&std::path::Path)),
+    );
+    #[cfg(not(test))]
+    let create_res = {
+        let _ = after_mkdir;
+        ws_pin.create_exclusive_child(&payload.name)
+    };
+    let target_pin = match create_res {
+        Ok(pin) => pin,
+        Err(crate::lifecycle::ExclusiveChildCreateError::AlreadyExists) => {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({ "error": "chamber already exists" })),
             );
         }
-        Err(e) => {
+        Err(crate::lifecycle::ExclusiveChildCreateError::Other(e)) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({
-                    "error": format!("failed to create directory: {e}")
+                    "error": format!("failed to create chamber directory safely: {e}")
                 })),
             );
         }
-    }
-
-    let mut rollback = RemoveDirOnDrop::new(target.clone());
+    };
+    let canonical_target = target_pin.canonical_path().to_path_buf();
+    let mut rollback =
+        RemoveDirOnDrop::new(ws_pin.clone(), target_pin.clone(), payload.name.clone());
 
     let cloned_repo = if let Some(url) = git_url {
-        let repo_dir = target.join("repo");
+        let repo_dir = canonical_target.join("repo");
         if let Err(e) = clone_fn(url, repo_dir.clone()).await {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({ "error": e })),
+            );
+        }
+        if let Err(e) = ws_pin
+            .verify("after git clone")
+            .and_then(|()| target_pin.verify("after git clone"))
+        {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": format!("chamber root or directory changed during clone: {e}")
+                })),
             );
         }
         Some(repo_dir.canonicalize().unwrap_or(repo_dir))
@@ -425,7 +608,7 @@ where
         None
     };
 
-    if let Err(e) = crate::protocol::scaffold_chamber(&target, &chosen_agent) {
+    if let Err(e) = crate::protocol::scaffold_chamber(&canonical_target, &chosen_agent) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({
@@ -434,7 +617,7 @@ where
         );
     }
     if let Some(repo_dir) = cloned_repo {
-        if let Err(e) = attach_project_dir(&target, repo_dir) {
+        if let Err(e) = attach_project_dir(&canonical_target, repo_dir) {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({
@@ -444,7 +627,7 @@ where
         }
     }
     if let Some(provider_config) = provider_config {
-        if let Err(e) = write_provider_config(&target, &provider_config) {
+        if let Err(e) = write_provider_config(&canonical_target, &provider_config) {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({
@@ -453,8 +636,67 @@ where
             );
         }
     }
+    if payload.start || explicit_agent.is_some() {
+        if let Err(error) =
+            crate::hub::lifecycle::validate_agent_command_in_dir(&canonical_target, &chosen_agent)
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("cannot start chamber: {error}")
+                })),
+            );
+        }
+    }
+    #[cfg(test)]
+    if let Some(hook) = TEST_BEFORE_CREATE_GEN_CHECK_HOOK.with(|cell| cell.borrow_mut().take()) {
+        hook(&canonical_target);
+    }
+    // Capture and validate the fresh chamber generation BEFORE publishing to
+    // the registry so an external reset right after `remember_chamber` can
+    // never be adopted as the creation generation, and keep a clean rollback
+    // boundary with ZERO fallible steps between `remember_chamber` and
+    // `rollback.disarm()` (Round 85 P2-16).
+    let created_generation = match crate::lifecycle::chamber_generation_checked(&canonical_target) {
+        Ok(g) => g,
+        Err(e) => {
+            // Generation ownership is uncertain: disarm destructive rollback
+            // before returning so we never delete an externally adopted chamber
+            // (Round 86 P1-2).
+            rollback.disarm();
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": format!("failed to read chamber generation: {e}")
+                })),
+            );
+        }
+    };
+    if !created_generation.is_empty() {
+        // An external clean/reset already rotated this directory to a newer
+        // generation: disarm destructive rollback before returning Conflict
+        // (Round 86 P1-2).
+        rollback.disarm();
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "chamber was reset concurrently before creation finalized"
+            })),
+        );
+    }
+    if let Err(e) = ws_pin
+        .verify("before finalizing chamber creation")
+        .and_then(|()| target_pin.verify("before finalizing chamber creation"))
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!("chamber root or directory changed before finalizing: {e}")
+            })),
+        );
+    }
     if app.discovery_options.include_registry {
-        if let Err(e) = crate::registry::remember_chamber(&target) {
+        if let Err(e) = crate::registry::remember_chamber(&canonical_target) {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({
@@ -464,22 +706,70 @@ where
         }
     }
     rollback.disarm();
+    #[cfg(test)]
+    if let Some(hook) = TEST_AFTER_CREATE_REMEMBER_HOOK.with(|cell| cell.borrow_mut().take()) {
+        hook(&canonical_target);
+    }
 
     let start_error = if payload.start {
-        let target = target.clone();
-        match tokio::task::spawn_blocking(move || crate::hub::lifecycle::start_chamber(&target))
-            .await
+        if let Some(hook) = before_auto_start {
+            hook(&canonical_target);
+        }
+        // Carry the creation-time `target_pin`, `ws_pin`, captured generation,
+        // and registry requirement into `start_chamber_with_pin_checked` so a
+        // replacement, in-place reset, or external forget before auto-start can
+        // NEVER be launched by this create request (Round 61 P2-10,
+        // Round 65 P2-12, Round 84 P2-10).
+        let start_ws_pin = ws_pin.clone();
+        let start_target_pin = target_pin.clone();
+        let start_gen = created_generation.clone();
+        let require_existing = app.discovery_options.include_registry;
+        match tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            start_ws_pin.verify("before auto-starting newly created chamber")?;
+            crate::hub::lifecycle::start_chamber_with_pin_checked(
+                &start_target_pin,
+                Some(&start_gen),
+                require_existing,
+            )
+        })
+        .await
         {
             Ok(Ok(())) => None,
             Ok(Err(error)) => Some(error.to_string()),
             Err(error) => Some(format!("start task failed: {error}")),
         }
     } else {
+        let _ = before_auto_start;
         None
     };
 
-    app.refresh();
-    let canonical = target.canonicalize().unwrap_or_else(|_| target.clone());
+    if let Err(e) = ws_pin
+        .verify("before refreshing created chamber")
+        .and_then(|_| target_pin.verify("before refreshing created chamber"))
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!("chamber root or directory identity changed after creation: {e}"),
+                "start_error": start_error,
+            })),
+        );
+    }
+
+    app.refresh_async().await;
+    if let Err(e) = ws_pin
+        .verify("before returning created chamber response")
+        .and_then(|_| target_pin.verify("before returning created chamber response"))
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!("chamber root or directory identity changed after creation: {e}"),
+                "start_error": start_error,
+            })),
+        );
+    }
+    let canonical = canonical_target;
     let expected_id = crate::hub::discovery::encode_id(&canonical);
     let Some(id) = app
         .chambers

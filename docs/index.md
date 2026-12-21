@@ -34,18 +34,19 @@ features:
 
 ## How it fits together
 
-Cryochamber runs two cooperating layers on your Linux or macOS machine: per-directory **`cryo` daemons** that hibernate and wake your AI coding agents (`pi`, `claude`, `codex`, `opencode`, `kimi`, `agy`), and one global **`cryohub`** server that exposes every chamber through a voice-first console and native macOS / Android app.
+Cryochamber runs two cooperating layers on your Linux or macOS machine: per-directory **`cryo` daemons** that hibernate and wake your **worker coding agents** (`pi`, `claude`, `codex`, `opencode`, `kimi`, `agy`), and one global **`cryohub`** server that serves the voice-first console, an optional **voice front-desk agent** (`cryohub-voice.toml`), and the native macOS / Android app.
 
 ![An agent makes a plan, hibernates, wakes at the right time, and chooses its next wake](/images/cryochamber-concept.jpg)
 
 ## Quick start
 
 ```bash
-cargo install cryochamber
-cryohub start      # installs user service on 127.0.0.1:8765 and prints your owner token
+(set -o pipefail; curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -LsSf https://giggleliu.github.io/cryochamber/install.sh | sh) \
+  && export PATH="${CRYO_INSTALL_DIR:-$HOME/.local/bin}:$PATH" \
+  && cryohub setup   # worker agent, optional voice agent, service, Tailscale HTTPS + QR
 ```
 
-Open `http://127.0.0.1:8765`, paste the owner token, and tap **+** to create and start your first chamber (optionally cloning a Git repository). Or manage chambers from the terminal with `cryo init` and `cryo start`.
+*(Or install from crates.io with `cargo install cryochamber`.)* Open the URL or scan the QR code printed by `cryohub setup`, then tap **+** to create and start your first chamber (optionally cloning a Git repository). Or manage chambers from the terminal with `cryo init` and `cryo start`.
 
 ![Cryochamber voice-first room showing a scientific sweep report, a voice call summary with new TODOs, and the bottom voice dock](/images/voice-room.png)
 

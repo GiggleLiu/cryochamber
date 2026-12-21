@@ -353,12 +353,6 @@ pub struct ChamberMessage {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct ChamberSyncBadge {
-    pub backend: String,
-    pub running: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
 pub struct ChamberOverview {
     pub running: bool,
     pub agent_running: bool,
@@ -373,7 +367,6 @@ pub struct ChamberOverview {
     pub task: Option<String>,
     pub last_message_preview: Option<String>,
     pub completed: bool,
-    pub sync: Vec<ChamberSyncBadge>,
 }
 
 pub fn status(dir: &Path) -> ChamberStatus {
@@ -486,10 +479,8 @@ pub fn message_page(dir: &Path, before: Option<&str>, limit: usize) -> anyhow::R
 /// SSE `message` event must use this, so a pushed message can be matched
 /// against the fetched list instead of being rendered twice.
 ///
-/// The archive sub-box is deliberately collapsed (`inbox/archive` → `inbox`,
-/// `outbox/archive` → `outbox`): the daemon moves a message into the archive
-/// moments after the SSE event fires, and an id that changed with that move
-/// would make the same logical message appear twice on the next refetch.
+/// Inbox IDs survive archive-on-claim. Historical outbox archive and failed
+/// entries retain the same IDs they had in the live outbox.
 /// Filenames already carry a timestamp, a content hash and a counter, so
 /// collapsing the sub-box cannot make two distinct messages share an id.
 pub fn message_id(source: &str, filename: &str) -> String {
@@ -543,13 +534,6 @@ pub fn overview(dir: &Path) -> ChamberOverview {
         task: crate::log::session_task(current),
         last_message_preview: mailbox.last_message_preview,
         completed: crate::log::session_plan_complete(current).is_some(),
-        sync: crate::sync_control::summarize_all(dir)
-            .into_iter()
-            .map(|summary| ChamberSyncBadge {
-                backend: summary.backend.as_str().to_string(),
-                running: summary.running,
-            })
-            .collect(),
     }
 }
 

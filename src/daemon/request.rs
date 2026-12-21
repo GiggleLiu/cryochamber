@@ -4,9 +4,17 @@ use super::{SessionEffects, SessionLoopOutcome};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum TodoRequest {
-    Add { text: String, at: String },
-    Done { id: u32 },
-    Remove { id: u32 },
+    Add {
+        text: String,
+        at: String,
+        op_id: Option<String>,
+    },
+    Done {
+        id: u32,
+    },
+    Remove {
+        id: u32,
+    },
     List,
 }
 
@@ -69,8 +77,8 @@ impl From<crate::socket::Request> for DaemonRequest {
                 linger,
             },
             crate::socket::Request::Receive => Self::Receive,
-            crate::socket::Request::TodoAdd { text, at } => {
-                Self::Todo(TodoRequest::Add { text, at })
+            crate::socket::Request::TodoAdd { text, at, op_id } => {
+                Self::Todo(TodoRequest::Add { text, at, op_id })
             }
             crate::socket::Request::TodoDone { id } => Self::Todo(TodoRequest::Done { id }),
             crate::socket::Request::TodoRemove { id } => Self::Todo(TodoRequest::Remove { id }),
@@ -210,6 +218,15 @@ impl TodoOperationError {
 
 pub(super) trait TodoEffects {
     fn add_todo(&mut self, text: &str, at: &str) -> std::result::Result<u32, TodoOperationError>;
+    fn add_todo_with_op_id(
+        &mut self,
+        text: &str,
+        at: &str,
+        op_id: Option<&str>,
+    ) -> std::result::Result<u32, TodoOperationError> {
+        let _ = op_id;
+        self.add_todo(text, at)
+    }
     fn done_todo(&mut self, id: u32) -> std::result::Result<(), TodoOperationError>;
     fn remove_todo(&mut self, id: u32) -> std::result::Result<(), TodoOperationError>;
     fn list_todos(&mut self) -> std::result::Result<String, TodoOperationError>;
@@ -236,6 +253,16 @@ pub(super) trait MessageEffects {
 impl<T: SessionEffects> TodoEffects for T {
     fn add_todo(&mut self, text: &str, at: &str) -> std::result::Result<u32, TodoOperationError> {
         SessionEffects::todo_add(self, text, at)
+            .map_err(|e| TodoOperationError::new(format!("Failed to add todo: {e}")))
+    }
+
+    fn add_todo_with_op_id(
+        &mut self,
+        text: &str,
+        at: &str,
+        op_id: Option<&str>,
+    ) -> std::result::Result<u32, TodoOperationError> {
+        SessionEffects::todo_add_with_op_id(self, text, at, op_id)
             .map_err(|e| TodoOperationError::new(format!("Failed to add todo: {e}")))
     }
 
@@ -320,6 +347,17 @@ impl TodoEffects for FileTodoEffects {
             .map_err(|e| TodoOperationError::new(format!("Failed to add todo: {e}")))
     }
 
+    fn add_todo_with_op_id(
+        &mut self,
+        text: &str,
+        at: &str,
+        op_id: Option<&str>,
+    ) -> std::result::Result<u32, TodoOperationError> {
+        self.todo_file
+            .add_with_op_id(text.to_string(), at.to_string(), op_id.map(str::to_string))
+            .map_err(|e| TodoOperationError::new(format!("Failed to add todo: {e}")))
+    }
+
     fn done_todo(&mut self, id: u32) -> std::result::Result<(), TodoOperationError> {
         self.todo_file
             .done(id)
@@ -380,7 +418,7 @@ pub(super) fn handle_todo_request(
     now: chrono::NaiveDateTime,
 ) -> TodoRequestOutcome {
     match request {
-        TodoRequest::Add { text, at } => {
+        TodoRequest::Add { text, at, op_id } => {
             // Normalize (and thereby validate) the `at` value here so the
             // scheduler only ever sees canonical `%Y-%m-%dT%H:%M` strings.
             // Otherwise the item would be accepted but `claim_due` /
@@ -398,7 +436,7 @@ pub(super) fn handle_todo_request(
                     }
                 }
             };
-            match effects.add_todo(&text, &at) {
+            match effects.add_todo_with_op_id(&text, &at, op_id.as_deref()) {
                 Ok(id) => TodoRequestOutcome {
                     ok: true,
                     message: format!("Added todo #{id}"),

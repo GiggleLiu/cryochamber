@@ -23,6 +23,10 @@ pub(super) trait SessionEffects {
         timestamp: NaiveDateTime,
     ) -> Result<crate::call_request::CallRequest>;
     fn todo_add(&mut self, text: &str, at: &str) -> Result<u32>;
+    fn todo_add_with_op_id(&mut self, text: &str, at: &str, op_id: Option<&str>) -> Result<u32> {
+        let _ = op_id;
+        self.todo_add(text, at)
+    }
     fn todo_done(&mut self, id: u32) -> Result<()>;
     fn todo_remove(&mut self, id: u32) -> Result<()>;
     fn todo_list(&mut self) -> Result<String>;
@@ -209,6 +213,11 @@ impl SessionEffects for FsSessionEffects<'_> {
 
     fn todo_add(&mut self, text: &str, at: &str) -> Result<u32> {
         self.todo_file().add(text.to_string(), at.to_string())
+    }
+
+    fn todo_add_with_op_id(&mut self, text: &str, at: &str, op_id: Option<&str>) -> Result<u32> {
+        self.todo_file()
+            .add_with_op_id(text.to_string(), at.to_string(), op_id.map(str::to_string))
     }
 
     fn todo_done(&mut self, id: u32) -> Result<()> {

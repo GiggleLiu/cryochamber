@@ -42,7 +42,7 @@ fn scaffold_chamber_creates_all_artifacts_in_empty_dir() {
     ] {
         assert!(dir.path().join(f).exists(), "missing {f}");
     }
-    // The credential/socket dir must be gitignored so `.cryo/zuliprc` and the
+    // The credential/socket dir must be gitignored so credentials and the
     // IPC socket are never committed.
     let gitignore = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();
     assert!(

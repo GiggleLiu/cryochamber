@@ -4,18 +4,23 @@ static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 struct EnvVarGuard<'a> {
     _lock: MutexGuard<'a, ()>,
-    key: &'static str,
-    previous: Option<String>,
+    previous: Vec<(&'static str, Option<String>)>,
 }
 
 impl<'a> EnvVarGuard<'a> {
     fn set(key: &'static str, value: &std::path::Path) -> Self {
+        Self::set_many(&[(key, value)])
+    }
+
+    fn set_many(pairs: &[(&'static str, &std::path::Path)]) -> Self {
         let lock = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
-        let previous = std::env::var(key).ok();
-        std::env::set_var(key, value);
+        let mut previous = Vec::with_capacity(pairs.len());
+        for &(key, value) in pairs {
+            previous.push((key, std::env::var(key).ok()));
+            std::env::set_var(key, value);
+        }
         Self {
             _lock: lock,
-            key,
             previous,
         }
     }
@@ -23,9 +28,11 @@ impl<'a> EnvVarGuard<'a> {
 
 impl Drop for EnvVarGuard<'_> {
     fn drop(&mut self) {
-        match &self.previous {
-            Some(value) => std::env::set_var(self.key, value),
-            None => std::env::remove_var(self.key),
+        for (key, prev) in self.previous.iter().rev() {
+            match prev {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
         }
     }
 }
@@ -147,8 +154,13 @@ fn hub_config_load_or_create_writes_default_config_when_missing() {
 
 #[test]
 fn hub_effective_config_persists_host_and_port_overrides() {
-    let config_home = tempfile::tempdir().unwrap();
-    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", config_home.path());
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_home = tmp.path().join("cfg");
+    let state_home = tmp.path().join("state");
+    let _env = EnvVarGuard::set_many(&[
+        ("XDG_CONFIG_HOME", &cfg_home),
+        ("XDG_STATE_HOME", &state_home),
+    ]);
 
     let cfg = cryochamber::hub::config::effective_config(
         Some("0.0.0.0".to_string()),
@@ -165,8 +177,13 @@ fn hub_effective_config_persists_host_and_port_overrides() {
 
 #[test]
 fn hub_effective_config_persists_default_agent_override() {
-    let config_home = tempfile::tempdir().unwrap();
-    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", config_home.path());
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_home = tmp.path().join("cfg");
+    let state_home = tmp.path().join("state");
+    let _env = EnvVarGuard::set_many(&[
+        ("XDG_CONFIG_HOME", &cfg_home),
+        ("XDG_STATE_HOME", &state_home),
+    ]);
 
     let cfg = cryochamber::hub::config::effective_config(
         None,
@@ -187,8 +204,13 @@ fn hub_effective_config_keeps_public_mode_until_it_is_explicitly_turned_off() {
     // choice, too, must survive a plain restart in both directions. Otherwise a
     // `cryohub start` typed from muscle memory silently un-authenticates a hub
     // a reverse proxy is publishing.
-    let config_home = tempfile::tempdir().unwrap();
-    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", config_home.path());
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_home = tmp.path().join("cfg");
+    let state_home = tmp.path().join("state");
+    let _env = EnvVarGuard::set_many(&[
+        ("XDG_CONFIG_HOME", &cfg_home),
+        ("XDG_STATE_HOME", &state_home),
+    ]);
     use cryochamber::hub::config::effective_config;
 
     assert!(
@@ -221,6 +243,218 @@ fn hub_effective_config_keeps_public_mode_until_it_is_explicitly_turned_off() {
         "a plain start must not drop public mode"
     );
     assert!(cryochamber::hub::config::load_config().unwrap().public);
+}
+
+#[test]
+fn hub_effective_config_locked_rejects_invalid_override_without_creating_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_home = tmp.path().join("cfg");
+    let state_home = tmp.path().join("state");
+    let _env = EnvVarGuard::set_many(&[
+        ("XDG_CONFIG_HOME", &cfg_home),
+        ("XDG_STATE_HOME", &state_home),
+    ]);
+    let cfg_path = cfg_home.join("cryo/cryohub.toml");
+    assert!(!cfg_path.exists());
+
+    let lock = cryochamber::hub::config::acquire_hub_lock().unwrap();
+    let err = cryochamber::hub::config::effective_config_locked(
+        &lock,
+        Some("0.0.0.0".to_string()),
+        None,
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("non-loopback"),
+        "effective_config_locked must reject non-loopback open mode directly: {err:#}"
+    );
+    assert!(
+        !cfg_path.exists(),
+        "effective_config_locked must NOT create cryohub.toml when validation fails"
+    );
+}
+
+#[test]
+fn round51_p2_2_and_p2_3_start_rollback_guard_preserves_recovered_invites_concurrent_tokens_and_external_edits(
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_home = tmp.path().join("cfg");
+    let state_home = tmp.path().join("state");
+    std::fs::create_dir_all(cfg_home.join("cryo")).unwrap();
+    std::fs::create_dir_all(&state_home).unwrap();
+    let _env = EnvVarGuard::set_many(&[
+        ("XDG_CONFIG_HOME", &cfg_home),
+        ("XDG_STATE_HOME", &state_home),
+    ]);
+
+    // 1. Round 51 P2-2: Interrupted token transaction leaves an invite-only
+    //    store in `.cryohub-tokens.json.cryo-tx/orig` with destination absent.
+    //    `ensure_owner_token_with_receipt` recovers the invites and adds an
+    //    owner; `HubStartRollbackGuard::rollback()` MUST restore the recovered
+    //    invite-only store rather than deleting it!
+    let tokens_path = cryochamber::hub::paths::hub_tokens_path();
+    let tx_dir = tokens_path.with_file_name(".cryohub-tokens.json.cryo-tx");
+    std::fs::create_dir_all(&tx_dir).unwrap();
+    let invite_only_json = r#"{
+  "owner": null,
+  "invites": [
+    {
+      "name": "alice",
+      "token": "inv-keep-me",
+      "chambers": ["lab"],
+      "access": "collaborator"
+    }
+  ]
+}"#;
+    std::fs::write(tx_dir.join("orig"), invite_only_json).unwrap();
+    assert!(!tokens_path.exists());
+
+    let mut guard = cryochamber::hub::config::HubStartRollbackGuard::new();
+    let (minted, tok_receipt) = cryochamber::hub::ensure_owner_token_with_receipt()
+        .unwrap()
+        .expect("must recover invites and mint owner token");
+    assert!(!minted.is_empty());
+    guard.set_token_receipt(tok_receipt);
+
+    guard.rollback().unwrap();
+    assert!(
+        tokens_path.exists(),
+        "Round 51 P2-2: rollback must NOT delete recovered invite-only token store"
+    );
+    let restored_tokens = cryochamber::hub::tokens::load_tokens(&tokens_path).unwrap();
+    assert!(
+        restored_tokens.owner.is_none(),
+        "Round 51 P2-2: rollback must remove newly minted owner token"
+    );
+    assert_eq!(
+        restored_tokens.invites.len(),
+        1,
+        "Round 51 P2-2: rollback must preserve recovered invitation"
+    );
+    assert_eq!(restored_tokens.invites[0].name, "alice");
+
+    // 2. Round 51 P2-2: Concurrent token mutation AFTER minting (e.g. a new
+    //    invite added concurrently) MUST NOT be overwritten by rollback!
+    let mut guard2 = cryochamber::hub::config::HubStartRollbackGuard::new();
+    let (_, tok_receipt2) = cryochamber::hub::ensure_owner_token_with_receipt()
+        .unwrap()
+        .expect("mint owner token");
+    guard2.set_token_receipt(tok_receipt2);
+
+    // Concurrent mutation adds invite "bob" through AuthCtx.
+    let auth_ctx = cryochamber::hub::auth::AuthCtx::load(&tokens_path).unwrap();
+    auth_ctx
+        .mutate(|store| {
+            store.create_invite_with_access(
+                "bob",
+                vec!["lab".into()],
+                cryochamber::hub::tokens::InviteAccess::Visitor,
+            )
+        })
+        .unwrap();
+
+    let rb_err = guard2.rollback().unwrap_err();
+    assert!(
+        format!("{rb_err:#}").contains("cryohub-tokens.json rollback failed"),
+        "Round 51 P2-2: concurrent token mutation must fail closed on rollback: {rb_err:#}"
+    );
+    let preserved = cryochamber::hub::tokens::load_tokens(&tokens_path).unwrap();
+    assert!(
+        preserved.invites.iter().any(|i| i.name == "bob"),
+        "Round 51 P2-2: concurrent invite 'bob' must be preserved untouched"
+    );
+
+    // 3. Round 51 P2-3: `effective_config_locked_with_receipt` returns `None`
+    //    when no write occurred (external config already matches overrides),
+    //    and `create_chamber_root` never removes pre-existing/externally
+    //    created directories!
+    let cfg_path = cryochamber::hub::paths::hub_config_path();
+    let external_chambers = tmp.path().join("external-chambers");
+    std::fs::create_dir_all(&external_chambers).unwrap();
+    let ext_toml = format!(
+        "host = \"127.0.0.1\"\nport = 9123\nchamber_root = \"{}\"\npublic = true\n",
+        external_chambers.display()
+    );
+    std::fs::write(&cfg_path, &ext_toml).unwrap();
+    let lock = cryochamber::hub::config::acquire_hub_lock().unwrap();
+    let (_, cfg_receipt) = cryochamber::hub::config::effective_config_locked_with_receipt(
+        &lock,
+        None,
+        Some(9123),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        cfg_receipt.is_none(),
+        "Round 51 P2-3: no-op effective_config_locked_with_receipt must return None"
+    );
+
+    // Newly created nested directory IS removed on rollback, while pre-existing
+    // parent (`external_chambers`) is preserved!
+    let nested_new = external_chambers.join("new-sub/leaf");
+    let mut guard3 = cryochamber::hub::config::HubStartRollbackGuard::new();
+    guard3.set_config_receipt(cfg_receipt);
+    guard3.create_chamber_root(&nested_new).unwrap();
+    assert!(nested_new.is_dir());
+    guard3.rollback().unwrap();
+    assert!(
+        !nested_new.exists() && !external_chambers.join("new-sub").exists(),
+        "Round 51 P2-3: directories created by guard must be removed on rollback"
+    );
+    assert!(
+        external_chambers.is_dir(),
+        "Round 51 P2-3: pre-existing directory must NOT be removed on rollback"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&cfg_path).unwrap(),
+        ext_toml,
+        "Round 51 P2-3: untouched external config must remain intact"
+    );
+
+    // 4. Round 52 P3-1: Replacing a startup-created directory with a new
+    //    directory at a different inode before rollback MUST preserve the
+    //    replacement directory (never removing an externally replaced dir)!
+    #[cfg(unix)]
+    {
+        let replaced_root = tmp.path().join("replaced-chamber-root");
+        let moved_aside = tmp.path().join("moved-aside-root");
+        let mut guard4 = cryochamber::hub::config::HubStartRollbackGuard::new();
+        guard4.create_chamber_root(&replaced_root).unwrap();
+        assert!(replaced_root.is_dir());
+        std::fs::rename(&replaced_root, &moved_aside).unwrap();
+        std::fs::create_dir(&replaced_root).unwrap();
+        guard4.rollback().unwrap();
+        assert!(
+            replaced_root.is_dir(),
+            "Round 52 P3-1: externally replaced chamber_root (distinct inode) must NOT be removed by rollback"
+        );
+        let _ = std::fs::remove_dir(&moved_aside);
+
+        // 5. Round 53 P3-5: A newly created empty chamber_root beneath a
+        //    symlinked parent directory MUST be cleanly removed on rollback
+        //    (using the retained resolved parent descriptor), while keeping
+        //    both the symlink and its target intact!
+        let real_base = tmp.path().join("real-parent-base");
+        std::fs::create_dir_all(&real_base).unwrap();
+        let sym_base = tmp.path().join("symlinked-parent-base");
+        std::os::unix::fs::symlink(&real_base, &sym_base).unwrap();
+        let sym_child = sym_base.join("new-under-symlink");
+        let mut guard5 = cryochamber::hub::config::HubStartRollbackGuard::new();
+        guard5.create_chamber_root(&sym_child).unwrap();
+        assert!(sym_child.is_dir());
+        guard5.rollback().unwrap();
+        assert!(
+            !sym_child.exists() && !real_base.join("new-under-symlink").exists(),
+            "Round 53 P3-5: empty dir created under symlinked parent must be removed on rollback"
+        );
+        assert!(
+            sym_base.is_dir() && real_base.is_dir(),
+            "Round 53 P3-5: symlinked parent and target must remain intact"
+        );
+    }
 }
 
 /// Configs written before public mode was the default carry no `public` key;

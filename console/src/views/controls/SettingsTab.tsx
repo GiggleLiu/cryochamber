@@ -9,7 +9,7 @@ const HIDDEN_SETTINGS_KEYS = new Set([
   'agent',
   'project_dirs',
   'watch_dirs',
-  'zulip_poll_interval',
+  'zulip_poll_interval', // Ignored legacy config key.
 ])
 
 function isVisibleConfigRow(row: { key: string; value: string }): boolean {
@@ -21,7 +21,7 @@ function isVisibleConfigRow(row: { key: string; value: string }): boolean {
 /**
  * `cryo.toml` — the agent runner is editable; attached project folders are
  * shown read-only (configured on the host or cloned at chamber creation), and
- * internal daemon plumbing (`watch_dirs`, `zulip_poll_interval`) stays hidden.
+ * internal and retired settings stay hidden.
  */
 export function SettingsTab({
   status,

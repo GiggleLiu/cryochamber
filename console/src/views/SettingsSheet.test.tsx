@@ -56,8 +56,7 @@ test('an owner is named as one', () => {
 })
 
 test('the per-project hide switches are gone for good', () => {
-  // They were a Zulip-subscription idea: a guest could hide their only
-  // chamber and be left with an empty list and no way back.
+  // A guest must be able to find their only chamber.
   useAppStore.setState({ hubRole: 'invite' })
   render(<SettingsSheet />)
   expect(screen.queryByRole('checkbox', { name: 'alpha' })).toBeNull()

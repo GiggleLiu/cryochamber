@@ -75,6 +75,8 @@ pub enum Request {
     TodoAdd {
         text: String,
         at: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        op_id: Option<String>,
     },
     TodoDone {
         id: u32,
@@ -164,6 +166,324 @@ pub fn send_request_with_timeouts(
     reader.read_line(&mut line)?;
     let response: Response = serde_json::from_str(line.trim())?;
     Ok(response)
+}
+
+/// Maximum response size accepted by deadline-bounded daemon readiness probes.
+const MAX_PROBE_RESPONSE_BYTES: usize = 64 * 1024;
+
+#[cfg(unix)]
+fn poll_unix_fd_until(
+    fd: std::os::unix::io::RawFd,
+    events: libc::c_short,
+    deadline: std::time::Instant,
+    is_cancelled: &impl Fn() -> bool,
+) -> anyhow::Result<()> {
+    loop {
+        if is_cancelled() {
+            anyhow::bail!("daemon socket probe cancelled");
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            anyhow::bail!("daemon socket probe timed out");
+        }
+        let rem_ms = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(50))
+            .as_millis()
+            .max(1) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+        if rc > 0 {
+            return Ok(());
+        }
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err.into());
+        }
+    }
+}
+
+/// Send an IPC request to the daemon with an absolute wall-clock `deadline`
+/// covering non-blocking `connect`, payload write, and response read while
+/// polling `is_cancelled` so guarded readiness probes can neither hang beyond
+/// their outer deadline nor ignore `SIGINT`/`SIGTERM` (Round 55 P2-6).
+pub fn send_request_with_deadline(
+    dir: &Path,
+    request: &Request,
+    instance_id: Option<&str>,
+    deadline: std::time::Instant,
+    is_cancelled: impl Fn() -> bool,
+) -> anyhow::Result<Response> {
+    send_request_with_deadline_inner(dir, request, instance_id, deadline, is_cancelled, true)
+}
+
+/// Like [`send_request_with_deadline`], for mutating RPCs (such as `TodoAdd`):
+/// honours `is_cancelled()` during connect and before the first request byte is
+/// written, then waits up to `deadline` for the daemon's response once bytes
+/// are in flight so a committed mutation is never omitted from caller
+/// accounting (Round 78 P2-13).
+pub fn send_mutating_request_with_deadline(
+    dir: &Path,
+    request: &Request,
+    instance_id: Option<&str>,
+    deadline: std::time::Instant,
+    is_cancelled: impl Fn() -> bool,
+) -> anyhow::Result<Response> {
+    send_request_with_deadline_inner(dir, request, instance_id, deadline, is_cancelled, false)
+}
+
+fn send_request_with_deadline_inner(
+    dir: &Path,
+    request: &Request,
+    instance_id: Option<&str>,
+    deadline: std::time::Instant,
+    is_cancelled: impl Fn() -> bool,
+    cancel_after_write: bool,
+) -> anyhow::Result<Response> {
+    if is_cancelled() {
+        anyhow::bail!("daemon socket probe cancelled");
+    }
+    if std::time::Instant::now() >= deadline {
+        anyhow::bail!("daemon socket probe timed out");
+    }
+    let path = socket_path(dir);
+
+    #[cfg(unix)]
+    let mut stream = {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+
+        let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        if raw_fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let stream = unsafe { UnixStream::from_raw_fd(raw_fd) };
+        let fd = stream.as_raw_fd();
+        unsafe {
+            let cur_flags = libc::fcntl(fd, libc::F_GETFD);
+            if cur_flags >= 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFD, cur_flags | libc::FD_CLOEXEC);
+            }
+        }
+        stream.set_nonblocking(true)?;
+
+        let path_bytes = path.as_os_str().as_bytes();
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        if path_bytes.is_empty()
+            || path_bytes.contains(&0)
+            || path_bytes.len() >= addr.sun_path.len()
+        {
+            anyhow::bail!("Invalid daemon socket path {}", path.display());
+        }
+        #[allow(clippy::unnecessary_cast)]
+        {
+            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        }
+        for (dst_b, &src_b) in addr.sun_path.iter_mut().zip(path_bytes.iter()) {
+            *dst_b = src_b as libc::c_char;
+        }
+        let rc = unsafe {
+            libc::connect(
+                fd,
+                (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            )
+        };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINPROGRESS)
+                || err.kind() == std::io::ErrorKind::WouldBlock
+            {
+                poll_unix_fd_until(fd, libc::POLLOUT, deadline, &is_cancelled)?;
+                let mut so_err: libc::c_int = 0;
+                let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                let g_rc = unsafe {
+                    libc::getsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_ERROR,
+                        (&mut so_err as *mut libc::c_int).cast::<libc::c_void>(),
+                        &mut len,
+                    )
+                };
+                if g_rc < 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                if so_err != 0 {
+                    anyhow::bail!(
+                        "Cannot connect to daemon socket at {}: {}",
+                        path.display(),
+                        std::io::Error::from_raw_os_error(so_err)
+                    );
+                }
+            } else {
+                anyhow::bail!(
+                    "Cannot connect to daemon socket at {}: {err}",
+                    path.display()
+                );
+            }
+        }
+        stream
+    };
+
+    #[cfg(not(unix))]
+    {
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if rem.is_zero() {
+            anyhow::bail!("daemon socket probe timed out");
+        }
+        let resp = send_request_with_timeouts(dir, request, instance_id, Some(rem), Some(rem))?;
+        if cancel_after_write && is_cancelled() {
+            anyhow::bail!("daemon socket probe cancelled");
+        }
+        if std::time::Instant::now() > deadline {
+            anyhow::bail!("daemon socket probe timed out");
+        }
+        return Ok(resp);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        use std::os::unix::io::AsRawFd;
+
+        let envelope = SocketEnvelope {
+            instance_id: instance_id.map(str::to_string),
+            request: request.clone(),
+        };
+        let mut payload = serde_json::to_string(&envelope)?;
+        payload.push('\n');
+        let payload_bytes = payload.as_bytes();
+        let fd = stream.as_raw_fd();
+
+        let wrap_post_write = |written: usize, err: anyhow::Error| -> anyhow::Error {
+            if written > 0 {
+                anyhow::Error::new(AmbiguousAfterWriteError { source: err })
+            } else {
+                err
+            }
+        };
+
+        let mut written = 0usize;
+        while written < payload_bytes.len() {
+            if (written == 0 || cancel_after_write) && is_cancelled() {
+                return Err(wrap_post_write(
+                    written,
+                    anyhow::anyhow!("daemon socket probe cancelled"),
+                ));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(wrap_post_write(
+                    written,
+                    anyhow::anyhow!("daemon socket probe timed out"),
+                ));
+            }
+            match stream.write(&payload_bytes[written..]) {
+                Ok(0) => {
+                    return Err(wrap_post_write(
+                        written,
+                        anyhow::anyhow!("daemon closed socket during probe write"),
+                    ));
+                }
+                Ok(n) => written += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    let allow_cancel = written == 0 || cancel_after_write;
+                    if let Err(poll_err) = poll_unix_fd_until(fd, libc::POLLOUT, deadline, &|| {
+                        allow_cancel && is_cancelled()
+                    }) {
+                        return Err(wrap_post_write(written, poll_err));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(wrap_post_write(written, e.into())),
+            }
+        }
+
+        let mut buf = Vec::with_capacity(256);
+        let mut chunk = [0u8; 512];
+        loop {
+            if cancel_after_write && is_cancelled() {
+                return Err(wrap_post_write(
+                    written,
+                    anyhow::anyhow!("daemon socket probe cancelled"),
+                ));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(wrap_post_write(
+                    written,
+                    anyhow::anyhow!("daemon socket probe timed out"),
+                ));
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len() + n > MAX_PROBE_RESPONSE_BYTES {
+                        return Err(wrap_post_write(
+                            written,
+                            anyhow::anyhow!("daemon socket probe response exceeded size limit"),
+                        ));
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if chunk[..n].contains(&b'\n') {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if let Err(poll_err) = poll_unix_fd_until(fd, libc::POLLIN, deadline, &|| {
+                        cancel_after_write && is_cancelled()
+                    }) {
+                        return Err(wrap_post_write(written, poll_err));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(wrap_post_write(written, e.into())),
+            }
+        }
+        if cancel_after_write && is_cancelled() {
+            return Err(wrap_post_write(
+                written,
+                anyhow::anyhow!("daemon socket probe cancelled"),
+            ));
+        }
+        if std::time::Instant::now() > deadline {
+            return Err(wrap_post_write(
+                written,
+                anyhow::anyhow!("daemon socket probe timed out"),
+            ));
+        }
+        let text = std::str::from_utf8(&buf).map_err(|e| wrap_post_write(written, e.into()))?;
+        let line = text.lines().next().unwrap_or("");
+        let response: Response =
+            serde_json::from_str(line.trim()).map_err(|e| wrap_post_write(written, e.into()))?;
+        Ok(response)
+    }
+}
+
+/// Marker error attached when a socket IPC call failed AFTER writing request
+/// bytes to the daemon socket so callers know the daemon may still execute and
+/// commit the mutation asynchronously (Round 80 P2-10).
+#[derive(Debug)]
+pub struct AmbiguousAfterWriteError {
+    source: anyhow::Error,
+}
+
+impl std::fmt::Display for AmbiguousAfterWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.source)
+    }
+}
+
+impl std::error::Error for AmbiguousAfterWriteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
 }
 
 /// Server side of the Unix socket. Daemon creates this on startup.

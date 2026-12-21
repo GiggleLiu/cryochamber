@@ -6,13 +6,14 @@
 //! - Chamber agent delegation (`delegate_to_agent`, Collaborator/Owner only)
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::channel::store::MessageStore;
 use crate::hub::state::{AppState, SseEvent};
 use crate::hub::tokens::Role;
 use crate::hub::voice::config::SearchConfig;
@@ -223,8 +224,58 @@ pub fn tool_status_label(name: &str, args_json: &str) -> String {
     }
 }
 
+/// Tracks mutating blocking workers (`add_todo`, `delegate_to_agent`)
+/// independently of their enclosing async tool tasks so session teardown can
+/// cancel unstarted commits, drain workers already in their commit phase, and
+/// capture every committed mutation in the call record (Round 78 P2-12, P2-13).
+#[derive(Default)]
+pub struct VoiceMutationTracker {
+    cancelled: AtomicBool,
+    in_flight: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl VoiceMutationTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub fn track(&self, handle: tokio::task::JoinHandle<()>) {
+        let mut guard = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
+        guard.retain(|h| !h.is_finished());
+        guard.push(handle);
+    }
+
+    pub async fn drain(&self) {
+        loop {
+            let batch = {
+                let mut guard = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
+                std::mem::take(&mut *guard)
+            };
+            if batch.is_empty() {
+                break;
+            }
+            for handle in batch {
+                let _ = handle.await;
+            }
+        }
+    }
+}
+
 pub struct ToolExecCtx {
     pub chamber_id: String,
+    /// Open chamber directory pin captured when the voice call started so
+    /// active voice tools (`delegate_to_chamber`, `add_todo`) never recreate a
+    /// deleted chamber or write into a recreated same-name replacement
+    /// (Round 65 P2-5).
+    pub chamber_dir_pin: Option<crate::lifecycle::ChamberDirPin>,
     /// Chamber reset generation observed when the call started. Verified under
     /// `chamber_reset_lock` before delegating into the chamber inbox.
     pub chamber_generation: String,
@@ -244,12 +295,28 @@ pub struct ToolExecCtx {
     /// Records newly scheduled TODOs immediately upon persistence so the
     /// post-call summary and transcript always list them explicitly.
     pub created_todos_log: Arc<Mutex<Vec<CreatedTodo>>>,
+    /// Tracks mutating blocking tool workers across async task cancellation so
+    /// teardown never drops a committed TODO or delegation (Round 78 P2-12/13).
+    pub mutation_tracker: Arc<VoiceMutationTracker>,
     pub project: Arc<ProjectContext>,
     pub search: SearchConfig,
     pub app: Arc<AppState>,
 }
 
 pub async fn execute_tool(ctx: &ToolExecCtx, name: &str, args_json: &str) -> ToolOutcome {
+    execute_tool_with_ipc_timeout(ctx, name, args_json, Duration::from_secs(3)).await
+}
+
+/// Like [`execute_tool`], using a caller-scoped IPC timeout instead of any
+/// process-global override so concurrent integration tests never interfere
+/// with one another (Round 81 P3-2).
+#[doc(hidden)]
+pub async fn execute_tool_with_ipc_timeout(
+    ctx: &ToolExecCtx,
+    name: &str,
+    args_json: &str,
+    todo_ipc_timeout: Duration,
+) -> ToolOutcome {
     let trimmed_args = args_json.trim();
     let args: Value = if trimmed_args.is_empty() {
         json!({})
@@ -570,34 +637,51 @@ pub async fn execute_tool(ctx: &ToolExecCtx, name: &str, args_json: &str) -> Too
             }
 
             let chamber_dir = ctx.project.chamber_dir.clone();
+            let dir_pin = ctx.chamber_dir_pin.clone();
             let expected_gen = ctx.chamber_generation.clone();
             let text_clone = text.clone();
             let at_clone = normalized_at.clone();
-            let add_res = tokio::task::spawn_blocking(move || {
-                add_chamber_todo(&chamber_dir, &expected_gen, &text_clone, &at_clone)
-            })
-            .await
-            .unwrap_or_else(|e| Err(anyhow::anyhow!("todo task failed: {e}")));
-
-            match add_res {
-                Ok((id, via_daemon)) => {
+            let created_log = Arc::clone(&ctx.created_todos_log);
+            let app_tx = ctx.app.tx.clone();
+            let chamber_id = ctx.chamber_id.clone();
+            let tracker = Arc::clone(&ctx.mutation_tracker);
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                let res = add_chamber_todo(
+                    &chamber_dir,
+                    dir_pin.as_ref(),
+                    &expected_gen,
+                    &text_clone,
+                    &at_clone,
+                    todo_ipc_timeout,
+                    || tracker.is_cancelled(),
+                );
+                // Record committed TODO and broadcast SSE INSIDE the blocking
+                // worker so cancelling the outer async task after commit can
+                // never leave an unrecorded TODO mutation (Round 78 P2-13).
+                if let Ok((id, _)) = &res {
                     let created = CreatedTodo {
-                        id,
-                        text: text.clone(),
-                        at: normalized_at.clone(),
+                        id: *id,
+                        text: text_clone,
+                        at: at_clone,
                     };
                     {
-                        let mut guard = ctx
-                            .created_todos_log
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner());
+                        let mut guard = created_log.lock().unwrap_or_else(|p| p.into_inner());
                         if !guard.iter().any(|existing| existing.id == created.id) {
                             guard.push(created);
                         }
                     }
-                    let _ = ctx.app.tx.send(SseEvent::StatusChange {
-                        chamber_id: ctx.chamber_id.clone(),
-                    });
+                    let _ = app_tx.send(SseEvent::StatusChange { chamber_id });
+                }
+                let _ = done_tx.send(res);
+            });
+            ctx.mutation_tracker.track(worker);
+            let add_res = done_rx
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("todo task cancelled")));
+
+            match add_res {
+                Ok((id, via_daemon)) => {
                     let card = VisualCard {
                         id: uuid::Uuid::new_v4().to_string(),
                         kind: "delegated".into(),
@@ -675,45 +759,43 @@ pub async fn execute_tool(ctx: &ToolExecCtx, name: &str, args_json: &str) -> Too
                     ..Default::default()
                 };
             }
-            let _reset_lock = match crate::lifecycle::chamber_reset_lock(&ctx.project.chamber_dir) {
-                Ok(lock) => lock,
-                Err(err) => {
-                    return ToolOutcome {
-                        output: format!("Error locking chamber for task delegation: {err}"),
-                        ..Default::default()
-                    };
-                }
-            };
-            if crate::lifecycle::chamber_generation(&ctx.project.chamber_dir)
-                != ctx.chamber_generation
-            {
-                return ToolOutcome {
-                    output: "Chamber was reset during this call; refusing to queue stale task into the new chamber generation.".into(),
-                    ..Default::default()
-                };
-            }
-            let store = MessageStore::new(ctx.project.chamber_dir.clone());
-            let mut metadata = BTreeMap::new();
-            metadata.insert("origin".into(), "voice_call".into());
-            metadata.insert("call_id".into(), ctx.call_id.clone());
-            let msg = crate::message::Message {
-                from: ctx.caller_name.clone(),
-                subject: summary.clone(),
-                body: instruction.clone(),
-                timestamp: chrono::Local::now().naive_local(),
-                metadata,
-                is_question: false,
-            };
-            match store.send_in(&msg) {
-                Ok(written) => {
-                    ctx.delegated_log
+            // Offload blocking lock acquisition, validation, pinned mailbox
+            // publication, and delegated_log accounting to a tracked blocking
+            // worker so Tokio async workers never stall on `.reset.lock` and
+            // session teardown drains any committed delegation cleanly
+            // (Round 78 P2-12, P2-13).
+            let chamber_dir = ctx.project.chamber_dir.clone();
+            let dir_pin = ctx.chamber_dir_pin.clone();
+            let expected_gen = ctx.chamber_generation.clone();
+            let caller_name = ctx.caller_name.clone();
+            let call_id = ctx.call_id.clone();
+            let chamber_id = ctx.chamber_id.clone();
+            let summary_clone = summary.clone();
+            let instruction_clone = instruction.clone();
+            let delegated_log = Arc::clone(&ctx.delegated_log);
+            let app_tx = ctx.app.tx.clone();
+            let tracker = Arc::clone(&ctx.mutation_tracker);
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                let res = delegate_to_chamber_blocking(
+                    &chamber_dir,
+                    dir_pin.as_ref(),
+                    &expected_gen,
+                    &caller_name,
+                    &call_id,
+                    &summary_clone,
+                    &instruction_clone,
+                    || tracker.is_cancelled(),
+                );
+                if let Ok((written, msg)) = &res {
+                    delegated_log
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .push(summary.clone());
-                    let id = crate::chamber_status::message_id_for_path("inbox", &written);
-                    let _ = ctx.app.tx.send(SseEvent::NewMessage {
+                        .push(summary_clone);
+                    let id = crate::chamber_status::message_id_for_path("inbox", written);
+                    let _ = app_tx.send(SseEvent::NewMessage {
                         id,
-                        chamber_id: ctx.chamber_id.clone(),
+                        chamber_id,
                         direction: "inbox".into(),
                         from: msg.from.clone(),
                         subject: msg.subject.clone(),
@@ -726,6 +808,16 @@ pub async fn execute_tool(ctx: &ToolExecCtx, name: &str, args_json: &str) -> Too
                         call_meta: None,
                         call_request: None,
                     });
+                }
+                let _ = done_tx.send(res.map(|_| ()));
+            });
+            ctx.mutation_tracker.track(worker);
+            let delegate_res = done_rx
+                .await
+                .unwrap_or_else(|_| Err("Voice call ended before task could be queued.".into()));
+
+            match delegate_res {
+                Ok(()) => {
                     let card = VisualCard {
                         id: uuid::Uuid::new_v4().to_string(),
                         kind: "delegated".into(),
@@ -742,8 +834,8 @@ pub async fn execute_tool(ctx: &ToolExecCtx, name: &str, args_json: &str) -> Too
                         ..Default::default()
                     }
                 }
-                Err(e) => ToolOutcome {
-                    output: format!("Failed to queue task for chamber agent: {e}"),
+                Err(msg) => ToolOutcome {
+                    output: msg,
                     ..Default::default()
                 },
             }
@@ -1026,71 +1118,487 @@ fn fence_lang(path: &str) -> &'static str {
 /// Add a TODO to `chamber_dir`, routing through the running daemon's IPC socket
 /// first so `next_wake` refreshes immediately, and falling back to direct
 /// `todo.json` persistence when the daemon is stopped.
+const VOICE_MUTATION_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Three-way result for reconciling a `TodoAdd` receipt after an ambiguous
+/// daemon IPC failure so inspection errors never masquerade as a confirmed
+/// non-commit (Round 81 P2-11).
+enum TodoReceiptLookup {
+    Found(u32),
+    Absent,
+    InspectionFailed(anyhow::Error),
+}
+
+/// Scan `messages/inbox/` and `messages/inbox/archive/` through `MessageStore`
+/// anchored to `dir_pin` for a voice delegation carrying `voice_op_id` so
+/// post-publish sync errors never drop an already-visible delegation from
+/// `delegated_log` (Round 79 P2-11, Round 80 P3-1).
+fn find_delegated_message_by_op_id_in_pin(
+    dir_pin: &crate::lifecycle::ChamberDirPin,
+    op_id: &str,
+) -> anyhow::Result<Option<std::path::PathBuf>> {
+    crate::channel::MessageStore::find_inbox_receipt_in_pin(
+        dir_pin,
+        crate::persistence::MAX_CONFIG_FILE_BYTES,
+        Some(|box_pin: &crate::lifecycle::ChamberDirPin| box_pin.sync_dir()),
+        |msg| msg.metadata.get("voice_op_id").map(String::as_str) == Some(op_id),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn delegate_to_chamber_blocking(
+    chamber_dir: &std::path::Path,
+    dir_pin: Option<&crate::lifecycle::ChamberDirPin>,
+    expected_generation: &str,
+    caller_name: &str,
+    call_id: &str,
+    summary: &str,
+    instruction: &str,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<(std::path::PathBuf, crate::message::Message), String> {
+    if is_cancelled() {
+        return Err("Voice call ended before task could be queued.".into());
+    }
+    if let Some(pin) = dir_pin {
+        if pin.verify("before delegating voice task").is_err() {
+            return Err(
+                "Chamber was deleted or replaced during this call; refusing to delegate task."
+                    .into(),
+            );
+        }
+        if let Err(err) = crate::lifecycle::complete_interrupted_reset_if_any_in_pin_cancellable(
+            pin,
+            VOICE_MUTATION_LOCK_TIMEOUT,
+            &is_cancelled,
+        ) {
+            return Err(format!(
+                "Error completing interrupted chamber reset before delegating task: {err}"
+            ));
+        }
+    } else if let Ok(pin) = crate::lifecycle::ChamberDirPin::capture(chamber_dir) {
+        if let Err(err) = crate::lifecycle::complete_interrupted_reset_if_any_in_pin_cancellable(
+            &pin,
+            VOICE_MUTATION_LOCK_TIMEOUT,
+            &is_cancelled,
+        ) {
+            return Err(format!(
+                "Error completing interrupted chamber reset before delegating task: {err}"
+            ));
+        }
+    }
+    let target_dir = dir_pin.map(|p| p.canonical_path()).unwrap_or(chamber_dir);
+    if !crate::config::config_path(target_dir).is_file() {
+        return Err("Chamber no longer exists; refusing to delegate task.".into());
+    }
+    // Use bounded, cancellation-aware reset lock so a cancelled session waiting
+    // on a held reset lock exits promptly during teardown instead of hanging
+    // `VoiceMutationTracker::drain()` indefinitely (Round 79 P2-10).
+    let _reset_lock =
+        match crate::lifecycle::chamber_reset_lock_in_existing_dir_with_timeout_and_cancel(
+            target_dir,
+            VOICE_MUTATION_LOCK_TIMEOUT,
+            &is_cancelled,
+        ) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => {
+                return Err(
+                    "Chamber was deleted during this call; refusing to delegate task.".into(),
+                );
+            }
+            Err(err) => {
+                return Err(format!("Error locking chamber for task delegation: {err}"));
+            }
+        };
+    if is_cancelled() {
+        return Err("Voice call ended before task could be queued.".into());
+    }
+    let pinned = match dir_pin {
+        Some(pin) => {
+            if pin
+                .verify("under reset lock delegating voice task")
+                .is_err()
+            {
+                return Err(
+                    "Chamber was deleted or replaced during this call; refusing to delegate task."
+                        .into(),
+                );
+            }
+            pin.clone()
+        }
+        None => match crate::lifecycle::ChamberDirPin::capture(target_dir) {
+            Ok(pin) => pin,
+            Err(_) => {
+                return Err(
+                    "Chamber was deleted during this call; refusing to delegate task.".into(),
+                );
+            }
+        },
+    };
+    if !pinned.child_is_regular_file("cryo.toml").unwrap_or(false) {
+        return Err("Chamber no longer exists; refusing to delegate task.".into());
+    }
+    match crate::lifecycle::has_pending_reset_marker_in_pin(&pinned) {
+        Ok(false) => {}
+        Ok(true) => {
+            return Err(
+                "Chamber has a pending interrupted reset; refusing to delegate task.".into(),
+            );
+        }
+        Err(err) => {
+            return Err(format!(
+                "Error checking chamber reset state before delegating task: {err}"
+            ));
+        }
+    }
+    match crate::lifecycle::chamber_generation_checked(pinned.canonical_path()) {
+        Ok(gen) if gen == expected_generation => {}
+        Ok(_) => {
+            return Err(
+                "Chamber was reset during this call; refusing to queue stale task into the new chamber generation."
+                    .into(),
+            );
+        }
+        Err(err) => {
+            return Err(format!(
+                "Error inspecting chamber generation before delegating task: {err}"
+            ));
+        }
+    }
+    let op_id = uuid::Uuid::new_v4().simple().to_string();
+    let mut metadata = BTreeMap::new();
+    metadata.insert("origin".into(), "voice_call".into());
+    metadata.insert("call_id".into(), call_id.to_string());
+    metadata.insert("voice_op_id".into(), op_id.clone());
+    let msg = crate::message::Message {
+        from: caller_name.to_string(),
+        subject: summary.to_string(),
+        body: instruction.to_string(),
+        timestamp: chrono::Local::now().naive_local(),
+        metadata,
+        is_question: false,
+    };
+    if is_cancelled() {
+        return Err("Voice call ended before task could be queued.".into());
+    }
+    // Write strictly through `MessageStore` anchored to the retained directory
+    // FD; on post-publish sync errors reconcile by `voice_op_id` through
+    // `MessageStore::find_inbox_receipt_in_pin` so a committed delegation is
+    // never omitted from `delegated_log` (Round 68 P2-16, Round 79 P2-11,
+    // Round 80 P3-1).
+    match crate::channel::MessageStore::write_inbox_in_pin(&pinned, &msg) {
+        Ok(written) => Ok((written, msg)),
+        Err(err) => {
+            if let Ok(Some(found)) = find_delegated_message_by_op_id_in_pin(&pinned, &op_id) {
+                return Ok((found, msg));
+            }
+            Err(format!("Failed to queue task for chamber agent: {err}"))
+        }
+    }
+}
+
 fn add_chamber_todo(
     chamber_dir: &std::path::Path,
+    dir_pin: Option<&crate::lifecycle::ChamberDirPin>,
     expected_generation: &str,
     text: &str,
     normalized_at: &str,
+    ipc_timeout: Duration,
+    is_cancelled: impl Fn() -> bool,
 ) -> anyhow::Result<(u32, bool)> {
-    // Check generation under reset lock without holding it across daemon IPC.
-    {
-        let _reset_lock = crate::lifecycle::chamber_reset_lock(chamber_dir)?;
-        if crate::lifecycle::chamber_generation(chamber_dir) != expected_generation {
+    if is_cancelled() {
+        anyhow::bail!("voice call ended before TODO was committed");
+    }
+    if let Some(pin) = dir_pin {
+        pin.verify("before checking pending reset for voice TODO")?;
+        let _ = crate::lifecycle::complete_interrupted_reset_if_any_in_pin_cancellable(
+            pin,
+            VOICE_MUTATION_LOCK_TIMEOUT,
+            &is_cancelled,
+        )?;
+    } else if let Ok(pin) = crate::lifecycle::ChamberDirPin::capture(chamber_dir) {
+        let _ = crate::lifecycle::complete_interrupted_reset_if_any_in_pin_cancellable(
+            &pin,
+            VOICE_MUTATION_LOCK_TIMEOUT,
+            &is_cancelled,
+        )?;
+    }
+    let op_id = uuid::Uuid::new_v4().simple().to_string();
+    let target_dir = dir_pin.map(|p| p.canonical_path()).unwrap_or(chamber_dir);
+    let verify_target_under_reset_lock = |stage: &str| -> anyhow::Result<(
+        crate::persistence::FileLock,
+        crate::lifecycle::ChamberDirPin,
+    )> {
+        if is_cancelled() {
+            anyhow::bail!("voice call ended before TODO was committed");
+        }
+        if let Some(pin) = dir_pin {
+            pin.verify(stage)?;
+        }
+        if !crate::config::config_path(target_dir).is_file() {
+            anyhow::bail!(
+                "chamber {} no longer has cryo.toml; refusing to add TODO",
+                target_dir.display()
+            );
+        }
+        let lock = crate::lifecycle::chamber_reset_lock_in_existing_dir_with_timeout_and_cancel(
+            target_dir,
+            VOICE_MUTATION_LOCK_TIMEOUT,
+            &is_cancelled,
+        )?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "chamber {} was deleted during this call; refusing to add TODO",
+                target_dir.display()
+            )
+        })?;
+        if is_cancelled() {
+            anyhow::bail!("voice call ended before TODO was committed");
+        }
+        let active_pin = match dir_pin {
+            Some(pin) => {
+                pin.verify(stage)?;
+                pin.clone()
+            }
+            None => crate::lifecycle::ChamberDirPin::capture(target_dir)?,
+        };
+        if !active_pin.child_is_regular_file("cryo.toml")? {
+            anyhow::bail!(
+                "chamber {} no longer has cryo.toml; refusing to add TODO",
+                target_dir.display()
+            );
+        }
+        if crate::lifecycle::has_pending_reset_marker_in_pin(&active_pin)? {
+            anyhow::bail!(
+                "chamber {} has a pending interrupted reset; refusing to add TODO",
+                target_dir.display()
+            );
+        }
+        let current_gen = crate::lifecycle::chamber_generation_checked(active_pin.canonical_path())
+            .context("failed to read chamber generation before adding voice TODO")?;
+        if current_gen != expected_generation {
             anyhow::bail!(
                 "chamber was reset during this call; refusing to add TODO into the new generation"
             );
         }
-    }
-
-    let instance_id = crate::state::load_state(&crate::state::state_path(chamber_dir))
-        .ok()
-        .flatten()
-        .and_then(|s| s.instance_id);
-    let io_timeout = Some(Duration::from_secs(3));
-    let req = crate::socket::Request::TodoAdd {
-        text: text.to_string(),
-        at: normalized_at.to_string(),
+        Ok((lock, active_pin))
     };
-    match crate::socket::send_request_with_timeouts(
-        chamber_dir,
-        &req,
-        instance_id.as_deref(),
-        io_timeout,
-        io_timeout,
-    ) {
-        Ok(resp) if resp.ok => {
-            let id = parse_added_todo_id(&resp.message).unwrap_or_else(|| {
-                crate::todo::TodoFile::new(chamber_dir.join("todo.json"))
-                    .items()
-                    .ok()
-                    .and_then(|items| {
-                        items
-                            .into_iter()
-                            .rev()
-                            .find(|i| !i.done && i.text == text && i.at == normalized_at)
-                            .map(|i| i.id)
-                    })
-                    .unwrap_or(0)
-            });
-            return Ok((id, true));
+
+    let try_daemon_ipc = |pinned_instance_id: &str,
+                          active_pin: &crate::lifecycle::ChamberDirPin|
+     -> anyhow::Result<Option<(u32, bool)>> {
+        if is_cancelled() {
+            anyhow::bail!("voice call ended before TODO was committed");
         }
-        Ok(resp) => {
-            anyhow::bail!("{}", resp.message);
+        active_pin.verify("before daemon IPC for voice TODO")?;
+        let deadline = std::time::Instant::now() + ipc_timeout;
+        let req = crate::socket::Request::TodoAdd {
+            text: text.to_string(),
+            at: normalized_at.to_string(),
+            op_id: Some(op_id.clone()),
+        };
+        match crate::socket::send_mutating_request_with_deadline(
+            active_pin.canonical_path(),
+            &req,
+            Some(pinned_instance_id),
+            deadline,
+            &is_cancelled,
+        ) {
+            Ok(resp) if resp.ok => {
+                let id = parse_added_todo_id(&resp.message).unwrap_or_else(|| {
+                    crate::todo::TodoFile::find_by_op_id_in_pin(active_pin, &op_id)
+                        .ok()
+                        .flatten()
+                        .map(|i| i.id)
+                        .unwrap_or(0)
+                });
+                Ok(Some((id, true)))
+            }
+            Ok(resp) => anyhow::bail!("{}", resp.message),
+            Err(err) if err.to_string().contains("Cannot connect to daemon socket") => Ok(None),
+            Err(err) => {
+                // Reconcile ambiguous post-write IPC errors (response timeout,
+                // dropped reply, etc.) by `op_id` strictly through `active_pin`.
+                // Preserve receipt inspection errors separately from verified
+                // absence so an unreadable `todo.json` / generation check after
+                // a successful `Ping` barrier NEVER claims the daemon confirmed
+                // no commit (Round 79 P2-11, Round 80 P2-10, Round 81 P2-11).
+                let check_receipt = || -> TodoReceiptLookup {
+                    if let Err(pin_err) = active_pin.verify("reconciling ambiguous voice TODO IPC")
+                    {
+                        return TodoReceiptLookup::InspectionFailed(pin_err);
+                    }
+                    match crate::lifecycle::chamber_generation_checked(active_pin.canonical_path())
+                    {
+                        Ok(gen) if gen == expected_generation => {}
+                        Ok(_) => {
+                            return TodoReceiptLookup::InspectionFailed(anyhow::anyhow!(
+                                "chamber generation changed during TODO reconciliation"
+                            ));
+                        }
+                        Err(gen_err) => return TodoReceiptLookup::InspectionFailed(gen_err),
+                    }
+                    match crate::todo::TodoFile::find_by_op_id_in_pin(active_pin, &op_id) {
+                        Ok(Some(found)) => TodoReceiptLookup::Found(found.id),
+                        Ok(None) => TodoReceiptLookup::Absent,
+                        Err(read_err) => TodoReceiptLookup::InspectionFailed(read_err),
+                    }
+                };
+                if let TodoReceiptLookup::Found(found_id) = check_receipt() {
+                    return Ok(Some((found_id, true)));
+                }
+                let post_write = err.chain().any(|c| {
+                    c.downcast_ref::<crate::socket::AmbiguousAfterWriteError>()
+                        .is_some()
+                });
+                if post_write {
+                    let barrier_deadline = std::time::Instant::now() + Duration::from_secs(3);
+                    let barrier_res = crate::socket::send_request_with_deadline(
+                        active_pin.canonical_path(),
+                        &crate::socket::Request::Ping,
+                        Some(pinned_instance_id),
+                        barrier_deadline,
+                        || false,
+                    );
+                    match check_receipt() {
+                        TodoReceiptLookup::Found(found_id) => return Ok(Some((found_id, true))),
+                        TodoReceiptLookup::InspectionFailed(insp_err) => {
+                            return Err(err.context(format!(
+                                "TODO commit outcome unresolved (receipt inspection failed after daemon barrier: {insp_err:#})"
+                            )));
+                        }
+                        TodoReceiptLookup::Absent => match barrier_res {
+                            Ok(resp) if resp.ok => {
+                                // Absence of `op_id` in `todo.json` cannot prove
+                                // historical non-commit because a committed TODO
+                                // may have been removed before inspection
+                                // (Round 82 P2-14).
+                                return Err(err.context(
+                                    "TODO commit outcome unresolved (no matching receipt found after daemon Ping barrier; \
+                                     the TODO either did not commit or was already removed — check TODOs before retrying)",
+                                ));
+                            }
+                            Ok(resp) => {
+                                return Err(err.context(format!(
+                                    "TODO commit outcome unresolved (daemon barrier returned: {})",
+                                    resp.message
+                                )));
+                            }
+                            Err(barrier_err) => {
+                                return Err(err.context(format!(
+                                    "TODO commit outcome unresolved (daemon barrier failed: {barrier_err:#})"
+                                )));
+                            }
+                        },
+                    }
+                }
+                Err(err)
+            }
         }
-        Err(err) if err.to_string().contains("Cannot connect to daemon socket") => {}
-        Err(err) => return Err(err),
+    };
+
+    let (instance_id, initial_pin) = {
+        let (_reset_lock, active_pin) = verify_target_under_reset_lock("before adding voice TODO")?;
+        let inst = crate::lifecycle::load_state_from_pinned_dir(&active_pin)
+            .context("failed to read chamber daemon state (timer.json) before adding voice TODO")?
+            .and_then(|s| s.instance_id);
+        (inst, active_pin)
+    };
+    if let Some(ref pinned_instance_id) = instance_id {
+        if let Some(res) = try_daemon_ipc(pinned_instance_id, &initial_pin)? {
+            return Ok(res);
+        }
     }
 
-    // Daemon is stopped: persist directly under the reset lock.
-    let _reset_lock = crate::lifecycle::chamber_reset_lock(chamber_dir)?;
-    if crate::lifecycle::chamber_generation(chamber_dir) != expected_generation {
-        anyhow::bail!(
-            "chamber was reset during this call; refusing to add TODO into the new generation"
-        );
+    let daemon_lock_path = crate::lifecycle::daemon_lock_path(target_dir);
+    let _daemon_lock = match crate::persistence::FileLock::try_lock_exclusive_in_existing_dir(
+        target_dir,
+        &daemon_lock_path,
+    ) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            let (retry_inst, retry_pin) = {
+                let (_reset_lock, active_pin) =
+                    verify_target_under_reset_lock("rechecking live daemon for voice TODO")?;
+                let inst = crate::lifecycle::load_state_from_pinned_dir(&active_pin)
+                    .context("failed to read chamber daemon state while daemon lock is held")?
+                    .and_then(|s| s.instance_id);
+                (inst, active_pin)
+            };
+            if let Some(ref inst) = retry_inst {
+                if let Some(res) = try_daemon_ipc(inst, &retry_pin)? {
+                    return Ok(res);
+                }
+            }
+            anyhow::bail!(
+                "chamber daemon is running or starting (holds {}); refusing to bypass daemon IPC for TODO write",
+                daemon_lock_path.display()
+            );
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!(
+                "chamber {} disappeared while acquiring daemon lock for voice TODO",
+                target_dir.display()
+            );
+        }
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "failed to acquire chamber daemon lock {} for voice TODO",
+                    daemon_lock_path.display()
+                )
+            });
+        }
+    };
+
+    // Daemon is proven stopped (`_daemon_lock` held): finish any interrupted
+    // reset BEFORE writing a new offline TODO (Round 80 P1-2), then persist
+    // directly via descriptor-anchored CAS (`TodoFile::add_in_pin`) under the
+    // bounded non-creating reset lock (Round 79 P2-12).
+    if let Some(pin) = dir_pin {
+        let _ = crate::lifecycle::complete_interrupted_reset_holding_daemon_lock_cancellable(
+            pin,
+            VOICE_MUTATION_LOCK_TIMEOUT,
+            &is_cancelled,
+        )?;
+    } else if let Ok(pin) = crate::lifecycle::ChamberDirPin::capture(target_dir) {
+        let _ = crate::lifecycle::complete_interrupted_reset_holding_daemon_lock_cancellable(
+            &pin,
+            VOICE_MUTATION_LOCK_TIMEOUT,
+            &is_cancelled,
+        )?;
     }
-    let id = crate::todo::TodoFile::new(chamber_dir.join("todo.json"))
-        .add(text.to_string(), normalized_at.to_string())?;
-    Ok((id, false))
+    let (_reset_lock, active_pin) =
+        verify_target_under_reset_lock("under reset lock adding voice TODO")?;
+    if is_cancelled() {
+        anyhow::bail!("voice call ended before TODO was committed");
+    }
+    match crate::todo::TodoFile::add_in_pin(
+        &active_pin,
+        text.to_string(),
+        normalized_at.to_string(),
+        Some(op_id.clone()),
+    ) {
+        Ok(id) => Ok((id, false)),
+        Err(err) => {
+            // ONLY reconcile by `op_id` on `PostRenameSyncError` (where CAS
+            // verified our prior snapshot and only post-rename `sync_dir`
+            // failed). NEVER accept our staged `op_id` on
+            // `CasExchangeUndoError`, where a displaced concurrent TODO edit
+            // may be stranded in the recovery file (Round 80 P2-8).
+            let is_post_rename_sync = err.chain().any(|c| {
+                c.downcast_ref::<crate::lifecycle::PostRenameSyncError>()
+                    .is_some()
+            });
+            if is_post_rename_sync {
+                if let Ok(Some(found)) =
+                    crate::todo::TodoFile::find_by_op_id_in_pin(&active_pin, &op_id)
+                {
+                    return Ok((found.id, false));
+                }
+            }
+            Err(err)
+        }
+    }
 }
 
 fn parse_added_todo_id(message: &str) -> Option<u32> {

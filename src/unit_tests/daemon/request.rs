@@ -95,6 +95,7 @@ fn todo_add_rejects_unparseable_at_without_adding() {
         TodoRequest::Add {
             text: "water the plants".to_string(),
             at: "tomorrow 9am".to_string(),
+            op_id: None,
         },
         &mut fake,
         request_now(),
@@ -116,6 +117,7 @@ fn todo_add_rejects_empty_at() {
         TodoRequest::Add {
             text: "task".to_string(),
             at: String::new(),
+            op_id: None,
         },
         &mut fake,
         request_now(),
@@ -131,6 +133,7 @@ fn todo_add_accepts_valid_at() {
         TodoRequest::Add {
             text: "task".to_string(),
             at: "2026-04-25T10:00".to_string(),
+            op_id: None,
         },
         &mut fake,
         request_now(),
@@ -149,6 +152,7 @@ fn todo_add_normalizes_relative_offset_against_now() {
         TodoRequest::Add {
             text: "water the plants".to_string(),
             at: "+30 minutes".to_string(),
+            op_id: None,
         },
         &mut fake,
         request_now(),
@@ -170,6 +174,7 @@ fn todo_add_normalizes_seconds_to_canonical_minute() {
         TodoRequest::Add {
             text: "brief".to_string(),
             at: "2026-08-01T09:15:59".to_string(),
+            op_id: None,
         },
         &mut fake,
         request_now(),
@@ -185,6 +190,7 @@ fn todo_add_rejects_tz_offset_loudly() {
         TodoRequest::Add {
             text: "daily brief".to_string(),
             at: "2026-05-12T07:30+08:00".to_string(),
+            op_id: None,
         },
         &mut fake,
         request_now(),

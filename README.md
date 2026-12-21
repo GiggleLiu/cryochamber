@@ -19,32 +19,41 @@ The goal is to automate long-running activities that are too irregular for cron.
 
 > **Platform support:** macOS and Linux only. Windows is not supported — the daemon relies on Unix domain sockets, POSIX signals, and launchd/systemd services (see issue #27).
 
-Install Cryochamber (CLI + embedded Agent Console):
+**Let your AI agent set up Cryohub** — paste this one-liner into Claude Code, Codex, OpenCode, or another coding agent on your host machine:
 
-```bash
-cargo install cryochamber
+```text
+Follow https://giggleliu.github.io/cryochamber/guide/getting-started.html to install Cryochamber and set up Cryohub on this machine (ask me before choosing my worker/voice agent, entering secrets, or enabling remote HTTPS).
 ```
 
-Install and authenticate an agent runner before starting a chamber (`pi` is the built-in default; `claude`, `opencode`, `codex`, `kimi`, and `agy` are also built in). See [runner setup](https://giggleliu.github.io/cryochamber/guide/getting-started.html#set-up-an-agent-runner). The runner must be on `PATH` and able to run without interactive login.
+Or install Cryochamber manually (CLI + embedded Agent Console — no Rust toolchain required):
 
-Create a chamber, edit its plan, then start it:
+```bash
+(set -o pipefail; curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -LsSf https://giggleliu.github.io/cryochamber/install.sh | sh) \
+  && export PATH="${CRYO_INSTALL_DIR:-$HOME/.local/bin}:$PATH"   # add to ~/.zshrc or ~/.bashrc if not already on PATH
+```
+
+*(Or install from crates.io with `cargo install cryochamber`.)*
+
+Install and authenticate a **worker coding agent** before running chambers (`pi` is the built-in default; `claude`, `opencode`, `codex`, `kimi`, and `agy` are also built in). Then run guided setup to choose your default worker agent, optionally configure the **voice front-desk agent** (`cryohub-voice.toml`), start Cryohub, and optionally enable Tailscale private HTTPS + a phone QR code:
+
+```bash
+cryohub setup
+```
+
+*(Or run `cryohub start` directly to install the service without prompts. See [worker & voice agent setup](https://giggleliu.github.io/cryochamber/guide/getting-started.html#set-up-an-agent-runner) for details.)*
+
+Open the URL it shows (or scan the QR code when remote HTTPS is configured) — bearer auth is on by default. If you ever opt out with `--no-public`, remove the reverse-proxy route first (e.g. `tailscale serve --https=443 off`, or `tailscale serve reset` to clear all Serve routes) and remove remote `public_hosts` so an unauthenticated hub is never exposed remotely.
+
+You can create chambers from the Agent Console, or from the terminal (plain `cryo init` uses the host `default_agent` configured above, or pass `--agent <runner>` to override for one chamber):
 
 ```bash
 mkdir my-chamber && cd my-chamber
-cryo init
+cryo init                  # uses host default_agent (or pass --agent claude)
 # Edit plan.md to describe the goal before starting the agent.
 cryo start
 ```
 
 If your AI agent supports custom skills, you can skip the manual `plan.md` step: open the agent in the chamber directory and ask it to invoke the [make-plan skill](.claude/skills/make-plan/SKILL.md), which walks you through setup interactively.
-
-Start Cryohub to talk to and manage your chambers from a browser or phone:
-
-```bash
-cryohub start      # copy the owner token it prints on first run
-```
-
-Open the URL it shows and paste that token to sign in — bearer auth is on by default (`--no-public` opts out, but sharing does not work in open mode).
 
 Cryohub runs once per user, discovers chambers on this machine, and serves the **Agent Console** — a voice-first mobile and desktop UI for live voice rooms, messages, attachments, plans, TODOs, notes, logs, and lifecycle controls. It is embedded in the `cryohub` binary; there is nothing else to install.
 
@@ -64,8 +73,8 @@ The Agent Console is what `cryohub` serves — usable directly in a browser, ins
 To reach your hub beyond loopback, put a TLS reverse proxy (such as Caddy) in front — auth is already enforced:
 
 ```bash
-cryohub start           # prints the owner token on first run — this is your login
-cryohub token owner     # reprints it any time
+cryohub start           # on first run, prints the owner token only in an interactive terminal
+cryohub token owner     # displays it any time (required when stdout is redirected/piped)
 ```
 
 Public mode puts every `/api` route behind a bearer token; the console's own pages stay public because they are the login screen. Sign-in, Voice Rooms, agent-initiated calls, invites, PWA install, and Tailscale / Caddy deployment are covered in the [documentation](https://giggleliu.github.io/cryochamber/deploy/self-hosting.html); developer notes live in [`console/README.md`](console/README.md).
@@ -77,7 +86,7 @@ Public mode puts every `/api` route behind a bearer token; the console's own pag
 - **Folder watching**: configure `watch_dirs` to wake the agent when a folder changes, such as `messages/inbox/` or another project directory.
 - **Crash recovery and reboot persistence**: `cryo start` installs a launchd/systemd service by default, so scheduled sessions survive machine reboots; failed TODO sessions are rescheduled as visible retry attempts with exponential backoff.
 - **Configurable agents**: `pi`, `claude`, `opencode`, `codex`, `kimi`, and `agy` (Antigravity CLI) are supported out of the box, or pass any custom command. Create chambers locally or by cloning a Git repository straight from the Console.
-- **Remote access & Zulip bridge**: manage chambers from the embedded Agent Console, native Android/macOS app, or bridge a chamber to Zulip with `cryo-zulip`.
+- **Remote access**: manage chambers from the embedded Agent Console or the native Android/macOS app.
 
 ## Development
 

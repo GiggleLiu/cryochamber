@@ -57,7 +57,7 @@ Ask questions **one at a time**. Suggest answers based on the task. Multiple cho
 
 ### Q0. Where should the chamber live?
 
-Ask up front — this affects sync paths, Cryohub registration/config, and `.gitignore`
+Ask up front — this affects Cryohub registration/config, and `.gitignore`
 patterns. Suggest a sensible default based on context:
 
 - **Inside this existing project** (default when cwd is non-empty) —
@@ -170,7 +170,7 @@ allowlists so the agent cannot hang waiting for approval.
       "*": "allow",
       "*.env": "deny",
       "*.env.*": "deny",
-      ".cryo/zuliprc": "deny"
+      ".cryo/**": "deny"
     },
     "edit": {
       "*": "deny",
@@ -178,7 +178,7 @@ allowlists so the agent cannot hang waiting for approval.
       "<CHAMBER_DIR>/**": "allow",
       "*.env": "deny",
       "*.env.*": "deny",
-      ".cryo/zuliprc": "deny"
+      ".cryo/**": "deny"
     },
     "bash": {
       "*": "deny",
@@ -225,11 +225,10 @@ If the machine was suspended and the agent wakes 5+ minutes late, how should it 
 - **Abort the session** — exit with error, let human decide
 - **Ignore** — treat as normal wake
 
-### Q10. Notification & sync channel
+### Q10. Operator interface
 
 How should the agent communicate with the user?
 - **Hub (Web UI)** (recommended, default) — browser via `cryohub start`. Cryohub is global and registry-backed; it can be started from any directory and shows chambers created in the UI or registered by `cryo start`. Host, port, and dashboard-created chamber root are in `~/.config/cryo/cryohub.toml` (or `$XDG_CONFIG_HOME/cryo/cryohub.toml`), with defaults `127.0.0.1:8765` and `~/.cryo/chambers`. For project-owned chamber collections, set `chamber_root` to `<project>/.cryo/chambers`. For remote access use `cryohub start --host 0.0.0.0`; if 8765 is taken, pick a free port (check with `ss -tlnp | grep :8765`) and confirm with the user.
-- **Zulip** (advanced) — rich web UI, bot support, persistent history. Walk through: zuliprc path, stream name, sync interval. **Before Phase 3:** the bot (whoever owns the API key in the zuliprc) must be subscribed to the target stream; otherwise `cryo-zulip init` fails when resolving the stream. Remind the user to add the bot in Zulip's stream settings.
 - **None** — agent runs silently, check logs manually.
 
 ### Output
@@ -262,15 +261,14 @@ everything maps directly.
 | AI agent (Q7) | `agent` |
 | Provider env (Q7) | `[provider]` with `name` and `env = { ... }` map |
 | Agent permissions (Q8) | Not a `cryo.toml` field. Record in `plan.md`; configure in the agent's own permission config (for OpenCode, `opencode.json` or user config). |
-| Sync channel (Q10) — Hub (Web UI) (recommended) | Host, port, and dashboard-created chamber root live in `cryohub.toml`; nothing goes in per-chamber `cryo.toml`. |
+| Hub (Web UI, Q10) | Host, port, and dashboard-created chamber root live in `cryohub.toml`; nothing goes in per-chamber `cryo.toml`. |
 
 Process:
 1. Generate `config_path(project_dir)` with values filled in and commented explanations
 2. Present to user — highlight non-default values and explain why each was chosen
-3. If Zulip sync chosen, note that `cryo-zulip init` will run in Phase 3
-4. If OpenCode is selected, present the recommended permission snippet separately
+3. If OpenCode is selected, present the recommended permission snippet separately
    from `cryo.toml`; ask before writing or changing `opencode.json`.
-5. Write the file at `config_path(project_dir)`
+4. Write the file at `config_path(project_dir)`
 
 ## Phase 3: Validate
 
@@ -300,19 +298,14 @@ These checks are free. If any fails, stop — don't proceed to the live smoke te
 
 ### Layer 3: Live smoke test
 
-This is the only place the agent actually runs. It catches misconfigured API keys,
-broken agent installs, and sync credential issues.
+The live run checks API keys and the agent installation.
 
-1. If a sync channel is configured, initialize it first so the smoke run can exercise it:
-   - Zulip: `cryo-zulip init --config <path> --stream <name>`. Needs the bot subscribed
-     to the stream (see Q10 pre-flight).
-2. Run `CRYO_NO_SERVICE=1 cryo start` from `chamber_dir` (direct-spawn mode —
+1. Run `CRYO_NO_SERVICE=1 cryo start` from `chamber_dir` (direct-spawn mode —
    simpler to cancel than a launchd/systemd service).
-3. Wait for the first session to complete: watch `cryo.log` for
+2. Wait for the first session to complete: watch `cryo.log` for
    `agent started` → `hibernate:` → `session complete` → `--- CRYO END ---`.
-4. Run `cryo cancel` from `chamber_dir` to clean up.
-5. Report: session count, exit code from `cryo.log`, any errors, and whether the
-   agent sent a Zulip test message (if applicable).
+3. Run `cryo cancel` from `chamber_dir` to clean up.
+4. Report the session count, exit code from `cryo.log`, and any errors.
 
 On success: "Your cryo application is ready."
 
@@ -320,8 +313,8 @@ On success: "Your cryo application is ready."
 
 Ask the user if they want to launch the plan immediately.
 
-- If yes: run `cryo start` from `chamber_dir` (and `cryo-zulip sync` from `chamber_dir` if a sync channel was configured). Report the status with `cryo status`.
-- If no: print instructions for launching later from `chamber_dir` (`cryo start`, sync commands if applicable, `cryo watch`).
+- If yes: run `cryo start` from `chamber_dir`. Report the status with `cryo status`.
+- If no: print instructions for launching later from `chamber_dir` (`cryo start`, `cryo watch`).
 
 If the user deferred provider setup in Q7, remind them how to configure it:
 - Edit `config_path(project_dir)` and add a `[provider]` block with `name` and `env` map, e.g.:

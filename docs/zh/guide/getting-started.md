@@ -3,32 +3,55 @@
 从零开始在一台机器上跑起 **Cryohub** 和你的第一个自主休眠舱。
 
 ::: info 平台支持
-`cryo` 与 `cryohub` 守护进程支持 **macOS** 与 **Linux**（依赖 Unix 域套接字及 `launchd` / `systemd` 用户级服务，暂不支持 Windows）。客户端支持任意现代浏览器（PWA）以及 **macOS**（Apple Silicon）和 **Android**（arm64）原生应用。
+`cryo` 与 `cryohub` 守护进程支持 **macOS** 与 **Linux**（依赖 Unix 域套接字及 `launchd` / `systemd` 用户级服务，暂不支持 Windows）。在 Linux 上，事务性用户服务安装（`cryohub setup` / `cryohub start`、`cryo start`）除 `systemd --user`（`systemctl`）外，还依赖支持 `--json=short` 结构化 D-Bus 属性查询（`org.freedesktop.DBus.Properties.GetAll`）的 `busctl`；在缺少 `busctl` 或无用户级 `systemd` 的精简/容器 Linux 环境中，服务安装会以失败闭合（fail-closed）拒绝启动未经校验的单元，请改用 `CRYO_NO_SERVICE=1 cryohub start --foreground` 启动 Cryohub（使控制台新建的休眠舱也直接派生进程而不依赖 systemd，并用 `cryohub token owner` 获取登录令牌）、`CRYO_NO_SERVICE=1 cryo start` 启动独立休眠舱守护进程。客户端支持任意现代浏览器（PWA）以及 **macOS**（Apple Silicon）和 **Android**（arm64）原生应用。
 :::
 
-## 1. 安装并启动 Cryohub
+如果你从启用了 Zulip 同步的旧版本升级，请先[停用旧版同步服务](/zh/deploy/self-hosting#zulip-migration)。
 
-从 crates.io 安装 Cryochamber。网页控制台（Agent Console）已内嵌在 `cryohub` 二进制中，无需额外安装前端。
+## 1. 安装并配置 Cryohub
+
+一行命令安装预编译二进制文件（支持 macOS 与 Linux，无需 Rust 或 Node.js，网页控制台已内嵌在 `cryohub` 中），先确认后台执行智能体 CLI（如 `pi`、`claude`、`codex`）已在 `PATH` 中，再运行交互式引导配置：
+
+```bash
+(set -o pipefail; curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -LsSf https://giggleliu.github.io/cryochamber/install.sh | sh) \
+  && export PATH="${CRYO_INSTALL_DIR:-$HOME/.local/bin}:$PATH" \
+  && cryohub setup
+# 先安装后台执行智能体，确保系统服务捕获正确的 PATH，例如：
+# npm install -g @mariozechner/pi-coding-agent
+```
+
+*也可以通过 crates.io 安装：*
 
 ```bash
 cargo install cryochamber
-cryohub start
+cryohub setup
 ```
 
 *（如果从源码构建，请先确保已安装 Rust 与 Node.js 22，然后运行 `make console-build && cargo install --path . --locked`。）*
 
-`cryohub start` 会将 Cryohub 安装为开机自启的用户服务，监听 `http://127.0.0.1:8765`，默认开启 Bearer 令牌鉴权，并在首次运行时打印**所有者令牌（owner token）**：
+`cryohub setup` 会把当前 Shell 的 `PATH` 写入后台系统服务。如果之后才安装执行智能体或修改了 `PATH`（例如通过 `nvm`、`fnm` 或 `mise` 安装 Node），请在包含该命令的 Shell 中重新运行 `cryohub setup`（或 `cryohub start`）以刷新服务的 `PATH`。
+
+`cryohub setup` 会引导配置**后台执行智能体**与可选的**前台语音智能体**（`cryohub-voice.toml`）、将 Cryohub 安装为开机自启的用户服务（监听 `http://127.0.0.1:8765`，默认开启 Bearer 鉴权）、可选配置 **Tailscale Serve** 私有 HTTPS 与 `public_hosts`，并在配置远程 HTTPS 后打印管理员链接与终端二维码。
+
+如果不使用引导向导，也可以直接运行 `cryohub start`，首次运行时仅在标准输出为交互终端的情况下打印**所有者令牌（owner token）**：
 
 ```text
 Owner token (save it — or reprint later with `cryohub token owner`):
 3f9c...
 ```
 
-没有账号、密码或邮箱注册流程——令牌即身份。随时可运行 `cryohub token owner` 重新打印。
+当标准输出被重定向或通过管道捕获（如日志或脚本）时，令牌会被抑制，仅输出获取指引。没有账号、密码或邮箱注册流程——令牌即身份。随时可运行 `cryohub token owner` 查看。
 
-## 2. 配置智能体运行器 {#set-up-an-agent-runner}
+## 2. 配置执行智能体与语音智能体 {#set-up-an-agent-runner}
 
-每个休眠舱都需要宿主机器上已安装并完成认证的 CLI 智能体。内置支持以下运行器：
+Cryochamber 由**两类协同智能体**分工配合：
+
+- **后台执行智能体（必填，按休眠舱配置）：** 安装在宿主机上的 CLI 编程智能体，在每个休眠舱内醒来后读取 `plan.md`、修改代码、运行实验并安排待办。
+- **前台语音智能体（可选，宿主机全局配置）：** 在 `~/.config/cryo/cryohub-voice.toml` 中配置的实时语音前台，负责在每个房间内与你语音通话、只读查阅关联代码、记录 TODO、向后台执行智能体派发工程任务，并支持智能体主动来电（`cryo-agent call`）。
+
+### 后台执行智能体（CLI 编程运行器）
+
+内置支持以下运行器：
 
 | 运行器 | 命令 | 说明 |
 | --- | --- | --- |
@@ -39,13 +62,22 @@ Owner token (save it — or reprint later with `cryohub token owner`):
 | **Kimi Code** | `kimi` | Moonshot CLI |
 | **Antigravity** | `agy` | Antigravity CLI |
 
-确认所选命令在 `PATH` 中且无需交互式登录即可运行（例如 `which claude`、`which pi`）。Cryohub 在创建或启动休眠舱前会自动校验命令是否存在。
+请在运行 `cryohub setup` **之前**确认所选命令在 `PATH` 中且无需交互式登录即可运行（例如 `which claude`、`which pi`）。Cryohub 在创建或启动休眠舱前会按系统服务的 `PATH` 校验命令是否存在；若之后才安装运行器或调整了 `PATH`，请重新运行 `cryohub setup`（或 `cryohub start`）更新服务环境。
 
-你可以在控制台的 **Settings → Default agent**（或运行 `cryohub start --default-agent claude`）设置宿主机默认运行器，也可以为每个休眠舱单独指定。
+你可以通过 `cryohub setup`、控制台的 **Settings → Default agent**，或运行 `cryohub start --default-agent claude` 设置宿主机默认运行器，也可以为每个休眠舱单独指定。
 
 ::: tip 环境变量与 API Key
 如果你的运行器通过环境变量读取模型 API Key，可以直接在服务环境中导出，或写入对应休眠舱 `cryo.toml` 的 `[provider] env` 中（见 [配置参考](/zh/reference/configuration#provider)）。
 :::
+
+### 前台语音智能体（可选，语音房间与主动来电）
+
+实时语音房间与 `cryo-agent call` 由宿主机独立的 `~/.config/cryo/cryohub-voice.toml`（`0600` 权限）驱动，目前接入 **豆包实时语音（Doubao-Seed-Realtime）**，密钥与休眠舱目录完全隔离。
+
+- **交互式配置：** 在 `cryohub setup` 询问是否配置语音智能体时输入 `y` 并粘贴 Doubao-Seed-Realtime API Key（输入自动隐藏，并以 `0600` 权限写入）。
+- **手动 / 进阶配置：** 随时编辑 `~/.config/cryo/cryohub-voice.toml` 自定义音色、联网搜索（`duckduckgo` / `tavily` / `brave`）、通话摘要 `[summarizer]` 或 `[outbound_calls]` 免打扰与 Webhook，详见 [语音房间与主动来电](/zh/guide/voice-and-calls#setup)。
+
+如果暂不配置语音智能体，文字对话、附件上传、计划、待办、日志与生命周期控制等全部功能依然开箱可用。
 
 ## 3. 连接控制台
 

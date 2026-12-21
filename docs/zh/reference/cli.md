@@ -2,6 +2,8 @@
 
 Cryochamber 的每个二进制程序均支持 `--version` 与 `--help`。配置文件字段请参见 [配置参考](/zh/reference/configuration)。
 
+如果检测到旧版 Zulip 配置，`cryo start` 和 `cryo status` 会提示你先[停用旧版同步服务](/zh/deploy/self-hosting#zulip-migration)，再删除配置。
+
 ## 操作者 CLI（`cryo`）
 
 除特别说明外，请在休眠舱目录内运行。
@@ -26,8 +28,9 @@ Cryochamber 的每个二进制程序均支持 `--version` 与 `--help`。配置�
 
 | 命令 | 说明 |
 | --- | --- |
-| `cryohub start [--host <ip>] [--port <n>] [--default-agent <cmd>]` | 安装并启动全局中心服务（默认 `127.0.0.1:8765`，开启 Bearer 鉴权），首次运行打印所有者令牌；传入参数会持久化到 `cryohub.toml`。 |
-| `cryohub start --foreground` | 在当前终端前台运行，不安装系统服务。 |
+| `cryohub setup [--default-agent <cmd>] [--port <n>] [--public-url <url>] [--tailscale \| --no-tailscale] [--no-qr] [--print-token] [--yes]` | 首次引导配置：检测已安装的后台执行智能体、可选配置前台语音智能体（`cryohub-voice.toml`）、启用 Bearer 鉴权并启动用户服务（Linux 需同时具备 `systemd --user` 与 `busctl --json=short`，缺失时以失败闭合拒绝启动，可改用 `CRYO_NO_SERVICE=1 cryohub start --foreground` 并用 `cryohub token owner` 获取登录令牌）、校验就绪与鉴权、可选配置 Tailscale Serve HTTPS 与 `public_hosts`，并输出网页/原生应用管理员链接与终端二维码（仅在交互终端或传入 `--print-token` 时输出凭据）。 |
+| `cryohub start [--host <ip>] [--port <n>] [--default-agent <cmd>]` | 安装并启动全局中心服务（默认 `127.0.0.1:8765`，开启 Bearer 鉴权），首次运行仅在标准输出为交互终端时打印所有者令牌；当输出被重定向或通过管道捕获时，会抑制令牌并提示改用 `cryohub token owner` 获取。传入参数会持久化到 `cryohub.toml`。 |
+| `cryohub start --foreground` | 在当前终端前台运行，不安装系统服务。在缺少用户级 `systemd` / `busctl` 的环境中请附带 `CRYO_NO_SERVICE=1`（使控制台新建的休眠舱也直接派生进程，并用 `cryohub token owner` 获取登录令牌）。 |
 | `cryohub start --public` | 对 REST/SSE `/api` 路由启用 Bearer 令牌鉴权（浏览器语音 WebSocket 使用一次性票据；默认项，写入 `cryohub.toml`）。 |
 | `cryohub start --no-public` | 关闭鉴权（仅限回环绑定，禁止分享功能，写入 `cryohub.toml`）。 |
 | `cryohub stop` | 停止并卸载全局中心服务。 |
@@ -57,16 +60,3 @@ Cryochamber 的每个二进制程序均支持 `--version` 与 `--help`。配置�
 | | `cryo-agent receive` | 认领并立即归档全部待处理收件箱消息；附件链接自动改写为本地 `messages/attachments/...` 路径。 |
 | | `cryo-agent dialog [--last N \| --all \| --since <iso>]` | 打印历史对话（默认最近 20 条）并认领归档待处理收件箱批次。 |
 | **时间** | `cryo-agent time [OFFSET \| ISO]` | 纯本地工具：输出当前 ISO 8601 本地时间、计算 `+N minutes\|hours\|days\|weeks` 偏移，或校验标准化 ISO 时间戳。 |
-
-## Zulip 同步（`cryo-zulip`） {#zulip-sync-cryo-zulip}
-
-可选桥接工具，将休眠舱本地邮箱同步到 Zulip 频道与主题。
-
-| 命令 | 说明 |
-| --- | --- |
-| `cryo-zulip init --config <zuliprc> --stream <name> [--topic <topic>] [--history]` | 校验凭据、解析频道并写入 `zulip-sync.json`（凭据复制到 `.cryo/zuliprc`）。 |
-| `cryo-zulip sync [--interval N]` | 启动后台 Zulip 同步系统服务（默认轮询间隔读取 `cryo.toml`，兜底 `5` 秒）。 |
-| `cryo-zulip unsync` | 停止后台同步服务。 |
-| `cryo-zulip pull` | 单次从 Zulip 拉取到 `messages/inbox/`。 |
-| `cryo-zulip push` | 单次将 `messages/outbox/` 推送到 Zulip。 |
-| `cryo-zulip status` | 查看当前 Zulip 同步配置与状态。 |

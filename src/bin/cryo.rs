@@ -81,6 +81,7 @@ enum Commands {
 }
 
 fn main() -> Result<()> {
+    cryochamber::process::init_startup_exe();
     let cli = Cli::parse();
 
     match cli.command {
@@ -141,8 +142,14 @@ fn daemon_responding(dir: &Path) -> bool {
     lifecycle::daemon_responding(dir)
 }
 
-fn terminate_daemon_if_reachable(dir: &Path, cryo_state: &CryoState) -> Result<()> {
-    match lifecycle::stop_daemon_checked(dir, cryo_state)? {
+fn terminate_daemon_if_reachable_locked_with_preflight(
+    dir: &Path,
+    cryo_state: &CryoState,
+    before_destructive: Option<&dyn Fn() -> Result<()>>,
+) -> Result<lifecycle::StoppedDaemonLock> {
+    let locked =
+        lifecycle::stop_daemon_checked_locked_with_preflight(dir, cryo_state, before_destructive)?;
+    match locked.outcome {
         lifecycle::StopOutcome::ConfirmedStopped => {
             if let Some(pid) = cryo_state.pid {
                 println!("Killed daemon (PID {pid}).");
@@ -150,6 +157,12 @@ fn terminate_daemon_if_reachable(dir: &Path, cryo_state: &CryoState) -> Result<(
         }
         lifecycle::StopOutcome::ConfirmedStale => {}
     }
+    Ok(locked)
+}
+
+#[cfg(test)]
+fn terminate_daemon_if_reachable(dir: &Path, cryo_state: &CryoState) -> Result<()> {
+    let _ = terminate_daemon_if_reachable_locked_with_preflight(dir, cryo_state, None)?;
     Ok(())
 }
 
@@ -157,10 +170,23 @@ fn cmd_start(
     agent_override: Option<String>,
     max_session_duration_override: Option<u64>,
 ) -> Result<()> {
-    let dir = cryochamber::work_dir()?;
-    let _lifecycle_lock = lifecycle::acquire_lifecycle_lock(&dir)?;
+    let raw_dir = cryochamber::work_dir()?;
+    // Pin chamber directory identity BEFORE acquiring `.lifecycle.lock` so a
+    // replacement directory swapped in during lock contention cannot be started
+    // without holding its own lifecycle lock (Round 62 P2-1).
+    let dir_pin = lifecycle::ChamberDirPin::capture(&raw_dir)?;
+    let dir = dir_pin.canonical_path();
+    let _lifecycle_lock = lifecycle::acquire_lifecycle_lock(dir)?;
+    dir_pin.verify("after acquiring lifecycle lock")?;
+    let _cancel_guard = if std::env::var("CRYO_NO_SERVICE").is_err() {
+        Some(cryochamber::process::enter_mutation_cancel_guard()?)
+    } else {
+        None
+    };
+    lifecycle::require_valid_project(dir)?;
+    warn_removed_zulip_sync(dir);
     let prepared = lifecycle::prepare_start(
-        &dir,
+        dir,
         StartOptions {
             agent_override,
             max_session_duration_override,
@@ -169,15 +195,22 @@ fn cmd_start(
 
     // Validate agent command using effective agent value
     let exe = std::env::current_exe().context("Failed to resolve cryo executable path")?;
-    lifecycle::validate_agent_command(&prepared.effective_agent, exe.parent())?;
+    lifecycle::validate_agent_command_in_dir(dir, &prepared.effective_agent, exe.parent())?;
 
     // Ensure message dirs exist (needed for inbox watching)
-    MessageStore::new(dir.clone()).ensure_dirs()?;
+    dir_pin.verify("before creating chamber message directories")?;
+    MessageStore::new(dir.to_path_buf()).ensure_dirs()?;
 
-    state::save_state(&state::state_path(&dir), &prepared.state)?;
+    if cryochamber::process::is_mutation_cancelled() {
+        anyhow::bail!(
+            "cryo start interrupted by {} before launching daemon",
+            cryochamber::process::mutation_cancel_signal_name()
+        );
+    }
 
-    let launch_mode = lifecycle::launch_daemon(&dir, &exe)?;
-    lifecycle::wait_for_live_daemon(&dir)?;
+    let launch_mode =
+        lifecycle::save_state_and_launch_daemon_with_pin(&dir_pin, &exe, &prepared.state)?;
+    lifecycle::wait_for_live_daemon_with_pin(&dir_pin, prepared.state.run_id.as_deref())?;
 
     match launch_mode {
         DaemonLaunchMode::BackgroundProcess => {
@@ -195,14 +228,32 @@ fn cmd_start(
 }
 
 fn cmd_daemon() -> Result<()> {
+    cryochamber::hub::paths::validate_xdg_env()?;
     let dir = cryochamber::work_dir()?;
     let daemon = cryochamber::daemon::Daemon::new(dir);
     daemon.run()
 }
 
+fn warn_removed_zulip_sync(dir: &std::path::Path) {
+    write_removed_zulip_sync_notice(dir, &mut std::io::stderr().lock());
+}
+
+fn write_removed_zulip_sync_notice(dir: &std::path::Path, stderr: &mut impl std::io::Write) {
+    if ["zulip-sync.json", ".cryo/zuliprc"]
+        .iter()
+        .any(|name| dir.join(name).symlink_metadata().is_ok())
+    {
+        let _ = writeln!(
+            stderr,
+            "note: Zulip sync has been removed. If you previously enabled it, run `cryo-zulip unsync` in this chamber to stop the legacy service before deleting zulip-sync.json and .cryo/zuliprc."
+        );
+    }
+}
+
 fn cmd_status() -> Result<()> {
     let dir = cryochamber::work_dir()?;
     lifecycle::require_valid_project(&dir)?;
+    warn_removed_zulip_sync(&dir);
 
     let cfg = config::load_config(&config::config_path(&dir))?.unwrap_or_default();
 
@@ -272,10 +323,15 @@ fn cmd_status() -> Result<()> {
 
 fn cmd_restart() -> Result<()> {
     let dir = cryochamber::work_dir()?;
-    lifecycle::require_live_daemon(&dir)?;
+    // Guard BOTH the initial bounded IPC liveness check AND service/direct-spawn
+    // restart, pinning the chamber directory BEFORE IPC so a replacement during
+    // the initial ping can never redirect restart to another chamber
+    // (Round 59 P2-3, Round 62 P3-2, Round 63 P2-1).
+    let _cancel_guard = cryochamber::process::enter_mutation_cancel_guard()?;
+    let (dir_pin, _live_state) = lifecycle::require_live_daemon_with_pin(&dir)?;
 
     let exe = std::env::current_exe().context("Failed to resolve cryo executable path")?;
-    let launch_mode = lifecycle::restart_chamber(&dir, &exe)?;
+    let launch_mode = lifecycle::restart_chamber_with_pin(&dir_pin, &exe)?;
 
     match launch_mode {
         DaemonLaunchMode::BackgroundProcess => println!("Restarted (background process)."),
@@ -330,23 +386,52 @@ fn cmd_ps(kill_all: bool) -> Result<()> {
 }
 
 fn cmd_cancel() -> Result<()> {
-    let dir = cryochamber::work_dir()?;
-    lifecycle::require_valid_project(&dir)?;
-    let _lifecycle_lock = lifecycle::acquire_lifecycle_lock(&dir)?;
+    let raw_dir = cryochamber::work_dir()?;
+    lifecycle::require_valid_project(&raw_dir)?;
+    // Pin chamber directory identity BEFORE acquiring locks or uninstalling
+    // services so swapping another directory into the same pathname during
+    // blocking waits can never cancel or delete the replacement (Round 61 P2-4).
+    let dir_pin = lifecycle::ChamberDirPin::capture(&raw_dir)?;
+    let dir = dir_pin.canonical_path();
+    let _lifecycle_lock = lifecycle::acquire_lifecycle_lock(dir)?;
+    dir_pin.verify("after acquiring lifecycle lock")?;
 
-    // Uninstall system service (launchd/systemd) if installed
-    let service_removed = cryochamber::service::uninstall("daemon", &dir)?;
+    // Scope `MutationCancelGuard` strictly to the OS-service uninstall step so
+    // an interrupt during `systemctl`/`launchctl` kills the helper group and
+    // aborts cleanly, while an interrupt during daemon termination immediately
+    // stops `cryo cancel` before deleting `timer.json` (Round 53 P2-3).
+    let verify_before_uninstall = || dir_pin.verify("before uninstalling daemon service");
+    let service_removed = {
+        let _cancel_guard = cryochamber::process::enter_mutation_cancel_guard()?;
+        let removed = cryochamber::service::uninstall_with_preflight(
+            "daemon",
+            dir,
+            Some(&verify_before_uninstall),
+        )?;
+        if cryochamber::process::is_mutation_cancelled() {
+            anyhow::bail!(
+                "cryo cancel interrupted by {} before removing runtime state",
+                cryochamber::process::mutation_cancel_signal_name()
+            );
+        }
+        removed
+    };
+    dir_pin.verify("after uninstalling daemon service")?;
     if service_removed {
         println!("Service removed.");
     }
 
-    let sp = state::state_path(&dir);
+    // Recover any interrupted `timer.json` CAS isolation when no live daemon
+    // holds `.daemon.lock` so `cryo cancel` handles pre-publish isolated
+    // timers cleanly (Round 82 P2-1).
+    let _ = lifecycle::recover_timer_cas_if_daemon_stopped_in_pin(&dir_pin)?;
+    let sp = state::state_path(dir);
     match state::load_state(&sp)? {
         None => {
-            if lifecycle::is_daemon_lock_held(&dir)? {
+            if lifecycle::is_daemon_lock_held(dir)? {
                 anyhow::bail!(
                     "Refusing to cancel: a live daemon still holds {} with no timer.json.",
-                    lifecycle::daemon_lock_path(&dir).display()
+                    lifecycle::daemon_lock_path(dir).display()
                 );
             }
             if !service_removed {
@@ -354,10 +439,24 @@ fn cmd_cancel() -> Result<()> {
             }
         }
         Some(cryo_state) => {
-            terminate_daemon_if_reachable(&dir, &cryo_state)?;
-            // Only clean up state file once termination/staleness is confirmed.
-            std::fs::remove_file(sp)?;
-            println!("Removed timer.json.");
+            // Hold the exclusive `.daemon.lock` guard across `timer.json`
+            // removal so a concurrently launched replacement daemon cannot have
+            // its state file deleted (Round 58 P2-1), re-verifying directory
+            // identity before stopping and before deleting `timer.json` (Round 61 P2-4).
+            let verify_before_stop = || dir_pin.verify("before terminating chamber daemon");
+            let _daemon_lock = terminate_daemon_if_reachable_locked_with_preflight(
+                dir,
+                &cryo_state,
+                Some(&verify_before_stop),
+            )?;
+            dir_pin.verify("before removing timer.json")?;
+            // Reconcile any post-publish leftover `.cryo-cas-iso-timer.json`
+            // under retained `.daemon.lock` BEFORE deleting `timer.json` so a
+            // cancelled predecessor can never resurrect on next start (Round 82 P2-1).
+            let _ = dir_pin.recover_interrupted_cas_in_pin("timer.json")?;
+            if dir_pin.remove_child_file_if_exists("timer.json")? {
+                println!("Removed timer.json.");
+            }
         }
     }
 
@@ -376,81 +475,128 @@ fn confirm(prompt: &str) -> bool {
 }
 
 fn cmd_clean(force: bool) -> Result<()> {
-    let dir = cryochamber::work_dir()?;
-    lifecycle::require_valid_project(&dir)?;
+    let raw_dir = cryochamber::work_dir()?;
+    lifecycle::require_valid_project(&raw_dir)?;
+    // Pin chamber directory identity BEFORE the interactive confirmation prompt
+    // and locks so replacing the directory while waiting on stdin or locks can
+    // never wipe the replacement directory's runtime files (Round 61 P2-4).
+    let dir_pin = lifecycle::ChamberDirPin::capture(&raw_dir)?;
+    let dir = dir_pin.canonical_path();
 
     if !force && !confirm("Stop daemon and remove all runtime files?") {
         println!("Aborted.");
         return Ok(());
     }
+    dir_pin.verify("after confirmation prompt")?;
 
-    let _lifecycle_lock = lifecycle::acquire_lifecycle_lock(&dir)?;
+    let _lifecycle_lock = lifecycle::acquire_lifecycle_lock(dir)?;
+    dir_pin.verify("after acquiring lifecycle lock")?;
 
-    // Uninstall services (daemon + zulip-sync)
-    if cryochamber::service::uninstall("daemon", &dir)? {
-        println!("Removed daemon service.");
+    // Scope `MutationCancelGuard` strictly to OS-service uninstallation so an
+    // interrupt during daemon termination immediately aborts `cryo clean`
+    // BEFORE deleting `timer.json`, `todo.json`, `messages/`, or `calls/`
+    // (Round 53 P2-3).
+    let verify_before_uninstall = || dir_pin.verify("before uninstalling chamber service");
+    {
+        let _cancel_guard = cryochamber::process::enter_mutation_cancel_guard()?;
+        if cryochamber::service::uninstall_with_preflight(
+            "daemon",
+            dir,
+            Some(&verify_before_uninstall),
+        )? {
+            println!("Removed daemon service.");
+        }
+        if cryochamber::process::is_mutation_cancelled() {
+            anyhow::bail!(
+                "cryo clean interrupted by {} before removing runtime files",
+                cryochamber::process::mutation_cancel_signal_name()
+            );
+        }
     }
-    if cryochamber::service::uninstall("zulip-sync", &dir)? {
-        println!("Removed zulip-sync service.");
-    }
+    dir_pin.verify("after uninstalling chamber service")?;
     // `cryohub` is global and stores its service log in user-level Cryo state,
     // not in a chamber dir. `cryo clean` is chamber-scoped, so it cannot and
     // should not touch hub state. Use `cryohub stop` to remove the hub service.
 
-    // Kill daemon process if still running; refuse destructive cleanup if a
-    // live daemon still owns `.cryo/.daemon.lock` while unreachable on IPC.
-    let sp = state::state_path(&dir);
+    // Kill daemon process if still running and retain exclusive `.daemon.lock`
+    // across destructive runtime file cleanup so a replacement daemon cannot
+    // race in and lose its runtime state (Round 58 P2-1).
+    let sp = state::state_path(dir);
+    let _daemon_lock_guard: Option<lifecycle::StoppedDaemonLock>;
+    let _empty_daemon_lock: Option<cryochamber::persistence::FileLock>;
+    let verify_before_stop = || dir_pin.verify("before terminating chamber daemon");
+    // Reconcile any interrupted `timer.json` CAS isolation before reading
+    // daemon state so `cryo clean` never stalls on an isolated `timer.json`
+    // (Round 81 P1-1, P1-2, Round 82 P2-1).
+    let _ = lifecycle::recover_timer_cas_if_daemon_stopped_in_pin(&dir_pin)?;
     if let Some(cryo_state) = state::load_state(&sp)? {
-        terminate_daemon_if_reachable(&dir, &cryo_state)?;
-    } else if lifecycle::is_daemon_lock_held(&dir)? {
-        anyhow::bail!(
-            "Refusing to clean: a live daemon still holds {} with no timer.json.",
-            lifecycle::daemon_lock_path(&dir).display()
+        _daemon_lock_guard = Some(terminate_daemon_if_reachable_locked_with_preflight(
+            dir,
+            &cryo_state,
+            Some(&verify_before_stop),
+        )?);
+        _empty_daemon_lock = None;
+    } else {
+        _daemon_lock_guard = None;
+        _empty_daemon_lock = Some(
+            cryochamber::persistence::FileLock::try_lock_exclusive_in_existing_dir(
+                dir,
+                &lifecycle::daemon_lock_path(dir),
+            )?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Refusing to clean: a live daemon still holds {} with no timer.json.",
+                    lifecycle::daemon_lock_path(dir).display()
+                )
+            })?,
         );
     }
+    dir_pin.verify("after securing chamber daemon lock")?;
+    let runtime_locks = lifecycle::lock_call_runtime_for_reset(&dir_pin)?;
 
-    // Remove chamber runtime files. Hub logs are user-level Cryo state and are
-    // not part of a chamber clean.
-    let runtime_files = [
-        "timer.json",
-        "todo.json",
-        "cryo.log",
-        "cryo-agent.log",
-        "cryo-zulip-sync.log",
-        "cryo-zulip-sync.pid",
-    ];
+    // Reconcile runtime CAS isolation directories BEFORE deleting canonical
+    // runtime files so previous-generation `todo.json` / `timer.json` can never
+    // be resurrected after `cryo clean` (Round 81 P1-2).
+    let _ = dir_pin.recover_interrupted_cas_in_pin("todo.json")?;
+    let _ = dir_pin.recover_interrupted_cas_in_pin("timer.json")?;
+
+    // Remove chamber runtime files via `dir_pin` so a same-path replacement
+    // can never be mutated. Hub logs are user-level Cryo state and are not
+    // part of a chamber clean.
+    let runtime_files = ["timer.json", "todo.json", "cryo.log", "cryo-agent.log"];
     for name in &runtime_files {
-        let path = dir.join(name);
-        if path.exists() {
-            std::fs::remove_file(&path)?;
+        dir_pin.verify("before removing chamber runtime file")?;
+        if dir_pin.remove_child_file_if_exists(name)? {
             println!("Removed {name}");
         }
     }
 
-    // Remove runtime directories. Keep sync configuration such as
-    // zulip-sync.json and .cryo/zuliprc.
-    let runtime_dirs = ["messages", "calls"];
-    for name in &runtime_dirs {
-        let path = dir.join(name);
-        if path.exists() {
-            std::fs::remove_dir_all(&path)?;
-            println!("Removed {name}/");
-        }
+    if lifecycle::remove_calls_and_rotate_generation(&dir_pin)? {
+        println!("Removed calls/");
+    }
+    dir_pin.verify("before removing chamber messages")?;
+    if let Some(messages_pin) = dir_pin.open_existing_child_dir_pin("messages")? {
+        dir_pin.remove_owned_child_dir_all(&messages_pin, "messages")?;
+        println!("Removed messages/");
     }
 
-    let sock_path = cryochamber::socket::socket_path(&dir);
-    if sock_path.exists() {
-        std::fs::remove_file(&sock_path)?;
-        println!("Removed .cryo/cryo.sock");
-    }
-    let obligation_path = dir.join(".cryo").join("reply-obligation.json");
-    if obligation_path.exists() {
-        std::fs::remove_file(&obligation_path)?;
-        println!("Removed .cryo/reply-obligation.json");
+    dir_pin.verify("before removing chamber socket")?;
+    if let Some(cryo_pin) = dir_pin.open_existing_child_dir_pin(".cryo")? {
+        dir_pin.verify_child_dir_pin(&cryo_pin, ".cryo", "before removing chamber socket")?;
+        if cryo_pin.remove_child_file_if_exists("cryo.sock")? {
+            println!("Removed .cryo/cryo.sock");
+        }
+        dir_pin.verify("before removing reply obligation journal")?;
+        if cryo_pin.remove_child_file_if_exists("reply-obligation.json")? {
+            println!("Removed .cryo/reply-obligation.json");
+        }
     }
     // Keep `.cryo/.lifecycle.lock`, `.cryo/.daemon.lock`, `.cryo/.reset.lock`,
     // and `.cryo/.call-requests.lock` in place — unlinking advisory lock files
     // allows an existing waiter and a subsequent caller to lock different inodes.
+    drop(runtime_locks);
+    drop(_daemon_lock_guard);
+    drop(_empty_daemon_lock);
     drop(_lifecycle_lock);
 
     println!("Clean.");
@@ -491,7 +637,6 @@ fn is_daemon_running(dir: &std::path::Path) -> bool {
 fn cmd_send(body: &str, from: &str, subject: Option<&str>) -> Result<()> {
     let dir = cryochamber::work_dir()?;
     lifecycle::require_valid_project(&dir)?;
-    let store = MessageStore::new(dir.clone());
 
     let subject = subject.unwrap_or_else(|| {
         // Default subject: first line of the body only, so a multi-line send
@@ -505,7 +650,19 @@ fn cmd_send(body: &str, from: &str, subject: Option<&str>) -> Result<()> {
         &first_line[..end]
     });
     let msg = build_inbox_message(from, subject, body);
-    let path = store.send_in(&msg)?;
+    // Capture directory pin and reconcile any interrupted reset BEFORE
+    // capturing the expected generation and acquiring the write guard so
+    // CLI sends cannot adopt a concurrent replacement/reset or be archived
+    // away by a pending reset (Round 80 P1-2, P2-1).
+    let dir_pin = lifecycle::ChamberDirPin::capture(&dir)?;
+    let _ = lifecycle::complete_interrupted_reset_if_any(&dir)?;
+    let expected_gen = lifecycle::chamber_generation_checked(dir_pin.canonical_path())?;
+    let guard = lifecycle::PinnedChamberWriteGuard::acquire_from_pin(&dir_pin, &expected_gen)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let path = MessageStore::write_inbox_in_pin(&guard.dir_pin, &msg)?;
+    guard
+        .verify_after("after sending inbox message")
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     println!(
         "Message sent to {}",
         path.strip_prefix(&dir).unwrap_or(&path).display()

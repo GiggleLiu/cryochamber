@@ -77,7 +77,7 @@ async fn extensionless_paths_fall_back_to_the_spa_entry() {
     // The console has no client-side router, but any extensionless path a
     // user lands on (a pasted link, a reload) must serve the SPA entry — the
     // app then boots to its home — rather than a 404.
-    for uri in ["/c/alpha", "/user_uploads/42/report", "/settings"] {
+    for uri in ["/c/alpha", "/workspace/42/report", "/settings"] {
         let (_ws, _dist, router) = console_router();
         let (status, _, body) = get(router, uri).await;
         assert_eq!(status, StatusCode::OK, "{uri} should serve the SPA entry");
@@ -120,7 +120,7 @@ async fn built_assets_are_served_with_their_content_type() {
 async fn missing_files_do_not_fall_back_to_the_spa_entry() {
     // A hashed asset that is not on disk is a stale cache or a bad build; a
     // 200 with HTML in it would break the module loader instead of saying so.
-    for uri in ["/assets/index-gone.js", "/user_uploads/42/missing.png"] {
+    for uri in ["/assets/index-gone.js", "/workspace/42/missing.png"] {
         let (_ws, _dist, router) = console_router();
         let (status, _, _) = get(router, uri).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{uri} should be a 404");
@@ -308,7 +308,7 @@ async fn a_hub_with_no_console_installed_says_so_instead_of_404ing() {
 fn spa_fallback_covers_extensionless_non_api_paths_only() {
     assert!(is_spa_route("/"));
     assert!(is_spa_route("/c/alpha"));
-    assert!(is_spa_route("/user_uploads/42/report"));
+    assert!(is_spa_route("/workspace/42/report"));
     // A dotted last segment is a file request; a missing file must 404.
     assert!(!is_spa_route("/assets/index-abc123.js"));
     assert!(!is_spa_route("/favicon.ico"));
