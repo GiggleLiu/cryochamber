@@ -13,9 +13,9 @@ Cryohub 支持把**单个休眠舱**分享给合作者或访客，而不会暴�
 | **项目列表** | 全部休眠舱（状态点、下次唤醒、未接来电、已完成/已归档） | 仅受邀休眠舱（含基础运行状态点与下次唤醒时间） | 仅受邀休眠舱（含基础运行状态点与下次唤醒时间） |
 | **房间消息流** | 阅读、发文字、上传文件、查看附件与 `articles/` / `.knowledge/` 产物 | 阅读、发文字、上传文件、查看附件与 `articles/` / `.knowledge/` 产物 | 阅读消息流、共享通话摘要、附件与 `articles/` / `.knowledge/` 产物，并可通过轻量反馈框向所有者提交文字反馈（不唤醒后台智能体） |
 | **语音房间 — 消息与代码** | 实时语音 + 近期消息 + `project_dirs` 与克隆仓库只读 + 联网搜索 | 实时语音 + 近期消息 + `project_dirs` 与克隆仓库只读 + 联网搜索 | 实时语音 + 近期消息 + `project_dirs` 与克隆仓库只读 + 联网搜索 |
-| **语音房间 — 私有上下文与写操作** | `plan.md`、`NOTES.md`、TODOs、实时状态、Git 快照 + `add_todo` + `delegate_to_agent`（通话记入房间摘要） | 仅 `delegate_to_agent`（无私有文档与 `add_todo`；通话记入房间摘要） | 私密临时通话（不写入房间流或逐字稿）；仅通过 `submit_feedback` 向所有者私密留存反馈 |
+| **语音房间 — 私有上下文与写操作** | `AGENTS.md`、TODOs、实时状态、Git 快照 + `add_todo` + `delegate_to_agent`（默认写入房间摘要；通话中点击 **不保存摘要** 可跳过记录） | 仅 `delegate_to_agent`（无私有文档与 `add_todo`；默认写入房间摘要；通话中点击 **不保存摘要** 可跳过记录） | 始终为私密临时通话（不写入房间流或逐字稿）；仅通过 `submit_feedback` 向所有者私密留存反馈 |
 | **智能体主动来电** | 接听、拒接、回拨、忽略未接来电 | 隐藏 | 隐藏 |
-| **⋯ 休眠舱控制** | 启动（Start）、停止、重启、归档、删除、工作区（`Plan · Notes · Todos · Feedback · Log`）、设置 | 隐藏 | 隐藏 |
+| **⋯ 休眠舱控制** | 启动（Start）、停止、重启、归档、重置、删除、工作区（`待办 · 反馈`）、设置（智能体、项目目录、`AGENTS.md`、`agent.log`） | 隐藏 | 隐藏 |
 | **邀请管理** | 创建与撤销链接、查看已授权人员 | 隐藏 | 隐藏 |
 | **顶部 + 按钮** | 打开**新建休眠舱**表单 | 打开引导页：连接已有所有者中心或自建 Cryohub | 打开引导页：连接已有所有者中心或自建 Cryohub |
 
@@ -25,7 +25,7 @@ Cryohub 支持把**单个休眠舱**分享给合作者或访客，而不会暴�
 - 项目列表中展示的基础运行状态（`running` / `agent_running`）与下次唤醒时间。
 - 通过语音助手工具只读检索关联 `project_dirs`（及克隆到休眠舱中的 Git 仓库）内未被忽略的源码文件。
 
-详细状态接口、`plan.md`、`NOTES.md`、TODOs、日志与 Git 快照仍仅对所有者可见。
+详细状态接口、`AGENTS.md`、TODOs、日志与 Git 快照仍仅对所有者可见。
 :::
 
 以上权限由服务端采用**默认拒绝（default-deny）**强制执行：所有者专属接口（生命周期、状态、TODO、访客反馈审阅与处理、令牌管理）对访客返回 `403`，超出授权范围的休眠舱直接返回 `404` 以避免泄露存在性；语音房间 WebSocket 升级通过 Bearer 鉴权接口签发的一次性短时票据验证；访客 SSE 事件流也绝不包含日志、主动来电或其他休眠舱消息。
@@ -44,14 +44,14 @@ Cryohub 支持把**单个休眠舱**分享给合作者或访客，而不会暴�
 
 ### 使用命令行操作
 
-`--chambers` 参数需要传入休眠舱的**规范绝对路径**（或其百分号编码后的 Hub ID）——仅写显示名称无法匹配已注册的休眠舱：
+`--chambers` 参数传入休眠舱名称（slug）或 ID：
 
 ```bash
-# 在休眠舱目录内运行（或直接传入绝对路径）
-cryohub token create --name alice --chambers "$(pwd -P)" --access visitor
+# 创建 Discuss（访客）邀请
+cryohub token create --name alice --chambers my-chamber --access visitor
 
 # 创建 Collaborator（协作）邀请
-cryohub token create --name bob --chambers "$(pwd -P)" --access collaborator
+cryohub token create --name bob --chambers my-chamber --access collaborator
 
 # 列出所有邀请及状态（不打印密钥）
 cryohub token list

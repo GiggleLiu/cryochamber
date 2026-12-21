@@ -13,9 +13,9 @@ Invite links require bearer auth (`public = true`, the default) and a hub addres
 | **Projects list** | All chambers (status dots, next wake, missed calls, Completed / Archived) | Invited chamber(s) only (with basic running dot & next wake) | Invited chamber(s) only (with basic running dot & next wake) |
 | **Room stream** | Read, send text, upload files, open attachments & `articles/` / `.knowledge/` artifacts | Read, send text, upload files, open attachments & `articles/` / `.knowledge/` artifacts | Read stream, shared call summaries, attachments & `articles/` / `.knowledge/` artifacts + lightweight text feedback input (never wakes coding agent) |
 | **Voice Room — room & code** | Full-duplex voice + recent messages + read-only `project_dirs` & cloned repo + web search | Full-duplex voice + recent messages + read-only `project_dirs` & cloned repo + web search | Full-duplex voice + recent messages + read-only `project_dirs` & cloned repo + web search |
-| **Voice Room — private & actions** | `plan.md`, `NOTES.md`, TODOs, live status, Git snapshot + `add_todo` + `delegate_to_agent` (calls recorded to room summary) | `delegate_to_agent` (no private chamber files or `add_todo`; calls recorded to room summary) | Private/ephemeral call (not saved to room stream or transcripts); `submit_feedback` saves private notes for the owner |
+| **Voice Room — private & actions** | `AGENTS.md`, TODOs, live status, Git snapshot + `add_todo` + `delegate_to_agent` (defaults to room summary; tap **No summary** mid-call to keep off-the-record) | `delegate_to_agent` (no private chamber files or `add_todo`; defaults to room summary; tap **No summary** mid-call to keep off-the-record) | Always private/ephemeral call (not saved to room stream or transcripts); `submit_feedback` saves private notes for the owner |
 | **Agent-initiated calls** | Receives rings, answers, declines, calls back, dismisses | Hidden | Hidden |
-| **⋯ Chamber controls** | Start, Stop, Restart, Archive, Delete, Workspace (`Plan · Notes · Todos · Feedback · Log`), Settings | Hidden | Hidden |
+| **⋯ Chamber controls** | Start, Stop, Restart, Archive, Reset, Delete, Workspace (`Todos · Feedback`), Settings (Agent, Project folders, `AGENTS.md`, `agent.log`) | Hidden | Hidden |
 | **Invite management** | Mint & revoke links, inspect people with access | Hidden | Hidden |
 | **+ button** | Opens **New chamber** sheet | Opens guidance sheet to connect or set up your own Cryohub | Opens guidance sheet to connect or set up your own Cryohub |
 
@@ -25,7 +25,7 @@ Inviting someone to a chamber grants read-only access to:
 - Basic chamber liveness (`running` / `agent_running`) and next-wake time shown in the Projects list.
 - Non-ignored source files inside attached `project_dirs` (including any Git repository cloned into the chamber) via Voice Room tools.
 
-The detailed status endpoint, `plan.md`, `NOTES.md`, TODOs, logs, and Git snapshots remain owner-only.
+The detailed status endpoint, `AGENTS.md`, TODOs, logs, and Git snapshots remain owner-only.
 :::
 
 Permissions are enforced server-side with **default-deny routing**: owner-only endpoints (lifecycle, status, TODOs, feedback review/triage, tokens) return `403`, out-of-scope chambers return `404` so chamber existence is not leaked, voice WebSocket upgrades use a single-use ticket minted over the bearer-authenticated API, and guest SSE streams never carry log lines, outbound rings, or messages from other chambers.
@@ -44,14 +44,14 @@ Permissions are enforced server-side with **default-deny routing**: owner-only e
 
 ### From the CLI
 
-Pass the chamber's canonical absolute path (or its percent-encoded hub ID) to `--chambers` — a bare display name does not match a registered chamber:
+Pass the chamber slug or ID to `--chambers`:
 
 ```bash
-# Run from inside the chamber directory (or pass its absolute path)
-cryohub token create --name alice --chambers "$(pwd -P)" --access visitor
+# Mint a Discuss (visitor) invite
+cryohub token create --name alice --chambers my-chamber --access visitor
 
 # Mint a Collaborator invite
-cryohub token create --name bob --chambers "$(pwd -P)" --access collaborator
+cryohub token create --name bob --chambers my-chamber --access collaborator
 
 # List active and revoked invites (never prints secrets)
 cryohub token list

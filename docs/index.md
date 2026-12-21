@@ -34,7 +34,7 @@ features:
 
 ## How it fits together
 
-Cryochamber runs two cooperating layers on your Linux or macOS machine: per-directory **`cryo` daemons** that hibernate and wake your **worker coding agents** (`pi`, `claude`, `codex`, `opencode`, `kimi`, `agy`), and one global **`cryohub`** server that serves the voice-first console, an optional **voice front-desk agent** (`cryohub-voice.toml`), and the native macOS / Android app.
+Cryochamber runs one global **`cryohub`** process on your Linux or macOS machine backed by SQLite (`~/.cryo/cryohub.db`). It supervises all your chambers and **worker coding agents** (`pi`, `claude`, `codex`, `opencode`, `kimi`, `agy`) in-process over a single Unix socket (`hub.sock`), and serves the voice-first console, an optional **voice front-desk agent** (`cryohub-voice.toml`), and the native macOS / Android app.
 
 ![An agent makes a plan, hibernates, wakes at the right time, and chooses its next wake](/images/cryochamber-concept.jpg)
 
@@ -46,7 +46,7 @@ Cryochamber runs two cooperating layers on your Linux or macOS machine: per-dire
   && cryohub setup   # worker agent, optional voice agent, service, Tailscale HTTPS + QR
 ```
 
-*(Or install from crates.io with `cargo install cryochamber`.)* Open the URL or scan the QR code printed by `cryohub setup`, then tap **+** to create and start your first chamber (optionally cloning a Git repository). Or manage chambers from the terminal with `cryo init` and `cryo start`.
+*(Or install from crates.io with `cargo install cryochamber`.)* Open the URL or scan the QR code printed by `cryohub setup`, then tap **+** to create and start your first chamber (optionally cloning a Git repository). Or manage chambers from the terminal with `cryohub ch create`, `cryohub ch ls`, and `cryohub ch send`.
 
 ![Cryochamber voice-first room showing a scientific sweep report, a voice call summary with new TODOs, and the bottom voice dock](/images/voice-room.png)
 

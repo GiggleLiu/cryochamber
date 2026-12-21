@@ -30,7 +30,7 @@ help:
 	@echo "  check-round-trip - Full round-trip test with mr-lazy (daemon, Ctrl-C to stop)"
 	@echo "  check-service - Verify OS service install/uninstall (launchd/systemd)"
 	@echo "  check-mock   - Run mock agent integration tests"
-	@echo "  cli          - Install the cryo CLI locally"
+	@echo "  cli          - Install cryohub and cryo-agent locally"
 	@echo "  console-build  - Build the Agent Console (embedded into cryohub on the next cargo build)"
 	@echo "  app-dev      - Run the native shell against the Vite dev server (requires tauri-cli)"
 	@echo "  app-macos    - Build the macOS app bundle + dmg from the production console build"
@@ -49,9 +49,9 @@ help:
 build:
 	cargo build
 
-# Run all tests
+# Run all tests (including mock-agent supervisor & hub v2 integration tests)
 test:
-	cargo test
+	cargo test --all-features
 
 # Format code
 fmt:
@@ -63,7 +63,7 @@ fmt-check:
 
 # Run clippy
 clippy:
-	cargo clippy --all-targets -- -D warnings
+	cargo clippy --all-targets --all-features -- -D warnings
 
 # Quick check before commit
 check: fmt-check clippy test console-check
@@ -77,7 +77,7 @@ console-check:
 # Generate coverage report (requires: cargo install cargo-llvm-cov)
 coverage:
 	@command -v cargo-llvm-cov >/dev/null 2>&1 || { echo "Installing cargo-llvm-cov..."; cargo install cargo-llvm-cov; }
-	cargo llvm-cov --workspace --html --open
+	cargo llvm-cov --workspace --all-features --html --open
 
 # Compile logo (requires typst)
 logo:
@@ -88,13 +88,15 @@ logo:
 clean:
 	cargo clean
 
-# Remove auto-generated files from examples (cancels running daemons first)
+# Remove example chambers (owned `example-*` slugs only) and any local artifacts
 example-clean:
-	@for dir in examples/chambers/*/; do \
-		if [ -f "$(CURDIR)/$$dir/timer.json" ]; then \
-			cd "$(CURDIR)/$$dir" && $(CURDIR)/target/debug/cryo cancel 2>/dev/null; \
+	@for dir in "$(CURDIR)"/examples/chambers/*/; do \
+		name="example-$$(basename "$$dir")"; \
+		if [ -S "$${CRYO_HOME:-$$HOME/.cryo}/hub.sock" ] && [ -x "$(CURDIR)/target/debug/cryohub" ]; then \
+			"$(CURDIR)/target/debug/cryohub" ch stop "$$name" >/dev/null 2>&1 || true; \
+			"$(CURDIR)/target/debug/cryohub" ch delete "$$name" >/dev/null 2>&1 || true; \
 		fi; \
-	done; true
+	done
 	rm -f examples/chambers/*/CLAUDE.md examples/chambers/*/AGENTS.md
 	rm -f examples/chambers/*/*.log examples/chambers/*/*.json
 	rm -rf examples/chambers/*/messages examples/chambers/*/.cryo
@@ -158,39 +160,44 @@ app-android:
 app-check:
 	cd app/src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 
-# Run an example
+# Run an example chamber via cryohub (assumes cryohub is running, or start via `make example-hub`).
+# Example chambers are namespaced as `example-<basename>` so they never collide with user chambers.
 # Usage: make example DIR=examples/chambers/mr-lazy
 #        make example DIR=examples/chambers/chess-by-mail AGENT=claude
 example: build
 	@if [ -z "$(DIR)" ]; then echo "Usage: make example DIR=examples/chambers/mr-lazy"; exit 1; fi
-	@if [ -f "$(DIR)/timer.json" ]; then (cd "$(DIR)" && $(CURDIR)/target/debug/cryo cancel 2>/dev/null); fi; \
-	cd "$(DIR)" && rm -rf .cryo timer.json cryo.log cryo-agent.log messages AGENTS.md CLAUDE.md && \
-	$(CURDIR)/target/debug/cryo init --agent "$(AGENT)" && $(CURDIR)/target/debug/cryo start --agent "$(AGENT)" && \
-	cd "$(CURDIR)" && $(CURDIR)/target/debug/cryohub start --foreground
+	@set -e; \
+	NAME="example-$$(basename "$(DIR)")"; \
+	INSTR="$(DIR)/AGENTS.md"; \
+	[ -f "$$INSTR" ] || INSTR="$(DIR)/plan.md"; \
+	CH_DIR="$${CRYO_HOME:-$$HOME/.cryo}/chambers/$$NAME"; \
+	$(CURDIR)/target/debug/cryohub ch stop "$$NAME" >/dev/null 2>&1 || true; \
+	$(CURDIR)/target/debug/cryohub ch delete "$$NAME" >/dev/null 2>&1 || true; \
+	$(CURDIR)/target/debug/cryohub ch create "$$NAME" --agent "$(AGENT)" --instructions "$$INSTR" --no-start; \
+	for f in "$(DIR)"/*; do \
+		base=$$(basename "$$f"); \
+		case "$$base" in plan.md|AGENTS.md|cryo.toml|CLAUDE.md) continue ;; esac; \
+		[ -e "$$f" ] && cp -R "$$f" "$$CH_DIR/"; \
+	done; \
+	$(CURDIR)/target/debug/cryohub ch start "$$NAME"
 
-# Start all bundled examples and register them for global Cryohub.
+# Start all bundled examples inside the running Cryohub (namespaced as `example-<name>`).
 # Usage: make example-start-all
 #        make example-start-all AGENT=claude
 example-start-all: build
 	@set -e; \
 	for dir in "$(CURDIR)"/examples/chambers/*/; do \
-		name=$$(basename "$$dir"); \
-		echo "=== Starting example: $$name ==="; \
-		if [ -f "$$dir/timer.json" ]; then \
-			(cd "$$dir" && "$(CURDIR)"/target/debug/cryo cancel 2>/dev/null || true); \
-		fi; \
-		cd "$$dir"; \
-		"$(CURDIR)"/target/debug/cryo init --agent "$(AGENT)"; \
-		"$(CURDIR)"/target/debug/cryo start --agent "$(AGENT)"; \
+		echo "=== Starting example: $$(basename "$$dir") ==="; \
+		$(MAKE) --no-print-directory example DIR="$$dir" AGENT="$(AGENT)"; \
 	done
 
-# Stop a running example
+# Stop a running example chamber (`example-<basename>` only; never touches user chambers)
 # Usage: make example-cancel DIR=examples/chambers/chess-by-mail
 example-cancel:
-	cd "$(DIR)" && $(CURDIR)/target/debug/cryo cancel
+	@if [ -z "$(DIR)" ]; then echo "Usage: make example-cancel DIR=examples/chambers/chess-by-mail"; exit 1; fi
+	@$(CURDIR)/target/debug/cryohub ch stop "example-$$(basename "$(DIR)")"
 
-# Start global cryohub in the foreground. Examples appear after they have been
-# registered with `cryo start`, for example by running `make example DIR=...`.
+# Start global cryohub in the foreground.
 # Usage: make example-hub
 #        make example-hub PORT=8080
 PORT ?= 8765
@@ -198,161 +205,78 @@ PORT ?= 8765
 example-hub: build
 	$(CURDIR)/target/debug/cryohub start --foreground --port $(PORT)
 
-# Quick smoke test: force one agent wakeup cycle
+# Quick smoke test: run one agent wakeup cycle in a completely isolated temp environment
 # Usage: make check-agent                 # check default (pi)
 #        make check-agent AGENT=claude    # check claude
 AGENT ?= pi
-CHECK_TIMEOUT ?= 3000
+CHECK_TIMEOUT ?= 120
 
 check-agent: build
-	@TMPDIR=$$(mktemp -d /tmp/cryo-check-XXXXXX); \
-	cp examples/chambers/mr-lazy/plan.md "$$TMPDIR/plan.md"; \
-	cd "$$TMPDIR" && $(CURDIR)/target/debug/cryo init --agent "$(AGENT)"; \
-	echo "=== Agent Health Check ==="; \
-	echo "Agent: $(AGENT)"; \
-	echo ""; \
-	cd "$$TMPDIR" && $(CURDIR)/target/debug/cryo start \
-		--agent "$(AGENT)" \
-		--max-session-duration $(CHECK_TIMEOUT) 2>&1; \
-	RC=$$?; \
-	if [ $$RC -ne 0 ]; then \
-		echo "FAIL: cryo start failed (exit code $$RC)"; \
-		rm -rf "$$TMPDIR"; \
-		exit 1; \
-	fi; \
-	echo ""; \
-	echo "=== Session Log (Ctrl-C to stop) ==="; \
-	trap 'cd "'"$$TMPDIR"'" && '"$(CURDIR)"'/target/debug/cryo cancel 2>/dev/null; rm -rf "'"$$TMPDIR"'"; exit 0' INT TERM; \
-	cd "$$TMPDIR" && $(CURDIR)/target/debug/cryo watch --all; \
-	cd "$$TMPDIR" && $(CURDIR)/target/debug/cryo cancel 2>/dev/null; \
-	rm -rf "$$TMPDIR"
-
-# Full round-trip test with mr-lazy example (daemon mode)
-# Runs until plan completes or Ctrl-C, then cleans up.
-# Usage: make check-round-trip                 # check default (pi)
-#        make check-round-trip AGENT=claude    # check claude
-check-round-trip: build
-	@echo "=== Round-Trip Test (mr-lazy) ==="
-	@PROG=$$(echo "$(AGENT)" | awk '{print $$1}'); \
-	echo "Agent:   $(AGENT)"; \
-	echo "Timeout: $(CHECK_TIMEOUT)s"; \
-	echo ""; \
-	echo "1. Checking if $$PROG is in PATH..."; \
-	if command -v "$$PROG" >/dev/null 2>&1; then \
-		echo "   OK: $$(command -v $$PROG)"; \
-	else \
-		echo "   FAIL: '$$PROG' not found in PATH"; exit 1; \
-	fi; \
-	echo ""; \
-	echo "2. Starting mr-lazy daemon..."; \
+	@set -eu; \
 	TMPDIR=$$(mktemp -d /tmp/cryo-check-XXXXXX); \
-	cp examples/chambers/mr-lazy/plan.md "$$TMPDIR/plan.md"; \
-	cd "$$TMPDIR" && $(CURDIR)/target/debug/cryo init --agent "$(AGENT)"; \
-	cd "$$TMPDIR" && $(CURDIR)/target/debug/cryo start \
-		--agent "$(AGENT)" \
-		--max-session-duration $(CHECK_TIMEOUT) 2>&1; \
-	RC=$$?; \
-	echo ""; \
-	if [ $$RC -ne 0 ]; then \
-		echo "   FAIL: cryo daemon failed to start (exit code $$RC)"; \
-		echo "   Last 10 lines of log:"; \
-		tail -10 "$$TMPDIR/cryo.log" 2>/dev/null | sed 's/^/   | /' || echo "   (no log)"; \
+	mkdir -p "$$TMPDIR/home" "$$TMPDIR/cryo" "$$TMPDIR/xdg-config" "$$TMPDIR/xdg-state"; \
+	HUB_LOG="$$TMPDIR/cryohub.log"; \
+	HUB_PID=""; \
+	cleanup() { \
+		rc=$$?; \
+		if [ -n "$$HUB_PID" ]; then \
+			kill "$$HUB_PID" 2>/dev/null || true; \
+			wait "$$HUB_PID" 2>/dev/null || true; \
+		fi; \
+		if [ "$$rc" -ne 0 ] && [ -f "$$HUB_LOG" ]; then \
+			echo "=== cryohub log ===" >&2; cat "$$HUB_LOG" >&2; \
+		fi; \
 		rm -rf "$$TMPDIR"; \
+		exit "$$rc"; \
+	}; \
+	trap cleanup INT TERM EXIT; \
+	echo "=== Agent Health Check (isolated $$TMPDIR) ==="; \
+	echo "Agent: $(AGENT)"; \
+	HOME="$$TMPDIR/home" CRYO_HOME="$$TMPDIR/cryo" XDG_CONFIG_HOME="$$TMPDIR/xdg-config" XDG_STATE_HOME="$$TMPDIR/xdg-state" CRYO_NO_SERVICE=1 \
+		$(CURDIR)/target/debug/cryohub start --foreground --no-public --host 127.0.0.1 --port 0 >"$$HUB_LOG" 2>&1 & \
+	HUB_PID=$$!; \
+	ready=0; \
+	for _ in $$(seq 1 50); do \
+		if [ -S "$$TMPDIR/cryo/hub.sock" ]; then ready=1; break; fi; \
+		kill -0 "$$HUB_PID" 2>/dev/null || break; \
+		sleep 0.1; \
+	done; \
+	if [ "$$ready" -ne 1 ]; then echo "ERROR: cryohub failed to bind hub.sock" >&2; exit 1; fi; \
+	HOME="$$TMPDIR/home" CRYO_HOME="$$TMPDIR/cryo" XDG_CONFIG_HOME="$$TMPDIR/xdg-config" XDG_STATE_HOME="$$TMPDIR/xdg-state" \
+		$(CURDIR)/target/debug/cryohub ch create mr-lazy --agent "$(AGENT)" --instructions examples/chambers/mr-lazy/plan.md; \
+	HOME="$$TMPDIR/home" CRYO_HOME="$$TMPDIR/cryo" XDG_CONFIG_HOME="$$TMPDIR/xdg-config" XDG_STATE_HOME="$$TMPDIR/xdg-state" \
+		$(CURDIR)/target/debug/cryohub ch send mr-lazy "Smoke check: reply with one short line and hibernate."; \
+	deadline=$$(( $$(date +%s) + $(CHECK_TIMEOUT) )); \
+	replied=0; \
+	while [ $$(date +%s) -lt "$$deadline" ]; do \
+		out=$$(HOME="$$TMPDIR/home" CRYO_HOME="$$TMPDIR/cryo" XDG_CONFIG_HOME="$$TMPDIR/xdg-config" XDG_STATE_HOME="$$TMPDIR/xdg-state" \
+			$(CURDIR)/target/debug/cryohub ch receive mr-lazy --no-mark-read 2>/dev/null || true); \
+		if printf '%s\n' "$$out" | grep -q '\[agent\]'; then \
+			echo "$$out"; \
+			replied=1; \
+			break; \
+		fi; \
+		sleep 1; \
+	done; \
+	if [ "$$replied" -ne 1 ]; then \
+		echo "ERROR: timed out after $(CHECK_TIMEOUT)s waiting for agent reply" >&2; \
+		HOME="$$TMPDIR/home" CRYO_HOME="$$TMPDIR/cryo" XDG_CONFIG_HOME="$$TMPDIR/xdg-config" XDG_STATE_HOME="$$TMPDIR/xdg-state" \
+			$(CURDIR)/target/debug/cryohub ch log mr-lazy --tail 40 >&2 || true; \
 		exit 1; \
 	fi; \
-	echo "   OK: Daemon started. Watching log (Ctrl-C to stop)..."; \
-	echo ""; \
-	trap 'echo ""; echo "Stopping daemon..."; cd "'"$$TMPDIR"'" && '"$(CURDIR)"'/target/debug/cryo cancel 2>/dev/null; rm -rf "'"$$TMPDIR"'"; echo "=== Done ==="; exit 0' INT TERM; \
-	cd "$$TMPDIR" && $(CURDIR)/target/debug/cryo watch --all; \
-	echo ""; \
-	cd "$$TMPDIR" && $(CURDIR)/target/debug/cryo cancel 2>/dev/null; \
-	rm -rf "$$TMPDIR"; \
-	echo "=== Round-trip test done ==="
+	echo "=== Agent health check passed ==="
 
+# Full round-trip test with mr-lazy example via v2 cryohub
+check-round-trip: check-agent
 
-# Verify OS service install/uninstall lifecycle (launchd on macOS, systemd on Linux)
-# This test installs a real service, verifies it runs, cancels it, and cleans up.
-# Usage: make check-service
-#        make check-service AGENT="opencode run"
-check-service: build
-	@echo "=== Service Lifecycle Check ==="
-	@echo "Platform: $$(uname -s)"
-	@echo ""
-	@echo "1. Setting up test project..."
-	@TMPDIR=$$(mktemp -d /tmp/cryo-check-svc-XXXXXX); \
-	cp examples/chambers/mr-lazy/plan.md "$$TMPDIR/plan.md"; \
-	cd "$$TMPDIR" && $(CURDIR)/target/debug/cryo init --agent "$(AGENT)"; \
-	echo "   OK: $$TMPDIR"; \
-	echo ""; \
-	echo "2. Installing daemon service (cryo start)..."; \
-	cd "$$TMPDIR" && $(CURDIR)/target/debug/cryo start \
-		--agent "/bin/sh -c 'sleep 600'" \
-		--max-session-duration 600 2>&1; \
-	RC=$$?; \
-	if [ $$RC -ne 0 ]; then \
-		echo "   FAIL: cryo start failed (exit $$RC)"; \
-		rm -rf "$$TMPDIR"; exit 1; \
-	fi; \
-	echo "   OK: service installed"; \
-	echo ""; \
-	echo "3. Verifying service is running..."; \
-	sleep 2; \
-	if [ "$$(uname -s)" = "Darwin" ]; then \
-		SVC_FILE=$$(ls -t ~/Library/LaunchAgents/com.cryo.daemon.*.plist 2>/dev/null | head -1); \
-		if [ -n "$$SVC_FILE" ]; then \
-			echo "   OK: plist found: $$(basename $$SVC_FILE)"; \
-		else \
-			echo "   FAIL: no launchd plist found"; \
-			cd "$$TMPDIR" && $(CURDIR)/target/debug/cryo cancel 2>/dev/null; \
-			rm -rf "$$TMPDIR"; exit 1; \
-		fi; \
-	else \
-		SVC_FILE=$$(ls -t ~/.config/systemd/user/com.cryo.daemon.*.service 2>/dev/null | head -1); \
-		if [ -n "$$SVC_FILE" ]; then \
-			echo "   OK: unit found: $$(basename $$SVC_FILE)"; \
-		else \
-			echo "   FAIL: no systemd unit found"; \
-			cd "$$TMPDIR" && $(CURDIR)/target/debug/cryo cancel 2>/dev/null; \
-			rm -rf "$$TMPDIR"; exit 1; \
-		fi; \
-	fi; \
-	PID=$$(cd "$$TMPDIR" && cat timer.json 2>/dev/null | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('pid',''))" 2>/dev/null); \
-	if [ -n "$$PID" ] && kill -0 "$$PID" 2>/dev/null; then \
-		echo "   OK: daemon process alive (PID $$PID)"; \
-	else \
-		echo "   WARN: daemon PID not found in timer.json (may still be starting)"; \
-	fi; \
-	echo ""; \
-	echo "4. Cancelling (cryo cancel)..."; \
-	cd "$$TMPDIR" && $(CURDIR)/target/debug/cryo cancel 2>&1; \
-	RC=$$?; \
-	if [ $$RC -ne 0 ]; then \
-		echo "   FAIL: cryo cancel failed (exit $$RC)"; \
-		rm -rf "$$TMPDIR"; exit 1; \
-	fi; \
-	echo "   OK: cancelled"; \
-	echo ""; \
-	echo "5. Verifying service removed..."; \
-	if [ -e "$$SVC_FILE" ]; then \
-		echo "   FAIL: service file still exists: $$SVC_FILE"; \
-		rm -rf "$$TMPDIR"; exit 1; \
-	else \
-		echo "   OK: service file removed ($$SVC_FILE)"; \
-	fi; \
-	rm -rf "$$TMPDIR"; \
-	echo ""; \
-	echo "=== Service lifecycle check passed ==="; \
-	echo ""; \
-	echo "To test reboot persistence, run manually:"; \
-	echo "  cd /tmp/cryo-reboot-test && cryo init && cryo start --agent '/bin/sh -c sleep 999'"; \
-	echo "  # Reboot your machine"; \
-	echo "  # After reboot, verify:"; \
-	echo "  #   macOS:  launchctl list | grep com.cryo"; \
-	echo "  #   Linux:  systemctl --user status com.cryo.daemon.*"
+# Verify global Cryohub OS service lifecycle safely via isolated integration tests
+# (never overwrites or uninstalls a live production cryohub service)
+check-service:
+	cargo test --test cli_hub -- cryohub_status cryohub_stop cryohub_restart round49_p3_5
 
-# Run mock agent scenario tests (no external agent required)
+# Run supervisor + mock agent scenario tests (no external agent required)
 check-mock:
-	cargo test --test mock_agent_tests -- --nocapture --test-threads=1
+	cargo test --features mock-agent --test supervisor_tests --test hub_v2_tests -- --nocapture
 
 # Build VitePress documentation (English + Chinese -> docs/.vitepress/dist/)
 docs:

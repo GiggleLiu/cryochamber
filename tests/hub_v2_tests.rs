@@ -44,8 +44,21 @@ impl VoiceProviderFactory for DummyVoiceFactory {
         _params: VoiceSessionParams,
     ) -> BoxFuture<'_, anyhow::Result<ProviderHandle>> {
         Box::pin(async {
-            let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::channel::<ProviderCommand>(8);
-            let (_ev_tx, event_rx) = tokio::sync::mpsc::channel::<ProviderEvent>(8);
+            let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<ProviderCommand>(8);
+            let (ev_tx, event_rx) = tokio::sync::mpsc::channel::<ProviderEvent>(8);
+            tokio::spawn(async move {
+                let _ = ev_tx
+                    .send(ProviderEvent::Ready {
+                        session_id: Some("dummy".to_string()),
+                    })
+                    .await;
+                let _keep_open = ev_tx;
+                while let Some(cmd) = cmd_rx.recv().await {
+                    if matches!(cmd, ProviderCommand::Close) {
+                        break;
+                    }
+                }
+            });
             Ok(ProviderHandle {
                 cmd_tx,
                 event_rx,
@@ -1287,5 +1300,209 @@ async fn v2_push_sqlite_and_cryohub_ch_cli_end_to_end() {
         "expected helpful offline hint, got: {stderr}"
     );
 
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn v2_voice_no_summary_toggle_and_visitor_privacy_lock() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+    let h = V2TestHarness::new(true);
+    let (st, _) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/new",
+            &h.owner_token,
+            Some(json!({ "name": "alpha", "start": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Mint Collaborator + Visitor tokens scoped to alpha.
+    let (st, collab_res) = h
+        .req_json(
+            Method::POST,
+            "/api/tokens",
+            &h.owner_token,
+            Some(json!({ "name": "collab1", "chambers": ["alpha"], "access": "collaborator" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let collab_tok = collab_res["token"].as_str().unwrap().to_string();
+
+    let (st, visitor_res) = h
+        .req_json(
+            Method::POST,
+            "/api/tokens",
+            &h.owner_token,
+            Some(json!({ "name": "visitor1", "chambers": ["alpha"], "access": "visitor" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let visitor_tok = visitor_res["token"].as_str().unwrap().to_string();
+
+    // Serve router on ephemeral localhost TCP port so we can connect real WebSockets.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = h.router.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    async fn read_until_type(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        want: &str,
+    ) -> Value {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let frame = tokio::time::timeout_at(deadline, ws.next())
+                .await
+                .expect("ws read timed out")
+                .expect("ws closed unexpectedly")
+                .expect("ws error");
+            if let WsMsg::Text(txt) = frame {
+                if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                    if val.get("type").and_then(Value::as_str) == Some(want) {
+                        return val;
+                    }
+                }
+            }
+        }
+    }
+
+    // 1. Collaborator defaults to summary ON, toggles "No summary" (`set_recording: false`) -> zero summary/transcript.
+    let (st, ticket) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/alpha/voice/ticket",
+            &collab_tok,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "ticket={ticket}");
+    let ws_url = format!("ws://{addr}{}", ticket["ws_path"].as_str().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let ready = read_until_type(&mut ws, "ready").await;
+    assert_eq!(ready["can_act"], true);
+    assert_eq!(ready["recorded"], true);
+
+    ws.send(WsMsg::Text(
+        json!({ "type": "note", "text": "Off-the-record brainstorming" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    ws.send(WsMsg::Text(
+        json!({ "type": "set_recording", "record": false, "req_id": 1 })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let rec_state = read_until_type(&mut ws, "recording_state").await;
+    assert_eq!(rec_state["record"], false);
+    assert_eq!(rec_state["req_id"], 1);
+
+    ws.send(WsMsg::Text(json!({ "type": "hangup" }).to_string().into()))
+        .await
+        .unwrap();
+    let summary = read_until_type(&mut ws, "summary_ready").await;
+    assert_eq!(summary["message_id"], "");
+
+    let ch = h.db.resolve_chamber("alpha").unwrap().unwrap();
+    assert!(
+        !ch.dir_path.join("calls").exists(),
+        "no transcript directory should be created for No summary call"
+    );
+    assert!(
+        h.db.list_messages("alpha", None).unwrap().is_empty(),
+        "no call_summary should be inserted for No summary call"
+    );
+
+    // 2. Visitor attempting to turn recording ON stays locked to false.
+    let (st, v_ticket) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/alpha/voice/ticket",
+            &visitor_tok,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let v_url = format!("ws://{addr}{}", v_ticket["ws_path"].as_str().unwrap());
+    let (mut v_ws, _) = tokio_tungstenite::connect_async(&v_url).await.unwrap();
+    let v_ready = read_until_type(&mut v_ws, "ready").await;
+    assert_eq!(v_ready["can_act"], false);
+    assert_eq!(v_ready["recorded"], false);
+
+    v_ws.send(WsMsg::Text(
+        json!({ "type": "note", "text": "Visitor private question" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    v_ws.send(WsMsg::Text(
+        json!({ "type": "set_recording", "record": true, "req_id": 7 })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let v_rec = read_until_type(&mut v_ws, "recording_state").await;
+    assert_eq!(v_rec["record"], false);
+    assert_eq!(v_rec["req_id"], 7);
+
+    v_ws.send(WsMsg::Text(json!({ "type": "hangup" }).to_string().into()))
+        .await
+        .unwrap();
+    let v_summary = read_until_type(&mut v_ws, "summary_ready").await;
+    assert_eq!(v_summary["message_id"], "");
+    assert!(h.db.list_messages("alpha", None).unwrap().is_empty());
+
+    // 3. Collaborator keeping default summary ON archives transcript + saves call_summary.
+    let (st, c2_ticket) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/alpha/voice/ticket",
+            &collab_tok,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let c2_url = format!("ws://{addr}{}", c2_ticket["ws_path"].as_str().unwrap());
+    let (mut c2_ws, _) = tokio_tungstenite::connect_async(&c2_url).await.unwrap();
+    let _ = read_until_type(&mut c2_ws, "ready").await;
+
+    c2_ws
+        .send(WsMsg::Text(
+            json!({ "type": "note", "text": "Default recorded note" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    c2_ws
+        .send(WsMsg::Text(json!({ "type": "hangup" }).to_string().into()))
+        .await
+        .unwrap();
+    let c2_summary = read_until_type(&mut c2_ws, "summary_ready").await;
+    assert!(
+        !c2_summary["message_id"].as_str().unwrap().is_empty(),
+        "default collaborator call must save summary: {c2_summary}"
+    );
+    let msgs = h.db.list_messages("alpha", None).unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(
+        msgs[0].kind,
+        cryochamber::db::messages::MessageKind::CallSummary
+    );
+    assert!(ch.dir_path.join("calls").is_dir());
+
+    server.abort();
     h.shutdown().await;
 }

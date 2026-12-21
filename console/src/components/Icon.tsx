@@ -154,6 +154,23 @@ export const StopCircle = (p: IconProps) => (
   </Svg>
 )
 
+export const FileText = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M14 2.5H7a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7.5z" />
+    <path d="M14 2.5v5h5" />
+    <path d="M9 13h6M9 17h4" />
+  </Svg>
+)
+
+export const FileTextOff = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M14 2.5H7.5M19 14V7.5L14 2.5v5h5" />
+    <path d="M5 7.5v12a2 2 0 0 0 2 2h10a2 2 0 0 0 1.4-.6" />
+    <path d="M9 17h4" />
+    <path d="M2 2l20 20" />
+  </Svg>
+)
+
 /**
  * The product mark: a chat bubble containing a shell prompt. The app is a
  * conversation you type commands into, so the glyph says exactly that — and

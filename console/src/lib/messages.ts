@@ -269,6 +269,10 @@ export const en = {
   'call.handedOffChip': 'Handed off to chamber agent · {note}',
   'call.visitorPrivateNotice':
     'Private call — not saved to the room. Share feedback anytime for the owner.',
+  'call.noSummaryNotice':
+    'Summary off — no transcript or summary will be saved unless re-enabled before hang-up (delegated tasks and TODOs still run).',
+  'call.recordingToggleFailed':
+    "Couldn't update summary setting — this hub may not support toggling it.",
   'call.timeLimitNotice': 'Call reached the session time limit. Summary saved to the room.',
   'call.timeLimitPrivate': 'Call reached the session time limit.',
   'call.disconnectedWithReason': 'Call disconnected ({reason}). Summary saved to the room.',
@@ -304,6 +308,10 @@ export const en = {
   'call.note': 'Note',
   'call.interruptAria': 'Interrupt agent',
   'call.interrupt': 'Interrupt',
+  'call.summary': 'Summary',
+  'call.noSummary': 'No summary',
+  'call.disableSummaryAria': 'Skip saving call summary',
+  'call.enableSummaryAria': 'Save call summary',
   'call.cardsAria': 'Toggle visual cards',
   'call.cards': 'Cards',
   'call.cardsUnread': 'Cards ({count})',
@@ -910,6 +918,9 @@ export const zh: Record<MessageKey, string> = {
   'call.handedOff': '已转交后台智能体',
   'call.handedOffChip': '已转交后台智能体 · {note}',
   'call.visitorPrivateNotice': '私密通话——不会保存到房间记录。如需向所有者留言，请随时口述反馈。',
+  'call.noSummaryNotice':
+    '已关闭摘要——挂断前未重新开启将不保存逐字稿与摘要（已派发的任务与待办仍会执行）。',
+  'call.recordingToggleFailed': '无法切换摘要设置——当前 Hub 可能不支持此开关。',
   'call.timeLimitNotice': '已达单次通话时长上限，摘要已保存到房间。',
   'call.timeLimitPrivate': '已达单次通话时长上限。',
   'call.disconnectedWithReason': '通话已断开（{reason}），摘要已保存到房间。',
@@ -945,6 +956,10 @@ export const zh: Record<MessageKey, string> = {
   'call.note': '便笺',
   'call.interruptAria': '打断助手',
   'call.interrupt': '打断',
+  'call.summary': '保存摘要',
+  'call.noSummary': '不保存摘要',
+  'call.disableSummaryAria': '本次通话不保存摘要',
+  'call.enableSummaryAria': '保存本次通话摘要',
   'call.cardsAria': '切换视觉卡片',
   'call.cards': '卡片',
   'call.cardsUnread': '卡片 ({count})',

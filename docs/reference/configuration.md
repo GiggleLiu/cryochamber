@@ -1,51 +1,22 @@
 # Configuration
 
-Cryochamber uses three TOML files:
+Cryochamber uses two host-wide TOML files plus one SQLite database (`$CRYO_HOME/cryohub.db`, default `~/.cryo/cryohub.db`):
 
-- **`cryo.toml`** — per-chamber configuration inside each chamber directory.
 - **`cryohub.toml`** — host-wide Cryohub settings (`~/.config/cryo/cryohub.toml`).
 - **`cryohub-voice.toml`** — host-wide Voice Room & outbound-call secrets/settings (`~/.config/cryo/cryohub-voice.toml`, mode `0600`).
+- **Per-chamber settings** (`agent`, `max_session_duration`, `project_dirs`, `watch_dirs`, optional provider env) are stored directly in `cryohub.db`. Standing instructions live in `<chamber>/AGENTS.md`.
 
-Existing configs can still contain `zulip_poll_interval`. [Stop the legacy sync service](/deploy/self-hosting#zulip-migration) before deleting `zulip-sync.json` and `.cryo/zuliprc`.
+## Chamber settings & provider env {#provider}
 
-## `cryo.toml`
-
-Created by `cryo init` or the Console's **+ New chamber** sheet:
-
-```toml
-agent = "pi"                     # Agent command (pi, claude, codex, opencode, kimi, agy, ...)
-max_session_duration = 3600      # Session timeout in seconds (0 = no timeout)
-watch_dirs = ["messages/inbox"]  # Directories watched for reactive wake ([] disables)
-project_dirs = []                # External repos/folders exposed read-only to voice & prompt
-
-# Optional environment injected into every spawned agent session
-[provider]
-name = "anthropic"
-env = { ANTHROPIC_API_KEY = "sk-ant-..." }
-```
+When creating a chamber via the Console's **+ New chamber** sheet (`agent`, optional Git repo, optional Provider API key / model) or `cryohub ch create` (`--agent`, `--attach`, `--watch`, `--git`, `--instructions`, `--no-start`), Cryohub stores per-chamber settings in `cryohub.db`. Stopped v0.4 chambers (`cryo.toml`) are migrated automatically on first boot (stop running legacy daemons with `cryo cancel` before upgrading):
 
 | Field | Default | Description |
 | --- | --- | --- |
-| `agent` | `"pi"` | Agent runner command on `PATH` (or custom command string). New chambers inherit `default_agent` from `cryohub.toml` unless overridden. Can also be changed from **⋯ Chamber controls → Settings → Agent** (rewrites `cryo.toml` and applies on next restart; if the chamber was launched with `cryo start --agent ...`, that CLI override persists in `timer.json` across restarts until you `cryo cancel` and start fresh without `--agent`). |
-| `max_session_duration` | `3600` | Maximum duration in seconds per session (`0` disables timeout). Paused while a `hibernate --linger` reply window is parked. |
-| `watch_dirs` | `["messages/inbox"]` | Directories watched via OS filesystem notifications to wake the agent reactively. Relative to the chamber directory unless absolute; `[]` disables reactive wake. |
-| `project_dirs` | `[]` | External codebases or project paths associated with this chamber. Visible to the chamber agent prompt and exposed strictly read-only (`.gitignore` + secret-file filtered) to the Voice Room assistant for both owners and invited guests (Git snapshots remain owner-only). Shown read-only in Chamber Settings. |
-
-### `[provider]` {#provider}
-
-Single active provider profile whose `env` map is injected into every spawned agent process (note: `PATH` is reserved and ignored in `[provider].env` so the daemon always resolves agent binaries from the host/service `PATH`):
-
-```toml
-[provider]
-name = "anthropic"
-env = { ANTHROPIC_API_KEY = "sk-ant-...", OPENCODE_MODEL = "claude-sonnet-4-20250514" }
-```
-
-::: warning Keep secrets out of Git
-`cryo init` gitignores `.cryo/`, not `cryo.toml`. If you version-control a chamber directory, either add `cryo.toml` to `.gitignore` or export API keys in the host environment instead of writing them into `[provider].env`.
-:::
-
-*(Legacy `[[providers]]` arrays are still parsed with a deprecation warning using the first entry only; migrate to `[provider]`.)*
+| `agent` | host `default_agent` (`"pi"`) | Agent runner command on `PATH` (or custom command string). Set via Console **+ New chamber** or `cryohub ch create --agent`, and changeable anytime from **⋯ Chamber controls → Settings → Agent** (applies on next restart). |
+| `max_session_duration` | `3600` | Maximum duration in seconds per session (`0` disables timeout; inherited from migrated v0.4 `cryo.toml`). Paused while a `hibernate --linger` reply window is parked. |
+| `project_dirs` | `[]` | Attached external codebases (`cryohub ch create --attach <dir>` or cloned repo). Visible to the chamber agent prompt and exposed strictly read-only (`.gitignore` + secret-file filtered) to the Voice Room assistant for both owners and invited guests (Git snapshots remain owner-only). |
+| `watch_dirs` | `[]` | Optional external directories (`cryohub ch create --watch <dir>`) monitored via OS filesystem notifications to wake the agent reactively. Internal messages and TODOs wake via in-process SQLite notifications without filesystem watchers. |
+| Provider env | *(optional)* | Single active provider env map configured via the Console's **+ New chamber → Provider** section (or migrated from v0.4 `[provider]`), injected into every spawned agent process (`PATH` is reserved and ignored so binaries always resolve from the host/service `PATH`). |
 
 ## `cryohub.toml`
 
@@ -67,7 +38,7 @@ public_hosts = ["agents.example.com"]
 | `host` | `"127.0.0.1"` | Bind address. Open mode (`public = false`) refuses non-loopback binds. |
 | `port` | `8765` | TCP port. |
 | `chamber_root` | `~/.cryo/chambers` | Directory where chambers created via the Console's **+ New chamber** sheet live. |
-| `default_agent` | `"pi"` | Host-wide default runner for new chambers (Console and plain `cryo init`). Existing chambers keep their own `cryo.toml`. Updating it in Console Settings takes effect immediately without a hub restart. |
+| `default_agent` | `"pi"` | Host-wide default runner for new chambers (Console and `cryohub ch create`). Existing chambers keep their saved runner in `cryohub.db`. Updating it in Console Settings takes effect immediately without a hub restart. |
 | `public` | `true` | Enforce bearer-token auth on REST/SSE `/api` routes (browser Voice Room WebSocket upgrades use a 30-second single-use ticket minted over `/api`). Only cleared explicitly via `cryohub start --no-public`. |
 | `owner_name` | `"human"` | Sender name stamped on owner messages in public mode. |
 | `public_hosts` | `[]` | Additional `Host` header values accepted by Cryohub's DNS-rebinding guard (required for Tailscale Serve or Caddy hostnames). |
@@ -135,13 +106,14 @@ urgent_bypasses_quiet_hours = false
 
 Restart Cryohub (`cryohub restart`) after editing `cryohub-voice.toml`.
 
-## CLI overrides & config vs. state
+## Runtime files & environment
 
-Flags passed to `cryo start` (e.g. `cryo start --agent claude --max-session-duration 1800`) override `cryo.toml` for that run only and are stored in `timer.json`, leaving `cryo.toml` untouched.
+Set `CRYO_HOME` (default `~/.cryo`) to relocate the hub database, Unix socket, and managed chamber directories:
 
-| File | Scope | Persists across `cryo cancel` |
-| --- | --- | :---: |
-| `cryo.toml` | Per-chamber configuration | Yes |
-| `timer.json` | Runtime PID lock, session counter, CLI overrides | No |
-| `cryohub.toml` | Host-wide Cryohub configuration | Yes |
-| `cryohub-voice.toml` | Host-wide voice & outbound-call secrets (`0600`) | Yes |
+| Path | Scope | Purpose |
+| --- | --- | --- |
+| `$CRYO_HOME/cryohub.db` | Global (mode `0600`) | SQLite WAL store for chambers, messages, TODOs, feedback, calls, tokens, and push subscriptions |
+| `$CRYO_HOME/hub.sock` | Global (mode `0600`) | Single Unix domain socket for `cryo-agent` and `cryohub ch` IPC |
+| `$CRYO_HOME/chambers/<slug>/` | Per chamber | `AGENTS.md`, `attachments/`, `calls/`, `articles/`, `.knowledge/`, `repo/`, `agent.log` |
+| `~/.config/cryo/cryohub.toml` | Global | Host-wide Cryohub network & default settings |
+| `~/.config/cryo/cryohub-voice.toml` | Global (mode `0600`) | Host-wide voice & outbound-call secrets |

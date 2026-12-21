@@ -201,7 +201,7 @@ jobs:
           CC_aarch64_unknown_linux_musl: musl-gcc
         run: |
           cargo build --release --locked --target "${{ matrix.target }}" \
-            --bin cryo --bin cryohub --bin cryo-agent
+            --bin cryohub --bin cryo-agent
 
       - name: Package tarball and SHA-256 checksum
         env:
@@ -212,7 +212,7 @@ jobs:
           pkg_name="cryochamber-${GITHUB_REF_NAME}-${TARGET}"
           staging="$(mktemp -d)/${pkg_name}"
           mkdir -p "$staging"
-          for bin in cryo cryohub cryo-agent; do
+          for bin in cryohub cryo-agent; do
             cp "target/${TARGET}/release/${bin}" "${staging}/${bin}"
             chmod 755 "${staging}/${bin}"
           done
@@ -220,7 +220,7 @@ jobs:
 
           if [ "$NATIVE_SMOKE" = "true" ]; then
             expected_ver="${GITHUB_REF_NAME#v}"
-            for bin in cryo cryohub cryo-agent; do
+            for bin in cryohub cryo-agent; do
               actual_ver="$("${staging}/${bin}" --version)"
               expected_out="${bin} ${expected_ver}"
               if [ "$actual_ver" != "$expected_out" ]; then
@@ -229,13 +229,13 @@ jobs:
               fi
             done
           elif [ "$TARGET" = "x86_64-apple-darwin" ]; then
-            for bin in cryo cryohub cryo-agent; do
+            for bin in cryohub cryo-agent; do
               file -b "${staging}/${bin}" | grep -q "x86_64"
               lipo -archs "${staging}/${bin}" | grep -qw "x86_64"
             done
           fi
           if [ "$IS_MUSL" = "true" ]; then
-            for bin in cryo cryohub cryo-agent; do
+            for bin in cryohub cryo-agent; do
               if ! file "${staging}/${bin}" | grep -qiE "statically linked|static-pie linked"; then
                 echo "::error::${bin} is not statically linked"
                 exit 1

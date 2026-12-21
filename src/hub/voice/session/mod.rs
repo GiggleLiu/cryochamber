@@ -568,6 +568,7 @@ pub async fn run_voice_session(
     let mut retained_transcript_chars = 0usize;
     let mut notes_sent = 0usize;
     let mut warned_cap = false;
+    let mut record_call = can_act;
     let mut client_alive = true;
     let mut uplink_odd_byte: Option<u8> = None;
     let mut downlink_odd_byte: Option<u8> = None;
@@ -620,6 +621,41 @@ pub async fn run_voice_session(
                                         ProviderCommand::CancelResponse,
                                     )
                                     .await;
+                                }
+                                "set_recording" => {
+                                    let req_id = val.get("req_id").and_then(Value::as_u64);
+                                    let ack = if can_act {
+                                        if let Some(enabled) =
+                                            val.get("record").and_then(Value::as_bool)
+                                        {
+                                            record_call = enabled;
+                                            let mut body = json!({
+                                                "type": "recording_state",
+                                                "record": record_call,
+                                            });
+                                            if let Some(id) = req_id {
+                                                body["req_id"] = json!(id);
+                                            }
+                                            Some(body)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        let mut body = json!({
+                                            "type": "recording_state",
+                                            "record": false,
+                                        });
+                                        if let Some(id) = req_id {
+                                            body["req_id"] = json!(id);
+                                        }
+                                        Some(body)
+                                    };
+                                    if let Some(ack) = ack {
+                                        if !client_out.send_critical_json(&ack) {
+                                            client_alive = false;
+                                            break "client writer stalled";
+                                        }
+                                    }
                                 }
                                 "note" => {
                                     let raw_note = val
@@ -1140,11 +1176,11 @@ pub async fn run_voice_session(
         g.finalize_now().await;
     }
 
-    let summary_event = if !can_act {
-        // Visitor (Discuss-only) calls are private/ephemeral: never archive
-        // verbatim transcripts under `calls/` or publish shared Call Summaries
-        // into `messages/outbox/`. Explicit visitor notes persist privately
-        // for the owner via `submit_feedback` -> `.cryo/feedback.json`.
+    let summary_event = if !record_call {
+        // Off-the-record call (always for Discuss-only Visitors, or when an
+        // Owner / Collaborator toggled "No summary"): never archive verbatim
+        // transcripts under `calls/` or publish shared Call Summaries. Explicit
+        // visitor notes persist privately via `submit_feedback`.
         client_alive
             .then(|| json!({ "type": "summary_ready", "message_id": "", "reason": exit_reason }))
     } else if skip_unanswered_outbound_summary {

@@ -34,7 +34,7 @@ features:
 
 ## 整体架构
 
-Cryochamber 在你的 Linux 或 macOS 机器上由两层协同工作：按目录运行的 **`cryo` 守护进程**（负责驱动 `pi`、`claude`、`codex`、`opencode`、`kimi`、`agy` 等**后台执行智能体**休眠与唤醒），以及全局唯一的 **`cryohub` 服务**（提供语音优先网页控制台、可选的**前台语音智能体** `cryohub-voice.toml` 以及 macOS / Android 原生应用）。
+Cryochamber 在你的 Linux 或 macOS 机器上以全局唯一的 **`cryohub`** 进程运行，使用内置 SQLite（`~/.cryo/cryohub.db`）统一持久化状态，在进程内托管所有休眠舱及其**后台执行智能体**（`pi`、`claude`、`codex`、`opencode`、`kimi`、`agy`），通过单个 Unix 套接字（`hub.sock`）通信，并提供语音优先网页控制台、可选的**前台语音智能体**（`cryohub-voice.toml`）以及 macOS / Android 原生应用。
 
 ![智能体制定计划、进入休眠、在合适时机醒来并自主决定下一次唤醒时间](/images/cryochamber-concept.jpg)
 
@@ -46,7 +46,7 @@ Cryochamber 在你的 Linux 或 macOS 机器上由两层协同工作：按目录
   && cryohub setup   # 引导配置执行智能体、可选语音智能体、服务及 Tailscale HTTPS / 二维码
 ```
 
-*（也可以通过 `cargo install cryochamber` 从 crates.io 安装。）* 打开 `cryohub setup` 打印的链接或扫描二维码，点击顶部 **+** 即可创建并启动第一个休眠舱（支持直接克隆 Git 仓库）；也可以在终端中使用 `cryo init` 和 `cryo start` 管理。
+*（也可以通过 `cargo install cryochamber` 从 crates.io 安装。）* 打开 `cryohub setup` 打印的链接或扫描二维码，点击顶部 **+** 即可创建并启动第一个休眠舱（支持直接克隆 Git 仓库）；也可以在终端中使用 `cryohub ch create`、`cryohub ch ls` 和 `cryohub ch send` 管理。
 
 ![Cryochamber 语音优先房间：展示科研扫描报告、含新增待办的通话摘要卡片以及底部语音工具栏](/images/voice-room.png)
 

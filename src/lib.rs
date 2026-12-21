@@ -6,7 +6,6 @@ pub mod call_request;
 pub mod chamber_status;
 pub mod channel;
 pub mod config;
-pub mod daemon;
 pub mod daemon_client;
 pub mod db;
 pub mod feedback;

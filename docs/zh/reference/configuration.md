@@ -1,51 +1,22 @@
 # 配置参考
 
-Cryochamber 使用三个 TOML 配置文件：
+Cryochamber 使用两个宿主机级 TOML 配置文件加一个 SQLite 数据库（`$CRYO_HOME/cryohub.db`，默认 `~/.cryo/cryohub.db`）：
 
-- **`cryo.toml`** —— 位于各休眠舱目录内的单舱配置。
 - **`cryohub.toml`** —— 宿主机全局中心配置（`~/.config/cryo/cryohub.toml`）。
 - **`cryohub-voice.toml`** —— 宿主机语音房间与主动来电密钥/配置（`~/.config/cryo/cryohub-voice.toml`，权限 `0600`）。
+- **单舱配置**（`agent`、`max_session_duration`、`project_dirs`、`watch_dirs`、可选 Provider 环境变量）直接存储在 `cryohub.db` 中；常驻指令存放在 `<chamber>/AGENTS.md`。
 
-旧版 `zulip_poll_interval` 字段仍可读取。删除 `zulip-sync.json` 和 `.cryo/zuliprc` 前，请先[停用旧版同步服务](/zh/deploy/self-hosting#zulip-migration)。
+## 单舱配置与 Provider 环境变量 {#provider}
 
-## `cryo.toml`
-
-由 `cryo init` 或控制台的 **+ New chamber** 表单自动创建：
-
-```toml
-agent = "pi"                     # 智能体命令（pi, claude, codex, opencode, kimi, agy, ...）
-max_session_duration = 3600      # 单次会话超时秒数（0 表示不限）
-watch_dirs = ["messages/inbox"]  # 触发即时唤醒的监控目录（[] 关闭监听）
-project_dirs = []                # 关联的外部代码目录（语音助手与提示词只读可见）
-
-# 可选：注入到每次智能体会话进程的环境变量
-[provider]
-name = "anthropic"
-env = { ANTHROPIC_API_KEY = "sk-ant-..." }
-```
+通过控制台的 **+ 新建休眠舱**（支持 `agent`、可选 Git 仓库、可选 Provider API Key / 模型）或 `cryohub ch create`（支持 `--agent`、`--attach`、`--watch`、`--git`、`--instructions`、`--no-start`）创建休眠舱时，Cryohub 会将单舱配置持久化到 `cryohub.db`。已停止的 v0.4 休眠舱（`cryo.toml`）会在首次启动时自动迁移（升级前请先用 `cryo cancel` 停止旧版守护进程）：
 
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
-| `agent` | `"pi"` | `PATH` 上可执行的智能体运行器命令（支持自定义参数）。新建休眠舱默认继承 `cryohub.toml` 的 `default_agent`；也可在 **⋯ Chamber controls → Settings → Agent** 修改（会重写 `cryo.toml`，下次重启生效；若该休眠舱启动时传入了 `cryo start --agent ...`，写入 `timer.json` 的 CLI 覆盖会在重启间保持，需先 `cryo cancel` 再不带 `--agent` 重新启动）。 |
-| `max_session_duration` | `3600` | 单次会话最长运行秒数（`0` 不限）。在 `hibernate --linger` 回复窗口停留期间暂停计时。 |
-| `watch_dirs` | `["messages/inbox"]` | 通过操作系统文件事件监听的目录列表，出现新文件即唤醒智能体。非绝对路径相对休眠舱目录解析；设为 `[]` 关闭即时唤醒。 |
-| `project_dirs` | `[]` | 关联的外部项目或代码仓库路径。会出现在后台智能体提示词中，并以严格只读模式（遵循 `.gitignore` 与敏感文件过滤）同时开放给所有者及受邀访客的语音助手（Git 快照仅所有者可见）。在休眠舱设置页只读展示。 |
-
-### `[provider]` {#provider}
-
-单个活动 Provider 配置，其 `env` 映射会在每次派生智能体进程时注入环境（注意：`PATH` 为保留变量，在 `[provider].env` 中会被忽略，守护进程始终使用宿主机/服务的 `PATH` 解析智能体可执行文件）：
-
-```toml
-[provider]
-name = "anthropic"
-env = { ANTHROPIC_API_KEY = "sk-ant-...", OPENCODE_MODEL = "claude-sonnet-4-20250514" }
-```
-
-::: warning 请勿将密钥提交到 Git
-`cryo init` 默认忽略 `.cryo/`，但不会忽略 `cryo.toml`。若要对休眠舱目录做版本控制，请将 `cryo.toml` 加入 `.gitignore`，或改为直接在宿主机环境变量中导出 API Key。
-:::
-
-*（旧版 `[[providers]]` 数组目前仍向后兼容读取首项并输出弃用警告，请迁移为单 `[provider]`。）*
+| `agent` | 宿主机 `default_agent`（`"pi"`） | `PATH` 上可执行的智能体运行器命令（支持自定义参数），可在控制台 **+ 新建休眠舱** 或 `cryohub ch create --agent` 中指定，也可随时在 **⋯ 休眠舱控制 → 设置 → 智能体** 修改（下次重启生效）。 |
+| `max_session_duration` | `3600` | 单次会话最长运行秒数（`0` 不限；兼容迁移自旧版 `cryo.toml` 的值）。在 `hibernate --linger` 回复窗口停留期间暂停计时。 |
+| `project_dirs` | `[]` | 关联的外部代码目录（`cryohub ch create --attach <dir>` 或克隆的仓库）。会出现在后台智能体提示词中，并以严格只读模式（遵循 `.gitignore` 与敏感文件过滤）同时开放给所有者及受邀访客的语音助手（Git 快照仅所有者可见）。 |
+| `watch_dirs` | `[]` | 可选的外部监控目录（`cryohub ch create --watch <dir>`），出现文件变更时唤醒智能体。内部消息与待办均通过进程内 SQLite 通知即时唤醒，无需文件监听。 |
+| Provider 环境变量 | *（可选）* | 通过控制台 **+ 新建休眠舱 → Provider** 折叠区配置的单一 Provider 环境变量（或迁移自旧版 `[provider]`），会在每次派生智能体进程时注入环境（`PATH` 为保留变量并被忽略，始终使用宿主机/服务的 `PATH` 解析可执行文件）。 |
 
 ## `cryohub.toml`
 
@@ -67,7 +38,7 @@ public_hosts = ["agents.example.com"]
 | `host` | `"127.0.0.1"` | 监听地址。免鉴权模式（`public = false`）拒绝非回环地址。 |
 | `port` | `8765` | 监听端口。 |
 | `chamber_root` | `~/.cryo/chambers` | 通过控制台 **+ New chamber** 创建休眠舱的默认根目录。 |
-| `default_agent` | `"pi"` | 宿主机新建休眠舱的默认运行器（控制台与 `cryo init` 共用），不影响既有休眠舱。在控制台设置页修改后立即生效，无需重启。 |
+| `default_agent` | `"pi"` | 宿主机新建休眠舱的默认运行器（控制台与 `cryohub ch create` 共用），不影响既有休眠舱。在控制台设置页修改后立即生效，无需重启。 |
 | `public` | `true` | 对 REST/SSE `/api` 接口强制启用 Bearer 鉴权（浏览器语音房间 WebSocket 升级使用通过 `/api` 签发的 30 秒一次性票据），仅通过 `cryohub start --no-public` 显式关闭。 |
 | `owner_name` | `"human"` | 公开模式下所有者发送消息时写入的发件人名称。 |
 | `public_hosts` | `[]` | 额外允许的 `Host` 请求头白名单（配合 Tailscale Serve 或 Caddy 反向代理必填）。 |
@@ -135,13 +106,14 @@ urgent_bypasses_quiet_hours = false
 
 编辑 `cryohub-voice.toml` 后运行 `cryohub restart` 生效。
 
-## 命令行覆盖与配置/状态区分
+## 运行时文件与环境变量
 
-传给 `cryo start` 的参数（如 `cryo start --agent claude --max-session-duration 1800`）仅对本次运行生效并保存在 `timer.json`，不会修改 `cryo.toml`。
+设置 `CRYO_HOME`（默认 `~/.cryo`）可自定义数据库、Unix 套接字与托管休眠舱目录的存放位置：
 
-| 文件 | 作用域 | `cryo cancel` 后保留 |
-| --- | --- | :---: |
-| `cryo.toml` | 单个休眠舱配置 | 是 |
-| `timer.json` | 运行时 PID 锁、会话计数、命令行临时覆盖 | 否 |
-| `cryohub.toml` | 宿主机全局 Cryohub 配置 | 是 |
-| `cryohub-voice.toml` | 宿主机语音与来电密钥配置（`0600`） | 是 |
+| 路径 | 作用域 | 用途 |
+| --- | --- | --- |
+| `$CRYO_HOME/cryohub.db` | 全局（权限 `0600`） | SQLite WAL 存储：休眠舱、消息、待办、反馈、来电、令牌与推送订阅 |
+| `$CRYO_HOME/hub.sock` | 全局（权限 `0600`） | `cryo-agent` 与 `cryohub ch` 共用的单一 Unix 域套接字 |
+| `$CRYO_HOME/chambers/<slug>/` | 单舱 | `AGENTS.md`、`attachments/`、`calls/`、`articles/`、`.knowledge/`、`repo/`、`agent.log` |
+| `~/.config/cryo/cryohub.toml` | 全局 | 宿主机全局网络与默认设置 |
+| `~/.config/cryo/cryohub-voice.toml` | 全局（权限 `0600`） | 宿主机语音与主动来电密钥配置 |

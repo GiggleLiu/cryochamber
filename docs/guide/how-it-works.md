@@ -10,23 +10,26 @@ Cron wakes on a fixed schedule whether or not anything changed. Cryochamber hand
 - **Adaptive cadence.** The agent adjusts its own wake schedule to the situation — every 15 minutes during an active benchmark or PR review, once a week while waiting on external feedback.
 - **Escalation when it matters.** When a blocking decision cannot wait, the agent can ring you directly with `cryo-agent call`.
 
-## A chamber is a directory
+## One global hub, one SQLite database, clean chamber folders
 
-Every chamber is a plain directory on disk. `cryo init` creates:
+Cryochamber runs a single global `cryohub` process per user (`$CRYO_HOME`, default `~/.cryo`):
 
-- **`plan.md`** — the operator's brief (goal, tasks, constraints). Read by the agent at the start of every session; editable anytime from disk or **⋯ → Workspace → Plan**.
-- **`NOTES.md`** — the agent's working memory across sessions. Read and written directly by the agent; shown read-only in the Console so human edits never clobber agent state.
-- **`cryo.toml`** — chamber configuration: `agent` command, `max_session_duration`, `watch_dirs`, linked `project_dirs`, and optional `[provider]` environment variables.
+- **`~/.cryo/cryohub.db`** — SQLite (WAL) database storing every chamber's config, sessions, messages, TODOs, visitor feedback, call requests, bearer tokens, and Web Push subscriptions in ACID transactions.
+- **`~/.cryo/hub.sock`** — single mode-`0600` Unix domain socket serving both session-authenticated worker IPC (`cryo-agent`) and same-UID local CLI commands (`cryohub ch`).
+- **`~/.cryo/chambers/<slug>/`** — lean per-chamber workspace holding only real files:
+  - **`AGENTS.md`** — optional standing instructions (injected straight into the wake prompt; editable from disk or **⋯ → Settings → Instructions (AGENTS.md)**).
+  - **`attachments/`**, **`calls/`**, **`articles/`**, **`.knowledge/`**, and optional cloned **`repo/`**.
+  - **`agent.log`** — raw worker stdout/stderr for maintainer diagnostics.
 
-At runtime, the daemon maintains state alongside them: `timer.json` (PID and session counter), `todo.json` (scheduled wakes), `cryo.log` (structured events), `cryo-agent.log` (raw runner output), `messages/inbox/` and `messages/outbox/`, and `.cryo/cryo.sock` (agent IPC socket).
+External repositories you link via `--attach` (`project_dirs`) stay completely untouched — Cryochamber never drops runtime files into your Git repos.
 
 ## The session loop
 
 ```text
-daemon wakes agent            ← earliest pending TODO due, or watch_dirs / inbox event
+hub supervisor wakes agent    ← earliest pending TODO due, inbound message, or watch_dirs
         │
         ▼
-agent reads plan.md + NOTES.md
+prompt carries AGENTS.md + TODO list + inbox notice
         │
         ▼
 runs tools, code, analysis
@@ -38,21 +41,21 @@ cryo-agent send "..."         ← visible message in the room stream (never sile
 cryo-agent todo add ... --at  ← declares the next wake time
         │
         ▼
-cryo-agent hibernate          ← optional reply window (--linger), then daemon sleeps
+cryo-agent hibernate          ← optional reply window (--linger), then supervisor sleeps
         │
         └────────────────── next trigger ──────────────────┘
 ```
 
-1. **Demand-driven wakes.** The daemon wakes an agent on startup, when a pending TODO reaches its `--at` timestamp, or when a file lands in `watch_dirs` (default `["messages/inbox"]`). If a scheduled timer fires with no due TODO and an empty inbox, no session is spawned.
-2. **Structured IPC (`cryo-agent`).** The spawned agent communicates with the daemon through `cryo-agent` commands over `.cryo/cryo.sock` (`receive`, `dialog`, `send`, `todo`, `call`, `hibernate`). Raw stdout/stderr goes to `cryo-agent.log` for diagnostics.
-3. **Reply window (`--linger`).** When the agent calls `cryo-agent hibernate`, it passes an optional `--linger <seconds>` hint (default `300`, `0` sleeps immediately). If you reply while the window is open, the same running session handles the follow-up immediately; otherwise the daemon sleeps until the next TODO or inbox message.
+1. **Demand-driven wakes.** Each running chamber is a lightweight async task inside `cryohub` that wakes on startup, when a pending TODO reaches its `--at` timestamp, on an inbound message commit, or when an explicitly configured external `watch_dirs` folder changes. No filesystem polling is used for internal state.
+2. **Session-scoped IPC (`cryo-agent`).** Every spawned worker receives `CRYO_HUB_SOCK` and a per-session 256-bit `CRYO_SESSION_TOKEN` to invoke `cryo-agent` (`receive`, `dialog`, `send`, `todo`, `call`, `hibernate`). Raw stdout/stderr appends to `agent.log`.
+3. **Reply window (`--linger`).** When the agent calls `cryo-agent hibernate`, it passes an optional `--linger <seconds>` hint (default `300`, `0` sleeps immediately). If a reply arrives while parked, the supervisor wakes the same running session instantaneously via an in-process `Notify`.
 
-## Four daemon guarantees
+## Four chamber guarantees
 
-1. **Every wake produces a visible message.** If an agent exits without calling `cryo-agent send`, the daemon posts a `from: cryochamber` fallback summary so a session is never silent.
-2. **Every inbox message is answered.** Even if the agent crashes mid-session, the daemon posts a fallback reply or interruption notice. Clean `hibernate` is refused while unread inbox mail exists.
-3. **Every TODO is honoured.** If a session crashes after claiming a due TODO, the daemon marks the original attempt done and schedules a new `(attempt k)` retry TODO with exponential backoff (`2^k` minutes, capped at 1 day).
-4. **Claims are terminal.** Claimed inbox messages are archived immediately into `messages/inbox/archive/` and never silently replayed; if a hard stop interrupted external side effects, startup writes an interruption notice so you decide whether to resend.
+1. **Every wake produces a visible message.** If an agent exits without calling `cryo-agent send`, the supervisor posts a `from: cryochamber` fallback summary so a session is never silent.
+2. **Every inbox message is answered.** Even if the agent crashes mid-session, the supervisor commits a fallback reply or interruption notice atomically in SQLite. Clean `hibernate` is refused while unread inbox mail exists.
+3. **Every TODO is honoured.** If a session crashes after claiming a due TODO, the supervisor marks the original attempt done and inserts a new `(attempt k)` retry TODO with exponential backoff (`2^k` minutes, capped at 1 day).
+4. **Claims are terminal.** Claimed inbox messages are marked consumed immediately in SQLite and never silently replayed; on crash recovery, startup writes an interruption notice so you decide whether to resend.
 
 ## Two-agent architecture: front desk vs. engineer
 
@@ -78,11 +81,11 @@ When Voice Rooms are enabled, each chamber separates **low-latency conversation*
 ```
 
 - **Why split the roles?** A realtime voice model is fast and conversational, but should not run arbitrary shell commands mid-sentence. Giving it read-only visibility plus `add_todo` and `delegate_to_agent` lets you discuss results naturally while walking, queue concrete tasks, and let the full coding agent execute safely in the background.
-- **Shared memory:** Finished Owner and Collaborator voice calls write a **Call Summary** (with newly created TODOs listed explicitly) back into the room stream, so both you and the chamber agent see the exact outcome on the next session. Discuss-only visitor calls stay private and unrecorded unless the visitor explicitly leaves feedback.
+- **Shared memory (with one-tap opt-out):** Finished Owner and Collaborator voice calls default to writing a **Call Summary** (with newly created TODOs listed explicitly) back into the room stream, so both you and the chamber agent see the exact outcome on the next session. Tap **No summary** on the call screen anytime before hanging up to keep a call off the record. Discuss-only visitor calls are always private and unrecorded unless the visitor explicitly leaves feedback.
 
 ## Workspace & controls
 
-Inside any chamber, **⋯ Chamber controls** (owner-only) gives you lifecycle actions (**Start**, **Stop**, **Restart**, **Archive**, **Delete**) plus two views:
+Inside any chamber, **⋯ Chamber controls** (owner-only, badged when visitor feedback is waiting) gives you lifecycle actions (**Start**, **Stop**, **Restart**, **Archive**, **Reset**, **Delete**) plus two streamlined views:
 
-- **Workspace** — unified five-tab page: **Plan** (editable `plan.md`), **Notes** (read-only `NOTES.md`), **Todos** (pending, active, completed), **Feedback** (visitor suggestions with one-click promote to TODO or dismiss), and **Log** (session count, last summary, daily digests, live log tail).
-- **Settings** — switch the chamber's **Agent** runner (takes effect on next restart) and inspect linked **Project folders** (`project_dirs`, read-only).
+- **Workspace** — actionable two-tab page: **Todos** (pending, active, completed) and **Feedback** (visitor suggestions with atomic one-click promote to TODO or dismiss).
+- **Settings** — switch the chamber's **Agent** runner (takes effect on next restart), inspect linked **Project folders** (`project_dirs`), edit standing **Instructions (`AGENTS.md`)**, and view maintainer **Diagnostics (`agent.log`)**.

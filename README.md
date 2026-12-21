@@ -44,18 +44,15 @@ cryohub setup
 
 Open the URL it shows (or scan the QR code when remote HTTPS is configured) — bearer auth is on by default. If you ever opt out with `--no-public`, remove the reverse-proxy route first (e.g. `tailscale serve --https=443 off`, or `tailscale serve reset` to clear all Serve routes) and remove remote `public_hosts` so an unauthenticated hub is never exposed remotely.
 
-You can create chambers from the Agent Console, or from the terminal (plain `cryo init` uses the host `default_agent` configured above, or pass `--agent <runner>` to override for one chamber):
+You can create and manage chambers from the Agent Console, or from the terminal with `cryohub ch` (`cryohub chamber`):
 
 ```bash
-mkdir my-chamber && cd my-chamber
-cryo init                  # uses host default_agent (or pass --agent claude)
-# Edit plan.md to describe the goal before starting the agent.
-cryo start
+cryohub ch create my-chamber --attach ~/code/my-project --agent claude
+cryohub ch ls
+cryohub ch send my-chamber "Run the overnight benchmark suite"
 ```
 
-If your AI agent supports custom skills, you can skip the manual `plan.md` step: open the agent in the chamber directory and ask it to invoke the [make-plan skill](.claude/skills/make-plan/SKILL.md), which walks you through setup interactively.
-
-Cryohub runs once per user, discovers chambers on this machine, and serves the **Agent Console** — a voice-first mobile and desktop UI for live voice rooms, messages, attachments, plans, TODOs, notes, logs, and lifecycle controls. It is embedded in the `cryohub` binary; there is nothing else to install.
+Cryohub runs once per user as a single process with an embedded SQLite WAL database (`~/.cryo/cryohub.db`), supervises every chamber in-process, and serves the **Agent Console** — a voice-first mobile and desktop UI for live voice rooms, messages, attachments, TODOs, visitor feedback, standing instructions (`AGENTS.md`), diagnostics, and lifecycle controls. It is embedded in the `cryohub` binary; there is nothing else to install.
 
 → **Documentation:** <https://giggleliu.github.io/cryochamber/>  
 → **CLI reference:** <https://giggleliu.github.io/cryochamber/reference/cli.html>  
@@ -65,7 +62,7 @@ Cryohub runs once per user, discovers chambers on this machine, and serves the *
 
 The Agent Console is what `cryohub` serves — usable directly in a browser, installed as a phone PWA (Android + iOS), or wrapped in the native **Cryochamber app** (Android APK on [GitHub Releases](https://github.com/GiggleLiu/cryochamber/releases), plus macOS builds).
 
-- **Voice-first rooms**: switch between live 1-on-1 voice calls (Doubao-Seed-Realtime via `cryohub-voice.toml`) and text chat from a single bottom dock. The voice assistant acts as a live front desk with read-only access to the chamber, linked `project_dirs`, Git status, and web search, can record follow-up TODOs (`add_todo`) or hand heavy engineering tasks to the chamber agent (`delegate_to_agent`), and posts a shared call summary with **New TODOs** back to the room stream.
+- **Voice-first rooms**: switch between live 1-on-1 voice calls (Doubao-Seed-Realtime via `cryohub-voice.toml`) and text chat from a single bottom dock. The voice assistant acts as a live front desk with read-only access to the chamber, linked `project_dirs`, Git status, and web search, can record follow-up TODOs (`add_todo`) or hand heavy engineering tasks to the chamber agent (`delegate_to_agent`), and posts a shared call summary with **New TODOs** back to the room stream (or tap **No summary** mid-call for an off-the-record discussion).
 - **Agent-initiated calls (`cryo-agent call`)**: when a chamber agent gets blocked or needs a fast decision, it can ring you directly. Receive rings in an open browser, via **Web Push** in a browser/iOS PWA, or via native **background call ringing** in the Android app (even while minimized or locked), with automatic missed-call text summaries if you cannot pick up.
 - **Scoped invites**: share a single chamber with a **Discuss** (read-only voice/chat) or **Collaborate** (voice + agent actions) invite link, and revoke access instantly.
 - **Multi-hub native app**: hold multiple owner and invite links across hubs, pin self-signed TLS certificates, store tokens in OS-protected storage (Android Keystore / macOS Keychain), and receive native background call rings on Android — see [Apps & browser](https://giggleliu.github.io/cryochamber/deploy/apps.html).
@@ -83,8 +80,8 @@ Public mode puts every `/api` route behind a bearer token; the console's own pag
 
 - **Agent-guided hibernation**: the agent decides when to wake next instead of running on a fixed cron schedule.
 - **Voice Rooms & agent-initiated calls**: talk live to your chamber with a voice-first mobile dock, let agents ring you with `cryo-agent call`, and get background ringing plus missed-call summaries.
-- **Folder watching**: configure `watch_dirs` to wake the agent when a folder changes, such as `messages/inbox/` or another project directory.
-- **Crash recovery and reboot persistence**: `cryo start` installs a launchd/systemd service by default, so scheduled sessions survive machine reboots; failed TODO sessions are rescheduled as visible retry attempts with exponential backoff.
+- **Single-process SQLite hub & crash recovery**: `cryohub start` installs one global launchd/systemd user service that supervises all chambers in-process, stores messages/TODOs/feedback/calls/tokens atomically in `~/.cryo/cryohub.db` (WAL), automatically migrates stopped v0.4 chambers on first boot (stop legacy daemons with `cryo cancel` before upgrading binaries), and reschedules failed TODO sessions with exponential backoff.
+- **External folder watching**: optionally attach `--watch <dir>` (`watch_dirs`) to wake a chamber when an external directory changes.
 - **Configurable agents**: `pi`, `claude`, `opencode`, `codex`, `kimi`, and `agy` (Antigravity CLI) are supported out of the box, or pass any custom command. Create chambers locally or by cloning a Git repository straight from the Console.
 - **Remote access**: manage chambers from the embedded Agent Console or the native Android/macOS app.
 
