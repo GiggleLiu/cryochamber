@@ -167,12 +167,11 @@ export function ProjectsView() {
   // form directly. When the session only holds guest invite link(s), keep the
   // `+` button visible so tapping it explains why and guides the user straight
   // to connecting an Owner hub/token instead of leaving them guessing.
+  const isApp = mode === 'app'
   const canCreate = useOwnerHub().isOwner
   const isGuestOnly =
     !canCreate &&
-    (mode === 'app'
-      ? hubs.some((h) => roleByHub[h.id] === 'invite')
-      : hubRole === 'invite')
+    (isApp ? hubs.some((h) => roleByHub[h.id] === 'invite') : hubRole === 'invite')
   const showCreateButton = canCreate || isGuestOnly
   const [newChamberOpen, setNewChamberOpen] = useState(false)
   const [newChamberInitialHubId, setNewChamberInitialHubId] = useState<string | undefined>(undefined)
@@ -207,7 +206,7 @@ export function ProjectsView() {
   // Every chamber this token can reach. The Completed/Archived fold below is
   // the only filing there is — a second, per-project hide switch used to live
   // in Settings and could leave a guest staring at an empty list.
-  const visible = mode === 'app' ? dedupeChambers(chambers, hubs, roleByHub) : chambers
+  const visible = isApp ? dedupeChambers(chambers, hubs, roleByHub) : chambers
   // The folds are an owner's filing system, never a filter on anyone else's
   // list: a guest scoped to a finished chamber still sees it as a plain row,
   // so their whole list can never disappear behind a preference they cannot
@@ -219,18 +218,13 @@ export function ProjectsView() {
   const completedList = owned.filter((c) => !c.archived && c.completed)
   const ownedActive = owned.filter((c) => !c.archived && !c.completed)
   const active = visible.filter((c) => !ownerFor(c) || (!c.archived && !c.completed))
-  // The lists are already empty for anything this token does not own, so the
-  // switch is the only remaining question.
   const showGroups = showCompletedArchived
-  // Nothing to show yet *and* still connecting means the first register is in
-  // flight — show the shape of the list rather than an empty state that would
-  // be contradicted a moment later. Once offline, the empty state plus the
-  // reconnecting banner is the honest report.
   const loading = chambers.length === 0 && connection === 'connecting'
-  // Which hub a row lives on only means something once the app holds more than
-  // one: a chip that says the same word on every row is noise, and browser mode
-  // never has a second hub to name.
-  const showHubs = mode === 'app' && hubs.length > 1
+  const showHubs = isApp && hubs.length > 1
+  // Resolve the hub in app mode regardless of whether multiple hubs are
+  // configured so single-hub mode still surfaces cert pin failures and
+  // suppresses Quick Call.
+  const hubFor = (c: Chamber) => (isApp ? hubs.find((h) => h.id === hubIdOf(c)) : undefined)
 
   // Surface missed agent calls right at the top of the home screen as a 1-tap
   // attention strip so you never have to hunt through the list to call back.
@@ -262,11 +256,7 @@ export function ProjectsView() {
   }
 
   function card(c: Chamber) {
-    // `hubIdOf`, never `c.hubId`: a row hydrated from the cache carries its hub
-    // in its key alone. Resolve the hub in app mode regardless of whether
-    // multiple hubs are configured so single-hub mode still surfaces cert pin
-    // failures and suppresses Quick Call.
-    const hub = mode === 'app' ? hubs.find((h) => h.id === hubIdOf(c)) : undefined
+    const hub = hubFor(c)
     // Only a hub we have actually failed to reach is unreachable. "Connecting"
     // is a call still in flight, and saying it is down would be a verdict the
     // app has not got yet.
@@ -386,7 +376,7 @@ export function ProjectsView() {
         {!loading && missedAttention.length > 0 && (
           <section className="hotline-attention" aria-label={t('projects.missedCallsLabel')}>
             {missedAttention.map((c) => {
-              const hub = mode === 'app' ? hubs.find((h) => h.id === hubIdOf(c)) : undefined
+              const hub = hubFor(c)
               const displayName = showHubs && hub ? `${c.name} · ${hub.label}` : c.name
               const missed = resolveMissedTarget(c, messagesByChamber[c.id])
               const summary = missed?.subject?.trim() || t('projects.agentTriedToReach')
@@ -438,107 +428,77 @@ export function ProjectsView() {
           </section>
         )}
 
-        {!loading && mode !== 'app' &&
-          active.length === 0 &&
-          (!showGroups || completedList.length + archivedList.length === 0) && (
-            <div className="empty-state">
-              <Inbox size={40} />
-              {/* An owner whose chambers are all completed/archived with the
-                  toggle off has projects — the empty state must say where. */}
-              {!showGroups && completedList.length + archivedList.length > 0 ? (
-                <>
-                  <h2>{t('projects.noActiveTitle')}</h2>
-                  <p>
-                    {t('projects.noActiveBody', {
-                      count: completedList.length + archivedList.length,
-                    })}
-                  </p>
-                </>
-              ) : (
-                <>
-                  <h2>{t('projects.emptyTitle')}</h2>
-                  <p>{t('projects.emptyBrowser')}</p>
-                </>
+        {(() => {
+          if (loading) return null
+          const foldedCount = completedList.length + archivedList.length
+          const foldedControls = (
+            <>
+              {!showGroups && foldedCount > 0 && (isApp || active.length > 0) && (
+                <button className="stream-reveal" onClick={() => setShowCompletedArchived(true)}>
+                  {t('projects.showFolded', {
+                    label: foldedLabel(completedList.length, archivedList.length, locale),
+                  })}
+                </button>
               )}
-            </div>
-          )}
-
-        {!loading && mode === 'app' && visible.length === 0 && (
-          <div className="empty-state">
-            <Inbox size={40} />
-            <h2>{t('projects.emptyTitle')}</h2>
-            <p>{t('projects.emptyApp')}</p>
-          </div>
-        )}
-
-        {!loading && mode === 'app' && visible.length > 0 && (
-          <>
-            <h2 className="stream-category">{t('projects.owned', { count: owned.length })}</h2>
-            {ownedActive.length > 0 ? (
-              <ul className="stream-list">{ownedActive.map(card)}</ul>
-            ) : (
-              <p className="stream-category-empty">{t('projects.noActiveOwned')}</p>
-            )}
-
-            {!showGroups && completedList.length + archivedList.length > 0 && (
-              <button className="stream-reveal" onClick={() => setShowCompletedArchived(true)}>
-                {t('projects.showFolded', {
-                  label: foldedLabel(completedList.length, archivedList.length, locale),
-                })}
-              </button>
-            )}
-
-            {showGroups && completedList.length > 0 && (
-              <details className="stream-group">
-                <summary>{t('projects.completedGroup', { count: completedList.length })}</summary>
-                <ul className="stream-list">{completedList.map(card)}</ul>
-              </details>
-            )}
-
-            {showGroups && archivedList.length > 0 && (
-              <details className="stream-group">
-                <summary>{t('projects.archivedGroup', { count: archivedList.length })}</summary>
-                <ul className="stream-list">{archivedList.map(card)}</ul>
-              </details>
-            )}
-
-            <h2 className="stream-category">{t('projects.joined', { count: joined.length })}</h2>
-            {joined.length > 0 ? (
-              <ul className="stream-list">{joined.map(card)}</ul>
-            ) : (
-              <p className="stream-category-empty">{t('projects.noJoined')}</p>
-            )}
-          </>
-        )}
-
-        {mode !== 'app' && active.length > 0 && <ul className="stream-list">{active.map(card)}</ul>}
-
-        {/* With the toggle off, completed and archived chambers vanish from the
-            list. Saying how many are folded away — and offering the one tap
-            that unfolds them — is the difference between a filter and a
-            chamber that looks lost. The empty state covers the case where
-            there is no active list to sit under. */}
-        {mode !== 'app' && !showGroups && active.length > 0 && completedList.length + archivedList.length > 0 && (
-          <button className="stream-reveal" onClick={() => setShowCompletedArchived(true)}>
-            {t('projects.showFolded', {
-              label: foldedLabel(completedList.length, archivedList.length, locale),
-            })}
-          </button>
-        )}
-
-        {mode !== 'app' && showGroups && completedList.length > 0 && (
-          <details className="stream-group">
-            <summary>{t('projects.completedGroup', { count: completedList.length })}</summary>
-            <ul className="stream-list">{completedList.map(card)}</ul>
-          </details>
-        )}
-
-        {mode !== 'app' && showGroups && archivedList.length > 0 && (
-          <details className="stream-group">
-            <summary>{t('projects.archivedGroup', { count: archivedList.length })}</summary>
-            <ul className="stream-list">{archivedList.map(card)}</ul>
-          </details>
-        )}
+              {showGroups && completedList.length > 0 && (
+                <details className="stream-group">
+                  <summary>{t('projects.completedGroup', { count: completedList.length })}</summary>
+                  <ul className="stream-list">{completedList.map(card)}</ul>
+                </details>
+              )}
+              {showGroups && archivedList.length > 0 && (
+                <details className="stream-group">
+                  <summary>{t('projects.archivedGroup', { count: archivedList.length })}</summary>
+                  <ul className="stream-list">{archivedList.map(card)}</ul>
+                </details>
+              )}
+            </>
+          )
+          const showEmpty = isApp
+            ? visible.length === 0
+            : active.length === 0 && (!showGroups || foldedCount === 0)
+          if (showEmpty) {
+            const allFolded = !isApp && !showGroups && foldedCount > 0
+            return (
+              <div className="empty-state">
+                <Inbox size={40} />
+                <h2>{allFolded ? t('projects.noActiveTitle') : t('projects.emptyTitle')}</h2>
+                <p>
+                  {allFolded
+                    ? t('projects.noActiveBody', { count: foldedCount })
+                    : isApp
+                      ? t('projects.emptyApp')
+                      : t('projects.emptyBrowser')}
+                </p>
+              </div>
+            )
+          }
+          if (isApp) {
+            return (
+              <>
+                <h2 className="stream-category">{t('projects.owned', { count: owned.length })}</h2>
+                {ownedActive.length > 0 ? (
+                  <ul className="stream-list">{ownedActive.map(card)}</ul>
+                ) : (
+                  <p className="stream-category-empty">{t('projects.noActiveOwned')}</p>
+                )}
+                {foldedControls}
+                <h2 className="stream-category">{t('projects.joined', { count: joined.length })}</h2>
+                {joined.length > 0 ? (
+                  <ul className="stream-list">{joined.map(card)}</ul>
+                ) : (
+                  <p className="stream-category-empty">{t('projects.noJoined')}</p>
+                )}
+              </>
+            )
+          }
+          return (
+            <>
+              {active.length > 0 && <ul className="stream-list">{active.map(card)}</ul>}
+              {foldedControls}
+            </>
+          )
+        })()}
       </div>
 
       {newChamberOpen && canCreate && (
@@ -560,14 +520,14 @@ export function ProjectsView() {
           <p className="group-label">{t('guestGuide.currentAccess')}</p>
           <div className="group">
             <div className="guide-body">
-              <p>{mode === 'app' ? t('guestGuide.descApp') : t('guestGuide.descBrowser')}</p>
+              <p>{isApp ? t('guestGuide.descApp') : t('guestGuide.descBrowser')}</p>
             </div>
           </div>
 
           <p className="group-label">{t('guestGuide.howToConnect')}</p>
           <div className="group">
             <div className="guide-body">
-              {mode === 'app' ? (
+              {isApp ? (
                 <ol className="guide-steps">
                   <li>
                     {t('guestGuide.appStep1BeforeHub')} <code>cryohub</code>
@@ -599,7 +559,7 @@ export function ProjectsView() {
           )}
 
           <div className="sheet-action">
-            {mode === 'app' ? (
+            {isApp ? (
               <button type="button" className="btn-primary" onClick={openGuestAddHub}>
                 {t('guestGuide.addOwnerHub')}
               </button>
@@ -629,7 +589,7 @@ export function ProjectsView() {
                 {t('guestGuide.docsBadge')}
               </span>
             </a>
-            {mode === 'app' && (
+            {isApp && (
               <button
                 type="button"
                 className="row"

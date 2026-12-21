@@ -38,3 +38,9 @@ export function splitChamberKey(key: string): { hubId: string; chamberId: string
   const m = KEY_RE.exec(key)
   return m ? { hubId: m[1], chamberId: m[2] } : { hubId: '', chamberId: key }
 }
+
+/** Hub-local chamber id: strips the app-mode `"{hubId}:"` prefix while leaving
+ * browser-mode ids (which may legitimately contain `:`) verbatim. */
+export function rawChamberId(mode: 'browser' | 'app', key: string): string {
+  return mode === 'app' ? splitChamberKey(key).chamberId : key
+}

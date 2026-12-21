@@ -19,7 +19,7 @@ import {
 } from '../store/appStore'
 import { sortByKey } from '../api/hubClient'
 import { ApiError, isUnauthorized, messageKey, type ChamberMessage } from '../api/types'
-import { splitChamberKey } from '../lib/hubKeys'
+import { rawChamberId, splitChamberKey } from '../lib/hubKeys'
 import { MessageBody } from '../components/MessageBody'
 import { CallRequestCard } from '../components/CallRequestCard'
 import { CallSummaryCard } from '../components/CallSummaryCard'
@@ -180,7 +180,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
     [client, chamberId],
   )
   const hubChamberId = useMemo(
-    () => (mode === 'app' ? splitChamberKey(chamberId).chamberId : chamberId),
+    () => rawChamberId(mode, chamberId),
     [mode, chamberId],
   )
   const hubs = useAppStore((s) => s.hubs)

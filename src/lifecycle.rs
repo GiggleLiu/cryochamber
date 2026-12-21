@@ -4709,6 +4709,59 @@ impl ChamberDirPin {
         )
     }
 
+    /// Atomically recover, read, parse, mutate, and compare-and-swap publish a
+    /// regular child file inside this pinned directory. Shared across runtime
+    /// stores (`todo.json`, `.cryo/feedback.json`) so CAS recovery, identity
+    /// verification, and atomic publication live in one place.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cas_update_child_file<S, T>(
+        &self,
+        file_name: &str,
+        read_max_bytes: u64,
+        default_mode: u32,
+        parse: impl FnOnce(&[u8], &Path) -> Result<S>,
+        default_missing: impl FnOnce() -> S,
+        mutate: impl FnOnce(&mut S) -> Result<(bool, T)>,
+        serialize: impl FnOnce(&S) -> Result<Vec<u8>>,
+        before_publish: impl FnOnce(&Self) -> Result<()>,
+        after_publish: impl FnOnce(&Self) -> Result<()>,
+        on_conflict: impl FnOnce(&Path) -> String,
+    ) -> Result<T> {
+        let _ = self.recover_interrupted_cas_in_pin(file_name)?;
+        let child_path = self.canonical_path().join(file_name);
+        let existing = self.read_child_file_with_id_and_mode_bounded(file_name, read_max_bytes)?;
+        let (mut state, prior_owned, mode) = match existing {
+            Some((raw_bytes, file_id, mode)) => {
+                let parsed = parse(&raw_bytes, &child_path)?;
+                (parsed, Some((file_id, raw_bytes)), mode)
+            }
+            None => (default_missing(), None, default_mode),
+        };
+        let (changed, output) = mutate(&mut state)?;
+        if !changed {
+            return Ok(output);
+        }
+        let bytes = serialize(&state)?;
+        before_publish(self)?;
+        self.verify(&format!("before publishing pinned {file_name}"))?;
+        let prior = prior_owned
+            .as_ref()
+            .map(|(file_id, raw)| (*file_id, raw.as_slice()));
+        let published = self.publish_child_file_if_matches_with_sync(
+            file_name,
+            prior,
+            &bytes,
+            mode,
+            &Self::sync_dir,
+        )?;
+        if published.is_none() {
+            anyhow::bail!("{}", on_conflict(&child_path));
+        }
+        self.verify(&format!("after publishing pinned {file_name}"))?;
+        after_publish(self)?;
+        Ok(output)
+    }
+
     /// Like [`publish_child_file_if_matches_with_sync`], invoking
     /// `before_publish(&tmp_name, Some(staged_id))` strictly AFTER staging &
     /// syncing `tmp_name` and verifying `expected_prior` and strictly BEFORE

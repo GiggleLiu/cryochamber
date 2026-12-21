@@ -18,7 +18,7 @@ use serde_json::json;
 use crate::feedback::{
     validate_feedback_text, FeedbackFile, FeedbackSource, FeedbackStatus, FeedbackValidationError,
 };
-use crate::hub::routes::chamber::CapturedChamberTarget;
+use crate::hub::routes::chamber::{run_pinned_chamber_write, CapturedChamberTarget, HubError};
 use crate::hub::state::{AppState, SseEvent};
 
 /// Default scheduled offset when an owner clicks one-click "Promote to TODO"
@@ -61,16 +61,7 @@ pub struct PromoteFeedbackRequest {
     at: Option<String>,
 }
 
-fn map_write_guard_err(err: crate::lifecycle::PinnedChamberWriteError) -> (StatusCode, String) {
-    match err {
-        crate::lifecycle::PinnedChamberWriteError::Conflict(msg) => (StatusCode::CONFLICT, msg),
-        crate::lifecycle::PinnedChamberWriteError::Internal(e) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed: {e:#}"))
-        }
-    }
-}
-
-fn map_feedback_err(err: anyhow::Error) -> (StatusCode, String) {
+fn map_feedback_err(err: anyhow::Error) -> HubError {
     if let Some(val) = err.downcast_ref::<FeedbackValidationError>() {
         let status = match val {
             FeedbackValidationError::EmptyText
@@ -79,25 +70,22 @@ fn map_feedback_err(err: anyhow::Error) -> (StatusCode, String) {
             FeedbackValidationError::StoreFull { .. } => StatusCode::INSUFFICIENT_STORAGE,
             FeedbackValidationError::InvalidTransition(_) => StatusCode::CONFLICT,
         };
-        return (status, val.to_string());
+        return HubError::new(status, val.to_string());
     }
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        format!("Failed: {err:#}"),
-    )
+    HubError::internal(format!("Failed: {err:#}"))
 }
 
 fn format_promoted_todo_text(fb_id: &str, author: &str, text: &str) -> String {
     let raw = format!("[Feedback {fb_id} from {author}] {text}");
     let full: String = raw.chars().filter(|&c| c != '\0').collect();
-    let total_chars = full.chars().count();
-    if total_chars <= MAX_PROMOTED_TODO_CHARS {
+    if full.chars().count() <= MAX_PROMOTED_TODO_CHARS {
         return full;
     }
-    const ELLIPSIS: &str = "…";
-    let keep = MAX_PROMOTED_TODO_CHARS.saturating_sub(1);
-    let mut out: String = full.chars().take(keep).collect();
-    out.push_str(ELLIPSIS);
+    let mut out: String = full
+        .chars()
+        .take(MAX_PROMOTED_TODO_CHARS.saturating_sub(1))
+        .collect();
+    out.push('…');
     out
 }
 
@@ -120,33 +108,24 @@ fn is_ambiguous_todo_commit_err(err: &anyhow::Error) -> bool {
 /// surfaces as `500` instead of silently appearing empty.
 pub(crate) async fn get_feedback(target: CapturedChamberTarget, headers: HeaderMap) -> Response {
     let dir_pin = target.dir_pin;
-    let res = tokio::task::spawn_blocking(move || FeedbackFile::load_in_pin(&dir_pin)).await;
+    let res = tokio::task::spawn_blocking(move || {
+        let items = FeedbackFile::load_in_pin(&dir_pin)
+            .map_err(|e| HubError::internal(format!("Failed to read feedback store: {e:#}")))?;
+        serde_json::to_value(&items)
+            .map_err(|e| HubError::internal(format!("Failed to serialize feedback: {e}")))
+    })
+    .await;
     match res {
-        Ok(Ok(items)) => match serde_json::to_value(&items) {
-            Ok(value) => crate::hub::routes::json_with_etag(&value, &headers),
-            Err(err) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("Failed to serialize feedback: {err}") })),
-            )
-                .into_response(),
-        },
-        Ok(Err(err)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("Failed to read feedback store: {err:#}") })),
-        )
-            .into_response(),
-        Err(join_err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("Failed: {join_err}") })),
-        )
-            .into_response(),
+        Ok(Ok(value)) => crate::hub::routes::json_with_etag(&value, &headers),
+        Ok(Err(err)) => err.into_response(),
+        Err(err) => HubError::from(err).into_response(),
     }
 }
 
 /// `POST /api/chambers/{id}/feedback` — allowed for `Visitor`, `Collaborator`,
 /// and `Owner` scoped to `{id}` (and open mode). Persists structured feedback
-/// into `feedback.json` WITHOUT touching `messages/inbox/`, `todo.json`, or
-/// waking the coding agent. Author is always server-derived.
+/// into `.cryo/feedback.json` WITHOUT touching `messages/inbox/`, `todo.json`,
+/// or waking the coding agent. Author is always server-derived.
 pub(crate) async fn post_feedback(
     State(app): State<Arc<AppState>>,
     target: CapturedChamberTarget,
@@ -159,15 +138,8 @@ pub(crate) async fn post_feedback(
     }
     let text = match validate_feedback_text(&req.text) {
         Ok(validated) => validated,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": err.to_string() })),
-            )
-                .into_response();
-        }
+        Err(err) => return HubError::bad_request(err.to_string()).into_response(),
     };
-
     let author = match role {
         Some(axum::Extension(crate::hub::tokens::Role::Invite { name, .. })) => name,
         Some(axum::Extension(crate::hub::tokens::Role::Owner)) => owner_name
@@ -177,31 +149,19 @@ pub(crate) async fn post_feedback(
     };
 
     let chamber_id = target.entry.id;
-    let dir_pin = target.dir_pin;
-    let expected_gen = target.generation;
-    let res = tokio::task::spawn_blocking(move || -> Result<_, (StatusCode, String)> {
-        let guard =
-            crate::lifecycle::PinnedChamberWriteGuard::acquire_from_pin(&dir_pin, &expected_gen)
-                .map_err(map_write_guard_err)?;
-        let now = chrono::Local::now().naive_local();
-        let item = FeedbackFile::add_in_pin(
-            &guard.dir_pin,
-            &author,
-            &text,
-            FeedbackSource::Text,
-            None,
-            now,
-        )
-        .map_err(map_feedback_err)?;
-        guard
-            .verify_after("after recording visitor feedback")
-            .map_err(map_write_guard_err)?;
-        Ok(item)
-    })
-    .await;
-
-    match res {
-        Ok(Ok(item)) => {
+    match run_pinned_chamber_write(
+        target.dir_pin,
+        target.generation,
+        "after recording visitor feedback",
+        move |pin| {
+            let now = chrono::Local::now().naive_local();
+            FeedbackFile::add_in_pin(pin, &author, &text, FeedbackSource::Text, None, now)
+                .map_err(map_feedback_err)
+        },
+    )
+    .await
+    {
+        Ok(item) => {
             let _ = app.tx.send(SseEvent::StatusChange { chamber_id });
             (
                 StatusCode::CREATED,
@@ -209,12 +169,7 @@ pub(crate) async fn post_feedback(
             )
                 .into_response()
         }
-        Ok(Err((status, err))) => (status, Json(json!({ "error": err }))).into_response(),
-        Err(join_err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("Failed: {join_err}") })),
-        )
-            .into_response(),
+        Err(err) => err.into_response(),
     }
 }
 
@@ -226,39 +181,24 @@ pub(crate) async fn post_dismiss_feedback(
     captured: CapturedFeedbackTarget,
 ) -> Response {
     let chamber_id = captured.target.entry.id;
-    let dir_pin = captured.target.dir_pin;
-    let expected_gen = captured.target.generation;
     let fb_id = captured.fb_id;
-    let res = tokio::task::spawn_blocking(move || -> Result<_, (StatusCode, String)> {
-        let guard =
-            crate::lifecycle::PinnedChamberWriteGuard::acquire_from_pin(&dir_pin, &expected_gen)
-                .map_err(map_write_guard_err)?;
-        let item = FeedbackFile::dismiss_in_pin(&guard.dir_pin, &fb_id)
-            .map_err(map_feedback_err)?
-            .ok_or_else(|| {
-                (
-                    StatusCode::NOT_FOUND,
-                    format!("Feedback {fb_id} not found."),
-                )
-            })?;
-        guard
-            .verify_after("after dismissing visitor feedback")
-            .map_err(map_write_guard_err)?;
-        Ok(item)
-    })
-    .await;
-
-    match res {
-        Ok(Ok(item)) => {
+    match run_pinned_chamber_write(
+        captured.target.dir_pin,
+        captured.target.generation,
+        "after dismissing visitor feedback",
+        move |pin| {
+            FeedbackFile::dismiss_in_pin(pin, &fb_id)
+                .map_err(map_feedback_err)?
+                .ok_or_else(|| HubError::not_found(format!("Feedback {fb_id} not found.")))
+        },
+    )
+    .await
+    {
+        Ok(item) => {
             let _ = app.tx.send(SseEvent::StatusChange { chamber_id });
             (StatusCode::OK, Json(json!({ "ok": true, "item": item }))).into_response()
         }
-        Ok(Err((status, err))) => (status, Json(json!({ "error": err }))).into_response(),
-        Err(join_err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("Failed: {join_err}") })),
-        )
-            .into_response(),
+        Err(err) => err.into_response(),
     }
 }
 
@@ -280,11 +220,7 @@ pub(crate) async fn post_promote_feedback(
     let normalized_at = match crate::todo::normalize_wake_input(&raw_at, now) {
         Ok(ts) => ts,
         Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("Invalid schedule time: {err}") })),
-            )
-                .into_response();
+            return HubError::bad_request(format!("Invalid schedule time: {err}")).into_response();
         }
     };
 
@@ -293,27 +229,16 @@ pub(crate) async fn post_promote_feedback(
     let dir_pin = captured.target.dir_pin;
     let expected_gen = captured.target.generation;
     let fb_id = captured.fb_id;
-    let res = tokio::task::spawn_blocking(move || -> Result<_, (StatusCode, String)> {
-        // Step 1: Durably reserve promotion under `.reset.lock` (also recovers
-        // interrupted feedback CAS), then release `.reset.lock` BEFORE calling
-        // `add_chamber_todo_with_op_id` (which follows `.daemon.lock -> .reset.lock`).
+    let res = tokio::task::spawn_blocking(move || -> Result<_, HubError> {
         let (existing, op_id, newly_reserved) = {
             let guard = crate::lifecycle::PinnedChamberWriteGuard::acquire_from_pin(
                 &dir_pin,
                 &expected_gen,
-            )
-            .map_err(map_write_guard_err)?;
+            )?;
             let reserved = FeedbackFile::reserve_promotion_in_pin(&guard.dir_pin, &fb_id)
                 .map_err(map_feedback_err)?
-                .ok_or_else(|| {
-                    (
-                        StatusCode::NOT_FOUND,
-                        format!("Feedback {fb_id} not found."),
-                    )
-                })?;
-            guard
-                .verify_after("after reserving feedback promotion")
-                .map_err(map_write_guard_err)?;
+                .ok_or_else(|| HubError::not_found(format!("Feedback {fb_id} not found.")))?;
+            guard.verify_after("after reserving feedback promotion")?;
             reserved
         };
         if existing.status == FeedbackStatus::Promoted {
@@ -325,9 +250,6 @@ pub(crate) async fn post_promote_feedback(
             return Ok((existing, todo_id, at, false));
         }
 
-        // Step 2: Persist TODO via shared daemon-IPC + pinned-fallback path
-        // with the reserved deterministic `op_id` and feedback ID in text so
-        // retries/races never duplicate or collapse distinct feedback items.
         let todo_text = format_promoted_todo_text(&fb_id, &existing.author, &existing.text);
         let todo_res = crate::hub::voice::tools::add_chamber_todo_with_op_id(
             &chamber_path,
@@ -342,10 +264,6 @@ pub(crate) async fn post_promote_feedback(
         let (todo_id, via_daemon) = match todo_res {
             Ok(pair) => pair,
             Err(err) => {
-                // Reconcile under `.reset.lock`: if the TODO actually landed,
-                // complete promotion; otherwise, if WE created the reservation
-                // and the failure is definitely pre-commit (not ambiguous),
-                // release the reservation so the open item stays dismissible.
                 if let Ok(guard) = crate::lifecycle::PinnedChamberWriteGuard::acquire_from_pin(
                     &dir_pin,
                     &expected_gen,
@@ -366,14 +284,9 @@ pub(crate) async fn post_promote_feedback(
                         )
                         .map_err(map_feedback_err)?
                         .ok_or_else(|| {
-                            (
-                                StatusCode::NOT_FOUND,
-                                format!("Feedback {fb_id} not found."),
-                            )
+                            HubError::not_found(format!("Feedback {fb_id} not found."))
                         })?;
-                        guard
-                            .verify_after("after reconciling promoted visitor feedback")
-                            .map_err(map_write_guard_err)?;
+                        guard.verify_after("after reconciling promoted visitor feedback")?;
                         let returned_todo_id = updated.promoted_todo_id.unwrap_or(committed.id);
                         let returned_at = updated.promoted_at.clone().unwrap_or(committed_at);
                         return Ok((updated, returned_todo_id, returned_at, false));
@@ -392,16 +305,12 @@ pub(crate) async fn post_promote_feedback(
                 } else {
                     StatusCode::INTERNAL_SERVER_ERROR
                 };
-                return Err((status, format!("Failed to add TODO: {err}")));
+                return Err(HubError::new(status, format!("Failed to add TODO: {err}")));
             }
         };
 
-        // Step 3: Reconcile the actual persisted TODO schedule (important when
-        // retrying an interrupted promotion later) and mark `Promoted` under
-        // `.reset.lock`.
         let guard =
-            crate::lifecycle::PinnedChamberWriteGuard::acquire_from_pin(&dir_pin, &expected_gen)
-                .map_err(map_write_guard_err)?;
+            crate::lifecycle::PinnedChamberWriteGuard::acquire_from_pin(&dir_pin, &expected_gen)?;
         let actual_at = crate::todo::TodoFile::find_by_op_id_in_pin(&guard.dir_pin, &op_id)
             .ok()
             .flatten()
@@ -411,15 +320,8 @@ pub(crate) async fn post_promote_feedback(
         let updated =
             FeedbackFile::mark_promoted_in_pin(&guard.dir_pin, &fb_id, todo_id, &actual_at)
                 .map_err(map_feedback_err)?
-                .ok_or_else(|| {
-                    (
-                        StatusCode::NOT_FOUND,
-                        format!("Feedback {fb_id} not found."),
-                    )
-                })?;
-        guard
-            .verify_after("after marking visitor feedback promoted")
-            .map_err(map_write_guard_err)?;
+                .ok_or_else(|| HubError::not_found(format!("Feedback {fb_id} not found.")))?;
+        guard.verify_after("after marking visitor feedback promoted")?;
         let returned_todo_id = updated.promoted_todo_id.unwrap_or(todo_id);
         let returned_at = updated.promoted_at.clone().unwrap_or(actual_at);
         Ok((updated, returned_todo_id, returned_at, via_daemon))
@@ -441,11 +343,7 @@ pub(crate) async fn post_promote_feedback(
             )
                 .into_response()
         }
-        Ok(Err((status, err))) => (status, Json(json!({ "error": err }))).into_response(),
-        Err(join_err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("Failed: {join_err}") })),
-        )
-            .into_response(),
+        Ok(Err(err)) => err.into_response(),
+        Err(err) => HubError::from(err).into_response(),
     }
 }

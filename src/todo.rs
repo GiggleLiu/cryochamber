@@ -307,54 +307,47 @@ impl TodoFile {
         at: String,
         op_id: Option<String>,
     ) -> Result<u32> {
-        let _ = dir_pin.recover_interrupted_cas_in_pin("todo.json")?;
-        let existing = dir_pin.read_child_file_with_id_and_mode_bounded("todo.json", u64::MAX)?;
-        let (mut items, prior_owned, mode) = match existing {
-            Some((raw_bytes, file_id, mode)) => {
-                let parsed =
-                    parse_todo_bytes(&raw_bytes, &dir_pin.canonical_path().join("todo.json"))?;
-                (parsed, Some((file_id, raw_bytes)), mode)
-            }
-            None => (Vec::new(), None, 0o644),
-        };
-        let (id, inserted) = add_item_in_vec(&mut items, text, at, op_id);
-        if !inserted {
-            return Ok(id);
-        }
-        let content = serde_json::to_string(&items)?;
         let max_bytes = Self::todo_admit_limit();
-        if content.len() as u64 > max_bytes {
-            anyhow::bail!(
-                "todo.json {} serialized size ({} bytes) exceeds {max_bytes}-byte admission limit; \
-                 preserving previous file (run `cryo clean` or archive historical TODOs)",
-                dir_pin.canonical_path().join("todo.json").display(),
-                content.len()
-            );
-        }
-        #[cfg(test)]
-        if let Some(hook) = TEST_BEFORE_PINNED_TODO_SAVE_HOOK.with(|cell| cell.borrow_mut().take())
-        {
-            hook(dir_pin.canonical_path());
-        }
-        dir_pin.verify("before publishing pinned todo.json")?;
-        let prior = prior_owned
-            .as_ref()
-            .map(|(file_id, bytes)| (*file_id, bytes.as_slice()));
-        let published = dir_pin.publish_child_file_if_matches_with_sync(
+        dir_pin.cas_update_child_file(
             "todo.json",
-            prior,
-            content.as_bytes(),
-            mode,
-            &crate::lifecycle::ChamberDirPin::sync_dir,
-        )?;
-        if published.is_none() {
-            anyhow::bail!(
-                "todo.json in {} changed concurrently while adding TODO",
-                dir_pin.canonical_path().display()
-            );
-        }
-        dir_pin.verify("after publishing pinned todo.json")?;
-        Ok(id)
+            u64::MAX,
+            0o644,
+            parse_todo_bytes,
+            Vec::new,
+            |items| {
+                let (id, inserted) = add_item_in_vec(items, text, at, op_id);
+                Ok((inserted, id))
+            },
+            |items| {
+                let content = serde_json::to_string(items)?;
+                if content.len() as u64 > max_bytes {
+                    anyhow::bail!(
+                        "todo.json {} serialized size ({} bytes) exceeds {max_bytes}-byte admission limit; \
+                         preserving previous file (run `cryo clean` or archive historical TODOs)",
+                        dir_pin.canonical_path().join("todo.json").display(),
+                        content.len()
+                    );
+                }
+                Ok(content.into_bytes())
+            },
+            |pin| {
+                #[cfg(test)]
+                if let Some(hook) =
+                    TEST_BEFORE_PINNED_TODO_SAVE_HOOK.with(|cell| cell.borrow_mut().take())
+                {
+                    hook(pin.canonical_path());
+                }
+                let _ = pin;
+                Ok(())
+            },
+            |_| Ok(()),
+            |_| {
+                format!(
+                    "todo.json in {} changed concurrently while adding TODO",
+                    dir_pin.canonical_path().display()
+                )
+            },
+        )
     }
 
     /// Look up a persisted TODO item by its caller-supplied `op_id` strictly
