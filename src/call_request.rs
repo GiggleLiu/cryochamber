@@ -222,6 +222,37 @@ fn claim_lease_is_live(dir_pin: &ChamberDirPin, reservation_id: &str) -> Result<
     }
 }
 
+/// Probe `.cryo/claims/*.lock` non-blockingly without creating files to check
+/// whether any live hub voice session currently holds an outbound call claim lease.
+pub(crate) fn has_any_live_claim_lease(chamber_dir: &Path) -> Result<bool> {
+    let dir_pin = ChamberDirPin::capture(chamber_dir)?;
+    let Some(cryo_pin) = dir_pin.open_existing_child_dir_pin(".cryo")? else {
+        return Ok(false);
+    };
+    let Some(claims_pin) = cryo_pin.open_existing_child_dir_pin("claims")? else {
+        return Ok(false);
+    };
+    for entry_res in std::fs::read_dir(claims_pin.canonical_path()).with_context(|| {
+        format!(
+            "reading call claim leases in {}",
+            claims_pin.canonical_path().display()
+        )
+    })? {
+        let entry = entry_res?;
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        let Some(rid) = name.strip_suffix(".lock") else {
+            continue;
+        };
+        if claim_lease_is_live(&dir_pin, rid)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Remove a retired `.cryo/claims/<reservation_id>.lock` file under already-held
 /// `.reset.lock` + `.call-requests.lock` AFTER the request left `Claimed`.
 fn cleanup_claim_lease_in_pin(dir_pin: &ChamberDirPin, reservation_id: &str) {
@@ -504,7 +535,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     trimmed.chars().take(max_chars).collect()
 }
 
-fn normalize_files(files: &[String]) -> Result<Vec<String>> {
+pub(crate) fn normalize_files(files: &[String]) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for raw in files {
         if raw.contains(['\r', '\n', '\0']) {
@@ -766,8 +797,8 @@ impl LoadedRequest {
     }
 }
 
-const DISPLACED_MARKER_PREFIX: &str = ".cryo-displaced-";
-const RESTORE_MARKER_PREFIX: &str = ".cryo-restore-";
+pub(crate) const DISPLACED_MARKER_PREFIX: &str = ".cryo-displaced-";
+pub(crate) const RESTORE_MARKER_PREFIX: &str = ".cryo-restore-";
 
 /// Maximum serialized size of `.cryo-displaced-<id>.json` / `.cryo-restore-<id>.json`,
 /// sized for two full UTF-8 `MAX_CALL_REQUEST_BYTES` JSON strings plus JSON
@@ -2030,7 +2061,7 @@ fn apply_ring_expiry(req: &mut CallRequest, now: NaiveDateTime) -> bool {
 
 /// Transition an expired or dead-lease `Claimed` request back to its prior
 /// status (or `Missed` if its ring deadline already passed).
-fn apply_claim_release_to_prior(req: &mut CallRequest, now: NaiveDateTime) {
+pub(crate) fn apply_claim_release_to_prior(req: &mut CallRequest, now: NaiveDateTime) {
     let prev = req
         .prior_status
         .take()

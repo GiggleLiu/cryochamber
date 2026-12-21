@@ -462,7 +462,10 @@ fn file_mtime_fallback(path: &Path) -> NaiveDateTime {
     }
 }
 
-fn parse_message_with_fallback(content: &str, fallback: NaiveDateTime) -> Result<Message> {
+pub(crate) fn parse_message_with_fallback(
+    content: &str,
+    fallback: NaiveDateTime,
+) -> Result<Message> {
     let content = content.trim();
     let sections = split_message_markdown(content)?;
     let fields = parse_frontmatter_fields(sections.frontmatter, fallback);
