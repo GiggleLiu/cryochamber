@@ -131,29 +131,24 @@ fn current_boot_id() -> Option<String> {
 #[cfg(target_os = "macos")]
 fn process_start_time(pid: u32) -> Option<String> {
     let pid_i32 = i32::try_from(pid).ok()?;
-    let mut mib = [
-        libc::CTL_KERN,
-        libc::KERN_PROC,
-        libc::KERN_PROC_PID,
-        pid_i32,
-    ];
-    let mut info: libc::kinfo_proc = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::kinfo_proc>();
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let expected = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
     let rc = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            mib.len() as libc::c_uint,
-            (&mut info as *mut libc::kinfo_proc).cast::<libc::c_void>(),
-            &mut len,
-            std::ptr::null_mut(),
+        libc::proc_pidinfo(
+            pid_i32,
+            libc::PROC_PIDTBSDINFO,
             0,
+            (&mut info as *mut libc::proc_bsdinfo).cast::<libc::c_void>(),
+            expected,
         )
     };
-    if rc != 0 || len == 0 {
+    if rc < expected {
         return None;
     }
-    let tv = info.kp_proc.p_starttime;
-    Some(format!("{}:{}", tv.tv_sec, tv.tv_usec))
+    Some(format!(
+        "{}:{}",
+        info.pbi_start_tvsec, info.pbi_start_tvusec
+    ))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
