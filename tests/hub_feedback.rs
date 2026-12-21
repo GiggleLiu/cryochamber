@@ -28,7 +28,6 @@ use cryochamber::hub::state::AppState;
 use cryochamber::hub::tokens::{save_tokens, InviteAccess, Role, TokenFile};
 use cryochamber::hub::voice::config::SearchConfig;
 use cryochamber::hub::voice::context::ProjectContext;
-use cryochamber::hub::voice::summary::{finalize_call, CallRecord, TranscriptTurn};
 use cryochamber::hub::voice::tools::{
     execute_tool, tool_definitions, ToolExecCtx, VoiceMutationTracker,
 };
@@ -614,47 +613,6 @@ async fn visitor_voice_tool_exposes_submit_feedback_enforces_roles_and_revalidat
     assert!(cryochamber::message::read_inbox_readonly(&alpha_dir)
         .unwrap_or_default()
         .is_empty());
-
-    // Finalize the voice call -> both transcript AND outbox summary include the recorded feedback.
-    let now = chrono::Local::now().naive_local();
-    let record = CallRecord {
-        call_id: call_id.clone(),
-        chamber_id: f.alpha.clone(),
-        chamber_dir: alpha_dir.clone(),
-        chamber_dir_pin: Some(pin.clone()),
-        chamber_name: "alpha".into(),
-        chamber_generation: gen.clone(),
-        caller: "guest-visitor".into(),
-        started_at: now,
-        duration_secs: 30,
-        turns: vec![TranscriptTurn {
-            speaker: "guest-visitor".into(),
-            text: "Please expose temperature scaling in the plotting script.".into(),
-            timestamp: now,
-        }],
-        cited_files: vec![],
-        cited_urls: vec![],
-        delegated_tasks: vec![],
-        created_todos: vec![],
-        call_request_id: None,
-        call_request_subject: None,
-    };
-    let summary_id = finalize_call(record, None, f.app.tx.clone())
-        .await
-        .unwrap()
-        .expect("call summary must be published");
-    assert!(!summary_id.is_empty());
-
-    let outbox_msgs = cryochamber::chamber_status::messages(&alpha_dir);
-    assert_eq!(outbox_msgs.len(), 1);
-    assert!(
-        outbox_msgs[0].body.contains("Feedback recorded for owner")
-            && outbox_msgs[0]
-                .body
-                .contains("Expose temperature scaling in the plotting script"),
-        "call summary must mention recorded feedback: {}",
-        outbox_msgs[0].body
-    );
 
     // Token revoked WHILE the blocking worker waits on `.reset.lock` MUST be
     // refused at commit time (no write to feedback.json!).

@@ -1770,4 +1770,80 @@ describe('Agent-initiated calls UI', () => {
     expect(dismissCallRequest).toHaveBeenCalledWith('cham-a', 'req-dismiss-1')
     expect(useAppStore.getState().chambers[0].hasMissedCall).toBe(false)
   })
+
+  test('discuss-only visitor call shows privacy notice only when hub confirms recorded=false and uses clean hangup label', async () => {
+    let capturedSession: VoiceSession | null = null
+    let capturedCallbacks: ConstructorParameters<typeof VoiceSession>[0] | null = null
+    const startSpy = vi.spyOn(VoiceSession.prototype, 'start').mockImplementation(async function (
+      this: VoiceSession,
+    ) {
+      capturedSession = this
+      capturedCallbacks = (this as unknown as { cb: ConstructorParameters<typeof VoiceSession>[0] }).cb
+      return new Promise<void>(() => {})
+    })
+    const isConnectedSpy = vi.spyOn(VoiceSession.prototype, 'isConnected').mockReturnValue(true)
+    const disposeSpy = vi.spyOn(VoiceSession.prototype, 'dispose').mockImplementation(() => {})
+    try {
+      const client = fakeClient({
+        createVoiceTicket: vi.fn(async () => ({ ws_path: '/api/chambers/cham-a/voice?ticket=t' })),
+      })
+      useAppStore.setState({
+        creds: { token: 'v', name: 'visitor', role: 'invite' },
+        hubRole: 'invite',
+        hubAccess: 'visitor',
+        voiceEnabled: true,
+        client,
+        chambers: [makeChamber()],
+      })
+      useAppStore.getState().startCall('cham-a')
+      const { unmount } = render(<CallOverlay chamberId="cham-a" />)
+
+      // Older hubs omit `recorded` (treated as recorded=true) -> must NOT promise privacy.
+      act(() => {
+        capturedCallbacks?.onReady({
+          callId: 'c-legacy',
+          canAct: false,
+          recorded: true,
+          maxSecs: 900,
+          provider: 'mock',
+        })
+        capturedCallbacks?.onPhase('listening')
+      })
+      expect(screen.queryByText(/Private call — not saved to the room/i)).toBeNull()
+
+      // Modern hub explicitly sets `recorded: false` -> shows privacy notice.
+      act(() => {
+        capturedCallbacks?.onReady({
+          callId: 'c-priv',
+          canAct: false,
+          recorded: false,
+          maxSecs: 900,
+          provider: 'mock',
+        })
+        capturedCallbacks?.onPhase('listening')
+      })
+      expect(screen.getByText(/Private call — not saved to the room/i)).toBeInTheDocument()
+
+      // Trigger real VoiceSession.hangup() path (must not force hardcoded "Saving call summary…").
+      ;(capturedSession as unknown as { transport: { sendText: (s: string) => void } }).transport = {
+        sendText: vi.fn(),
+      }
+      act(() => {
+        capturedSession?.hangup()
+      })
+      expect(screen.getByText('Ending call…')).toBeInTheDocument()
+      expect(screen.queryByText(/Saving call summary/)).toBeNull()
+
+      act(() => {
+        capturedCallbacks?.onSummaryReady('', 'session duration limit reached')
+      })
+      expect(screen.getByText('Call reached the session time limit.')).toBeInTheDocument()
+      expect(screen.queryByText(/Summary saved to the room/)).toBeNull()
+      unmount()
+    } finally {
+      startSpy.mockRestore()
+      isConnectedSpy.mockRestore()
+      disposeSpy.mockRestore()
+    }
+  })
 })

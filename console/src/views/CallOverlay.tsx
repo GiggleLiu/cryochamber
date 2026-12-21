@@ -36,7 +36,12 @@ import {
   StopCircle,
 } from '../components/Icon'
 
-function phaseLabel(phase: VoicePhase, detail: UiMessage | null | undefined, locale: Locale): string {
+function phaseLabel(
+  phase: VoicePhase,
+  detail: UiMessage | null | undefined,
+  locale: Locale,
+  recorded: boolean,
+): string {
   const detailText = renderUiMessage(detail, locale)
   if (detailText) return detailText
   switch (phase) {
@@ -49,7 +54,7 @@ function phaseLabel(phase: VoicePhase, detail: UiMessage | null | undefined, loc
     case 'speaking':
       return tr('call.phase.speaking', undefined, locale)
     case 'ending':
-      return tr('call.phase.ending', undefined, locale)
+      return tr(recorded ? 'call.phase.ending' : 'call.phase.endingPrivate', undefined, locale)
     case 'ended':
       return tr('call.phase.ended', undefined, locale)
   }
@@ -81,6 +86,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   const [endedElapsed, setEndedElapsed] = useState<number | null>(null)
   const [maxSecs, setMaxSecs] = useState<number | null>(null)
   const [canAct, setCanAct] = useState(false)
+  const [recorded, setRecorded] = useState(true)
   const [audioPlaying, setAudioPlaying] = useState(false)
   const [showCaptions, setShowCaptions] = useState(true)
   const [captions, setCaptions] = useState<VoiceCaption[]>([])
@@ -208,6 +214,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
     userHungUpRef.current = false
     hasErrorRef.current = false
     setMuted(false)
+    setRecorded(true)
     setPhase('connecting')
     setDetail({ key: 'call.preparingMic' })
     setStartedAtMs(null)
@@ -232,6 +239,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
       onReady: (info) => {
         if (cancelled) return
         setCanAct(info.canAct)
+        setRecorded(info.recorded)
         setMaxSecs(info.maxSecs)
         callStartedAt = Date.now()
         setStartedAtMs(callStartedAt)
@@ -274,7 +282,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
         hasErrorRef.current = true
         setError({ raw: msg })
       },
-      onSummaryReady: (_messageId, reason) => {
+      onSummaryReady: (messageId, reason) => {
         if (cancelled) return
         freezeElapsed()
         session.dispose()
@@ -283,8 +291,9 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
           return
         }
         setPhase('ended')
+        const savedSummary = messageId !== ''
         if (isDurationLimitReason(reason) && !hasErrorRef.current) {
-          setNotice({ key: 'call.timeLimitNotice' })
+          setNotice({ key: savedSummary ? 'call.timeLimitNotice' : 'call.timeLimitPrivate' })
           return
         }
         // Unexpected server/provider disconnect: keep the overlay up with the
@@ -293,8 +302,17 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
           hasErrorRef.current = true
           setError(
             reason && reason !== 'client hangup'
-              ? { key: 'call.disconnectedWithReason', vars: { reason } }
-              : { key: 'call.disconnectedUnexpected' },
+              ? {
+                  key: savedSummary
+                    ? 'call.disconnectedWithReason'
+                    : 'call.disconnectedPrivateWithReason',
+                  vars: { reason },
+                }
+              : {
+                  key: savedSummary
+                    ? 'call.disconnectedUnexpected'
+                    : 'call.disconnectedPrivateUnexpected',
+                },
           )
         }
       },
@@ -450,8 +468,8 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
     muted && phase === 'listening' && !audioPlaying
       ? t('call.phase.muted')
       : phase === 'listening' && audioPlaying
-        ? phaseLabel('speaking', null, locale)
-        : phaseLabel(phase, detail, locale)
+        ? phaseLabel('speaking', null, locale, recorded)
+        : phaseLabel(phase, detail, locale, recorded)
   const canMinimize = !needsAudioActivation && !error && !notice && phase !== 'ended'
 
   const barActionsRef = useRef({ toggleMute, handleHangup })
@@ -614,6 +632,12 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
         <p className="call-status" role="status">
           {statusText}
         </p>
+
+        {!recorded && startedAtMs !== null && phase !== 'ended' && !renderedError && !renderedNotice && (
+          <p className="call-private-note" role="status">
+            {t('call.visitorPrivateNotice')}
+          </p>
+        )}
 
         {renderedHandoffNote && (
           <div className="call-handoff-chip" role="status">

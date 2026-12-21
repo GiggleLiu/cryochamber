@@ -655,6 +655,7 @@ pub async fn run_voice_session(
                             "provider": factory.name(),
                             "access": ticket.role.access_label(),
                             "can_act": can_act,
+                            "recorded": can_act,
                             "max_secs": max_secs,
                             "audio_end_supported": true,
                         })) || !client_out
@@ -1084,7 +1085,14 @@ pub async fn run_voice_session(
         g.finalize_now().await;
     }
 
-    let summary_event = if skip_unanswered_outbound_summary {
+    let summary_event = if !can_act {
+        // Visitor (Discuss-only) calls are private/ephemeral: never archive
+        // verbatim transcripts under `calls/` or publish shared Call Summaries
+        // into `messages/outbox/`. Explicit visitor notes persist privately
+        // for the owner via `submit_feedback` -> `.cryo/feedback.json`.
+        client_alive
+            .then(|| json!({ "type": "summary_ready", "message_id": "", "reason": exit_reason }))
+    } else if skip_unanswered_outbound_summary {
         // The operator hung up before speaking on an outbound call; the chamber
         // agent is already woken to post a concise text summary — skip writing
         // a redundant assistant-only greeting Call Summary.

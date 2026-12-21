@@ -389,6 +389,14 @@
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+.call-private-note {
+  margin: 0;
+  max-width: 320px;
+  text-align: center;
+  font-size: var(--fs-xs);
+  line-height: 1.4;
+  color: rgba(255, 255, 255, 0.72);
+}
 
 /* Visitor (Discuss link) bottom call dock */
 .visitor-call-dock {

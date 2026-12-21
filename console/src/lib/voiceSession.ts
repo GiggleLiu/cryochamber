@@ -54,7 +54,13 @@ export interface VoiceCallbacks {
    * while bursty audio drains and Interrupt stays available across `listening`
    * and `thinking`). */
   onPlaybackChange?(playing: boolean): void
-  onReady(info: { callId: string; canAct: boolean; maxSecs: number | null; provider: string }): void
+  onReady(info: {
+    callId: string
+    canAct: boolean
+    recorded: boolean
+    maxSecs: number | null
+    provider: string
+  }): void
   onCaption(
     speaker: 'user' | 'agent',
     text: string,
@@ -804,6 +810,7 @@ export class VoiceSession {
         this.cb.onReady({
           callId: String(msg.call_id ?? ''),
           canAct: msg.can_act === true,
+          recorded: msg.recorded !== false,
           maxSecs: typeof msg.max_secs === 'number' ? msg.max_secs : null,
           provider: String(msg.provider ?? ''),
         })
@@ -960,7 +967,7 @@ export class VoiceSession {
     this.audioStreamOpen = false
     this.suppressedAudioGen = Number.MAX_SAFE_INTEGER
     this.emitPlaybackState()
-    this.cb.onPhase('ending', 'Saving call summary…')
+    this.cb.onPhase('ending')
     this.playbackNode?.port.postMessage({ type: 'clear' })
     this.captureNode?.port.postMessage({ type: 'activate', active: false, gen: this.captureGen })
     this.captureNode?.port.postMessage({ type: 'mute', muted: true })

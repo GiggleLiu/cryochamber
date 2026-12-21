@@ -29,11 +29,11 @@ Capabilities and context visibility depend on your access tier. **Owners** conne
 | Delegate tasks to chamber agent (`delegate_to_agent`) | Yes | Yes | — |
 | Call duration limit | Uncapped | `max_collaborator_call_secs` (default 60 min) | `max_visitor_call_secs` (default 15 min) |
 
-::: warning Guest visibility of source code & call summaries
-When you share a chamber with a **Discuss** or **Collaborator** invite, the guest's voice calls can read non-ignored source files inside attached `project_dirs` (and any Git repo cloned into the chamber). Finished **Call Summaries** and archived call transcripts for that chamber are also shared in the room stream and readable by invited guests.
+::: warning Guest visibility of source code & call privacy
+When you share a chamber with a **Discuss** or **Collaborator** invite, the guest's voice calls can read non-ignored source files inside attached `project_dirs` (and any Git repo cloned into the chamber). **Owner** and **Collaborator** calls post finished **Call Summaries** and archived call transcripts into the shared room stream; **Discuss (Visitor)** calls stay **private and ephemeral** (nothing is saved to `calls/` or the room stream — only explicit notes sent via `submit_feedback` or the text feedback box are stored privately for the owner).
 :::
 
-When you hang up, Cryohub writes a **Call Summary** card into the room stream. Any TODOs recorded during the call appear explicitly under **New TODOs**, and the call transcript (capped at 250 turns or 64,000 characters) is archived alongside the chamber's call logs.
+When an Owner or Collaborator hangs up, Cryohub writes a **Call Summary** card into the room stream. Any TODOs recorded during the call appear explicitly under **New TODOs**, and the call transcript (capped at 250 turns or 64,000 characters) is archived alongside the chamber's call logs. Discuss-only visitor calls skip transcript and summary recording so guests can explore freely without cluttering the room.
 
 ## Agent-initiated calls (`cryo-agent call`)
 

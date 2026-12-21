@@ -672,7 +672,7 @@ async fn spawn_test_server(router: axum::Router) -> std::net::SocketAddr {
 }
 
 #[tokio::test]
-async fn visitor_voice_call_reads_repo_refuses_delegation_and_writes_shared_summary() {
+async fn visitor_voice_call_reads_repo_refuses_delegation_and_stays_private() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
@@ -756,6 +756,7 @@ async fn visitor_voice_call_reads_repo_refuses_delegation_and_writes_shared_summ
                     "ready" => {
                         saw_ready = true;
                         assert_eq!(v["can_act"], false);
+                        assert_eq!(v["recorded"], false);
                         ws.send(WsMsg::Binary(vec![0u8; 640].into())).await.unwrap();
                     }
                     "card" if v["kind"] == "code" => {
@@ -784,7 +785,11 @@ async fn visitor_voice_call_reads_repo_refuses_delegation_and_writes_shared_summ
     assert!(saw_code_card, "expected read_project_file visual card");
     assert!(saw_audio_out, "expected binary 24kHz PCM audio");
     assert!(saw_barge_in, "expected barge_in flush event");
-    assert!(summary_msg_id.is_some(), "expected summary_ready on hangup");
+    assert_eq!(
+        summary_msg_id.as_deref(),
+        Some(""),
+        "private visitor call must send terminal summary_ready with empty message_id"
+    );
 
     // Verify provider saw NO delegate_to_agent tool, NO owner-only plan/notes in
     // instructions, and server refused both delegation and owner-only notes read.
@@ -819,33 +824,25 @@ async fn visitor_voice_call_reads_repo_refuses_delegation_and_writes_shared_summ
     let inbox = cryochamber::message::read_inbox(&chamber_dir).unwrap();
     assert!(inbox.is_empty(), "visitor call must never write inbox");
 
-    // Shared outbox Call Summary exists with transcript link, readable by visitor
+    // Private visitor calls never write shared outbox Call Summaries or archived transcripts.
     let msgs = cryochamber::chamber_status::messages(&chamber_dir);
-    let summary = msgs
-        .iter()
-        .find(|m| m.kind.as_deref() == Some("call_summary"))
-        .expect("call_summary outbox message should exist");
-    let meta = summary.call_meta.as_ref().expect("call_meta present");
-    assert_eq!(meta.caller, "Alice");
-    let transcript_rel = meta.transcript.as_deref().expect("transcript path");
-    assert!(transcript_rel.starts_with("calls/"));
-
-    let (st, transcript_body) = http_req(
-        &router,
-        "GET",
-        &format!(
-            "/api/chambers/{alpha}/file?path={}",
-            urlencoding::encode(transcript_rel)
-        ),
-        Some(&visitor.token),
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert!(transcript_body
-        .as_str()
-        .unwrap()
-        .contains("What version is Cargo.toml?"));
+    assert!(
+        msgs.iter()
+            .all(|m| m.kind.as_deref() != Some("call_summary")),
+        "private visitor call must not publish a shared call_summary: {msgs:?}"
+    );
+    let calls_dir = chamber_dir.join("calls");
+    let transcript_files: Vec<_> = std::fs::read_dir(&calls_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("md"))
+        .collect();
+    assert!(
+        transcript_files.is_empty(),
+        "private visitor call must not archive a transcript under calls/: {transcript_files:?}"
+    );
 }
 
 #[tokio::test]
