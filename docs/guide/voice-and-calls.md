@@ -12,17 +12,17 @@ Each room has a single bottom dock:
 - **Keyboard button (left):** toggle between the voice dock and the text composer.
 - **Paperclip button (right):** attach files or images (up to 10 files, 25 MB each) in either mode.
 
-During an active call, you can **minimize** the call overlay into a compact top bar to scroll the room history, inspect attachments, or read **Visual Cards** (code snippets, file excerpts, search results) pushed by the assistant without hanging up.
+During an active call, you can **minimize** the call overlay into a compact top bar to scroll the room history, inspect attachments, or read **Visual Cards** (code snippets, file excerpts, search results) pushed by the assistant without hanging up. Owners and Collaborators can tap **Summary → No summary** on the call toolbar anytime before hanging up to skip saving a transcript or call summary at hang-up (re-enabling **Summary** before hanging up saves the whole call; explicit tool actions such as `delegate_to_agent` or `add_todo` still execute and persist immediately when requested). Tapping the center voice orb while the agent is speaking acts as a manual interrupt fallback alongside automatic speech barge-in.
 
 ## What the voice assistant can do
 
-Capabilities and context visibility depend on your access tier. **Owners** connect with `plan.md`, `NOTES.md`, TODOs, live status, recent messages, and a Git snapshot preloaded; **guests** receive recent room messages, shared call summaries, and read-only tools over attached source repositories (`list_project_files`, `search_project`, `read_project_file`), without access to private chamber files (`plan.md`, `NOTES.md`, TODOs, live status, or Git snapshots):
+Capabilities and context visibility depend on your access tier. **Owners** connect with standing instructions (`AGENTS.md`), TODOs, live status, recent messages, and a Git snapshot preloaded; **guests** receive recent room messages, shared call summaries, and read-only tools over attached source repositories (`list_project_files`, `search_project`, `read_project_file`), without access to private chamber files (`AGENTS.md`, TODOs, live status, or Git snapshots):
 
 | Capability | Owner | Collaborator invite | Discuss invite |
 | --- | :---: | :---: | :---: |
 | Live voice Q&A + recent room messages & shared call summaries | Yes | Yes | Yes |
 | Read-only attached source code (`project_dirs` & cloned chamber repo, `.gitignore` + secret-filtered) | Yes | Yes | Yes |
-| Private chamber context (`plan.md`, `NOTES.md`, TODOs, live status, Git snapshot) | Yes | — | — |
+| Private chamber context (`AGENTS.md`, TODOs, live status, Git snapshot) | Yes | — | — |
 | Live web search (`web_search`) | Yes | Yes | Yes |
 | Record follow-up TODOs (`add_todo`) | Yes | — | — |
 | Record visitor feedback (`submit_feedback`) | — | — | Yes |
@@ -30,10 +30,10 @@ Capabilities and context visibility depend on your access tier. **Owners** conne
 | Call duration limit | Uncapped | `max_collaborator_call_secs` (default 60 min) | `max_visitor_call_secs` (default 15 min) |
 
 ::: warning Guest visibility of source code & call privacy
-When you share a chamber with a **Discuss** or **Collaborator** invite, the guest's voice calls can read non-ignored source files inside attached `project_dirs` (and any Git repo cloned into the chamber). **Owner** and **Collaborator** calls post finished **Call Summaries** and archived call transcripts into the shared room stream; **Discuss (Visitor)** calls stay **private and ephemeral** (nothing is saved to `calls/` or the room stream — only explicit notes sent via `submit_feedback` or the text feedback box are stored privately for the owner).
+When you share a chamber with a **Discuss** or **Collaborator** invite, the guest's voice calls can read non-ignored source files inside attached `project_dirs` (and any Git repo cloned into the chamber). **Owner** and **Collaborator** calls default to saving **Call Summaries** and archived transcripts to the room; tapping **No summary** skips transcript/summary publication at hang-up (re-enabling **Summary** before hang-up includes earlier turns from the same call, and explicit `delegate_to_agent` / `add_todo` actions persist immediately). **Discuss (Visitor)** calls are **always private and ephemeral** (nothing is saved to `calls/` or the room stream — only explicit notes sent via `submit_feedback` or the text feedback box are stored privately for the owner).
 :::
 
-When an Owner or Collaborator hangs up, Cryohub writes a **Call Summary** card into the room stream. Any TODOs recorded during the call appear explicitly under **New TODOs**, and the call transcript (capped at 250 turns or 64,000 characters) is archived alongside the chamber's call logs. Discuss-only visitor calls skip transcript and summary recording so guests can explore freely without cluttering the room.
+When an Owner or Collaborator hangs up (unless **No summary** was toggled on), Cryohub writes a **Call Summary** card into the room stream. Any TODOs recorded during the call appear explicitly under **New TODOs**, and the call transcript (capped at 250 turns or 64,000 characters) is archived under `<chamber>/calls/`. Discuss-only visitor calls always skip transcript and summary recording so guests can explore freely without cluttering the room.
 
 ## Agent-initiated calls (`cryo-agent call`)
 

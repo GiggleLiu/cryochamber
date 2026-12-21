@@ -1,40 +1,13 @@
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use cryochamber::config;
+use cryochamber::db::Db;
 use cryochamber::hub::config::HubConfig;
 use cryochamber::hub::{build_router_with_config, discovery, state::AppState};
+use cryochamber::supervisor::{Supervisor, SupervisorConfig};
 use tower::ServiceExt;
-
-/// Global lock serializing env-var mutation so parallel tests don't race on
-/// `CRYO_NO_SERVICE`.
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-/// RAII guard: sets an env var on construction, removes it on drop — even on
-/// panic. Holds the `ENV_LOCK` for its lifetime so only one test mutates the
-/// process environment at a time.
-struct EnvVarGuard<'a> {
-    _lock: MutexGuard<'a, ()>,
-    key: &'static str,
-}
-
-impl<'a> EnvVarGuard<'a> {
-    fn set(key: &'static str, value: &str) -> Self {
-        let lock = match ENV_LOCK.lock() {
-            Ok(g) => g,
-            Err(poison) => poison.into_inner(),
-        };
-        std::env::set_var(key, value);
-        Self { _lock: lock, key }
-    }
-}
-
-impl Drop for EnvVarGuard<'_> {
-    fn drop(&mut self) {
-        std::env::remove_var(self.key);
-    }
-}
 
 /// Build a workspace dir with two chambers. Populate the AppState index
 /// *without* calling `registry::list()` so the test is isolated from whatever
@@ -132,38 +105,54 @@ async fn unknown_chamber_id_returns_404() {
 }
 
 #[tokio::test]
-async fn start_chamber_via_api_creates_background_daemon() {
-    // Force the background-process launch path so no service install happens.
-    // Guard the env mutation so it doesn't bleed into other tests when the
-    // harness runs them in parallel, and is restored even if this test panics.
-    let _env = EnvVarGuard::set("CRYO_NO_SERVICE", "1");
-
+async fn start_chamber_via_api_starts_v2_supervisor_chamber() {
     let tmp = tempfile::tempdir().unwrap();
-    let alpha = tmp.path().join("alpha");
-    std::fs::create_dir_all(&alpha).unwrap();
-    let cfg = config::CryoConfig {
-        agent: "true".into(),
+    let cryo_home = tmp.path().join("cryo-home");
+    std::fs::create_dir_all(&cryo_home).unwrap();
+    let db = Arc::new(Db::open(cryo_home.join("cryohub.db")).unwrap());
+    let supervisor = Arc::new(
+        Supervisor::new(
+            Arc::clone(&db),
+            cryo_home.clone(),
+            cryo_home.join("hub.sock"),
+            SupervisorConfig::default(),
+        )
+        .unwrap(),
+    );
+    let hub_config = HubConfig {
+        default_agent: "true".into(),
+        public: false,
         ..Default::default()
     };
-    config::save_config(&alpha.join("cryo.toml"), &cfg).unwrap();
-    std::fs::write(alpha.join("plan.md"), "test plan").unwrap();
+    let app = Arc::new(AppState::from_v2(
+        Arc::clone(&db),
+        Arc::clone(&supervisor),
+        &hub_config,
+    ));
+    let router = build_router_with_config(app, hub_config);
 
-    let app = Arc::new(AppState::local_only(tmp.path().to_path_buf()));
-    let mut idx = discovery::scan_workspace(tmp.path());
-    discovery::populate_runtime(&mut idx);
-    *app.chambers.write().unwrap() = idx;
-    app.wire_watchers();
-    let id = {
-        let idx = app.chambers.read().unwrap();
-        idx.values().find(|e| e.name == "alpha").unwrap().id.clone()
-    };
+    // Create stopped first, then start via POST /api/chambers/alpha/start.
+    let create_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/chambers/new")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"name": "alpha", "start": false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
 
-    let router = build_router_with_config(app.clone(), HubConfig::default());
     let resp = router
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri(format!("/api/chambers/{id}/start"))
+                .uri("/api/chambers/alpha/start")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -175,32 +164,40 @@ async fn start_chamber_via_api_creates_background_daemon() {
         .unwrap();
     let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(v["ok"], true, "start should succeed: {v:?}");
+    assert_eq!(
+        db.resolve_chamber("alpha").unwrap().unwrap().status,
+        cryochamber::db::chambers::ChamberStatus::Running,
+        "alpha should be running in SQLite"
+    );
 
-    // Daemon writes timer.json fairly quickly. Poll briefly, then assert.
-    let state_path = cryochamber::state::state_path(&alpha.canonicalize().unwrap());
-    for _ in 0..30 {
-        if state_path.exists() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    assert!(state_path.exists(), "daemon should have written timer.json");
-
-    // Clean up: stop the daemon we spawned
-    let _ = cryochamber::hub::lifecycle::stop_chamber(&alpha.canonicalize().unwrap());
+    supervisor.shutdown_all().await;
 }
 
 #[tokio::test]
-async fn create_and_start_chamber_via_api_creates_background_daemon() {
-    let _env = EnvVarGuard::set("CRYO_NO_SERVICE", "1");
-
+async fn create_and_start_chamber_via_api_starts_v2_supervisor_chamber() {
     let tmp = tempfile::tempdir().unwrap();
-    let app = Arc::new(AppState::local_only(tmp.path().to_path_buf()));
-    app.wire_watchers();
+    let cryo_home = tmp.path().join("cryo-home");
+    std::fs::create_dir_all(&cryo_home).unwrap();
+    let db = Arc::new(Db::open(cryo_home.join("cryohub.db")).unwrap());
+    let supervisor = Arc::new(
+        Supervisor::new(
+            Arc::clone(&db),
+            cryo_home.clone(),
+            cryo_home.join("hub.sock"),
+            SupervisorConfig::default(),
+        )
+        .unwrap(),
+    );
     let hub_config = HubConfig {
         default_agent: "true".into(),
+        public: false,
         ..Default::default()
     };
+    let app = Arc::new(AppState::from_v2(
+        Arc::clone(&db),
+        Arc::clone(&supervisor),
+        &hub_config,
+    ));
     let router = build_router_with_config(app, hub_config);
 
     let body = serde_json::json!({"name": "alpha", "start": true}).to_string();
@@ -226,17 +223,12 @@ async fn create_and_start_chamber_via_api_creates_background_daemon() {
         "create-and-start should succeed: {value:?}"
     );
     assert!(value["start_error"].is_null());
-    assert!(!value["id"].as_str().unwrap_or_default().is_empty());
+    assert_eq!(value["id"], "alpha");
+    assert_eq!(
+        db.resolve_chamber("alpha").unwrap().unwrap().status,
+        cryochamber::db::chambers::ChamberStatus::Running,
+        "alpha should be running in SQLite"
+    );
 
-    let alpha = tmp.path().join("alpha").canonicalize().unwrap();
-    let state_path = cryochamber::state::state_path(&alpha);
-    for _ in 0..30 {
-        if state_path.exists() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    assert!(state_path.exists(), "daemon should have written timer.json");
-
-    let _ = cryochamber::hub::lifecycle::stop_chamber(&alpha);
+    supervisor.shutdown_all().await;
 }

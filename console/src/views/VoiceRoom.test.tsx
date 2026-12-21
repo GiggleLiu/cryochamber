@@ -1846,4 +1846,129 @@ describe('Agent-initiated calls UI', () => {
       disposeSpy.mockRestore()
     }
   })
+
+  test('owner and collaborator default to summary on and can toggle No summary mid-call (replacing Interrupt footer slot)', async () => {
+    let capturedSession: VoiceSession | null = null
+    let capturedCallbacks: ConstructorParameters<typeof VoiceSession>[0] | null = null
+    const startSpy = vi.spyOn(VoiceSession.prototype, 'start').mockImplementation(async function (
+      this: VoiceSession,
+    ) {
+      capturedSession = this
+      capturedCallbacks = (this as unknown as { cb: ConstructorParameters<typeof VoiceSession>[0] }).cb
+      return new Promise<void>(() => {})
+    })
+    const isConnectedSpy = vi.spyOn(VoiceSession.prototype, 'isConnected').mockReturnValue(true)
+    const disposeSpy = vi.spyOn(VoiceSession.prototype, 'dispose').mockImplementation(() => {})
+    const interruptSpy = vi.spyOn(VoiceSession.prototype, 'interrupt').mockImplementation(() => {})
+    try {
+      const client = fakeClient({
+        createVoiceTicket: vi.fn(async () => ({ ws_path: '/api/chambers/cham-a/voice?ticket=t' })),
+      })
+      useAppStore.setState({
+        creds: { token: 'c', name: 'Collab', role: 'invite' },
+        hubRole: 'invite',
+        hubAccess: 'collaborator',
+        voiceEnabled: true,
+        client,
+        chambers: [makeChamber()],
+      })
+      useAppStore.getState().startCall('cham-a')
+      const { unmount } = render(<CallOverlay chamberId="cham-a" />)
+
+      const sendTextChecked = vi.fn(async () => true)
+      ;(
+        capturedSession as unknown as {
+          transport: {
+            sendText: (s: string) => void
+            sendTextChecked: (s: string) => Promise<boolean>
+            close: () => void
+          }
+        }
+      ).transport = {
+        sendText: vi.fn(),
+        sendTextChecked,
+        close: vi.fn(),
+      }
+      const emitServer = (msg: Record<string, unknown>) => {
+        act(() => {
+          ;(
+            capturedSession as unknown as { handleServerText: (m: string) => void }
+          ).handleServerText(JSON.stringify(msg))
+        })
+      }
+
+      act(() => {
+        capturedCallbacks?.onReady({
+          callId: 'c-collab',
+          canAct: true,
+          recorded: true,
+          maxSecs: 3600,
+          provider: 'mock',
+        })
+        capturedCallbacks?.onPhase('speaking')
+      })
+
+      // Defaults to Summary on; clicking sends set_recording=false with req_id
+      // and MUST NOT show the privacy notice until the hub confirms.
+      const summaryBtn = screen.getByRole('button', { name: 'Skip saving call summary' })
+      expect(summaryBtn).toHaveTextContent('Summary')
+      expect(summaryBtn).toHaveAttribute('aria-pressed', 'false')
+
+      await userEvent.click(summaryBtn)
+      expect(sendTextChecked).toHaveBeenCalledWith(
+        JSON.stringify({ type: 'set_recording', record: false, req_id: 1 }),
+      )
+      expect(screen.queryByText(/Summary off/i)).not.toBeInTheDocument()
+      expect(summaryBtn).toBeDisabled()
+
+      // Server confirms -> button switches to No summary and notice appears.
+      emitServer({ type: 'recording_state', record: false, req_id: 1 })
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'Save call summary' })).toHaveTextContent(
+          'No summary',
+        )
+      })
+      expect(
+        screen.getByText(/Summary off — no transcript or summary will be saved unless re-enabled/i),
+      ).toBeInTheDocument()
+
+      // Tapping the center orb while speaking still triggers interrupt.
+      await userEvent.click(screen.getByRole('button', { name: 'Interrupt agent' }))
+      expect(interruptSpy).toHaveBeenCalledTimes(1)
+
+      // Tapping again turns Summary back on once confirmed; a stale older req_id ack is ignored.
+      await userEvent.click(screen.getByRole('button', { name: 'Save call summary' }))
+      expect(sendTextChecked).toHaveBeenCalledWith(
+        JSON.stringify({ type: 'set_recording', record: true, req_id: 2 }),
+      )
+      emitServer({ type: 'recording_state', record: false, req_id: 1 })
+      expect(screen.getByRole('button', { name: 'Save call summary' })).toBeDisabled()
+      emitServer({ type: 'recording_state', record: true, req_id: 2 })
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'Skip saving call summary' })).toHaveTextContent(
+          'Summary',
+        )
+      })
+      expect(screen.queryByText(/Summary off/i)).not.toBeInTheDocument()
+
+      // If sending fails, surface warning and NEVER falsely display Summary off.
+      sendTextChecked.mockResolvedValueOnce(false)
+      await userEvent.click(screen.getByRole('button', { name: 'Skip saving call summary' }))
+      await waitFor(() => {
+        expect(
+          screen.getByText(/Couldn't update summary setting/i),
+        ).toBeInTheDocument()
+      })
+      expect(screen.queryByText(/Summary off/i)).not.toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Skip saving call summary' })).toHaveTextContent(
+        'Summary',
+      )
+      unmount()
+    } finally {
+      startSpy.mockRestore()
+      isConnectedSpy.mockRestore()
+      disposeSpy.mockRestore()
+      interruptSpy.mockRestore()
+    }
+  })
 })

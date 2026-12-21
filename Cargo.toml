@@ -26,9 +26,9 @@ include = [
     "console/dist/**",
 ]
 
-[[bin]]
-name = "cryo"
-path = "src/bin/cryo.rs"
+[features]
+default = []
+mock-agent = []
 
 [[bin]]
 name = "cryo-agent"
@@ -41,6 +41,15 @@ path = "src/bin/cryohub.rs"
 [[bin]]
 name = "cryo-mock"
 path = "src/bin/cryo_mock.rs"
+required-features = ["mock-agent"]
+
+[[test]]
+name = "supervisor_tests"
+required-features = ["mock-agent"]
+
+[[test]]
+name = "hub_v2_tests"
+required-features = ["mock-agent"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }

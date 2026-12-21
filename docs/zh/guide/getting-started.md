@@ -3,7 +3,7 @@
 从零开始在一台机器上跑起 **Cryohub** 和你的第一个自主休眠舱。
 
 ::: info 平台支持
-`cryo` 与 `cryohub` 守护进程支持 **macOS** 与 **Linux**（依赖 Unix 域套接字及 `launchd` / `systemd` 用户级服务，暂不支持 Windows）。在 Linux 上，事务性用户服务安装（`cryohub setup` / `cryohub start`、`cryo start`）除 `systemd --user`（`systemctl`）外，还依赖支持 `--json=short` 结构化 D-Bus 属性查询（`org.freedesktop.DBus.Properties.GetAll`）的 `busctl`；在缺少 `busctl` 或无用户级 `systemd` 的精简/容器 Linux 环境中，服务安装会以失败闭合（fail-closed）拒绝启动未经校验的单元，请改用 `CRYO_NO_SERVICE=1 cryohub start --foreground` 启动 Cryohub（使控制台新建的休眠舱也直接派生进程而不依赖 systemd，并用 `cryohub token owner` 获取登录令牌）、`CRYO_NO_SERVICE=1 cryo start` 启动独立休眠舱守护进程。客户端支持任意现代浏览器（PWA）以及 **macOS**（Apple Silicon）和 **Android**（arm64）原生应用。
+`cryohub` 与 `cryo-agent` 支持 **macOS** 与 **Linux**（依赖 Unix 域套接字及 `launchd` / `systemd` 用户级服务，暂不支持 Windows）。在 Linux 上，事务性用户服务安装（`cryohub setup` / `cryohub start`）除 `systemd --user`（`systemctl`）外，还依赖支持 `--json=short` 结构化 D-Bus 属性查询（`org.freedesktop.DBus.Properties.GetAll`）的 `busctl`；在缺少 `busctl` 或无用户级 `systemd` 的精简/容器 Linux 环境中，服务安装会以失败闭合（fail-closed）拒绝启动未经校验的单元，请改用 `cryohub start --foreground` 启动（并用 `cryohub token owner` 获取登录令牌）。客户端支持任意现代浏览器（PWA）以及 **macOS**（Apple Silicon）和 **Android**（arm64）原生应用。
 :::
 
 如果你从启用了 Zulip 同步的旧版本升级，请先[停用旧版同步服务](/zh/deploy/self-hosting#zulip-migration)。
@@ -46,7 +46,7 @@ Owner token (save it — or reprint later with `cryohub token owner`):
 
 Cryochamber 由**两类协同智能体**分工配合：
 
-- **后台执行智能体（必填，按休眠舱配置）：** 安装在宿主机上的 CLI 编程智能体，在每个休眠舱内醒来后读取 `plan.md`、修改代码、运行实验并安排待办。
+- **后台执行智能体（必填，按休眠舱配置）：** 安装在宿主机上的 CLI 编程智能体，在每个休眠舱内醒来后读取常驻指令（`AGENTS.md`，自动注入唤醒提示词）、修改代码、运行实验并安排待办。
 - **前台语音智能体（可选，宿主机全局配置）：** 在 `~/.config/cryo/cryohub-voice.toml` 中配置的实时语音前台，负责在每个房间内与你语音通话、只读查阅关联代码、记录 TODO、向后台执行智能体派发工程任务，并支持智能体主动来电（`cryo-agent call`）。
 
 ### 后台执行智能体（CLI 编程运行器）
@@ -67,7 +67,7 @@ Cryochamber 由**两类协同智能体**分工配合：
 你可以通过 `cryohub setup`、控制台的 **Settings → Default agent**，或运行 `cryohub start --default-agent claude` 设置宿主机默认运行器，也可以为每个休眠舱单独指定。
 
 ::: tip 环境变量与 API Key
-如果你的运行器通过环境变量读取模型 API Key，可以直接在服务环境中导出，或写入对应休眠舱 `cryo.toml` 的 `[provider] env` 中（见 [配置参考](/zh/reference/configuration#provider)）。
+如果你的运行器通过环境变量读取模型 API Key，可以直接在 `cryohub` 服务环境中导出，或在控制台的 **+ 新建休眠舱 → Provider** 折叠区为单个休眠舱配置密钥（见 [配置参考](/zh/reference/configuration#provider)）。
 :::
 
 ### 前台语音智能体（可选，语音房间与主动来电）
@@ -91,7 +91,7 @@ Cryochamber 由**两类协同智能体**分工配合：
 1. 点击项目列表顶部栏的 **+**。
 2. 输入休眠舱 **Name**（必填；如果粘贴了可选的 **Git repo** 远程地址，支持 `https://`、`http://`、`ssh://` 或 `git@host:owner/repo`，系统会自动克隆仓库并据此填充名称）。
 3. 选择 **Agent** 运行器（默认跟随宿主机设置），点击 **Create and start**。
-4. 打开 **⋯ Chamber controls → Workspace → Plan → Edit plan**，用纯 Markdown 写下任务目标：
+4. 打开 **⋯ 休眠舱控制 → 设置 → 指令 (AGENTS.md) → 编辑指令**，用纯 Markdown 写下任务目标：
 
 ```markdown
 # 算例与实验巡检助手
@@ -101,25 +101,24 @@ Cryochamber 由**两类协同智能体**分工配合：
 
 ## 任务
 1. 检查 `slurm_status.log` 以及仓库中最新的基准测试输出。
-2. 若作业已完成，用 `cryo-agent send` 汇报关键指标（耗时、误差率、回归情况）并更新 `NOTES.md`。
+2. 若作业已完成，用 `cryo-agent send` 汇报关键指标（耗时、误差率、回归情况）。
 3. 若作业失败或需要人工确认参数，用 `cryo-agent call` 给我打电话或发送简明诊断。
 4. 使用 `cryo-agent todo add` 安排下次检查：作业运行期间每 2 小时一次，空闲时每天 09:00 检查一次。
 ```
 
-编辑 `plan.md` 后无需重启休眠舱：智能体在每次会话开始时都会重新读取它。
+编辑 `AGENTS.md` 后无需重启休眠舱：常驻指令会在下一次会话唤醒时直接注入提示词。
 
 ### 通过终端创建
 
-如果你想把现有目录直接初始化为休眠舱：
+在任意目录下通过 `cryohub ch`（`cryohub chamber`）经由 `hub.sock` 创建并管理休眠舱：
 
 ```bash
-mkdir my-chamber && cd my-chamber
-cryo init --agent claude
-# 编辑 plan.md
-cryo start
+cryohub ch create my-chamber --attach ~/code/my-project --agent claude
+cryohub ch status my-chamber
+cryohub ch send my-chamber "开始检查夜间集群作业"
 ```
 
-`cryo start` 会自动将该休眠舱注册到本机注册表并显示在 Cryohub 中。仓库的 [`examples/chambers/`](https://github.com/GiggleLiu/cryochamber/tree/main/examples/chambers) 目录也提供了多个可直接运行的示例。
+在已挂载的项目目录（`--attach`）内运行时，`cryohub ch status`、`cryohub ch send "<msg>"` 与 `cryohub ch log --follow` 等命令会自动从 `$PWD` 解析对应休眠舱。仓库的 [`examples/chambers/`](https://github.com/GiggleLiu/cryochamber/tree/main/examples/chambers) 目录也提供了可直接运行的示例指令。
 
 ## 5. 下一步
 

@@ -2212,25 +2212,13 @@ async fn round65_p2_4_p2_5_p2_6_voice_guards_tools_and_cryo_clean_generation_iso
             call_request_subject: None,
         };
 
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_cryo"))
-            .args(["clean", "--force"])
-            .current_dir(&ch)
-            .env_remove("CRYO_CHAMBER_DIR")
-            .env("CRYO_NO_SERVICE", "1")
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", &cfg_home)
-            .env("XDG_STATE_HOME", &state_home)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "R65-P2-6: cryo clean --force failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let post_clean_gen = cryochamber::lifecycle::chamber_generation(&ch);
+        std::fs::create_dir_all(ch.join(".cryo")).unwrap();
+        let post_clean_gen = cryochamber::lifecycle::rotate_chamber_generation(&ch).unwrap();
+        let _ = std::fs::remove_dir_all(ch.join("messages"));
+        let _ = std::fs::remove_dir_all(ch.join("calls"));
         assert_ne!(
             post_clean_gen, pre_clean_gen,
-            "R65-P2-6: cryo clean must rotate .cryo/generation"
+            "R65-P2-6: rotating .cryo/generation must change generation"
         );
 
         let (tx, _rx) = tokio::sync::broadcast::channel(8);

@@ -3,7 +3,7 @@
 Walk one machine from a fresh install to a running **Cryohub** and your first autonomous chamber.
 
 ::: info Platform support
-`cryo` and `cryohub` run on **macOS** and **Linux** (daemons use Unix domain sockets and `launchd` / `systemd` user services; Windows is not supported). On Linux, transactional user service installation (`cryohub setup` / `cryohub start` and `cryo start`) requires both `systemd --user` (`systemctl`) and `busctl` with structured `--json=short` D-Bus property support (`org.freedesktop.DBus.Properties.GetAll`); on minimal or container Linux hosts without `busctl` or a user systemd manager, service installation fails closed rather than activating an unverified unit—use `CRYO_NO_SERVICE=1 cryohub start --foreground` for Cryohub (so chambers created from the Console also spawn directly without systemd; print your login token with `cryohub token owner`) or `CRYO_NO_SERVICE=1 cryo start` for standalone chamber daemons. Clients run in any browser (PWA) or as the native **macOS** (Apple Silicon) and **Android** (arm64) apps.
+`cryohub` and `cryo-agent` run on **macOS** and **Linux** (Cryohub uses a Unix domain socket and `launchd` / `systemd` user services; Windows is not supported). On Linux, transactional user service installation (`cryohub setup` / `cryohub start`) requires both `systemd --user` (`systemctl`) and `busctl` with structured `--json=short` D-Bus property support (`org.freedesktop.DBus.Properties.GetAll`); on minimal or container Linux hosts without `busctl` or a user systemd manager, service installation fails closed rather than activating an unverified unit—use `cryohub start --foreground` (print your login token with `cryohub token owner`). Clients run in any browser (PWA) or as the native **macOS** (Apple Silicon) and **Android** (arm64) apps.
 :::
 
 If you upgraded from a release with Zulip sync enabled, [stop the legacy sync service](/deploy/self-hosting#zulip-migration).
@@ -46,7 +46,7 @@ When stdout is redirected or piped (for example in logs or scripts), the token i
 
 Cryochamber uses **two cooperating agents**:
 
-- **Worker agent (required, per chamber):** a CLI coding agent installed on your host that wakes inside a chamber, reads `plan.md`, edits code, runs experiments, and schedules TODOs.
+- **Worker agent (required, per chamber):** a CLI coding agent installed on your host that wakes inside a chamber, reads standing instructions (`AGENTS.md`, injected into the wake prompt), edits code, runs experiments, and schedules TODOs.
 - **Voice agent (optional, host-wide):** a realtime voice front desk configured in `~/.config/cryo/cryohub-voice.toml` that handles live calls in every room, inspects attached code read-only, records TODOs, delegates engineering work to the worker agent, and powers agent-initiated calls (`cryo-agent call`).
 
 ### Worker agent (coding CLI)
@@ -67,7 +67,7 @@ Verify that your chosen runner is on `PATH` and authenticated without interactiv
 You can set the host-wide default runner via `cryohub setup`, under **Settings → Default agent** in the Console, or with `cryohub start --default-agent claude` — and still override the runner per chamber.
 
 ::: tip Environment & API keys
-If your runner reads model API keys from the environment, export them in the service environment or configure `[provider] env` in that chamber's `cryo.toml` (see [Configuration](/reference/configuration#provider)).
+If your runner reads model API keys from the environment, export them in the `cryohub` service environment or enter a per-chamber key under **+ New chamber → Provider** in the Console (see [Configuration](/reference/configuration#provider)).
 :::
 
 ### Voice agent (optional, Voice Rooms & calls)
@@ -91,7 +91,7 @@ If you skip voice setup, text chat, attachments, plans, TODOs, logs, and chamber
 1. Tap **+** in the top bar of the projects list.
 2. Enter a chamber **Name** (required — or paste an optional **Git repo** URL using `https://`, `http://`, `ssh://`, or `git@host:owner/repo` to clone a repository straight into the chamber and auto-fill the name).
 3. Choose the **Agent** runner (defaults to your host default) and tap **Create and start**.
-4. Open **⋯ Chamber controls → Workspace → Plan → Edit plan** and describe the mission in plain markdown:
+4. Open **⋯ Chamber controls → Settings → Instructions (AGENTS.md) → Edit instructions** and describe the mission in plain markdown:
 
 ```markdown
 # Benchmark & paper watcher
@@ -102,27 +102,26 @@ Keep the simulation suite healthy and track our overnight cluster runs.
 ## Tasks
 1. Check `slurm_status.log` and recent benchmark outputs in the repo.
 2. If a run finished, summarize key metrics (runtime, error rate, regressions)
-   with `cryo-agent send` and update `NOTES.md`.
+   with `cryo-agent send`.
 3. If a run failed or needs a parameter decision, call me with `cryo-agent call`
    or send a concise diagnosis.
 4. Schedule the next check with `cryo-agent todo add` — every 2 hours while a
    job is active, otherwise once daily at 09:00.
 ```
 
-You do not need to restart the chamber after editing `plan.md`: the agent reads `plan.md` at the top of every session.
+You do not need to restart the chamber after editing `AGENTS.md`: standing instructions are embedded directly into the next session's wake prompt.
 
 ### From the terminal
 
-If you prefer managing a chamber directly inside an existing directory:
+Create and control chambers over `hub.sock` from any directory with `cryohub ch` (`cryohub chamber`):
 
 ```bash
-mkdir my-chamber && cd my-chamber
-cryo init --agent claude
-# Edit plan.md
-cryo start
+cryohub ch create my-chamber --attach ~/code/my-project --agent claude
+cryohub ch status my-chamber
+cryohub ch send my-chamber "Start checking the overnight cluster run"
 ```
 
-`cryo start` automatically registers the chamber so it appears in Cryohub. Runnable example chambers also live under [`examples/chambers/`](https://github.com/GiggleLiu/cryochamber/tree/main/examples/chambers).
+When run inside an attached project directory (`--attach`), commands like `cryohub ch status`, `cryohub ch send "<msg>"`, and `cryohub ch log --follow` auto-resolve the chamber from `$PWD`. Runnable example instructions live under [`examples/chambers/`](https://github.com/GiggleLiu/cryochamber/tree/main/examples/chambers).
 
 ## 5. Next steps
 

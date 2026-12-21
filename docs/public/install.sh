@@ -1,6 +1,6 @@
 #!/bin/sh
 # Cryochamber CLI installer (macOS & Linux)
-# Installs prebuilt `cryo`, `cryohub`, and `cryo-agent` binaries
+# Installs prebuilt `cryohub` and `cryo-agent` binaries
 # with SHA-256 verification. No Rust or Node.js toolchain required.
 #
 # Usage:
@@ -25,7 +25,7 @@ REPO="${CRYO_REPO:-GiggleLiu/cryochamber}"
 VERSION="${CRYO_VERSION:-}"
 INSTALL_DIR="${CRYO_INSTALL_DIR:-}"
 BASE_URL="${CRYO_RELEASE_BASE_URL:-}"
-BINARIES="cryo cryohub cryo-agent"
+BINARIES="cryohub cryo-agent"
 
 usage() {
   cat <<'EOF'
@@ -2692,7 +2692,7 @@ done
 # regular file BEFORE setting INSTALL_STARTED=1 or modifying INSTALL_DIR_ABS so
 # a host lacking python3, GNU stat %.9Y, BSD stat %Fm, and Perl Time::HiRes
 # fails cleanly with zero partial installation (Round 61 P2-1).
-if ! file_stat_sig "${STAGE_DIR}/new/cryo" >/dev/null 2>&1; then
+if ! file_stat_sig "${STAGE_DIR}/new/cryohub" >/dev/null 2>&1; then
   err "cannot verify subsecond file modification metadata (requires python3, GNU stat %.9Y, BSD stat %Fm, or Perl Time::HiRes); refusing to modify '${INSTALL_DIR_ABS}'"
 fi
 # Verify EVERY staged binary STILL has the exact intended `755` permission
@@ -2955,7 +2955,7 @@ trap on_signal INT TERM HUP
 
 say ""
 say "Installed cryochamber ${TAG} (${TARGET}) to ${INSTALL_DIR_ABS}:"
-say "  cryo, cryohub, cryo-agent"
+say "  cryohub, cryo-agent"
 
 canonical_dir() {
   raw_dir="$1"

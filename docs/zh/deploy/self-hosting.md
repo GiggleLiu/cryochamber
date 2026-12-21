@@ -99,6 +99,10 @@ Caddy 会自动代理 SSE 事件流（`/api/events`）以及语音房间的 WebS
 
 ## 升级 Cryohub
 
+::: warning 从 v0.4 升级（旧版独立 `cryo` 后台进程）
+v0.5 移除了独立的 `cryo` 可执行文件，并在首次启动时将旧版休眠舱自动迁移至 `cryohub.db`——**但前提是所有旧版 `cryo` 守护进程均已停止**。替换二进制文件之前，请先进入每个运行中的 v0.4 休眠舱目录执行 `cryo cancel`（并执行 `cryohub stop`），然后再安装新版本并启动 `cryohub`。
+:::
+
 若你通过预编译安装脚本安装到 `~/.local/bin`，且现有系统服务定义已固定 XDG 路径（`XDG_CONFIG_HOME`、`XDG_STATE_HOME`、`XDG_DATA_HOME`），可使用新二进制原地重启升级：
 
 ```bash
@@ -152,40 +156,31 @@ Caddy 会自动代理 SSE 事件流（`/api/events`）以及语音房间的 WebS
 
 ## 备份与恢复 {#backup-and-restore}
 
-请在**停止服务后**执行备份，避免邮箱归档或配置写入与打包过程竞争：
+请在**停止服务后**执行备份，确保 SQLite WAL 数据库与休眠舱文件处于静默一致状态：
 
 ```bash
-# 1. 停止 Cryohub 与各休眠舱
+# 1. 停止 Cryohub：
+#    - 系统服务模式：运行 `cryohub stop`
+#    - 前台模式（`cryohub start --foreground`）：按 Ctrl-C 或发送 SIGTERM
 cryohub stop
-cd /path/to/my-chamber && cryo cancel
+# 打包前确认已无运行中的 `cryohub` 进程（且 `hub.sock` 已移除）：
+pgrep -af cryohub || true
 
-# 2. 打包休眠舱目录（排除运行时 Unix 套接字）
-cd /path/to
+# 2. 打包 $CRYO_HOME（排除运行时 Unix 套接字）与宿主机配置
 umask 077
-tar --exclude='./my-chamber/.cryo/cryo.sock' -czf chamber-backup.tar.gz ./my-chamber
+tar --exclude='hub.sock' -czf cryochamber-backup.tar.gz \
+  "${CRYO_HOME:-$HOME/.cryo}" \
+  "${XDG_CONFIG_HOME:-$HOME/.config}/cryo"
 ```
 
-同时备份宿主机配置目录 `${XDG_CONFIG_HOME:-$HOME/.config}/cryo` 与休眠舱注册表（若设置了 `XDG_STATE_HOME` 则在 `$XDG_STATE_HOME/cryo/chambers`，否则在 `~/.cryo/chambers`）。备份包含 API Key 与访问令牌，请加密并限制访问权限。
+*（若希望不停机在线备份 `cryohub.db`，请勿直接拷贝 WAL 文件，改用 SQLite 在线备份命令：`sqlite3 "${CRYO_HOME:-$HOME/.cryo}/cryohub.db" ".backup cryohub-backup.db"`。）*
+
+备份包含 SQLite 令牌与语音 API Key，请加密并限制访问权限。
 
 ### 恢复步骤
 
-1. 在所有服务均处于停止状态时解压到新目录，确认原实例不会再同时访问外部服务。
-2. 删除可能被打包进去的 `.cryo/cryo.sock`；如果备份中存在 `timer.json`（例如异常中止后的备份——正常执行 `cryo cancel` 会删除 `timer.json`），仅清除其中的旧进程标识，保留 `todo.json` 与 `.cryo/reply-obligation.json`：
-
-```python
-import json
-from pathlib import Path
-
-path = Path("timer.json")
-if path.exists():
-    state = json.loads(path.read_text())
-    state["pid"] = None
-    state["instance_id"] = None
-    path.write_text(json.dumps(state, indent=2))
-Path(".cryo/cryo.sock").unlink(missing_ok=True)
-```
-
-3. 运行 `cryo start`（注意：重新启动休眠舱会在 `timer.json` 中初始化新的会话计数，同时保留邮箱历史、`plan.md`、`NOTES.md`、`todo.json` 及待输出的中断提示），验证历史记录与测试消息收发正常，再执行 `cryohub start --public`。
+1. 在 `cryohub` 停止状态下将压缩包解压回 `$CRYO_HOME` 与 `${XDG_CONFIG_HOME:-$HOME/.config}/cryo`，并删除可能残留的 `hub.sock`。
+2. 运行 `cryohub start --public`。启动恢复会自动处理任何未完成会话，并恢复先前处于运行状态的休眠舱。
 
 ::: warning 原生应用凭据不可迁移
 原生客户端中的令牌保存在本机硬件/系统凭据库（macOS Keychain / Android Keystore）中，设计上不可导出备份。更换设备时，请使用 `cryohub token owner` 或新生成的邀请链接重新连接。

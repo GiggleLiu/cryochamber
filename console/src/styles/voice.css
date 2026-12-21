@@ -781,7 +781,14 @@
   place-items: center;
   width: 176px;
   height: 176px;
+  padding: 0;
+  border: 0;
+  background: transparent;
   flex: none;
+  cursor: pointer;
+}
+.call-orb-wrap:disabled {
+  cursor: default;
 }
 .call-orb-halo {
   position: absolute;

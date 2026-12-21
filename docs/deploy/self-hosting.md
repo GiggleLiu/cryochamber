@@ -99,6 +99,10 @@ If you manage DNS with Cloudflare, **DNS-only** (grey cloud) gives direct TLS to
 
 ## Upgrading Cryohub
 
+::: warning Upgrading from v0.4 (legacy per-chamber `cryo` daemons)
+v0.5 retires the standalone `cryo` binary and automatically migrates legacy chambers into `cryohub.db` on first boot — **only when every legacy `cryo` daemon is stopped**. Before replacing your binaries, run `cryo cancel` inside each running v0.4 chamber (and `cryohub stop`), then install the new binaries and start `cryohub`.
+:::
+
 For a same-path upgrade of an existing XDG-pinned service installed via the prebuilt installer (`~/.local/bin`):
 
 ```bash
@@ -152,40 +156,31 @@ After the service stops, new replies stay in `messages/outbox/`.
 
 ## Backup and restore {#backup-and-restore}
 
-Back up a **stopped** system so mailbox moves and config writes cannot race the archive:
+Back up a **stopped** hub so the SQLite WAL database and chamber workspaces are completely quiescent:
 
 ```bash
-# 1. Stop Cryohub and each running chamber
+# 1. Stop Cryohub:
+#    - If running as an OS service, uninstall/stop it with `cryohub stop`.
+#    - If running via `cryohub start --foreground`, stop it with Ctrl-C / SIGTERM.
 cryohub stop
-cd /path/to/my-chamber && cryo cancel
+# Confirm no `cryohub` process is still running (and `hub.sock` is gone) before archiving:
+pgrep -af cryohub || true
 
-# 2. Archive the chamber (excluding the runtime Unix socket)
-cd /path/to
+# 2. Archive $CRYO_HOME (excluding the runtime Unix socket) and host config
 umask 077
-tar --exclude='./my-chamber/.cryo/cryo.sock' -czf chamber-backup.tar.gz ./my-chamber
+tar --exclude='hub.sock' -czf cryochamber-backup.tar.gz \
+  "${CRYO_HOME:-$HOME/.cryo}" \
+  "${XDG_CONFIG_HOME:-$HOME/.config}/cryo"
 ```
 
-Also back up host configuration (`${XDG_CONFIG_HOME:-$HOME/.config}/cryo`) and the chamber registry (`${XDG_STATE_HOME:-$HOME/.cryo}/chambers`, or `$XDG_STATE_HOME/cryo/chambers` when `XDG_STATE_HOME` is set). Because backups contain API keys and bearer tokens, store them encrypted with restricted permissions.
+*(If you need a live snapshot of `cryohub.db` without stopping a foreground/service hub, use SQLite's online backup API instead of copying raw WAL files: `sqlite3 "${CRYO_HOME:-$HOME/.cryo}/cryohub.db" ".backup cryohub-backup.db"`.)*
+
+Because backups contain SQLite tokens and voice API keys, store them encrypted with restricted permissions.
 
 ### Restoring
 
-1. Extract into a clean directory with all services stopped, and confirm no original instance is still running against external services.
-2. Remove any restored `.cryo/cryo.sock`. If `timer.json` is present (for example from a crash or uncleanly stopped backup — `cryo cancel` removes `timer.json`), clear only its old process identity while preserving `todo.json` and `.cryo/reply-obligation.json`:
-
-```python
-import json
-from pathlib import Path
-
-path = Path("timer.json")
-if path.exists():
-    state = json.loads(path.read_text())
-    state["pid"] = None
-    state["instance_id"] = None
-    path.write_text(json.dumps(state, indent=2))
-Path(".cryo/cryo.sock").unlink(missing_ok=True)
-```
-
-3. Start the restored chamber (`cryo start` — note that starting a chamber initializes a fresh session counter in `timer.json`, while preserving mailbox history, `plan.md`, `NOTES.md`, `todo.json`, and any pending interruption notice), verify history and a test `cryo send`, then run `cryohub start --public`.
+1. With `cryohub` stopped, extract the archive back to `$CRYO_HOME` and `${XDG_CONFIG_HOME:-$HOME/.config}/cryo`, and remove any stale `hub.sock`.
+2. Start Cryohub (`cryohub start --public`). Startup recovery reconciles any interrupted sessions automatically and resumes chambers that were previously running.
 
 ::: warning Native app credentials
 Device-bound credentials (macOS Keychain / Android Keystore) are intentionally not portable backups. On a new device, reconnect with `cryohub token owner` or newly minted invite links.

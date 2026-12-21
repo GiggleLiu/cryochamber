@@ -28,12 +28,13 @@ import {
   AlertCircle,
   ChevronDown,
   Close,
+  FileText,
+  FileTextOff,
   Layers,
   Message,
   Mic,
   MicOff,
   PhoneOff,
-  StopCircle,
 } from '../components/Icon'
 
 function phaseLabel(
@@ -87,6 +88,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   const [maxSecs, setMaxSecs] = useState<number | null>(null)
   const [canAct, setCanAct] = useState(false)
   const [recorded, setRecorded] = useState(true)
+  const [recordingPending, setRecordingPending] = useState(false)
   const [audioPlaying, setAudioPlaying] = useState(false)
   const [showCaptions, setShowCaptions] = useState(true)
   const [captions, setCaptions] = useState<VoiceCaption[]>([])
@@ -215,6 +217,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
     hasErrorRef.current = false
     setMuted(false)
     setRecorded(true)
+    setRecordingPending(false)
     setPhase('connecting')
     setDetail({ key: 'call.preparingMic' })
     setStartedAtMs(null)
@@ -240,6 +243,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
         if (cancelled) return
         setCanAct(info.canAct)
         setRecorded(info.recorded)
+        setRecordingPending(false)
         setMaxSecs(info.maxSecs)
         callStartedAt = Date.now()
         setStartedAtMs(callStartedAt)
@@ -276,6 +280,13 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
       },
       onWarning: (msg) => {
         if (!cancelled) setWarning({ raw: msg })
+      },
+      onRecordingChange: (next) => {
+        if (cancelled) return
+        setRecorded(next)
+        setWarning((prev) =>
+          prev && 'key' in prev && prev.key === 'call.recordingToggleFailed' ? null : prev,
+        )
       },
       onError: (msg) => {
         if (cancelled) return
@@ -404,6 +415,28 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
     sessionRef.current?.setMuted(next)
   }
 
+  async function toggleRecording() {
+    if (
+      !canAct ||
+      recordingPending ||
+      phase === 'connecting' ||
+      phase === 'ending' ||
+      phase === 'ended'
+    ) {
+      return
+    }
+    const next = !recorded
+    setRecordingPending(true)
+    try {
+      const res = await sessionRef.current?.setRecording(next)
+      if (!res || (!res.ok && res.reason !== 'cancelled')) {
+        setWarning({ key: 'call.recordingToggleFailed' })
+      }
+    } finally {
+      setRecordingPending(false)
+    }
+  }
+
   function toggleCards() {
     const next = !cardsOpen
     setCardsOpen(next)
@@ -429,6 +462,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   function retryCall() {
     prewarmVoiceAudio()
     setMuted(false)
+    setRecorded(true)
     setNeedsAudioActivation(false)
     setAttempt((n) => n + 1)
   }
@@ -624,10 +658,16 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
       )}
 
       <main className="call-stage">
-        <div className={`call-orb-wrap is-${orbPhase}`}>
+        <button
+          type="button"
+          className={`call-orb-wrap is-${orbPhase}`}
+          aria-label={t('call.interruptAria')}
+          disabled={!canInterrupt}
+          onClick={() => sessionRef.current?.interrupt()}
+        >
           <div ref={haloRef} className="call-orb-halo" />
           <div ref={orbRef} className="call-orb" />
-        </div>
+        </button>
 
         <p className="call-status" role="status">
           {statusText}
@@ -635,7 +675,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
 
         {!recorded && startedAtMs !== null && phase !== 'ended' && !renderedError && !renderedNotice && (
           <p className="call-private-note" role="status">
-            {t('call.visitorPrivateNotice')}
+            {canAct ? t('call.noSummaryNotice') : t('call.visitorPrivateNotice')}
           </p>
         )}
 
@@ -769,13 +809,20 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
 
         <button
           type="button"
-          className="call-ctrl-btn"
-          aria-label={t('call.interruptAria')}
-          onClick={() => sessionRef.current?.interrupt()}
-          disabled={!canInterrupt}
+          className={`call-ctrl-btn${!recorded ? ' is-active' : ''}`}
+          aria-label={recorded ? t('call.disableSummaryAria') : t('call.enableSummaryAria')}
+          aria-pressed={!recorded}
+          onClick={() => void toggleRecording()}
+          disabled={
+            !canAct ||
+            recordingPending ||
+            phase === 'connecting' ||
+            phase === 'ending' ||
+            phase === 'ended'
+          }
         >
-          <StopCircle size={20} />
-          <span>{t('call.interrupt')}</span>
+          {recorded ? <FileText size={20} /> : <FileTextOff size={20} />}
+          <span>{recorded ? t('call.summary') : t('call.noSummary')}</span>
         </button>
 
         <button

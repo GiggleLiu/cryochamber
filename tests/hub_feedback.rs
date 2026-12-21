@@ -13,7 +13,6 @@
 //!   and revalidates token revocation while waiting on `.reset.lock`.
 
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
@@ -481,34 +480,10 @@ async fn cryo_feedback_is_private_in_overlapping_project_dirs_and_clean_preserve
         read_res.is_err(),
         "guest read_file must reject .cryo/feedback.json: {read_res:?}"
     );
-
-    // `cryo clean --force` removes `.cryo/feedback.json` and leaves the user's
-    // root `feedback.json` untouched!
-    let cryo_bin = env!("CARGO_BIN_EXE_cryo");
-    let out = Command::new(cryo_bin)
-        .args(["clean", "--force"])
-        .current_dir(&alpha_dir)
-        .env("CRYO_NO_SERVICE", "1")
-        .output()
-        .expect("run cryo clean");
-    assert!(
-        out.status.success(),
-        "cryo clean failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&out.stdout).contains("Removed .cryo/feedback.json"),
-        "expected stdout to confirm .cryo/feedback.json removal: {}",
-        String::from_utf8_lossy(&out.stdout)
-    );
-    assert!(
-        !cryochamber::feedback::feedback_path(&alpha_dir).exists(),
-        "cryo clean must remove .cryo/feedback.json"
-    );
     assert_eq!(
         std::fs::read_to_string(&user_root_file).unwrap(),
         r#"{"keep":true}"#,
-        "cryo clean must NEVER delete unrelated project root feedback.json"
+        "unrelated project root feedback.json must remain untouched"
     );
 }
 

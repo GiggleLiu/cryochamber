@@ -67,38 +67,26 @@ pub fn start_chamber_with_pin_checked(
 }
 
 /// Validate an agent command against the PATH a chamber session will actually
-/// get. `agent.rs` prepends the `cryo` binary's directory to that PATH so
-/// `cryo-agent` resolves, which also makes a runner installed next to `cryo`
-/// launchable. Every hub-side agent check — create-and-start, the chamber
-/// Settings sheet, the host default, `cryohub start --default-agent` — goes
-/// through here, so the Console can never refuse to save a runner that a start
-/// would happily launch.
-///
-/// A `cryo` binary this process cannot find is not itself an invalid agent
-/// command, so it only narrows the search back to the plain PATH; the lifecycle
-/// action that needs the binary reports its absence in its own words.
+/// Validate that `agent_cmd` resolves on the PATH a chamber session actually
+/// gets. `Supervisor` prepends `cryohub`'s install directory (`startup_exe_dir`)
+/// to that PATH so `cryo-agent` and any sibling runner installed alongside
+/// `cryohub` resolve consistently across `--default-agent`, Console creation,
+/// chamber Settings, and actual session launch.
 pub fn validate_agent_command(agent_cmd: &str) -> Result<()> {
-    validate_agent_command_from(agent_cmd, resolve_cryo_exe)
+    crate::lifecycle::validate_agent_command(agent_cmd, cryo_bin_dir().as_deref())
 }
 
 /// Like [`validate_agent_command`], resolving relative runner paths and
 /// relative/empty `PATH` entries against `dir` (the chamber working directory
 /// where sessions execute) (Round 60 P3-3).
 pub fn validate_agent_command_in_dir(dir: &Path, agent_cmd: &str) -> Result<()> {
-    let exe = resolve_cryo_exe().ok();
-    crate::lifecycle::validate_agent_command_in_dir(
-        dir,
-        agent_cmd,
-        exe.as_deref().and_then(Path::parent),
-    )
+    crate::lifecycle::validate_agent_command_in_dir(dir, agent_cmd, cryo_bin_dir().as_deref())
 }
 
-/// Return the directory containing the `cryo` binary (if resolvable), matching
-/// the prefix `agent.rs` prepends to `PATH` when spawning a chamber session.
+/// Return the directory containing the running `cryohub` executable (matching
+/// `Supervisor::effective_extra_bin_dir()`).
 pub(crate) fn cryo_bin_dir() -> Option<PathBuf> {
-    resolve_cryo_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    crate::process::startup_exe_dir().map(Path::to_path_buf)
 }
 
 pub(crate) fn resolve_relative_executable_path(rel_path: &Path) -> Result<PathBuf> {
@@ -176,6 +164,7 @@ pub fn normalize_host_default_agent_command(raw: &str) -> Result<String> {
     normalize_host_default_agent_command_with(raw, extra.as_deref(), path_env.as_deref())
 }
 
+#[cfg(test)]
 fn validate_agent_command_from(
     agent_cmd: &str,
     resolve: impl Fn() -> Result<PathBuf>,
