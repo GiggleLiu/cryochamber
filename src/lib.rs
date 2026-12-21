@@ -8,6 +8,7 @@ pub mod channel;
 pub mod config;
 pub mod daemon;
 pub mod daemon_client;
+pub mod db;
 pub mod feedback;
 pub mod hub;
 pub mod lifecycle;

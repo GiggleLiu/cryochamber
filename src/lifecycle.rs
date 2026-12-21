@@ -3275,6 +3275,180 @@ impl ChamberDirPin {
         }
     }
 
+    /// Capture a pinned directory handle WITHOUT following a symlink at `dir`
+    /// itself (rejecting any symlink replacement of a previously recorded path).
+    pub(crate) fn capture_nofollow(dir: &Path) -> Result<Self> {
+        let lmeta = std::fs::symlink_metadata(dir).with_context(|| {
+            format!(
+                "directory {} does not exist or cannot be inspected",
+                dir.display()
+            )
+        })?;
+        if lmeta.file_type().is_symlink() || !lmeta.file_type().is_dir() {
+            anyhow::bail!("refusing symlink or non-directory at {}", dir.display());
+        }
+        let pin = Self::capture(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if pin.dev != lmeta.dev() || pin.ino != lmeta.ino() {
+                anyhow::bail!(
+                    "directory {} changed identity during capture",
+                    dir.display()
+                );
+            }
+        }
+        Ok(pin)
+    }
+
+    /// Descriptor-relative, atomic **no-replace** file publication strictly
+    /// anchored to THIS pinned directory's open FD:
+    /// - Stages temp file via `openat(dir_fd, O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC)`
+    ///   with explicit `fchmod(mode)`, writes `bytes`, and calls `sync_all()`.
+    /// - Publishes via `linkat(dir_fd, tmp, dir_fd, dst, 0)` (atomically failing
+    ///   with `EEXIST` rather than overwriting any existing or concurrent file)
+    ///   and cleans up `tmp` via `unlinkat(dir_fd, tmp, 0)`.
+    /// - If `EEXIST`: opens existing `file_name` via `openat(O_NOFOLLOW)`,
+    ///   verifies exact byte equivalence, and calls `sync_all()` on the existing
+    ///   file AND `sync_dir()` so durable publication is guaranteed before any
+    ///   caller removes a source file.
+    pub(crate) fn publish_child_file_no_replace_verified(
+        &self,
+        file_name: &str,
+        bytes: &[u8],
+        mode: u32,
+    ) -> Result<()> {
+        validate_single_component_name(file_name)?;
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::io::{Read, Write};
+            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::io::{AsRawFd, FromRawFd};
+
+            let dir_fd = self.dir_fd.as_raw_fd();
+            let tmp_name = format!(
+                ".mig-tmp-{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..12]
+            );
+            let c_tmp = CString::new(tmp_name.as_str())?;
+            let c_dst = CString::new(file_name)?;
+
+            let tmp_fd = unsafe {
+                libc::openat(
+                    dir_fd,
+                    c_tmp.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    mode as libc::mode_t,
+                )
+            };
+            if tmp_fd < 0 {
+                return Err(std::io::Error::last_os_error()).with_context(|| {
+                    format!("failed staging temp file in {}", self.canonical.display())
+                });
+            }
+            let mut tmp_file = unsafe { std::fs::File::from_raw_fd(tmp_fd) };
+            let stage_res = (|| -> Result<()> {
+                tmp_file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+                tmp_file.write_all(bytes)?;
+                tmp_file.sync_all()?;
+                Ok(())
+            })();
+            drop(tmp_file);
+            if let Err(err) = stage_res {
+                unsafe {
+                    libc::unlinkat(dir_fd, c_tmp.as_ptr(), 0);
+                }
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed writing/syncing staged file in {}",
+                        self.canonical.display()
+                    )
+                });
+            }
+
+            let link_rc =
+                unsafe { libc::linkat(dir_fd, c_tmp.as_ptr(), dir_fd, c_dst.as_ptr(), 0) };
+            let link_err = if link_rc != 0 {
+                Some(std::io::Error::last_os_error())
+            } else {
+                None
+            };
+            unsafe {
+                libc::unlinkat(dir_fd, c_tmp.as_ptr(), 0);
+            }
+
+            match link_err {
+                None => {
+                    self.sync_dir()?;
+                    Ok(())
+                }
+                Some(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let Some(mut existing) = self.open_regular_child_file(file_name)? else {
+                        anyhow::bail!(
+                            "destination conflict: {}/{file_name} disappeared concurrently",
+                            self.canonical.display()
+                        );
+                    };
+                    let mut existing_bytes = Vec::new();
+                    existing.read_to_end(&mut existing_bytes)?;
+                    if existing_bytes != bytes {
+                        anyhow::bail!(
+                            "destination conflict: {}/{file_name} already exists with different content",
+                            self.canonical.display()
+                        );
+                    }
+                    // Ensure an existing destination from a prior crashed pass is
+                    // durably synced before the caller removes any source file.
+                    existing.sync_all()?;
+                    self.sync_dir()?;
+                    Ok(())
+                }
+                Some(err) => Err(err).with_context(|| {
+                    format!(
+                        "failed descriptor-relative no-replace publication of {}/{file_name}",
+                        self.canonical.display()
+                    )
+                }),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = mode;
+            let dst = self.canonical.join(file_name);
+            let tmp = self.canonical.join(format!(
+                ".mig-tmp-{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..12]
+            ));
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            use std::io::Write;
+            f.write_all(bytes)?;
+            f.sync_all()?;
+            drop(f);
+            let res = std::fs::hard_link(&tmp, &dst);
+            let _ = std::fs::remove_file(&tmp);
+            match res {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let existing = std::fs::read(&dst)?;
+                    if existing == bytes {
+                        Ok(())
+                    } else {
+                        anyhow::bail!("destination conflict at {}", dst.display());
+                    }
+                }
+                Err(e) => Err(e.into()),
+            }
+        }
+    }
+
     /// Return the pinned Unix `(dev, ino)` directory identity (`None` on non-Unix).
     pub fn dir_id(&self) -> Option<(u64, u64)> {
         #[cfg(unix)]

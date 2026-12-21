@@ -16,7 +16,7 @@ pub fn default_watch_dirs() -> Vec<PathBuf> {
 }
 
 /// A named provider profile with environment variables to inject.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderConfig {
     /// Display name for logging (e.g. "anthropic", "openai")
     pub name: String,
