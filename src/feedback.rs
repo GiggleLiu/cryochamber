@@ -436,57 +436,44 @@ impl FeedbackFile {
         mutate: impl FnOnce(&mut Vec<FeedbackItem>) -> Result<(bool, T)>,
     ) -> Result<T> {
         let cryo_pin = open_or_create_cryo_dir_pin(dir_pin)?;
-        let _ = cryo_pin.recover_interrupted_cas_in_pin(FEEDBACK_FILENAME)?;
-        let existing = cryo_pin
-            .read_child_file_with_id_and_mode_bounded(FEEDBACK_FILENAME, MAX_FEEDBACK_FILE_BYTES)?;
-        let (mut items, prior_owned, mode) = match existing {
-            Some((raw_bytes, file_id, mode)) => {
-                let parsed = parse_feedback_bytes(
-                    &raw_bytes,
-                    &cryo_pin.canonical_path().join(FEEDBACK_FILENAME),
-                )?;
-                (parsed, Some((file_id, raw_bytes)), mode)
-            }
-            None => (Vec::new(), None, 0o644),
-        };
-        let (changed, output) = mutate(&mut items)?;
-        if !changed {
-            return Ok(output);
-        }
-        let content = serde_json::to_string_pretty(&items)?;
-        if content.len() as u64 > max_bytes {
-            return Err(FeedbackValidationError::StoreFull {
-                max_items: MAX_FEEDBACK_ITEMS,
-            }
-            .into());
-        }
-        dir_pin.verify_child_dir_pin(
-            &cryo_pin,
-            ".cryo",
-            "before publishing pinned feedback.json",
-        )?;
-        let prior = prior_owned
-            .as_ref()
-            .map(|(file_id, bytes)| (*file_id, bytes.as_slice()));
-        let published = cryo_pin.publish_child_file_if_matches_with_sync(
+        cryo_pin.cas_update_child_file(
             FEEDBACK_FILENAME,
-            prior,
-            content.as_bytes(),
-            mode,
-            &ChamberDirPin::sync_dir,
-        )?;
-        if published.is_none() {
-            anyhow::bail!(
-                "{} changed concurrently while updating feedback",
-                cryo_pin.canonical_path().join(FEEDBACK_FILENAME).display()
-            );
-        }
-        dir_pin.verify_child_dir_pin(
-            &cryo_pin,
-            ".cryo",
-            "after publishing pinned feedback.json",
-        )?;
-        Ok(output)
+            MAX_FEEDBACK_FILE_BYTES,
+            0o644,
+            parse_feedback_bytes,
+            Vec::new,
+            mutate,
+            |items| {
+                let content = serde_json::to_string_pretty(items)?;
+                if content.len() as u64 > max_bytes {
+                    return Err(FeedbackValidationError::StoreFull {
+                        max_items: MAX_FEEDBACK_ITEMS,
+                    }
+                    .into());
+                }
+                Ok(content.into_bytes())
+            },
+            |_| {
+                dir_pin.verify_child_dir_pin(
+                    &cryo_pin,
+                    ".cryo",
+                    "before publishing pinned feedback.json",
+                )
+            },
+            |_| {
+                dir_pin.verify_child_dir_pin(
+                    &cryo_pin,
+                    ".cryo",
+                    "after publishing pinned feedback.json",
+                )
+            },
+            |path| {
+                format!(
+                    "{} changed concurrently while updating feedback",
+                    path.display()
+                )
+            },
+        )
     }
 }
 

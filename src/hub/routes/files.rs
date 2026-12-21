@@ -157,12 +157,7 @@ fn store_attachment_pinned(
     bytes: &[u8],
 ) -> Result<(), StatusCode> {
     let guard = crate::lifecycle::PinnedChamberWriteGuard::acquire_from_pin(dir_pin, expected_gen)
-        .map_err(|e| match e {
-            crate::lifecycle::PinnedChamberWriteError::Conflict(_) => StatusCode::CONFLICT,
-            crate::lifecycle::PinnedChamberWriteError::Internal(_) => {
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
-        })?;
+        .map_err(|e| crate::hub::routes::chamber::HubError::from(e).status)?;
     let canonical = guard.dir_pin.canonical_path();
     let _att_lock = crate::persistence::FileLock::lock_exclusive_in_existing_dir_distinct_from(
         canonical,
@@ -178,12 +173,7 @@ fn store_attachment_pinned(
     })?;
     guard
         .verify_after("under attachment lock before storing attachment")
-        .map_err(|e| match e {
-            crate::lifecycle::PinnedChamberWriteError::Conflict(_) => StatusCode::CONFLICT,
-            crate::lifecycle::PinnedChamberWriteError::Internal(_) => {
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
-        })?;
+        .map_err(|e| crate::hub::routes::chamber::HubError::from(e).status)?;
     let messages_pin = guard
         .dir_pin
         .open_or_create_child_dir_pin("messages")
@@ -222,12 +212,7 @@ fn store_attachment_pinned(
         .map_err(|_| StatusCode::CONFLICT)?;
     guard
         .verify_after("after storing attachment")
-        .map_err(|e| match e {
-            crate::lifecycle::PinnedChamberWriteError::Conflict(_) => StatusCode::CONFLICT,
-            crate::lifecycle::PinnedChamberWriteError::Internal(_) => {
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
-        })?;
+        .map_err(|e| crate::hub::routes::chamber::HubError::from(e).status)?;
     Ok(())
 }
 

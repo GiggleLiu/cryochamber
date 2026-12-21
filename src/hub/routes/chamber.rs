@@ -14,6 +14,116 @@ use serde_json::{json, Value};
 
 use crate::hub::state::{AppState, SseEvent};
 
+/// Unified JSON `{ "error": ... }` HTTP error for hub route handlers so
+/// write-guard conflicts, validation errors, and blocking-task failures share
+/// one `IntoResponse` path instead of repeating 4-arm `match` blocks.
+pub(crate) struct HubError {
+    pub status: StatusCode,
+    pub message: String,
+}
+
+impl HubError {
+    pub(crate) fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, message)
+    }
+
+    pub(crate) fn not_found(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, message)
+    }
+
+    pub(crate) fn conflict(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, message)
+    }
+
+    pub(crate) fn internal(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+    }
+
+    pub(crate) fn from_write_err(
+        context: &str,
+        err: crate::lifecycle::PinnedChamberWriteError,
+    ) -> Self {
+        match err {
+            crate::lifecycle::PinnedChamberWriteError::Conflict(msg) => Self::conflict(msg),
+            crate::lifecycle::PinnedChamberWriteError::Internal(e) => {
+                Self::internal(format!("{context}: {e:#}"))
+            }
+        }
+    }
+
+    pub(crate) fn from_join_err(context: &str, err: tokio::task::JoinError) -> Self {
+        Self::internal(format!("{context}: {err}"))
+    }
+}
+
+impl From<crate::lifecycle::PinnedChamberWriteError> for HubError {
+    fn from(err: crate::lifecycle::PinnedChamberWriteError) -> Self {
+        Self::from_write_err("Failed", err)
+    }
+}
+
+impl From<tokio::task::JoinError> for HubError {
+    fn from(err: tokio::task::JoinError) -> Self {
+        Self::from_join_err("Failed", err)
+    }
+}
+
+impl IntoResponse for HubError {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({ "error": self.message }))).into_response()
+    }
+}
+
+/// Run a chamber mutation on the blocking pool under a verified
+/// [`PinnedChamberWriteGuard`] (`acquire_from_pin` → `op` → `verify_after`),
+/// mapping conflicts and internal failures cleanly into [`HubError`].
+pub(crate) async fn run_pinned_chamber_write<T, F>(
+    dir_pin: crate::lifecycle::ChamberDirPin,
+    expected_gen: String,
+    stage: &'static str,
+    op: F,
+) -> Result<T, HubError>
+where
+    T: Send + 'static,
+    F: FnOnce(&crate::lifecycle::ChamberDirPin) -> Result<T, HubError> + Send + 'static,
+{
+    run_pinned_chamber_write_with_context(dir_pin, expected_gen, stage, "Failed", "Failed", op)
+        .await
+}
+
+async fn run_pinned_chamber_write_with_context<T, F>(
+    dir_pin: crate::lifecycle::ChamberDirPin,
+    expected_gen: String,
+    stage: &'static str,
+    write_context: &'static str,
+    join_context: &'static str,
+    op: F,
+) -> Result<T, HubError>
+where
+    T: Send + 'static,
+    F: FnOnce(&crate::lifecycle::ChamberDirPin) -> Result<T, HubError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let guard =
+            crate::lifecycle::PinnedChamberWriteGuard::acquire_from_pin(&dir_pin, &expected_gen)
+                .map_err(|e| HubError::from_write_err(write_context, e))?;
+        let out = op(&guard.dir_pin)?;
+        guard
+            .verify_after(stage)
+            .map_err(|e| HubError::from_write_err(write_context, e))?;
+        Ok(out)
+    })
+    .await
+    .map_err(|e| HubError::from_join_err(join_context, e))?
+}
+
 /// Chamber target captured from request parts BEFORE reading request bodies or
 /// awaiting concurrency permits, retaining the open directory pin(s) and
 /// generation recorded at discovery so mutations never fall back to pathname
@@ -269,73 +379,38 @@ async fn post_send_with_target(
         metadata: std::collections::BTreeMap::new(),
         is_question: false,
     };
-    // Use the open directory pin and generation captured at discovery (before
-    // HTTP body collection), serialize via non-creating reset lock, require a
-    // live regular `cryo.toml`, and publish strictly through `MessageStore`
-    // anchored to the retained descriptor (Round 80 P1-1, P2-1).
-    let dir_pin = target.dir_pin;
-    let expected_gen = target.generation;
     let write_msg = msg.clone();
-    let send_res = tokio::task::spawn_blocking(
-        move || -> Result<std::path::PathBuf, (StatusCode, String)> {
-            let guard = crate::lifecycle::PinnedChamberWriteGuard::acquire_from_pin(
-                &dir_pin,
-                &expected_gen,
-            )
-            .map_err(|e| match e {
-                crate::lifecycle::PinnedChamberWriteError::Conflict(msg) => {
-                    (StatusCode::CONFLICT, msg)
-                }
-                crate::lifecycle::PinnedChamberWriteError::Internal(err) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Failed: {err:#}"),
-                ),
-            })?;
-            let written =
-                crate::channel::MessageStore::write_inbox_in_pin(&guard.dir_pin, &write_msg)
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed: {e:#}")))?;
-            guard
-                .verify_after("after posting inbox message")
-                .map_err(|e| match e {
-                    crate::lifecycle::PinnedChamberWriteError::Conflict(msg) => {
-                        (StatusCode::CONFLICT, msg)
-                    }
-                    crate::lifecycle::PinnedChamberWriteError::Internal(err) => (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("Failed: {err:#}"),
-                    ),
-                })?;
-            Ok(written)
+    let written = match run_pinned_chamber_write(
+        target.dir_pin,
+        target.generation,
+        "after posting inbox message",
+        move |pin| {
+            crate::channel::MessageStore::write_inbox_in_pin(pin, &write_msg)
+                .map_err(|e| HubError::internal(format!("Failed: {e:#}")))
         },
     )
-    .await;
-    match send_res {
-        Ok(Ok(written)) => {
-            let id = crate::chamber_status::message_id_for_path("inbox", &written);
-            let _ = app.tx.send(SseEvent::NewMessage {
-                id: id.clone(),
-                chamber_id: entry.id,
-                direction: "inbox".into(),
-                from: msg.from.clone(),
-                subject: msg.subject.clone(),
-                body: msg.body.clone(),
-                timestamp: msg.timestamp.format("%Y-%m-%dT%H:%M:%S").to_string(),
-                is_question: msg.is_question,
-                thread_id: None,
-                shared_from: None,
-                kind: None,
-                call_meta: None,
-                call_request: None,
-            });
-            (StatusCode::OK, Json(json!({"ok": true, "id": id}))).into_response()
-        }
-        Ok(Err((status, err))) => (status, Json(json!({"error": err}))).into_response(),
-        Err(join_err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": format!("Failed: {join_err}")})),
-        )
-            .into_response(),
-    }
+    .await
+    {
+        Ok(path) => path,
+        Err(err) => return err.into_response(),
+    };
+    let id = crate::chamber_status::message_id_for_path("inbox", &written);
+    let _ = app.tx.send(SseEvent::NewMessage {
+        id: id.clone(),
+        chamber_id: entry.id,
+        direction: "inbox".into(),
+        from: msg.from.clone(),
+        subject: msg.subject.clone(),
+        body: msg.body.clone(),
+        timestamp: msg.timestamp.format("%Y-%m-%dT%H:%M:%S").to_string(),
+        is_question: msg.is_question,
+        thread_id: None,
+        shared_from: None,
+        kind: None,
+        call_meta: None,
+        call_request: None,
+    });
+    (StatusCode::OK, Json(json!({"ok": true, "id": id}))).into_response()
 }
 
 /// Cap on a plan written through the API. `plan.md` is the chamber's brief, not
@@ -404,42 +479,21 @@ async fn post_plan_with_target(
         content.push('\n');
     }
     let content_bytes = content.len();
-    let dir_pin = target.dir_pin;
-    let expected_gen = target.generation;
-    let write_res = tokio::task::spawn_blocking(
-        move || -> Result<(), crate::lifecycle::PinnedChamberWriteError> {
-            let guard = crate::lifecycle::PinnedChamberWriteGuard::acquire_from_pin(
-                &dir_pin,
-                &expected_gen,
-            )?;
-            guard
-                .dir_pin
-                .write_child_file_atomic_with_id("plan.md", content.as_bytes(), 0o644)
-                .map_err(crate::lifecycle::PinnedChamberWriteError::Internal)?;
-            guard.verify_after("after writing plan.md")?;
+    if let Err(err) = run_pinned_chamber_write_with_context(
+        target.dir_pin,
+        target.generation,
+        "after writing plan.md",
+        "could not write plan.md",
+        "plan write task failed",
+        move |pin| {
+            pin.write_child_file_atomic_with_id("plan.md", content.as_bytes(), 0o644)
+                .map_err(|e| HubError::internal(format!("could not write plan.md: {e:#}")))?;
             Ok(())
         },
     )
-    .await;
-    match write_res {
-        Ok(Ok(())) => {}
-        Ok(Err(crate::lifecycle::PinnedChamberWriteError::Conflict(msg))) => {
-            return (StatusCode::CONFLICT, Json(json!({ "error": msg }))).into_response();
-        }
-        Ok(Err(crate::lifecycle::PinnedChamberWriteError::Internal(error))) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("could not write plan.md: {error:#}") })),
-            )
-                .into_response();
-        }
-        Err(error) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("plan write task failed: {error}") })),
-            )
-                .into_response();
-        }
+    .await
+    {
+        return err.into_response();
     }
     app.refresh_async().await;
     (StatusCode::OK, Json(json!({ "bytes": content_bytes }))).into_response()
@@ -601,26 +655,14 @@ async fn post_agent_with_target(
                 )
             },
         )
+        .map_err(|e| HubError::from_write_err("could not update cryo.toml", e))
     })
     .await;
     let (saved_agent, restart_required, override_active) = match updated {
         Ok(Ok(res)) => res,
-        Ok(Err(crate::lifecycle::PinnedChamberWriteError::Conflict(msg))) => {
-            return (StatusCode::CONFLICT, Json(json!({ "error": msg }))).into_response();
-        }
-        Ok(Err(crate::lifecycle::PinnedChamberWriteError::Internal(error))) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("could not update cryo.toml: {error:#}") })),
-            )
-                .into_response();
-        }
-        Err(error) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("config update task failed: {error}") })),
-            )
-                .into_response();
+        Ok(Err(err)) => return err.into_response(),
+        Err(err) => {
+            return HubError::from_join_err("config update task failed", err).into_response()
         }
     };
     app.refresh_async().await;
@@ -709,26 +751,14 @@ async fn post_project_dirs_with_target(
                 (true, ())
             },
         )
+        .map_err(|e| HubError::from_write_err("could not update cryo.toml", e))
     })
     .await;
     match saved {
         Ok(Ok(())) => {}
-        Ok(Err(crate::lifecycle::PinnedChamberWriteError::Conflict(msg))) => {
-            return (StatusCode::CONFLICT, Json(json!({ "error": msg }))).into_response();
-        }
-        Ok(Err(crate::lifecycle::PinnedChamberWriteError::Internal(error))) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("could not update cryo.toml: {error:#}") })),
-            )
-                .into_response();
-        }
-        Err(error) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("config update task failed: {error}") })),
-            )
-                .into_response();
+        Ok(Err(err)) => return err.into_response(),
+        Err(err) => {
+            return HubError::from_join_err("config update task failed", err).into_response()
         }
     }
     app.refresh_async().await;
@@ -806,17 +836,21 @@ pub async fn post_restart(
     Ok(Json(lifecycle_status_json(result, "Restarted")))
 }
 
-pub async fn post_reset(
-    State(app): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<Value>, StatusCode> {
-    let target = CapturedChamberTarget::resolve(&app, &id)?;
-    // Execute the full captured-pin verification -> suppression -> blocking
-    // reset -> refresh -> watcher reconciliation lifecycle inside an
-    // independently owned Tokio task using the open directory descriptor
-    // retained at discovery so replacements (including after delete+recreate
-    // inode reuse) can never be adopted and HTTP cancellation never drops
-    // suppression mid-reset (Round 79 P1-1, P2-4, P2-13, Round 80 P1-1).
+/// Run a watcher-suppressed lifecycle transition (`post_reset`, `post_archive`)
+/// inside an independently owned Tokio task: verifies captured pin, generation,
+/// and registry membership before suppressing watchers, executes `action` on
+/// the blocking pool, refreshes discovery, drops suppression, and reconciles
+/// watchers (Round 79 P1-1/P2-4/P2-13, Round 80 P1-1, Round 85 P2-18).
+async fn run_suppressed_lifecycle_pinned<T, F>(
+    app: Arc<AppState>,
+    target: CapturedChamberTarget,
+    verify_stage: &'static str,
+    action: F,
+) -> anyhow::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&crate::lifecycle::ChamberDirPin, &str, bool) -> anyhow::Result<T> + Send + 'static,
+{
     let path = target.path;
     let dir_pin = target.dir_pin;
     let expected_gen = target.generation;
@@ -825,7 +859,7 @@ pub async fn post_reset(
         let verify_pin = dir_pin.clone();
         let verify_gen = expected_gen.clone();
         tokio::task::spawn_blocking(move || {
-            verify_pin.verify("verifying captured chamber pin before reset")?;
+            verify_pin.verify(verify_stage)?;
             let live_gen =
                 crate::lifecycle::chamber_generation_checked(verify_pin.canonical_path())?;
             if live_gen != verify_gen {
@@ -841,26 +875,41 @@ pub async fn post_reset(
         .await
         .map_err(|e| anyhow::anyhow!("Lifecycle task failed: {e}"))??;
         let suppress_guard = app.watchers.suppress_and_quiesce(&path).await;
-        let result = tokio::task::spawn_blocking(move || {
-            crate::hub::lifecycle::reset_chamber_with_pin_checked(
-                &dir_pin,
-                Some(&expected_gen),
-                require_existing,
-            )
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("Lifecycle task failed: {e}"))
-        .and_then(|r| r);
+        let result =
+            tokio::task::spawn_blocking(move || action(&dir_pin, &expected_gen, require_existing))
+                .await
+                .map_err(|e| anyhow::anyhow!("Lifecycle task failed: {e}"))
+                .and_then(|r| r);
         app.refresh_async().await;
         drop(suppress_guard);
         app.reconcile_watchers_async().await;
         result
     })
     .await;
-    let result = match op {
+    match op {
         Ok(r) => r,
         Err(e) => Err(anyhow::anyhow!("Lifecycle task failed: {e}")),
-    };
+    }
+}
+
+pub async fn post_reset(
+    State(app): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, StatusCode> {
+    let target = CapturedChamberTarget::resolve(&app, &id)?;
+    let result = run_suppressed_lifecycle_pinned(
+        app,
+        target,
+        "verifying captured chamber pin before reset",
+        |pin, expected_gen, require_existing| {
+            crate::hub::lifecycle::reset_chamber_with_pin_checked(
+                pin,
+                Some(expected_gen),
+                require_existing,
+            )
+        },
+    )
+    .await;
     match result {
         Ok(archive) => Ok(Json(json!({
             "ok": true,
@@ -876,54 +925,19 @@ pub async fn post_archive(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, StatusCode> {
     let target = CapturedChamberTarget::resolve(&app, &id)?;
-    let path = target.path;
-    let dir_pin = target.dir_pin;
-    let expected_gen = target.generation;
-    let require_existing = app.discovery_options.include_registry;
-    // Mirror `post_reset`/`post_delete`: verify captured pin/generation,
-    // suppress and quiesce any live watcher BEFORE committing archival so a
-    // trailing watcher sweep can never mutate an archived chamber
-    // (Round 85 P2-18).
-    let op = tokio::spawn(async move {
-        let verify_pin = dir_pin.clone();
-        let verify_gen = expected_gen.clone();
-        tokio::task::spawn_blocking(move || {
-            verify_pin.verify("verifying captured chamber pin before archive")?;
-            let live_gen =
-                crate::lifecycle::chamber_generation_checked(verify_pin.canonical_path())?;
-            if live_gen != verify_gen {
-                anyhow::bail!("Chamber was already reset since discovery.");
-            }
-            crate::registry::verify_chamber_membership_with_pin(
-                &verify_pin,
-                require_existing,
-                false,
-            )?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("Lifecycle task failed: {e}"))??;
-        let suppress_guard = app.watchers.suppress_and_quiesce(&path).await;
-        let result = tokio::task::spawn_blocking(move || {
+    let result = run_suppressed_lifecycle_pinned(
+        app,
+        target,
+        "verifying captured chamber pin before archive",
+        |pin, expected_gen, require_existing| {
             crate::hub::lifecycle::archive_chamber_with_pin_checked(
-                &dir_pin,
-                Some(&expected_gen),
+                pin,
+                Some(expected_gen),
                 require_existing,
             )
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("Lifecycle task failed: {e}"))
-        .and_then(|r| r);
-        app.refresh_async().await;
-        drop(suppress_guard);
-        app.reconcile_watchers_async().await;
-        result
-    })
+        },
+    )
     .await;
-    let result = match op {
-        Ok(r) => r,
-        Err(e) => Err(anyhow::anyhow!("Lifecycle task failed: {e}")),
-    };
     Ok(Json(lifecycle_status_json(result, "Archived")))
 }
 
