@@ -105,12 +105,6 @@ pub async fn finalize_call(
                 },
                 None => fallback_summary(&rec_for_blocking),
             };
-            // Neutralize any non-HTTP(S) markdown links in the summary so
-            // caller-supplied notes or transcripts do not link to local files,
-            // and bound summary body size well under `MAX_SUMMARY_RECEIPT_BYTES`
-            // so every published summary is guaranteed recognizable by the
-            // checked outbox receipt reader on retry (Round 85 P2-9).
-            let summary_body = bound_summary_body(neutralize_local_markdown_links(&raw_summary));
 
             // Verify chamber identity and project existence BEFORE and AFTER
             // acquiring `.cryo/.reset.lock` without ever recreating a deleted
@@ -214,10 +208,42 @@ pub async fn finalize_call(
                 return Ok(None);
             }
 
+            // Load any visitor feedback recorded during this call (keyed by
+            // `call_id`) so both the transcript and shared call summary surface
+            // recorded feedback without touching the chamber inbox or TODOs.
+            if let Err(err) = crate::feedback::FeedbackFile::recover_interrupted_cas_in_pin(&pinned)
+            {
+                eprintln!(
+                    "[voice] failed to recover interrupted .cryo/feedback.json CAS for chamber {}: {err:#}",
+                    rec_for_blocking.chamber_name
+                );
+            }
+            let call_feedback: Vec<crate::feedback::FeedbackItem> =
+                match crate::feedback::FeedbackFile::load_in_pin(&pinned) {
+                    Ok(items) => items
+                        .into_iter()
+                        .filter(|item| {
+                            item.call_id.as_deref() == Some(rec_for_blocking.call_id.as_str())
+                        })
+                        .collect(),
+                    Err(err) => {
+                        eprintln!(
+                            "[voice] failed to read feedback.json for chamber {} during call {}: {err:#}",
+                            rec_for_blocking.chamber_name, rec_for_blocking.call_id
+                        );
+                        Vec::new()
+                    }
+                };
+
+            let summary_body = bound_summary_body(neutralize_local_markdown_links(
+                &ensure_feedback_section(raw_summary, &call_feedback),
+            ));
+
             // Write transcript strictly through the retained directory FD so a
             // concurrent replacement can never redirect or recreate a removed
             // chamber (Round 68 P2-16).
-            let transcript_rel = write_transcript_in_pinned_dir(&pinned, &rec_for_blocking)?;
+            let transcript_rel =
+                write_transcript_in_pinned_dir(&pinned, &rec_for_blocking, &call_feedback)?;
 
             // Re-verify chamber pin and generation immediately before
             // publishing the associated summary message (Round 68 P2-16,
@@ -514,6 +540,7 @@ fn transcript_matches_call_id(bytes: &[u8], call_id: &str) -> bool {
 fn write_transcript_in_pinned_dir(
     dir_pin: &crate::lifecycle::ChamberDirPin,
     record: &CallRecord,
+    call_feedback: &[crate::feedback::FeedbackItem],
 ) -> Result<String> {
     let calls_pin = dir_pin.open_or_create_child_dir_pin("calls")?;
     dir_pin.verify_child_dir_pin(&calls_pin, "calls", "preparing voice call transcript")?;
@@ -570,6 +597,17 @@ fn write_transcript_in_pinned_dir(
         doc.push_str("## Tasks Delegated to Chamber Agent\n");
         for t in &record.delegated_tasks {
             doc.push_str(&format!("- {t}\n"));
+        }
+        doc.push('\n');
+    }
+
+    if !call_feedback.is_empty() {
+        doc.push_str("## Feedback Recorded\n");
+        for item in call_feedback {
+            doc.push_str(&format!(
+                "- [{}] ({}): {}\n",
+                item.id, item.author, item.text
+            ));
         }
         doc.push('\n');
     }
@@ -833,6 +871,17 @@ fn ensure_created_todos_section(summary: String, todos: &[CreatedTodo]) -> Strin
         summary.trim_end(),
         format_created_todos_block(todos)
     )
+}
+
+fn ensure_feedback_section(summary: String, feedback: &[crate::feedback::FeedbackItem]) -> String {
+    if feedback.is_empty() {
+        return summary;
+    }
+    let mut block = String::from("**Feedback recorded for owner:**\n");
+    for item in feedback {
+        block.push_str(&format!("- [{}] {}\n", item.id, item.text));
+    }
+    format!("{}\n\n{}", summary.trim_end(), block.trim_end())
 }
 
 /// Break any inline markdown link whose destination is not an `http://` or

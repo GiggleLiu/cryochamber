@@ -11,11 +11,11 @@ Invite links require bearer auth (`public = true`, the default) and a hub addres
 | Surface | Owner | Collaborator invite | Discuss invite |
 | --- | --- | --- | --- |
 | **Projects list** | All chambers (status dots, next wake, missed calls, Completed / Archived) | Invited chamber(s) only (with basic running dot & next wake) | Invited chamber(s) only (with basic running dot & next wake) |
-| **Room stream** | Read, send text, upload files, open attachments & `articles/` / `.knowledge/` artifacts | Read, send text, upload files, open attachments & `articles/` / `.knowledge/` artifacts | Read stream, shared call summaries, attachments & `articles/` / `.knowledge/` artifacts (text composer hidden) |
+| **Room stream** | Read, send text, upload files, open attachments & `articles/` / `.knowledge/` artifacts | Read, send text, upload files, open attachments & `articles/` / `.knowledge/` artifacts | Read stream, shared call summaries, attachments & `articles/` / `.knowledge/` artifacts + lightweight text feedback input (never wakes coding agent) |
 | **Voice Room — room & code** | Full-duplex voice + recent messages + read-only `project_dirs` & cloned repo + web search | Full-duplex voice + recent messages + read-only `project_dirs` & cloned repo + web search | Full-duplex voice + recent messages + read-only `project_dirs` & cloned repo + web search |
-| **Voice Room — private & actions** | `plan.md`, `NOTES.md`, TODOs, live status, Git snapshot + `add_todo` + `delegate_to_agent` | `delegate_to_agent` (no private chamber files or `add_todo`) | None (read-only) |
+| **Voice Room — private & actions** | `plan.md`, `NOTES.md`, TODOs, live status, Git snapshot + `add_todo` + `delegate_to_agent` | `delegate_to_agent` (no private chamber files or `add_todo`) | `submit_feedback` only (records feedback for owner; no TODOs or coding-agent wake) |
 | **Agent-initiated calls** | Receives rings, answers, declines, calls back, dismisses | Hidden | Hidden |
-| **⋯ Chamber controls** | Start, Stop, Restart, Archive, Delete, Workspace (`Plan · Notes · Todos · Log`), Settings | Hidden | Hidden |
+| **⋯ Chamber controls** | Start, Stop, Restart, Archive, Delete, Workspace (`Plan · Notes · Todos · Feedback · Log`), Settings | Hidden | Hidden |
 | **Invite management** | Mint & revoke links, inspect people with access | Hidden | Hidden |
 | **+ button** | Opens **New chamber** sheet | Opens guidance sheet to connect or set up your own Cryohub | Opens guidance sheet to connect or set up your own Cryohub |
 
@@ -28,7 +28,7 @@ Inviting someone to a chamber grants read-only access to:
 The detailed status endpoint, `plan.md`, `NOTES.md`, TODOs, logs, and Git snapshots remain owner-only.
 :::
 
-Permissions are enforced server-side with **default-deny routing**: owner-only endpoints (lifecycle, status, TODOs, tokens) return `403`, out-of-scope chambers return `404` so chamber existence is not leaked, voice WebSocket upgrades use a single-use ticket minted over the bearer-authenticated API, and guest SSE streams never carry log lines, outbound rings, or messages from other chambers.
+Permissions are enforced server-side with **default-deny routing**: owner-only endpoints (lifecycle, status, TODOs, feedback review/triage, tokens) return `403`, out-of-scope chambers return `404` so chamber existence is not leaked, voice WebSocket upgrades use a single-use ticket minted over the bearer-authenticated API, and guest SSE streams never carry log lines, outbound rings, or messages from other chambers.
 
 ## Minting and revoking invites
 

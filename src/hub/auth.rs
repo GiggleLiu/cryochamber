@@ -1162,6 +1162,7 @@ pub fn classify(method: &Method, path: &str) -> Access {
         // and `todos` are the chamber's working state and stay with the owner;
         // the console never asks for them on a guest's behalf.
         ("GET", ["api", "chambers", id, "messages"]) => Access::ChamberRead((*id).to_string()),
+        ("POST", ["api", "chambers", id, "feedback"]) => Access::ChamberRead((*id).to_string()),
         ("POST", ["api", "chambers", id, "voice", "ticket"]) => {
             Access::ChamberRead((*id).to_string())
         }

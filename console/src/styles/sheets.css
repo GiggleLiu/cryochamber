@@ -502,6 +502,79 @@
 }
 .todo-history .todo-list { padding: 0; }
 
+.feedback-list {
+  list-style: none;
+  margin: 0;
+  padding: 0 var(--sp-4);
+}
+.feedback-history .feedback-list { padding: 0; }
+.feedback-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-3) 0;
+  border-bottom: 1px solid var(--line);
+}
+.feedback-row.is-reviewed { color: var(--ink-3); }
+.feedback-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  font-size: var(--fs-xs);
+}
+.feedback-author {
+  font-weight: 600;
+  color: var(--ink);
+}
+.feedback-row.is-reviewed .feedback-author { color: var(--ink-2); }
+.feedback-when {
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--ink-3);
+}
+.feedback-badge {
+  padding: 2px var(--sp-2);
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  line-height: var(--lh-tight);
+  color: var(--ink-2);
+  background: var(--surface-2);
+  border-radius: var(--r-full);
+}
+.feedback-badge.is-promoted {
+  color: var(--brand-press);
+  background: var(--brand-tint);
+}
+.feedback-badge.is-dismissed {
+  color: var(--ink-3);
+}
+.feedback-text {
+  margin: 0;
+  font-size: var(--fs-sm);
+  line-height: var(--lh);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.feedback-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+.feedback-actions .row-action {
+  margin-left: 0;
+  min-height: 34px;
+  padding: 0 var(--sp-3);
+  font-size: var(--fs-sm);
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.feedback-actions .feedback-promote-btn {
+  background: var(--brand-tint);
+  border-color: transparent;
+}
+
 .tab-html {
   padding: 0 var(--sp-4) var(--sp-4);
   font-size: var(--fs-sm);

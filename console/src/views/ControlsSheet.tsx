@@ -6,6 +6,7 @@ import { ApiError, isUnauthorized } from '../api/types'
 import { Sheet } from '../components/Sheet'
 import { AlertCircle } from '../components/Icon'
 import { TodosTab } from './controls/TodosTab'
+import { FeedbackTab } from './controls/FeedbackTab'
 import { HtmlTab } from './controls/HtmlTab'
 import { PlanTab } from './controls/PlanTab'
 import { SettingsTab } from './controls/SettingsTab'
@@ -19,7 +20,7 @@ import {
   type UiMessage,
 } from '../lib/i18n'
 
-const WORKSPACE_TABS = ['Plan', 'Notes', 'Todos', 'Log'] as const
+const WORKSPACE_TABS = ['Plan', 'Notes', 'Todos', 'Feedback', 'Log'] as const
 export type WorkspaceTab = (typeof WORKSPACE_TABS)[number]
 export type ControlsSection = 'Workspace' | 'Settings'
 
@@ -84,6 +85,7 @@ const TAB_KEY: Record<WorkspaceTab, MessageKey> = {
   Plan: 'controls.tab.Plan',
   Notes: 'controls.tab.Notes',
   Todos: 'controls.tab.Todos',
+  Feedback: 'controls.tab.Feedback',
   Log: 'controls.tab.Log',
 }
 
@@ -496,6 +498,7 @@ export function ControlsSheet({
                   <HtmlTab html={status.notes_html} empty={t('controls.noNotes')} />
                 )}
                 {workspaceTab === 'Todos' && <TodosTab chamberId={chamberId} />}
+                {workspaceTab === 'Feedback' && <FeedbackTab chamberId={chamberId} />}
                 {workspaceTab === 'Log' && (
                   <LogTab
                     chamberId={chamberId}

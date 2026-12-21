@@ -181,6 +181,28 @@ export interface TodoItem {
   created: string
 }
 
+export type FeedbackSource = 'voice' | 'text'
+export type FeedbackStatus = 'open' | 'promoted' | 'dismissed'
+
+export interface FeedbackItem {
+  id: string
+  author: string
+  text: string
+  source: FeedbackSource
+  status: FeedbackStatus
+  created: string
+  call_id?: string | null
+  promoted_todo_id?: number | null
+  promoted_at?: string | null
+}
+
+export interface PromoteFeedbackResult {
+  item: FeedbackItem
+  todo_id: number
+  at: string
+  via_daemon: boolean
+}
+
 export interface HostConfig {
   default_agent: string
 }
@@ -670,6 +692,70 @@ export class HubClient {
 
   async chamberTodos(chamberId: string): Promise<TodoItem[]> {
     return this.request<TodoItem[]>(`/api/chambers/${encodeURIComponent(chamberId)}/todos`)
+  }
+
+  /** Owner-only list of visitor feedback items for a chamber. */
+  async chamberFeedback(chamberId: string): Promise<FeedbackItem[]> {
+    return this.request<FeedbackItem[]>(`/api/chambers/${encodeURIComponent(chamberId)}/feedback`)
+  }
+
+  /** Submit text feedback for a chamber (allowed for Visitor, Collaborator,
+   * and Owner; never writes to inbox or wakes the coding agent). */
+  async submitFeedback(chamberId: string, text: string): Promise<FeedbackItem> {
+    const body = await this.request<{ item?: FeedbackItem }>(
+      `/api/chambers/${encodeURIComponent(chamberId)}/feedback`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text }),
+      },
+    )
+    if (!body.item) {
+      throw new ApiError(201, 'Feedback was submitted but the hub did not return the item')
+    }
+    return body.item
+  }
+
+  /** Owner-only: promote a feedback item into a scheduled TODO. */
+  async promoteFeedback(
+    chamberId: string,
+    feedbackId: string,
+    at?: string,
+  ): Promise<PromoteFeedbackResult> {
+    const body = await this.request<{
+      item?: FeedbackItem
+      todo_id?: number
+      at?: string
+      via_daemon?: boolean
+    }>(
+      `/api/chambers/${encodeURIComponent(chamberId)}/feedback/${encodeURIComponent(feedbackId)}/promote`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(at ? { at } : {}),
+      },
+    )
+    if (!body.item || typeof body.todo_id !== 'number') {
+      throw new ApiError(200, 'The hub did not return the promoted feedback item')
+    }
+    return {
+      item: body.item,
+      todo_id: body.todo_id,
+      at: typeof body.at === 'string' ? body.at : '',
+      via_daemon: body.via_daemon === true,
+    }
+  }
+
+  /** Owner-only: dismiss an open feedback item. */
+  async dismissFeedback(chamberId: string, feedbackId: string): Promise<FeedbackItem> {
+    const body = await this.request<{ item?: FeedbackItem }>(
+      `/api/chambers/${encodeURIComponent(chamberId)}/feedback/${encodeURIComponent(feedbackId)}/dismiss`,
+      { method: 'POST' },
+    )
+    if (!body.item) {
+      throw new ApiError(200, 'The hub did not return the dismissed feedback item')
+    }
+    return body.item
   }
 
   /** The hub answers 200 with `{ok:false, message}` for a refused action;

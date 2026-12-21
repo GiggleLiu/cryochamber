@@ -504,6 +504,10 @@ pub fn todos(dir: &Path) -> Vec<crate::todo::TodoItem> {
         .unwrap_or_default()
 }
 
+pub fn feedback(dir: &Path) -> Vec<crate::feedback::FeedbackItem> {
+    crate::feedback::FeedbackFile::load_readonly(dir)
+}
+
 pub fn overview(dir: &Path) -> ChamberOverview {
     let state = crate::state::load_state(&crate::state::state_path(dir))
         .ok()

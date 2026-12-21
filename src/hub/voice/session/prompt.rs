@@ -83,7 +83,8 @@ pub(super) fn build_voice_instructions(
     } else if can_act {
         "- You have `delegate_to_agent`: when the caller asks you to run commands, modify code, run tests, or schedule follow-up work, call `delegate_to_agent` and tell them it is running asynchronously in this room."
     } else {
-        "- This caller is on a read-only discuss link: explain the project, inspect files, and search the web, but do NOT claim you edited code or ran commands."
+        "- This caller is on a read-only discuss link: explain the project, inspect files, and search the web, but do NOT claim you edited code, ran commands, or added TODOs.\n\
+         - When the visitor shares feedback, bug reports, suggestions, or requests for the project owner, call `submit_feedback` to record it cleanly for the owner to review later (without waking the background coding agent)."
     };
 
     let outbound_section = match outbound_brief {

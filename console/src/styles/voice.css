@@ -393,6 +393,9 @@
 /* Visitor (Discuss link) bottom call dock */
 .visitor-call-dock {
   flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
   background: var(--surface);
   border-top: 1px solid var(--line);
   padding: var(--sp-3) max(var(--sp-4), var(--gutter), env(safe-area-inset-right))
@@ -418,10 +421,65 @@
 .visitor-call-hero:active { background: var(--brand-btn-press); transform: scale(0.985); }
 .visitor-readonly-note {
   margin: 0;
-  padding: var(--sp-2) var(--sp-3);
+  padding: var(--sp-1) var(--sp-2);
   font-size: var(--fs-sm);
   text-align: center;
   color: var(--ink-3);
+}
+.visitor-feedback-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+.visitor-feedback-row {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--sp-2);
+}
+.visitor-feedback-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 40px;
+  max-height: 120px;
+  padding: 9px var(--sp-3);
+  font: inherit;
+  font-size: var(--fs-sm);
+  line-height: 1.4;
+  color: var(--ink);
+  background: var(--bg);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  resize: none;
+}
+.visitor-feedback-input:focus {
+  outline: none;
+  border-color: var(--brand);
+  box-shadow: var(--focus-ring);
+}
+.visitor-feedback-input:disabled { opacity: 0.6; }
+.visitor-feedback-btn {
+  flex: none;
+  min-height: 40px;
+  padding: 0 var(--sp-3);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--brand-press);
+  background: var(--brand-tint);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  white-space: nowrap;
+}
+.visitor-feedback-btn:hover:not(:disabled) { background: var(--surface-press); }
+.visitor-feedback-btn:disabled { opacity: 0.45; cursor: default; }
+.visitor-feedback-notice {
+  margin: 0;
+  font-size: var(--fs-xs);
+  color: var(--brand-press);
+}
+.visitor-feedback-error {
+  margin: 0;
+  font-size: var(--fs-xs);
+  color: var(--danger);
 }
 
 /* Structured Call Summary card in the flat Room stream */
@@ -538,7 +596,8 @@
 }
 .workspace-tabs {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
   gap: 2px;
   margin: 0 var(--sp-4) var(--sp-4);
   padding: 3px;
@@ -548,11 +607,14 @@
 }
 .workspace-tab {
   min-height: 36px;
-  padding: 0 var(--sp-2);
+  padding: 0 var(--sp-1);
   font-size: var(--fs-sm);
   font-weight: 500;
   color: var(--ink-2);
   border-radius: calc(var(--r-md) - 3px);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
 }
 .workspace-tab.is-active {

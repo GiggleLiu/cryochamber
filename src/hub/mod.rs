@@ -106,6 +106,19 @@ pub fn build_router_with_config(
             post(crate::hub::routes::chamber::post_plan_http),
         )
         .route(
+            "/api/chambers/{id}/feedback",
+            get(crate::hub::routes::feedback::get_feedback)
+                .post(crate::hub::routes::feedback::post_feedback),
+        )
+        .route(
+            "/api/chambers/{id}/feedback/{fb_id}/promote",
+            post(crate::hub::routes::feedback::post_promote_feedback),
+        )
+        .route(
+            "/api/chambers/{id}/feedback/{fb_id}/dismiss",
+            post(crate::hub::routes::feedback::post_dismiss_feedback),
+        )
+        .route(
             "/api/chambers/{id}/agent",
             post(crate::hub::routes::chamber::post_agent_http),
         )

@@ -521,3 +521,47 @@ describe('baseUrl', () => {
     expect(fakeFetch).toHaveBeenCalledTimes(1)
   })
 })
+
+test('visitor feedback wrappers hit the chamber feedback routes', async () => {
+  const calls: string[] = []
+  const sample = {
+    id: 'fb-0001',
+    author: 'guest',
+    text: 'Please add CSV export',
+    source: 'text',
+    status: 'open',
+    created: '2026-12-21T10:00:00',
+  }
+  const fetchFn = mockFetch((url, init) => {
+    calls.push(`${init?.method ?? 'GET'} ${url}`)
+    if (url.endsWith('/feedback') && !init?.method) return [sample]
+    if (url.endsWith('/feedback') && init?.method === 'POST') return { ok: true, item: sample }
+    if (url.endsWith('/feedback/fb-0001/promote')) {
+      return {
+        ok: true,
+        item: { ...sample, status: 'promoted', promoted_todo_id: 3, promoted_at: '2026-12-21T11:00' },
+        todo_id: 3,
+        at: '2026-12-21T11:00',
+        via_daemon: false,
+      }
+    }
+    if (url.endsWith('/feedback/fb-0001/dismiss')) {
+      return { ok: true, item: { ...sample, status: 'dismissed' } }
+    }
+    return { ok: true }
+  })
+  const c = new HubClient({ ...OPTS, fetch: fetchFn })
+  await expect(c.chamberFeedback('cham-a')).resolves.toEqual([sample])
+  await expect(c.submitFeedback('cham-a', 'Please add CSV export')).resolves.toEqual(sample)
+  const promoted = await c.promoteFeedback('cham-a', 'fb-0001', '+1 hours')
+  expect(promoted.todo_id).toBe(3)
+  expect(promoted.item.status).toBe('promoted')
+  const dismissed = await c.dismissFeedback('cham-a', 'fb-0001')
+  expect(dismissed.status).toBe('dismissed')
+  expect(calls).toEqual([
+    'GET /api/chambers/cham-a/feedback',
+    'POST /api/chambers/cham-a/feedback',
+    'POST /api/chambers/cham-a/feedback/fb-0001/promote',
+    'POST /api/chambers/cham-a/feedback/fb-0001/dismiss',
+  ])
+})

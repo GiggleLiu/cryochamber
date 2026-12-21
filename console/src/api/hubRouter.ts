@@ -5,6 +5,8 @@ import type {
   ChamberStatus,
   ChamberAgentUpdate,
   TodoItem,
+  FeedbackItem,
+  PromoteFeedbackResult,
   LifecycleAction,
   ActionResult,
   VoiceTicketOptions,
@@ -25,6 +27,14 @@ export interface ConsoleClient {
   declineCallRequest?(chamberKey: string, requestId: string): Promise<void>
   dismissCallRequest?(chamberKey: string, requestId: string): Promise<void>
   chamberTodos(chamberKey: string): Promise<TodoItem[]>
+  chamberFeedback?(chamberKey: string): Promise<FeedbackItem[]>
+  submitFeedback?(chamberKey: string, text: string): Promise<FeedbackItem>
+  promoteFeedback?(
+    chamberKey: string,
+    feedbackId: string,
+    at?: string,
+  ): Promise<PromoteFeedbackResult>
+  dismissFeedback?(chamberKey: string, feedbackId: string): Promise<FeedbackItem>
   lifecycle(chamberKey: string, action: LifecycleAction): Promise<ActionResult>
   fetchBlobFor(chamberKey: string, url: string): Promise<Blob>
   fetchTextFor?(chamberKey: string, url: string): Promise<string>
@@ -157,6 +167,30 @@ export class HubRouter implements ConsoleClient {
   async chamberTodos(key: string): Promise<TodoItem[]> {
     const { client, chamberId } = this.resolve(key)
     return client.chamberTodos(chamberId)
+  }
+
+  async chamberFeedback(key: string): Promise<FeedbackItem[]> {
+    const { client, chamberId } = this.resolve(key)
+    return client.chamberFeedback(chamberId)
+  }
+
+  async submitFeedback(key: string, text: string): Promise<FeedbackItem> {
+    const { client, chamberId } = this.resolve(key)
+    return client.submitFeedback(chamberId, text)
+  }
+
+  async promoteFeedback(
+    key: string,
+    feedbackId: string,
+    at?: string,
+  ): Promise<PromoteFeedbackResult> {
+    const { client, chamberId } = this.resolve(key)
+    return client.promoteFeedback(chamberId, feedbackId, at)
+  }
+
+  async dismissFeedback(key: string, feedbackId: string): Promise<FeedbackItem> {
+    const { client, chamberId } = this.resolve(key)
+    return client.dismissFeedback(chamberId, feedbackId)
   }
 
   async lifecycle(key: string, action: LifecycleAction): Promise<ActionResult> {
