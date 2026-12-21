@@ -206,9 +206,9 @@ describe('lifecycle row', () => {
     )
   })
 
-  test('Reset chamber asks first with full history-archive warning and only then posts', async () => {
+  test('Reset chamber asks first with full history-archive warning on v1 and permanent-delete warning on v2', async () => {
     const hub = useAppStore.getState().client as HubClient
-    renderSheet()
+    const { unmount } = renderSheet()
     await screen.findByText('Stopped')
     await userEvent.click(screen.getByText('Danger zone'))
     await userEvent.click(screen.getByRole('button', { name: 'Reset chamber…' }))
@@ -220,6 +220,19 @@ describe('lifecycle row', () => {
     ).toBeInTheDocument()
     await userEvent.click(screen.getByRole('button', { name: 'Reset alpha' }))
     expect(hub.lifecycle).toHaveBeenCalledWith('cham-a', 'reset')
+    unmount()
+
+    const v2Hub = makeHub(status({ instructions_content: '', instructions_editable: true }))
+    useAppStore.setState({ client: v2Hub })
+    renderSheet()
+    await screen.findByText('Stopped')
+    await userEvent.click(screen.getByText('Danger zone'))
+    await userEvent.click(screen.getByRole('button', { name: 'Reset chamber…' }))
+    expect(
+      screen.getByText(
+        /permanently clears all messages, call history, todos, visitor feedback, and logs/,
+      ),
+    ).toBeInTheDocument()
   })
 
   test('Stop asks first when the agent is actively working, but stops immediately when asleep', async () => {
@@ -374,15 +387,15 @@ test('a failed status load stays inline in the sheet', async () => {
 })
 
 describe('detail sections', () => {
-  /** Workspace unifies Plan, Notes, Todos, and Log into a single tabbed sheet;
-   * Settings opens its own sheet. */
+  /** Workspace focuses on Todos and Feedback; Settings holds agent selection,
+   * standing instructions (AGENTS.md), and maintainer diagnostics (agent.log). */
   const open = (name: 'Workspace' | 'Settings') =>
     userEvent.click(screen.getByRole('button', { name: new RegExp(`^${name}`) }))
-  const selectTab = (name: 'Plan' | 'Notes' | 'Todos' | 'Feedback' | 'Log') =>
+  const selectTab = (name: 'Todos' | 'Feedback') =>
     userEvent.click(screen.getByRole('tab', { name }))
   const closeTop = () => userEvent.click(screen.getAllByRole('button', { name: /close/i }).at(-1)!)
 
-  test('Workspace starts closed and Todos only fetches when its tab is selected', async () => {
+  test('Workspace starts closed and Todos fetches when Workspace opens', async () => {
     const hub = makeHub()
     vi.spyOn(hub, 'chamberTodos').mockResolvedValue([])
     useAppStore.setState({ client: hub })
@@ -390,17 +403,16 @@ describe('detail sections', () => {
     await screen.findByText('Stopped')
     expect(hub.chamberTodos).not.toHaveBeenCalled()
     await open('Workspace')
-    expect(hub.chamberTodos).not.toHaveBeenCalled()
-    await selectTab('Todos')
     await waitFor(() => expect(hub.chamberTodos).toHaveBeenCalledTimes(1))
   })
 
-  test('Workspace unifies Plan, Notes, Todos, and Log inside one page', async () => {
+  test('Workspace exposes only Todos and Feedback (no Notes tab), while Instructions and Diagnostics live under Settings', async () => {
     useAppStore.setState({
       client: makeHub(
         status({
-          plan_html: '<p>the plan</p>',
-          notes_html: '',
+          plan_html: '<p>the instructions</p>',
+          instructions_html: '<p>the instructions</p>',
+          notes_html: '<p>retired notes</p>',
           log_tail: 'boot line one',
         }),
       ),
@@ -410,49 +422,60 @@ describe('detail sections', () => {
 
     await open('Workspace')
     expect(screen.getByRole('dialog', { name: /alpha Workspace/ })).toBeInTheDocument()
-    expect(await screen.findByText('the plan')).toBeInTheDocument()
-
-    await selectTab('Notes')
-    expect(await screen.findByText('No NOTES.md in this chamber.')).toBeInTheDocument()
-
-    await selectTab('Todos')
+    expect(screen.queryByRole('tab', { name: 'Notes' })).toBeNull()
+    expect(screen.queryByRole('tab', { name: 'Plan' })).toBeNull()
+    expect(screen.queryByRole('tab', { name: 'Log' })).toBeNull()
     expect(await screen.findByText('No todos in this chamber.')).toBeInTheDocument()
 
     await selectTab('Feedback')
     expect(await screen.findByText('No visitor feedback yet.')).toBeInTheDocument()
 
-    await selectTab('Log')
+    await closeTop()
+    await open('Settings')
+    await userEvent.click(screen.getByRole('button', { name: /Instructions \(AGENTS\.md\)/ }))
+    expect(await screen.findByText('the instructions')).toBeInTheDocument()
+
+    await closeTop()
+    await userEvent.click(screen.getByRole('button', { name: /Diagnostics \(agent\.log\)/ }))
     expect(await screen.findByText(/boot line one/)).toBeInTheDocument()
     expect(screen.getByText('Session #7')).toBeInTheDocument()
   })
 
+  test('open_feedback_count defaults Workspace to Feedback tab and renders feedback badge', async () => {
+    useAppStore.setState({
+      client: makeHub(status({ open_feedback_count: 3 })),
+    })
+    renderSheet()
+    await screen.findByText('Stopped')
+    expect(screen.getByText('3 feedback')).toBeInTheDocument()
+    await open('Workspace')
+    expect(screen.getByRole('tab', { name: /Feedback/ })).toHaveAttribute('aria-selected', 'true')
+  })
+
   test('closing Workspace returns to ControlsSheet with actions reachable again', async () => {
     useAppStore.setState({
-      client: makeHub(status({ plan_html: '<p>the plan</p>', notes_html: '<p>the notes</p>' })),
+      client: makeHub(status()),
     })
     renderSheet()
     await screen.findByText('Stopped')
     await open('Workspace')
-    expect(await screen.findByText('the plan')).toBeInTheDocument()
-    await selectTab('Notes')
-    expect(await screen.findByText('the notes')).toBeInTheDocument()
+    expect(await screen.findByText('No todos in this chamber.')).toBeInTheDocument()
     await closeTop()
-    expect(screen.queryByText('the notes')).toBeNull()
+    expect(screen.queryByText('No todos in this chamber.')).toBeNull()
     expect(screen.getByRole('button', { name: 'Start' })).toBeInTheDocument()
   })
 
   test('escape closes the detail, not the whole stack', async () => {
-    // Both sheets listen on the document; one keypress must not take both.
     const onClose = vi.fn()
-    useAppStore.setState({ client: makeHub(status({ plan_html: '<p>the plan</p>' })) })
+    useAppStore.setState({ client: makeHub(status()) })
     render(
       <ControlsSheet chamberId="cham-a" chamberName="alpha" archived={false} onClose={onClose} />,
     )
     await screen.findByText('Stopped')
     await open('Workspace')
-    await screen.findByText('the plan')
+    await screen.findByText('No todos in this chamber.')
     await userEvent.keyboard('{Escape}')
-    expect(screen.queryByText('the plan')).toBeNull()
+    expect(screen.queryByText('No todos in this chamber.')).toBeNull()
     expect(onClose).not.toHaveBeenCalled()
     expect(screen.getByRole('button', { name: 'Start' })).toBeInTheDocument()
   })
@@ -484,12 +507,13 @@ describe('detail sections', () => {
     expect(screen.queryByRole('button', { name: /^Sync/ })).toBeNull()
   })
 
-  test('an empty plan says which file is missing', async () => {
-    useAppStore.setState({ client: makeHub(status({ plan_html: '' })) })
+  test('empty instructions say AGENTS.md is missing under Settings', async () => {
+    useAppStore.setState({ client: makeHub(status({ plan_html: '', instructions_html: '' })) })
     renderSheet()
     await screen.findByText('Stopped')
-    await open('Workspace')
-    expect(await screen.findByText('No plan.md in this chamber.')).toBeInTheDocument()
+    await open('Settings')
+    await userEvent.click(screen.getByRole('button', { name: /Instructions \(AGENTS\.md\)/ }))
+    expect(await screen.findByText('No AGENTS.md in this chamber.')).toBeInTheDocument()
   })
 })
 
@@ -550,8 +574,6 @@ describe('app mode', () => {
     renderAppSheet()
     expect(await screen.findByText('Working')).toBeInTheDocument()
     expect(screen.getByText('in 2 h')).toBeInTheDocument()
-    // The hub id is the router's routing key; the hub itself only ever sees
-    // the plain chamber id.
     expect(calls).toContain('GET http://a.local:1/api/chambers/cham-a/status')
     expect(calls.some((c) => c.includes('b.local'))).toBe(false)
   })
@@ -566,7 +588,7 @@ describe('app mode', () => {
     expect(calls.filter((c) => c.endsWith('/api/chambers/cham-a/status'))).toHaveLength(2)
   })
 
-  test('the detail sheets are live too — todos, plan and cryo.toml all load', async () => {
+  test('the detail sheets are live too — todos, instructions and settings all load', async () => {
     const calls = enterAppMode(
       status({
         plan_html: '<p>the plan</p>',
@@ -580,11 +602,6 @@ describe('app mode', () => {
     await screen.findByText('Stopped')
 
     await openDetail('Workspace')
-    // The edit affordance is the proof the tab found a client at all: it is
-    // rendered only when one is reachable.
-    expect(await screen.findByRole('button', { name: /Edit plan/ })).toBeInTheDocument()
-
-    await userEvent.click(screen.getByRole('tab', { name: 'Todos' }))
     expect(await screen.findByText('sweep the decoders')).toBeInTheDocument()
     expect(calls).toContain('GET http://a.local:1/api/chambers/cham-a/todos')
 
@@ -593,71 +610,96 @@ describe('app mode', () => {
     const agent = await screen.findByRole('combobox', { name: 'Agent' })
     expect(agent).toHaveValue('claude')
     expect(agent).toBeEnabled()
+    await userEvent.click(screen.getByRole('button', { name: /Instructions \(plan\.md\)/ }))
+    expect(await screen.findByRole('button', { name: /Edit instructions/ })).toBeInTheDocument()
   })
 
-  test('saving the plan and changing the agent both write to that hub', async () => {
+  test('saving instructions and changing the agent both write to that hub', async () => {
     const calls = enterAppMode(
       status({ plan_content: 'old brief', has_config: true, config_agent: 'claude' }),
     )
     renderAppSheet()
     await screen.findByText('Stopped')
 
-    await openDetail('Workspace')
-    await userEvent.click(await screen.findByRole('button', { name: /Edit plan/ }))
-    await userEvent.click(screen.getByRole('button', { name: /Save plan/ }))
-    await waitFor(() => expect(calls).toContain('POST http://a.local:1/api/chambers/cham-a/plan'))
+    await openDetail('Settings')
+    await userEvent.click(screen.getByRole('button', { name: /Instructions \(plan\.md\)/ }))
+    await userEvent.click(await screen.findByRole('button', { name: /Edit instructions/ }))
+    await userEvent.click(screen.getByRole('button', { name: /Save instructions/ }))
+    await waitFor(() =>
+      expect(calls).toContain('PUT http://a.local:1/api/chambers/cham-a/instructions'),
+    )
 
     await userEvent.click(screen.getAllByRole('button', { name: /close/i }).at(-1)!)
-    await openDetail('Settings')
     await userEvent.selectOptions(await screen.findByRole('combobox', { name: 'Agent' }), 'pi')
     await waitFor(() => expect(calls).toContain('POST http://a.local:1/api/chambers/cham-a/agent'))
     expect(calls.some((c) => c.includes('b.local'))).toBe(false)
   })
 })
 
-describe('PlanTab safety guards', () => {
-  test('switching Workspace tabs or closing while Plan is dirty prompts to discard unsaved edits', async () => {
+describe('Instructions safety guards', () => {
+  test('closing Instructions sheet while dirty prompts to discard unsaved edits', async () => {
     useAppStore.setState({
-      client: makeHub(status({ plan_content: 'original plan', plan_html: '<p>original plan</p>' })),
+      client: makeHub(
+        status({
+          plan_content: 'original plan',
+          plan_html: '<p>original plan</p>',
+          instructions_content: 'original plan',
+          instructions_html: '<p>original plan</p>',
+        }),
+      ),
     })
     renderSheet()
     await screen.findByText('Stopped')
 
-    await userEvent.click(screen.getByRole('button', { name: /^Workspace/ }))
-    await userEvent.click(await screen.findByRole('button', { name: /Edit plan/ }))
-    const editor = screen.getByRole('textbox', { name: 'Plan markdown' })
+    await userEvent.click(screen.getByRole('button', { name: /^Settings/ }))
+    await userEvent.click(screen.getByRole('button', { name: /Instructions \(AGENTS\.md\)/ }))
+    await userEvent.click(await screen.findByRole('button', { name: /Edit instructions/ }))
+    const editor = screen.getByRole('textbox', { name: 'Instructions markdown' })
     await userEvent.type(editor, ' + unsaved edit')
 
-    // Trying to switch to Notes tab prompts instead of silently discarding edits.
-    await userEvent.click(screen.getByRole('tab', { name: 'Notes' }))
-    expect(screen.getByText('Discard unsaved changes to plan.md?')).toBeInTheDocument()
+    // Trying to close while dirty prompts instead of silently discarding edits.
+    await userEvent.click(screen.getAllByRole('button', { name: /close/i }).at(-1)!)
+    expect(screen.getByText('Discard unsaved changes to AGENTS.md?')).toBeInTheDocument()
 
-    // Keep editing preserves the draft and stays on Plan.
+    // Keep editing preserves the draft.
     await userEvent.click(screen.getByRole('button', { name: 'Keep editing' }))
-    expect(screen.getByRole('textbox', { name: 'Plan markdown' })).toHaveValue(
+    expect(screen.getByRole('textbox', { name: 'Instructions markdown' })).toHaveValue(
       'original plan + unsaved edit',
     )
 
-    // Trying to switch to Notes and confirming Discard switches to Notes cleanly.
-    await userEvent.click(screen.getByRole('tab', { name: 'Notes' }))
+    // Trying to close again and confirming Discard closes cleanly back to Settings.
+    await userEvent.click(screen.getAllByRole('button', { name: /close/i }).at(-1)!)
     await userEvent.click(screen.getByRole('button', { name: 'Discard' }))
-    expect(await screen.findByText('No NOTES.md in this chamber.')).toBeInTheDocument()
+    expect(screen.queryByRole('textbox', { name: 'Instructions markdown' })).toBeNull()
   })
 
-  test('switching chamberId resets PlanTab draft so chamber A text can never save into chamber B', async () => {
-    const hub = makeHub(status({ plan_content: 'plan A', plan_html: '<p>plan A</p>' }))
-    const saveSpy = vi.spyOn(hub, 'setChamberPlan')
+  test('switching chamberId resets Instructions draft so chamber A text can never save into chamber B', async () => {
+    const hub = makeHub(
+      status({
+        plan_content: 'plan A',
+        plan_html: '<p>plan A</p>',
+        instructions_content: 'plan A',
+        instructions_html: '<p>plan A</p>',
+      }),
+    )
+    const saveSpy = vi.spyOn(hub, 'setChamberInstructions')
     useAppStore.setState({ client: hub })
     const { rerender } = render(
       <ControlsSheet chamberId="cham-a" chamberName="alpha" archived={false} onClose={() => {}} />,
     )
     await screen.findByText('Stopped')
-    await userEvent.click(screen.getByRole('button', { name: /^Workspace/ }))
-    await userEvent.click(await screen.findByRole('button', { name: /Edit plan/ }))
-    await userEvent.type(screen.getByRole('textbox', { name: 'Plan markdown' }), ' secret-A')
+    await userEvent.click(screen.getByRole('button', { name: /^Settings/ }))
+    await userEvent.click(screen.getByRole('button', { name: /Instructions \(AGENTS\.md\)/ }))
+    await userEvent.click(await screen.findByRole('button', { name: /Edit instructions/ }))
+    await userEvent.type(screen.getByRole('textbox', { name: 'Instructions markdown' }), ' secret-A')
 
     vi.mocked(hub.chamberStatus).mockResolvedValue(
-      status({ plan_content: 'plan B', plan_html: '<p>plan B</p>' }),
+      status({
+        plan_content: 'plan B',
+        plan_html: '<p>plan B</p>',
+        instructions_content: 'plan B',
+        instructions_html: '<p>plan B</p>',
+      }),
     )
     rerender(
       <ControlsSheet chamberId="cham-b" chamberName="beta" archived={false} onClose={() => {}} />,

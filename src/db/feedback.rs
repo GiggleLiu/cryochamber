@@ -157,12 +157,57 @@ impl Db {
         op_id: Option<&str>,
         require_active_token_id: Option<&str>,
     ) -> DbResult<FeedbackRecord> {
+        self.submit_feedback_if_generation(
+            chamber_id,
+            author,
+            raw_text,
+            source,
+            call_id,
+            op_id,
+            require_active_token_id,
+            None,
+        )
+    }
+
+    /// Like [`Self::submit_feedback`], additionally verifying `expected_generation`
+    /// atomically inside the same `BEGIN IMMEDIATE` transaction when provided.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_feedback_if_generation(
+        &self,
+        chamber_id: &str,
+        author: &str,
+        raw_text: &str,
+        source: FeedbackSource,
+        call_id: Option<&str>,
+        op_id: Option<&str>,
+        require_active_token_id: Option<&str>,
+        expected_generation: Option<u64>,
+    ) -> DbResult<FeedbackRecord> {
         let text =
             validate_feedback_text(raw_text).map_err(|e| DbError::Validation(e.to_string()))?;
         let author = sanitize_author(author);
         let created_at = now_timestamp();
 
         self.write_tx(|tx| {
+            if let Some(exp_gen) = expected_generation {
+                let live_gen: Option<i64> = tx
+                    .query_row(
+                        "SELECT generation FROM chambers WHERE id = ?1",
+                        [chamber_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let Some(live_gen) = live_gen else {
+                    return Err(DbError::NotFound(format!(
+                        "chamber '{chamber_id}' no longer exists"
+                    )));
+                };
+                if live_gen as u64 != exp_gen {
+                    return Err(DbError::Conflict(format!(
+                        "chamber '{chamber_id}' was reset (generation {live_gen} != {exp_gen})"
+                    )));
+                }
+            }
             if let Some(token_id) = require_active_token_id {
                 let valid: bool = tx.query_row(
                     "SELECT EXISTS(

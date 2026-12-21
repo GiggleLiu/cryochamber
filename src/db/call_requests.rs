@@ -284,6 +284,16 @@ fn insert_call_request_tx(
         .ok_or_else(|| DbError::Internal(anyhow::anyhow!("inserted call_request disappeared")))
 }
 
+/// Result of sweeping overdue call rings and abandoned ticket reservations.
+#[derive(Debug, Clone, Default)]
+pub struct ExpirySweepResult {
+    /// Calls that transitioned to `missed` (ring deadline elapsed).
+    pub missed: Vec<CallRequestRecord>,
+    /// Calls whose abandoned uncommitted ticket reservation expired while their
+    /// ring deadline is still in the future (restored back to `ringing`).
+    pub restored_ringing: Vec<CallRequestRecord>,
+}
+
 impl Db {
     /// Create a new `ringing` outbound call request atomically (without outbox card).
     #[allow(clippy::too_many_arguments)]
@@ -893,6 +903,15 @@ impl Db {
         &self,
         now: NaiveDateTime,
     ) -> DbResult<Vec<CallRequestRecord>> {
+        Ok(self.expire_stale_call_requests_detailed(now)?.missed)
+    }
+
+    /// Like [`Self::expire_stale_call_requests`], returning both newly missed calls
+    /// AND abandoned reservations restored back to active `ringing` state.
+    pub fn expire_stale_call_requests_detailed(
+        &self,
+        now: NaiveDateTime,
+    ) -> DbResult<ExpirySweepResult> {
         let now_str = now.format(CALL_TIMESTAMP_FMT).to_string();
         self.write_tx(|tx| expire_stale_in_tx(tx, None, &now_str))
     }
@@ -905,6 +924,18 @@ impl Db {
         chamber_id: &str,
         now: NaiveDateTime,
     ) -> DbResult<Vec<CallRequestRecord>> {
+        Ok(self
+            .expire_stale_call_requests_for_chamber_detailed(chamber_id, now)?
+            .missed)
+    }
+
+    /// Detailed chamber-scoped expiry sweep returning both newly missed calls and
+    /// abandoned reservations restored to `ringing`.
+    pub fn expire_stale_call_requests_for_chamber_detailed(
+        &self,
+        chamber_id: &str,
+        now: NaiveDateTime,
+    ) -> DbResult<ExpirySweepResult> {
         let now_str = now.format(CALL_TIMESTAMP_FMT).to_string();
         self.write_tx(|tx| expire_stale_in_tx(tx, Some(chamber_id), &now_str))
     }
@@ -920,13 +951,148 @@ impl Db {
             query_vec(conn, &sql, [chamber_id], decode_call_request)
         })
     }
+
+    /// Return all currently unexpired `ringing` calls across active (non-archived)
+    /// chambers alongside `(chamber_id, chamber_name)`. Read-only snapshot suitable
+    /// for SSE connect and push reconciliation without mutating expired rows.
+    pub fn list_ringing_calls_readonly(
+        &self,
+        now: NaiveDateTime,
+    ) -> DbResult<Vec<(String, String, CallRequestRecord)>> {
+        let now_str = now.format(CALL_TIMESTAMP_FMT).to_string();
+        self.read(|conn| {
+            let sql = "SELECT
+                    c.id, c.name,
+                    cr.id, cr.chamber_id, cr.session_id, cr.subject, cr.brief, cr.files_json,
+                    cr.urgency, cr.status, cr.committed, cr.reservation_id, cr.reservation_expires_at,
+                    cr.prior_status, cr.unanswered_reason, cr.unanswered_notified, cr.dismissed,
+                    cr.created_at, cr.expires_at, cr.claimed_at, cr.ended_at
+                 FROM call_requests cr
+                 INNER JOIN chambers c ON c.id = cr.chamber_id
+                 WHERE c.status != 'archived'
+                   AND cr.status = 'ringing'
+                   AND cr.expires_at > ?1
+                 ORDER BY c.name ASC, cr.created_at ASC, cr.rowid ASC";
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt.query_map([&now_str], |row| {
+                let chamber_id: String = row.get(0)?;
+                let chamber_name: String = row.get(1)?;
+                let committed_int: i64 = row.get(10)?;
+                let prior_raw: Option<String> = row.get(13)?;
+                let unanswered_raw: Option<String> = row.get(14)?;
+                let notified_int: i64 = row.get(15)?;
+                let dismissed_int: i64 = row.get(16)?;
+                let prior_status = prior_raw
+                    .as_deref()
+                    .map(parse_status)
+                    .transpose()
+                    .map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            13,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?;
+                let unanswered_reason = unanswered_raw
+                    .as_deref()
+                    .map(parse_unanswered)
+                    .transpose()
+                    .map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            14,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?;
+                let rec = CallRequestRecord {
+                    id: row.get(2)?,
+                    chamber_id: row.get(3)?,
+                    session_id: row.get(4)?,
+                    subject: row.get(5)?,
+                    brief: row.get(6)?,
+                    files: decode_json_col(row, 7)?,
+                    urgency: decode_enum_col(row, 8, |s| {
+                        CallUrgency::parse(s).map_err(DbError::Internal)
+                    })?,
+                    status: decode_enum_col(row, 9, parse_status)?,
+                    committed: committed_int != 0,
+                    reservation_id: row.get(11)?,
+                    reservation_expires_at: row.get(12)?,
+                    prior_status,
+                    unanswered_reason,
+                    unanswered_notified: notified_int != 0,
+                    dismissed: dismissed_int != 0,
+                    created_at: row.get(17)?,
+                    expires_at: row.get(18)?,
+                    claimed_at: row.get(19)?,
+                    ended_at: row.get(20)?,
+                };
+                Ok((chamber_id, chamber_name, rec))
+            })?;
+            let mut out = Vec::new();
+            for item in rows {
+                out.push(item?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Return the latest unhandled missed/declined call for `chamber_id` (matching
+    /// `list_chamber_summaries_at`'s `has_missed_call` watermark logic).
+    pub fn latest_unhandled_missed_call(
+        &self,
+        chamber_id: &str,
+        now: NaiveDateTime,
+    ) -> DbResult<Option<CallRequestRecord>> {
+        let now_str = now.format(CALL_TIMESTAMP_FMT).to_string();
+        self.read(|conn| {
+            let sql = format!(
+                "SELECT {CALL_COLUMNS} FROM call_requests cr
+                 WHERE cr.chamber_id = ?1
+                   AND cr.dismissed = 0
+                   AND (
+                       cr.status IN ('missed', 'declined')
+                       OR (cr.status = 'ringing' AND cr.expires_at <= ?2)
+                       OR (cr.status = 'claimed'
+                           AND cr.committed = 0
+                           AND cr.reservation_expires_at IS NOT NULL
+                           AND cr.reservation_expires_at <= ?2
+                           AND COALESCE(cr.prior_status, 'ringing') = 'ringing'
+                           AND cr.expires_at <= ?2)
+                   )
+                   AND NOT EXISTS(
+                       SELECT 1 FROM call_requests ans
+                       WHERE ans.chamber_id = cr.chamber_id
+                         AND ans.status IN ('claimed', 'completed')
+                         AND (ans.status = 'completed'
+                              OR ans.committed = 1
+                              OR ans.reservation_expires_at IS NULL
+                              OR ans.reservation_expires_at > ?2)
+                         AND COALESCE(ans.claimed_at, ans.created_at)
+                             > COALESCE(cr.ended_at, cr.expires_at, cr.created_at)
+                   )
+                   AND NOT EXISTS(
+                       SELECT 1 FROM messages hum
+                       WHERE hum.chamber_id = cr.chamber_id
+                         AND hum.direction = 'in'
+                         AND hum.from_name NOT IN ('operator', 'cryochamber', 'agent')
+                         AND hum.created_at > COALESCE(cr.ended_at, cr.expires_at, cr.created_at)
+                   )
+                 ORDER BY COALESCE(cr.ended_at, cr.expires_at, cr.created_at) DESC, cr.rowid DESC
+                 LIMIT 1"
+            );
+            Ok(conn
+                .query_row(&sql, params![chamber_id, now_str], decode_call_request)
+                .optional()?)
+        })
+    }
 }
 
 fn expire_stale_in_tx(
     tx: &Connection,
     chamber_id: Option<&str>,
     now_str: &str,
-) -> DbResult<Vec<CallRequestRecord>> {
+) -> DbResult<ExpirySweepResult> {
     let sql_res_missed = format!(
         "SELECT {CALL_COLUMNS} FROM call_requests
          WHERE (?1 IS NULL OR chamber_id = ?1)
@@ -940,6 +1106,23 @@ fn expire_stale_in_tx(
     let mut newly_missed: Vec<CallRequestRecord> = query_vec(
         tx,
         &sql_res_missed,
+        params![chamber_id, now_str],
+        decode_call_request,
+    )?;
+
+    let sql_res_restored = format!(
+        "SELECT {CALL_COLUMNS} FROM call_requests
+         WHERE (?1 IS NULL OR chamber_id = ?1)
+           AND status = 'claimed'
+           AND committed = 0
+           AND reservation_expires_at IS NOT NULL
+           AND reservation_expires_at <= ?2
+           AND prior_status = 'ringing'
+           AND expires_at > ?2"
+    );
+    let mut restored_ringing: Vec<CallRequestRecord> = query_vec(
+        tx,
+        &sql_res_restored,
         params![chamber_id, now_str],
         decode_call_request,
     )?;
@@ -991,6 +1174,15 @@ fn expire_stale_in_tx(
         item.claimed_at = None;
     }
 
+    for item in &mut restored_ringing {
+        item.status = CallRequestStatus::Ringing;
+        item.committed = false;
+        item.reservation_id = None;
+        item.reservation_expires_at = None;
+        item.prior_status = None;
+        item.claimed_at = None;
+    }
+
     let sql_ringing = format!(
         "SELECT {CALL_COLUMNS} FROM call_requests
          WHERE (?1 IS NULL OR chamber_id = ?1)
@@ -1024,5 +1216,8 @@ fn expire_stale_in_tx(
         }
     }
 
-    Ok(newly_missed)
+    Ok(ExpirySweepResult {
+        missed: newly_missed,
+        restored_ringing,
+    })
 }

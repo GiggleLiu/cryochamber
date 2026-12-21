@@ -26,6 +26,7 @@ export const LIVENESS_FIELDS = [
   'hasOpenQuestion',
   'hasMissedCall',
   'latestMissedCall',
+  'openFeedbackCount',
 ] as const satisfies ReadonlyArray<keyof Chamber>
 
 export interface ActiveCallBarSnapshot {

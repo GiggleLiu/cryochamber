@@ -83,6 +83,42 @@ fn decode_sub(row: &Row<'_>) -> rusqlite::Result<PushSubscriptionRecord> {
 }
 
 impl Db {
+    /// Atomically load the stored VAPID keypair or generate and persist a fresh
+    /// valid P-256 keypair inside one `BEGIN IMMEDIATE` transaction.
+    pub fn get_or_init_vapid_keypair(&self) -> DbResult<VapidKeypair> {
+        self.write_tx(|tx| {
+            let pkcs8 = get_meta_conn(tx, META_VAPID_PKCS8)?;
+            let pubk = get_meta_conn(tx, META_VAPID_PUBLIC)?;
+            if let (Some(pkcs8_b64), Some(public_key_b64)) = (pkcs8, pubk) {
+                let kp = VapidKeypair {
+                    pkcs8_b64,
+                    public_key_b64,
+                };
+                kp.validate()?;
+                return Ok(kp);
+            }
+            let fresh = VapidKeypair::generate()?;
+            set_meta_conn(tx, META_VAPID_PKCS8, &fresh.pkcs8_b64)?;
+            set_meta_conn(tx, META_VAPID_PUBLIC, &fresh.public_key_b64)?;
+            Ok(fresh)
+        })
+    }
+
+    /// Prune push subscriptions belonging to rotated/previous owner generations.
+    pub fn prune_push_subscriptions_for_other_owners(
+        &self,
+        current_owner_gen: &str,
+    ) -> DbResult<u64> {
+        self.write_tx(|tx| {
+            let changed = tx.execute(
+                "DELETE FROM push_subscriptions
+                 WHERE owner_gen IS NULL OR owner_gen != ?1",
+                [current_owner_gen],
+            )?;
+            Ok(changed as u64)
+        })
+    }
+
     /// Load the stored VAPID keypair in a single SQL query (atomic snapshot).
     pub fn get_vapid_keypair(&self) -> DbResult<Option<VapidKeypair>> {
         self.read(|conn| {

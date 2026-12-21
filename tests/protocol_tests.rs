@@ -7,7 +7,7 @@ fn test_protocol_content_contains_commands() {
     assert!(content.contains("cryo-agent hibernate"));
     assert!(content.contains("cryo-agent send"));
     assert!(content.contains("cryo-agent receive"));
-    assert!(content.contains("NOTES.md"));
+    assert!(content.contains("AGENTS.md"));
     let removed_note_command = ["cryo-agent", "note"].join(" ");
     assert!(!content.contains(&removed_note_command));
     // Phantom commands removed (code review #3)
@@ -21,7 +21,7 @@ fn test_protocol_content_contains_commands() {
 fn test_protocol_content_contains_rules() {
     let content = protocol::PROTOCOL_CONTENT;
     assert!(content.contains("cryo-agent hibernate"));
-    assert!(content.contains("plan.md"));
+    assert!(content.contains("AGENTS.md"));
 }
 
 #[test]
@@ -100,7 +100,8 @@ fn test_write_template_plan_skips_existing() {
 fn test_protocol_mentions_hibernate() {
     let content = cryochamber::protocol::PROTOCOL_CONTENT;
     assert!(content.contains("cryo-agent hibernate"));
-    assert!(content.contains("NOTES.md is your memory"));
+    assert!(content.contains("Step 3: Record (optional)"));
+    assert!(!content.contains("NOTES.md is your memory"));
     let removed_note_command = ["cryo-agent", "note"].join(" ");
     assert!(!content.contains(&removed_note_command));
     // No stale cryo status/inbox references

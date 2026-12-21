@@ -1,0 +1,1291 @@
+//! End-to-end integration tests for Cryohub v2 (Stage 3 + Stage 4):
+//! - SQLite + Supervisor HTTP routes (chambers, instructions, messages pagination,
+//!   lifecycle, uploads/downloads under `attachments/`, push, tokens)
+//! - Zero-latency EventBus → SSE bridge, guest scope isolation & live revocation
+//! - Atomic visitor feedback submit / promote-to-TODO / dismiss & open counts
+//! - Outbound call HTTP lifecycle, expired ticket reservation release & voice tools
+//! - `cryohub ch` CLI end-to-end over `hub.sock` including `$PWD` auto-resolution
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::{to_bytes, Body};
+use axum::http::{Method, Request, StatusCode};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+use cryochamber::call_request::{CallRequestStatus, CallUrgency};
+use cryochamber::db::Db;
+use cryochamber::hub::auth::AuthCtx;
+use cryochamber::hub::config::HubConfig;
+use cryochamber::hub::ipc::HubIpcServer;
+use cryochamber::hub::voice::config::{SearchConfig, VoiceConfig};
+use cryochamber::hub::voice::context::ProjectContext;
+use cryochamber::hub::voice::provider::{
+    BoxFuture, ProviderCommand, ProviderEvent, ProviderHandle, VoiceProviderFactory,
+    VoiceSessionParams,
+};
+use cryochamber::hub::voice::tools::{execute_tool, ToolExecCtx, VoiceMutationTracker};
+use cryochamber::hub::{build_router_public_with_config, AppState};
+use cryochamber::supervisor::{Supervisor, SupervisorConfig};
+
+struct DummyVoiceFactory;
+
+impl VoiceProviderFactory for DummyVoiceFactory {
+    fn name(&self) -> &'static str {
+        "dummy"
+    }
+
+    fn connect(
+        &self,
+        _params: VoiceSessionParams,
+    ) -> BoxFuture<'_, anyhow::Result<ProviderHandle>> {
+        Box::pin(async {
+            let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::channel::<ProviderCommand>(8);
+            let (_ev_tx, event_rx) = tokio::sync::mpsc::channel::<ProviderEvent>(8);
+            Ok(ProviderHandle {
+                cmd_tx,
+                event_rx,
+                shutdown: None,
+            })
+        })
+    }
+}
+
+struct V2TestHarness {
+    _tmp: TempDir,
+    cryo_home: PathBuf,
+    hub_sock: PathBuf,
+    db: Arc<Db>,
+    supervisor: Arc<Supervisor>,
+    app: Arc<AppState>,
+    auth_ctx: Arc<AuthCtx>,
+    owner_token: String,
+    router: axum::Router,
+    ipc: Option<HubIpcServer>,
+}
+
+impl V2TestHarness {
+    fn new(with_voice: bool) -> Self {
+        let tmp = TempDir::new().expect("tempdir");
+        let cryo_home = tmp.path().join("cryo-home");
+        std::fs::create_dir_all(&cryo_home).unwrap();
+        let db_path = cryo_home.join("cryohub.db");
+        let hub_sock = cryo_home.join("hub.sock");
+        let db = Arc::new(Db::open(&db_path).expect("open db"));
+        let owner_token = db.ensure_owner_token().expect("owner token");
+
+        let mock_bin_dir = PathBuf::from(env!("CARGO_BIN_EXE_cryo-agent"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let sup_cfg = SupervisorConfig {
+            extra_bin_dir: Some(mock_bin_dir),
+            ..Default::default()
+        };
+        let supervisor = Arc::new(
+            Supervisor::new(
+                Arc::clone(&db),
+                cryo_home.clone(),
+                hub_sock.clone(),
+                sup_cfg,
+            )
+            .expect("supervisor"),
+        );
+
+        let hub_cfg = HubConfig {
+            chamber_root: cryo_home.join("chambers"),
+            default_agent: mock_agent_cmd(),
+            public: true,
+            ..Default::default()
+        };
+
+        let mut app_state = AppState::from_v2(Arc::clone(&db), Arc::clone(&supervisor), &hub_cfg);
+        if with_voice {
+            let voice_cfg = VoiceConfig {
+                provider: "dummy".into(),
+                ..Default::default()
+            };
+            let voice = Arc::new(cryochamber::hub::voice::VoiceHub::with_factory(
+                Arc::new(DummyVoiceFactory),
+                voice_cfg,
+            ));
+            if let Some(ref v2) = app_state.v2 {
+                voice.attach_v2(v2);
+            }
+            app_state.voice = voice;
+        }
+        let app = Arc::new(app_state);
+        let auth_ctx = AuthCtx::from_db(Arc::clone(&db));
+        let router =
+            build_router_public_with_config(Arc::clone(&app), Arc::clone(&auth_ctx), hub_cfg);
+
+        Self {
+            _tmp: tmp,
+            cryo_home,
+            hub_sock,
+            db,
+            supervisor,
+            app,
+            auth_ctx,
+            owner_token,
+            router,
+            ipc: None,
+        }
+    }
+
+    fn start_ipc(&mut self) {
+        let server =
+            HubIpcServer::start(self.hub_sock.clone(), Arc::clone(&self.supervisor)).unwrap();
+        self.ipc = Some(server);
+    }
+
+    async fn shutdown(mut self) {
+        if let Some(ipc) = self.ipc.take() {
+            ipc.shutdown().await;
+        }
+        self.supervisor.shutdown_all().await;
+    }
+
+    async fn req_json(
+        &self,
+        method: Method,
+        uri: &str,
+        token: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder()
+            .method(method.clone())
+            .uri(uri)
+            .header("host", "127.0.0.1:8765")
+            .header("authorization", format!("Bearer {token}"));
+        if method != Method::GET && method != Method::HEAD {
+            builder = builder.header("x-cryo-csrf", "1");
+        }
+        let req = match body {
+            Some(v) => builder
+                .header("content-type", "application/json")
+                .body(Body::from(v.to_string()))
+                .unwrap(),
+            None => builder.body(Body::empty()).unwrap(),
+        };
+        let resp = self.router.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), 10 * 1024 * 1024).await.unwrap();
+        let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, json)
+    }
+
+    async fn req_bytes(&self, method: Method, uri: &str, token: &str) -> (StatusCode, Vec<u8>) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "127.0.0.1:8765")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = self.router.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), 10 * 1024 * 1024).await.unwrap();
+        (status, bytes.to_vec())
+    }
+}
+
+fn mock_agent_cmd() -> String {
+    let bin = env!("CARGO_BIN_EXE_cryo-mock");
+    format!("\"{bin}\"")
+}
+
+fn write_mock_scenario(chamber_dir: &Path, toml: &str) {
+    std::fs::write(chamber_dir.join("scenario.toml"), toml).unwrap();
+}
+
+#[tokio::test]
+async fn v2_http_chamber_lifecycle_instructions_uploads_and_pagination() {
+    let mut h = V2TestHarness::new(false);
+    h.start_ipc();
+
+    // 1. whoami
+    let (st, who) = h
+        .req_json(Method::GET, "/api/whoami", &h.owner_token, None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(who["role"], "owner");
+
+    // 2. Create chamber via HTTP
+    let (st, created) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/new",
+            &h.owner_token,
+            Some(json!({ "name": "alpha", "start": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "created={created}");
+    assert_eq!(created["id"], "alpha");
+    assert_eq!(created["started"], false);
+
+    // 3. List chambers
+    let (st, list) = h
+        .req_json(Method::GET, "/api/chambers", &h.owner_token, None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let arr = list.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["id"], "alpha");
+    assert_eq!(arr[0]["open_feedback_count"], 0);
+    assert_eq!(arr[0]["running"], false);
+
+    // 4. Instructions GET/PUT and legacy POST /plan alias
+    let (st, put_res) = h
+        .req_json(
+            Method::PUT,
+            "/api/chambers/alpha/instructions",
+            &h.owner_token,
+            Some(json!({ "content": "# Mission\r\nShip v2" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "put={put_res}");
+    let (st, got_inst) = h
+        .req_json(
+            Method::GET,
+            "/api/chambers/alpha/instructions",
+            &h.owner_token,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(got_inst["content"], "# Mission\nShip v2\n");
+    assert!(got_inst["html"].as_str().unwrap().contains("Mission"));
+
+    let (st, _) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/alpha/plan",
+            &h.owner_token,
+            Some(json!({ "content": "# Updated via alias" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, status_json) = h
+        .req_json(
+            Method::GET,
+            "/api/chambers/alpha/status",
+            &h.owner_token,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(status_json["instructions_content"], "# Updated via alias\n");
+    assert_eq!(status_json["plan_content"], "# Updated via alias\n");
+    assert_eq!(status_json["managed_by_hub"], true);
+
+    // 5. Update project_dirs + agent
+    let extra_proj = h._tmp.path().join("proj-a");
+    std::fs::create_dir_all(&extra_proj).unwrap();
+    let (st, pd) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/alpha/project-dirs",
+            &h.owner_token,
+            Some(json!({ "project_dirs": [extra_proj.to_string_lossy()] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "pd={pd}");
+    let (st, _) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/alpha/project-dirs",
+            &h.owner_token,
+            Some(json!({ "project_dirs": ["relative/bad"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 6. Multipart upload → stored under `<chamber>/attachments/`
+    let boundary = "----cryo-test-boundary";
+    let multipart_body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"note.txt\"\r\nContent-Type: text/plain\r\n\r\nhello attachment\r\n--{boundary}--\r\n"
+    );
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/chambers/alpha/uploads")
+        .header("host", "127.0.0.1:8765")
+        .header("authorization", format!("Bearer {}", h.owner_token))
+        .header("x-cryo-csrf", "1")
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(multipart_body))
+        .unwrap();
+    let resp = h.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let upload_json: Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 10 * 1024 * 1024).await.unwrap())
+            .unwrap();
+    let stored = upload_json["name"].as_str().unwrap();
+    let ch = h.db.resolve_chamber("alpha").unwrap().unwrap();
+    assert!(ch.dir_path.join("attachments").join(stored).is_file());
+
+    let (st, dl_bytes) = h
+        .req_bytes(
+            Method::GET,
+            &format!("/api/chambers/alpha/files/{stored}"),
+            &h.owner_token,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(dl_bytes, b"hello attachment");
+
+    let (st, _) = h
+        .req_bytes(
+            Method::GET,
+            "/api/chambers/alpha/file?path=AGENTS.md",
+            &h.owner_token,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 6b. Oversized AGENTS.md must fail closed (413 on GET /instructions, instructions_editable=false on /status)
+    let agents_path = ch.dir_path.join("AGENTS.md");
+    std::fs::write(&agents_path, "x".repeat(1024 * 1024 + 32)).unwrap();
+    let (st, over_instr) = h
+        .req_json(
+            Method::GET,
+            "/api/chambers/alpha/instructions",
+            &h.owner_token,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE, "over_instr={over_instr}");
+    let (st, over_status) = h
+        .req_json(
+            Method::GET,
+            "/api/chambers/alpha/status",
+            &h.owner_token,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(over_status["instructions_editable"], false);
+    assert!(over_status["instructions_error"].as_str().is_some());
+    assert_eq!(over_status["instructions_content"], "");
+    // Restore valid instructions before running worker.
+    let (st, _) = h
+        .req_json(
+            Method::PUT,
+            "/api/chambers/alpha/instructions",
+            &h.owner_token,
+            Some(json!({ "content": "# Alpha Brief\n\nFollow instructions.\n" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 7. Start live chamber with cryo-mock, send message, verify worker reply & keyset pagination
+    write_mock_scenario(
+        &ch.dir_path,
+        r#"
+[[actions]]
+kind = "receive"
+
+[[actions]]
+kind = "send"
+message = "Ack from mock worker!"
+
+[[actions]]
+kind = "todo_add"
+text = "Follow-up task"
+at = "+1h"
+
+[[actions]]
+kind = "hibernate"
+summary = "Handled inbound message"
+linger = 0
+"#,
+    );
+    let (st, start_res) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/alpha/start",
+            &h.owner_token,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(start_res["ok"], true, "start={start_res}");
+
+    let (st, send_res) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/alpha/send",
+            &h.owner_token,
+            Some(json!({ "body": "Please reply!" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(send_res["ok"], true);
+
+    // Wait for mock worker to post its outbox reply into SQLite
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_, msgs) = h
+            .req_json(
+                Method::GET,
+                "/api/chambers/alpha/messages",
+                &h.owner_token,
+                None,
+            )
+            .await;
+        let arr = msgs.as_array().unwrap();
+        if arr
+            .iter()
+            .any(|m| m["body"].as_str() == Some("Ack from mock worker!"))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for mock worker reply; messages={msgs}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Keyset pagination with `?limit=1`
+    let (st, page1) = h
+        .req_json(
+            Method::GET,
+            "/api/chambers/alpha/messages?limit=1",
+            &h.owner_token,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(page1["messages"].as_array().unwrap().len(), 1);
+    let next_cursor = page1["next"].as_str().expect("next cursor").to_string();
+    let (st, page2) = h
+        .req_json(
+            Method::GET,
+            &format!("/api/chambers/alpha/messages?limit=1&before={next_cursor}"),
+            &h.owner_token,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(page2["messages"].as_array().unwrap().len(), 1);
+    assert_ne!(page1["messages"][0]["id"], page2["messages"][0]["id"]);
+
+    // Verify TODO was recorded in SQLite and returned via HTTP (poll briefly
+    // because the mock worker executes `todo add` right after `send`).
+    let todo_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (st, todos) = h
+            .req_json(
+                Method::GET,
+                "/api/chambers/alpha/todos",
+                &h.owner_token,
+                None,
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        if todos
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["text"] == "Follow-up task")
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < todo_deadline,
+            "timed out waiting for mock worker TODO; todos={todos}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 8. Stop → Archive → Start refused → Unarchive → Reset → Delete
+    let (_, stop_res) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/alpha/stop",
+            &h.owner_token,
+            None,
+        )
+        .await;
+    assert_eq!(stop_res["ok"], true);
+
+    let (_, arch_res) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/alpha/archive",
+            &h.owner_token,
+            None,
+        )
+        .await;
+    assert_eq!(arch_res["ok"], true);
+
+    let (_, start_archived) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/alpha/start",
+            &h.owner_token,
+            None,
+        )
+        .await;
+    assert_eq!(start_archived["ok"], false);
+
+    let (_, unarch_res) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/alpha/unarchive",
+            &h.owner_token,
+            None,
+        )
+        .await;
+    assert_eq!(unarch_res["ok"], true);
+
+    let (_, reset_res) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/alpha/reset",
+            &h.owner_token,
+            None,
+        )
+        .await;
+    assert_eq!(reset_res["ok"], true);
+    let (_, after_reset) = h
+        .req_json(
+            Method::GET,
+            "/api/chambers/alpha/messages",
+            &h.owner_token,
+            None,
+        )
+        .await;
+    assert_eq!(after_reset.as_array().unwrap().len(), 0);
+
+    let (_, del_res) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/alpha/delete",
+            &h.owner_token,
+            None,
+        )
+        .await;
+    assert_eq!(del_res["ok"], true);
+    assert!(!ch.dir_path.exists());
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn v2_atomic_feedback_promote_dismiss_and_guest_isolation() {
+    let h = V2TestHarness::new(false);
+
+    let (st, _) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/new",
+            &h.owner_token,
+            Some(json!({ "name": "alpha", "start": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/new",
+            &h.owner_token,
+            Some(json!({ "name": "beta", "start": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Create a visitor invite scoped ONLY to alpha
+    let (st, tok_res) = h
+        .req_json(
+            Method::POST,
+            "/api/tokens",
+            &h.owner_token,
+            Some(json!({
+                "name": "alice",
+                "chambers": ["alpha"],
+                "access": "visitor"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "tok={tok_res}");
+    let visitor_tok = tok_res["token"].as_str().unwrap().to_string();
+
+    // Visitor cannot probe beta (404) or send messages to alpha (403)
+    let (st, _) = h
+        .req_json(
+            Method::GET,
+            "/api/chambers/beta/messages",
+            &visitor_tok,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/alpha/send",
+            &visitor_tok,
+            Some(json!({ "body": "blocked" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Visitor submits feedback #1 & #2
+    let (st, fb1) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/alpha/feedback",
+            &visitor_tok,
+            Some(json!({ "text": "Please export CSV plots" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "fb1={fb1}");
+    let fb1_id = fb1["item"]["id"].as_str().unwrap().to_string();
+    assert_eq!(fb1["item"]["author"], "alice");
+
+    let (st, fb2) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/alpha/feedback",
+            &visitor_tok,
+            Some(json!({ "text": "Typo on page 3" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let fb2_id = fb2["item"]["id"].as_str().unwrap().to_string();
+
+    // Owner sees open_feedback_count == 2; visitor sees 0 & only alpha
+    let (_, owner_list) = h
+        .req_json(Method::GET, "/api/chambers", &h.owner_token, None)
+        .await;
+    let alpha_owner = owner_list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "alpha")
+        .unwrap();
+    assert_eq!(alpha_owner["open_feedback_count"], 2);
+
+    let (_, guest_list) = h
+        .req_json(Method::GET, "/api/chambers", &visitor_tok, None)
+        .await;
+    assert_eq!(guest_list.as_array().unwrap().len(), 1);
+    assert_eq!(guest_list[0]["id"], "alpha");
+    assert_eq!(guest_list[0]["open_feedback_count"], 0);
+
+    // Visitor cannot read GET /feedback (owner-only)
+    let (st, _) = h
+        .req_json(
+            Method::GET,
+            "/api/chambers/alpha/feedback",
+            &visitor_tok,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Owner promotes fb1 atomically → TODO created + feedback promoted
+    let (st, promoted) = h
+        .req_json(
+            Method::POST,
+            &format!("/api/chambers/alpha/feedback/{fb1_id}/promote"),
+            &h.owner_token,
+            Some(json!({ "at": "+2 hours" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "promoted={promoted}");
+    assert_eq!(promoted["item"]["status"], "promoted");
+    let todo_seq = promoted["todo_id"].as_u64().unwrap();
+    assert_eq!(todo_seq, 1);
+
+    // Double-promoting returns 409 Conflict
+    let (st, _) = h
+        .req_json(
+            Method::POST,
+            &format!("/api/chambers/alpha/feedback/{fb1_id}/promote"),
+            &h.owner_token,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Owner dismisses fb2
+    let (st, dismissed) = h
+        .req_json(
+            Method::POST,
+            &format!("/api/chambers/alpha/feedback/{fb2_id}/dismiss"),
+            &h.owner_token,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(dismissed["item"]["status"], "dismissed");
+
+    // Revoking visitor immediately blocks further feedback submissions
+    let (st, _) = h
+        .req_json(
+            Method::POST,
+            "/api/tokens/alice/revoke",
+            &h.owner_token,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/alpha/feedback",
+            &visitor_tok,
+            Some(json!({ "text": "after revoke" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn v2_sse_bridge_routes_events_and_filters_guest_private_cards() {
+    let h = V2TestHarness::new(false);
+    let (_, _) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/new",
+            &h.owner_token,
+            Some(json!({ "name": "alpha", "start": false })),
+        )
+        .await;
+    let (_, _) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/new",
+            &h.owner_token,
+            Some(json!({ "name": "beta", "start": false })),
+        )
+        .await;
+    let (_, tok) = h
+        .req_json(
+            Method::POST,
+            "/api/tokens",
+            &h.owner_token,
+            Some(json!({
+                "name": "bob",
+                "chambers": ["alpha"],
+                "access": "visitor"
+            })),
+        )
+        .await;
+    let guest_tok = tok["token"].as_str().unwrap().to_string();
+
+    // Subscribe directly to app.tx to verify HubEvent → SseEvent translation
+    let mut sse_rx = h.app.tx.subscribe();
+
+    // Send a message into alpha via supervisor → SSE bridge emits NewMessage
+    let _ = h
+        .supervisor
+        .send_inbound_message("alpha", "owner", "SSE hello", None)
+        .await
+        .unwrap();
+
+    let got_msg = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(cryochamber::hub::SseEvent::NewMessage {
+                chamber_id, body, ..
+            }) = sse_rx.recv().await
+            {
+                if chamber_id == "alpha" && body == "SSE hello" {
+                    return true;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        got_msg,
+        "HubEvent::MessageAdded should emit SseEvent::NewMessage"
+    );
+
+    // Create a ringing call request in alpha → guest GET /messages hides call_request card
+    let now = chrono::Local::now().naive_local();
+    let (call, _) =
+        h.db.create_call_request_with_card(
+            "alpha",
+            None,
+            "Need deployment approval",
+            "Ready to deploy release v0.6.0",
+            &[],
+            CallUrgency::Urgent,
+            120,
+            0,
+            now,
+        )
+        .unwrap();
+    h.supervisor
+        .events()
+        .emit(cryochamber::supervisor::HubEvent::CallRequestChanged {
+            chamber_id: "alpha".into(),
+            call_id: call.id.clone(),
+            status: CallRequestStatus::Ringing,
+        });
+
+    let got_ring = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(cryochamber::hub::SseEvent::CallRing {
+                chamber_id,
+                request_id,
+                ..
+            }) = sse_rx.recv().await
+            {
+                if chamber_id == "alpha" && request_id == call.id {
+                    return true;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(got_ring, "CallRequestChanged(Ringing) should emit CallRing");
+
+    let (_, owner_msgs) = h
+        .req_json(
+            Method::GET,
+            "/api/chambers/alpha/messages",
+            &h.owner_token,
+            None,
+        )
+        .await;
+    assert!(owner_msgs
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["kind"] == "call_request"));
+
+    let (_, guest_msgs) = h
+        .req_json(
+            Method::GET,
+            "/api/chambers/alpha/messages",
+            &guest_tok,
+            None,
+        )
+        .await;
+    assert!(
+        !guest_msgs
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["kind"] == "call_request"),
+        "guest must never receive owner-only call_request cards"
+    );
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn v2_outbound_call_http_ticket_release_voice_tools_and_guest_blocklist() {
+    let h = V2TestHarness::new(true);
+    let (_, _) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/new",
+            &h.owner_token,
+            Some(json!({ "name": "alpha", "start": false })),
+        )
+        .await;
+    let (_, _) = h
+        .req_json(
+            Method::PUT,
+            "/api/chambers/alpha/instructions",
+            &h.owner_token,
+            Some(json!({ "content": "SECRET_OWNER_INSTRUCTIONS" })),
+        )
+        .await;
+    let (_, tok) = h
+        .req_json(
+            Method::POST,
+            "/api/tokens",
+            &h.owner_token,
+            Some(json!({
+                "name": "guest1",
+                "chambers": ["alpha"],
+                "access": "visitor"
+            })),
+        )
+        .await;
+    let guest_tok = tok["token"].as_str().unwrap().to_string();
+
+    // 1. Create ringing call → GET /api/calls/ringing returns it
+    let now = chrono::Local::now().naive_local();
+    let (call, _) =
+        h.db.create_call_request_with_card(
+            "alpha",
+            None,
+            "Review results",
+            "Benchmark finished",
+            &[],
+            CallUrgency::Normal,
+            180,
+            0,
+            now,
+        )
+        .unwrap();
+
+    let (st, ringing) = h
+        .req_json(Method::GET, "/api/calls/ringing", &h.owner_token, None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ringing["calls"].as_array().unwrap().len(), 1);
+    assert_eq!(ringing["calls"][0]["request_id"], call.id);
+
+    // 2. Reserve via POST /voice/ticket → DB transitions to Claimed; second reserve 409s
+    let (st, ticket_res) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/alpha/voice/ticket",
+            &h.owner_token,
+            Some(json!({ "call_request_id": call.id })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "ticket={ticket_res}");
+    let ticket_str = ticket_res["ticket"].as_str().unwrap().to_string();
+    let rec = h.db.get_call_request("alpha", &call.id).unwrap().unwrap();
+    assert_eq!(rec.status, CallRequestStatus::Claimed);
+    assert!(!rec.committed);
+
+    let (st, _) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/alpha/voice/ticket",
+            &h.owner_token,
+            Some(json!({ "call_request_id": call.id })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // 3. Expire un-upgraded ticket → reservation auto-releases back to Ringing
+    h.app.voice.expire_ticket_for_test(&ticket_str);
+    let _ = h.app.voice.take_ticket(&ticket_str, "alpha");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let cur = h.db.get_call_request("alpha", &call.id).unwrap().unwrap();
+        if cur.status == CallRequestStatus::Ringing {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expired v2 ticket did not release call reservation"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // 4. Decline → inbox notice created; Dismiss → clears missed flag
+    let (st, _) = h
+        .req_json(
+            Method::POST,
+            &format!("/api/chambers/alpha/calls/requests/{}/decline", call.id),
+            &h.owner_token,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let rec = h.db.get_call_request("alpha", &call.id).unwrap().unwrap();
+    assert_eq!(rec.status, CallRequestStatus::Declined);
+    assert!(rec.unanswered_notified);
+
+    let (st, _) = h
+        .req_json(
+            Method::POST,
+            &format!("/api/chambers/alpha/calls/requests/{}/dismiss", call.id),
+            &h.owner_token,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let rec = h.db.get_call_request("alpha", &call.id).unwrap().unwrap();
+    assert!(rec.dismissed);
+
+    // 5. Voice tools against v2 DB + Guest blocklist on overlapping project_dir
+    let ch = h.db.resolve_chamber("alpha").unwrap().unwrap();
+    std::fs::write(ch.dir_path.join("agent.log"), "INTERNAL_LOG_LINE").unwrap();
+
+    // Owner context + tools
+    let owner_project = Arc::new(
+        ProjectContext::with_project_dirs(
+            ch.dir_path.clone(),
+            ch.name.clone(),
+            vec![ch.dir_path.clone()],
+        )
+        .with_owner_access(true),
+    );
+    let hot_owner = owner_project.build_hot_brief_v2(&h.db, "alpha", true);
+    assert!(hot_owner.contains("SECRET_OWNER_INSTRUCTIONS"));
+
+    let owner_ctx = ToolExecCtx {
+        chamber_id: "alpha".into(),
+        chamber_dir_pin: None,
+        chamber_generation: ch.generation.to_string(),
+        caller_name: "owner".into(),
+        call_id: "call-owner-1".into(),
+        is_owner: true,
+        can_act: true,
+        auth_role: Some(cryochamber::hub::tokens::Role::Owner),
+        auth_ctx: Some(Arc::clone(&h.auth_ctx)),
+        bearer: Some(h.owner_token.clone()),
+        delegated_log: Arc::new(Mutex::new(Vec::new())),
+        created_todos_log: Arc::new(Mutex::new(Vec::new())),
+        mutation_tracker: Arc::new(VoiceMutationTracker::new()),
+        project: owner_project,
+        search: SearchConfig::default(),
+        app: Arc::clone(&h.app),
+    };
+    let todo_out = execute_tool(
+        &owner_ctx,
+        "add_todo",
+        &json!({ "text": "Check nightly run", "at": "+1 hours" }).to_string(),
+    )
+    .await;
+    assert!(
+        todo_out.output.contains("TODO #1"),
+        "out={}",
+        todo_out.output
+    );
+    assert_eq!(h.db.list_todos("alpha").unwrap().len(), 1);
+
+    let ctx_out = execute_tool(
+        &owner_ctx,
+        "read_chamber_context",
+        &json!({ "kind": "plan" }).to_string(),
+    )
+    .await;
+    assert!(ctx_out.output.contains("SECRET_OWNER_INSTRUCTIONS"));
+
+    let del_out = execute_tool(
+        &owner_ctx,
+        "delegate_to_agent",
+        &json!({ "summary": "Fix flaky test", "instruction": "Run cargo test" }).to_string(),
+    )
+    .await;
+    assert!(del_out.delegated.as_deref() == Some("Fix flaky test"));
+
+    // Guest context + blocklist + submit_feedback
+    let guest_project = Arc::new(
+        ProjectContext::with_project_dirs(
+            ch.dir_path.clone(),
+            ch.name.clone(),
+            vec![ch.dir_path.clone(), h.cryo_home.clone()],
+        )
+        .with_owner_access(false),
+    );
+    let hot_guest = guest_project.build_hot_brief_v2(&h.db, "alpha", false);
+    assert!(!hot_guest.contains("SECRET_OWNER_INSTRUCTIONS"));
+    assert!(guest_project.read_file("AGENTS.md", None, None).is_err());
+    assert!(guest_project.read_file("agent.log", None, None).is_err());
+    assert!(guest_project.read_file("cryohub.db", None, None).is_err());
+
+    let guest_ctx = ToolExecCtx {
+        chamber_id: "alpha".into(),
+        chamber_dir_pin: None,
+        chamber_generation: ch.generation.to_string(),
+        caller_name: "guest1".into(),
+        call_id: "call-guest-1".into(),
+        is_owner: false,
+        can_act: false,
+        auth_role: h.auth_ctx.resolve(&guest_tok),
+        auth_ctx: Some(Arc::clone(&h.auth_ctx)),
+        bearer: Some(guest_tok.clone()),
+        delegated_log: Arc::new(Mutex::new(Vec::new())),
+        created_todos_log: Arc::new(Mutex::new(Vec::new())),
+        mutation_tracker: Arc::new(VoiceMutationTracker::new()),
+        project: guest_project,
+        search: SearchConfig::default(),
+        app: Arc::clone(&h.app),
+    };
+    let fb_out = execute_tool(
+        &guest_ctx,
+        "submit_feedback",
+        &json!({ "text": "Voice note for owner" }).to_string(),
+    )
+    .await;
+    assert!(
+        fb_out.output.contains("Recorded feedback"),
+        "out={}",
+        fb_out.output
+    );
+    assert_eq!(h.db.count_open_feedback("alpha").unwrap(), 1);
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn v2_push_sqlite_and_cryohub_ch_cli_end_to_end() {
+    let mut h = V2TestHarness::new(false);
+    h.start_ipc();
+
+    // 1. Push VAPID key + subscribe/unsubscribe persisted in SQLite
+    let (st, vapid) = h
+        .req_json(Method::GET, "/api/push/vapid-key", &h.owner_token, None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!vapid["public_key"].as_str().unwrap().is_empty());
+    assert_eq!(vapid["subscription_count"], 0);
+
+    let fake_p256 = {
+        let mut raw = vec![0x04u8];
+        raw.extend_from_slice(&[7u8; 64]);
+        use base64::Engine as _;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+    };
+    let fake_auth = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([9u8; 16])
+    };
+    let (st, sub) = h
+        .req_json(
+            Method::POST,
+            "/api/push/subscribe",
+            &h.owner_token,
+            Some(json!({
+                "endpoint": "https://push.example.com/sub/123",
+                "keys": { "p256dh": fake_p256, "auth": fake_auth },
+                "label": "Test Phone"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "sub={sub}");
+    assert_eq!(sub["subscription_count"], 1);
+
+    let (st, unsub) = h
+        .req_json(
+            Method::POST,
+            "/api/push/unsubscribe",
+            &h.owner_token,
+            Some(json!({ "endpoint": "https://push.example.com/sub/123" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(unsub["subscription_count"], 0);
+
+    // 2. End-to-end `cryohub ch` CLI over `hub.sock`
+    let proj_dir = h._tmp.path().join("attached-repo");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let iso_home = h._tmp.path().join("cli-home");
+    let iso_cfg = h._tmp.path().join("cli-xdg-config");
+    let iso_data = h._tmp.path().join("cli-xdg-data");
+    std::fs::create_dir_all(&iso_home).unwrap();
+    std::fs::create_dir_all(&iso_cfg).unwrap();
+    std::fs::create_dir_all(&iso_data).unwrap();
+    let cryohub_bin = env!("CARGO_BIN_EXE_cryohub");
+    let cryo_home = h.cryo_home.clone();
+    let proj_for_cli = proj_dir.clone();
+    let agent_cmd = mock_agent_cmd();
+
+    let run_cli = move |args: &[&str], cwd: Option<&Path>| {
+        let mut cmd = Command::new(cryohub_bin);
+        cmd.env("CRYO_HOME", &cryo_home)
+            .env("HOME", &iso_home)
+            .env("XDG_CONFIG_HOME", &iso_cfg)
+            .env("XDG_DATA_HOME", &iso_data)
+            .args(args);
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        cmd.output().expect("run cryohub")
+    };
+
+    let cli_res = tokio::task::spawn_blocking(move || {
+        // create (explicit --agent so tests never depend on host agent binaries)
+        let out = run_cli(
+            &[
+                "ch",
+                "create",
+                "cli-room",
+                "--agent",
+                &agent_cmd,
+                "--attach",
+                proj_for_cli.to_str().unwrap(),
+                "--no-start",
+            ],
+            None,
+        );
+        assert!(
+            out.status.success(),
+            "create failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // ls
+        let out = run_cli(&["ch", "ls"], None);
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("cli-room"), "ls stdout={stdout}");
+
+        // status via $PWD auto-resolution (no chamber argument!)
+        let out = run_cli(&["ch", "status"], Some(&proj_for_cli));
+        assert!(
+            out.status.success(),
+            "pwd status failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("Chamber: cli-room"));
+
+        // send via $PWD auto-resolution (single arg = message!)
+        let out = run_cli(&["ch", "send", "hello from cwd"], Some(&proj_for_cli));
+        assert!(
+            out.status.success(),
+            "pwd send failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // receive
+        let out = run_cli(&["ch", "receive", "cli-room"], None);
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("hello from cwd"));
+
+        // export json
+        let out = run_cli(&["ch", "export", "cli-room", "--format", "json"], None);
+        assert!(out.status.success());
+        let exported: Value = serde_json::from_slice(&out.stdout).expect("valid json export");
+        assert!(exported.to_string().contains("hello from cwd"));
+
+        // blank chamber name rejected
+        let out = run_cli(&["ch", "status", "   "], Some(&proj_for_cli));
+        assert!(!out.status.success(), "blank chamber name must be rejected");
+
+        // destructive reset/delete require explicit chamber name
+        let out = run_cli(&["ch", "delete"], Some(&proj_for_cli));
+        assert!(!out.status.success(), "implicit delete must be rejected");
+
+        // reset & delete
+        let out = run_cli(&["ch", "reset", "cli-room"], None);
+        assert!(out.status.success());
+        let out = run_cli(&["ch", "delete", "cli-room"], None);
+        assert!(out.status.success());
+    })
+    .await;
+    cli_res.unwrap();
+
+    // 3. Helpful hint when hub.sock is absent
+    let empty_home = TempDir::new().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_cryohub"))
+        .env("CRYO_HOME", empty_home.path())
+        .args(["ch", "ls"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("cryohub is not running"),
+        "expected helpful offline hint, got: {stderr}"
+    );
+
+    h.shutdown().await;
+}

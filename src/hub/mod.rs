@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod cli_chamber;
 pub mod config;
 pub mod discovery;
 pub mod ipc;
@@ -11,6 +12,7 @@ pub mod security;
 pub mod setup;
 pub mod state;
 pub mod tokens;
+pub mod v2;
 pub mod voice;
 pub mod watchers;
 
@@ -105,6 +107,11 @@ pub fn build_router_with_config(
         .route(
             "/api/chambers/{id}/plan",
             post(crate::hub::routes::chamber::post_plan_http),
+        )
+        .route(
+            "/api/chambers/{id}/instructions",
+            get(crate::hub::routes::chamber::get_instructions)
+                .put(crate::hub::routes::chamber::put_instructions_http),
         )
         .route(
             "/api/chambers/{id}/feedback",
@@ -370,16 +377,39 @@ pub fn ensure_owner_token_with_receipt_cancellable_at(
 /// redirected or captured (such as logs, pipes, or automation), only safe
 /// retrieval instructions are emitted without the token (Round 77 P2-8).
 pub fn announce_owner_token(token: &str) {
+    announce_owner_token_at(token, &crate::hub::tokens::default_tokens_path());
+}
+
+/// Announce a freshly created owner token, displaying `store_path` as its
+/// storage location (e.g., `cryohub.db` in v2 or `cryohub-tokens.json` in v1).
+pub fn announce_owner_token_at(token: &str, store_path: &std::path::Path) {
     use std::io::IsTerminal;
     let mut stdout = std::io::stdout().lock();
     let mut stderr = std::io::stderr().lock();
     announce_owner_token_to(
         token,
         std::io::stdout().is_terminal(),
-        &crate::hub::tokens::default_tokens_path(),
+        store_path,
         &mut stdout,
         &mut stderr,
     );
+}
+
+/// Return `true` when `<CRYO_HOME>/cryohub.db` is the authoritative token
+/// backend (either v1→v2 migration has completed, or the SQLite DB already
+/// holds an active owner token).
+pub fn v2_db_is_authoritative_for_tokens(db_path: &std::path::Path) -> bool {
+    if !db_path.is_file() {
+        return false;
+    }
+    let Ok(db) = crate::db::Db::open(db_path) else {
+        return false;
+    };
+    db.get_meta(crate::db::migrate_v1::META_V1_MIGRATED_AT)
+        .ok()
+        .flatten()
+        .is_some()
+        || db.get_active_owner_token().ok().flatten().is_some()
 }
 
 pub(crate) fn announce_owner_token_to(
@@ -477,6 +507,7 @@ type PreparedHubStartup = (
 /// BEFORE the first configuration read, routing config and token loading
 /// through canonical pinned paths, and revalidating directory identity after
 /// blocking DNS and token-store operations (Round 60 P2-3, Round 61 P2-8).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_hub_startup_with_hook(
     host_override: Option<String>,
@@ -486,6 +517,30 @@ pub(crate) async fn prepare_hub_startup_with_hook(
     tokens_path: Option<&std::path::Path>,
     expected_dir_id: Option<crate::hub::config::PinnedConfigDirId>,
     after_config_load: Option<&dyn Fn()>,
+) -> anyhow::Result<PreparedHubStartup> {
+    prepare_hub_startup_inner(
+        host_override,
+        port_override,
+        public_override,
+        config_path,
+        tokens_path,
+        expected_dir_id,
+        after_config_load,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_hub_startup_inner(
+    host_override: Option<String>,
+    port_override: Option<u16>,
+    public_override: Option<bool>,
+    config_path: Option<&std::path::Path>,
+    tokens_path: Option<&std::path::Path>,
+    expected_dir_id: Option<crate::hub::config::PinnedConfigDirId>,
+    after_config_load: Option<&dyn Fn()>,
+    init_legacy_tokens: bool,
 ) -> anyhow::Result<PreparedHubStartup> {
     crate::hub::paths::validate_xdg_env()?;
     let raw_cfg_dir = config_path
@@ -612,7 +667,7 @@ pub(crate) async fn prepare_hub_startup_with_hook(
         }
     }
 
-    let ctx = if config.public {
+    let ctx = if config.public && init_legacy_tokens {
         // Mint but do not print: this path is normally a launchd/systemd unit
         // whose stdout is a 0644 log file. The token is recoverable from the
         // store, so there is nothing to gain by leaking it into a log.
@@ -671,7 +726,10 @@ async fn serve_inner(
     tokens_path: Option<&std::path::Path>,
     expected_dir_id: Option<crate::hub::config::PinnedConfigDirId>,
 ) -> anyhow::Result<()> {
-    let (app, config, ctx, bind_addrs) = prepare_hub_startup_with_hook(
+    let cryo_home = crate::db::default_cryo_home()?;
+    let db_path = cryo_home.join("cryohub.db");
+    let v2_authoritative = v2_db_is_authoritative_for_tokens(&db_path);
+    let (prepared_app, config, legacy_ctx, bind_addrs) = prepare_hub_startup_inner(
         host_override,
         port_override,
         public_override,
@@ -679,87 +737,193 @@ async fn serve_inner(
         tokens_path,
         expected_dir_id,
         None,
+        !v2_authoritative,
     )
     .await?;
-    // Bind the HTTP listener BEFORE any startup mutations or orphan claim
-    // recovery so a second hub instance targeting an already-bound port fails
-    // immediately without touching the running hub's active call claims
-    // (Round 78 P2-9).
+    // Bind the HTTP listener BEFORE opening SQLite / acquiring `.cryohub.lock`
+    // so a second hub instance targeting an already-bound port fails
+    // immediately without mutating anything.
     let listener = tokio::net::TcpListener::bind(bind_addrs.as_slice()).await?;
     let bound = listener.local_addr()?;
 
-    // Acquire non-blocking exclusive serving ownership across the global
-    // registry domain BEFORE enabling legacy (unleased) startup orphan
-    // recovery so two hubs with different `chamber_root` paths sharing the same
-    // user registry cannot clobber each other's claims (Round 78 P2-9,
-    // Round 79 P2-1). All production claims also hold kernel-enforced per-claim
-    // advisory `flock` leases.
-    let serve_lock_path = crate::hub::paths::hub_global_serve_lock_path();
-    let _global_serve_lock = match crate::persistence::FileLock::try_lock_exclusive(
-        &serve_lock_path,
-    ) {
-        Ok(Some(lock)) => Some(lock),
-        Ok(None) => {
-            eprintln!(
-                    "[hub] another Cryohub instance already holds {}; restricting startup recovery to dead-lease claims",
-                    serve_lock_path.display()
+    // Boot Cryohub v2 runtime: SQLite WAL DB → idempotent v1 migration →
+    // in-process Supervisor → EventBus→SSE bridge & Push dispatcher →
+    // single `hub.sock` IPC (agent-ready, operator-gated) → crash recovery &
+    // resume of `running` chambers → operator gate open.
+    let hub_sock = cryo_home.join("hub.sock");
+    let effective_tokens_path = legacy_ctx
+        .as_ref()
+        .map(|c| c.path.clone())
+        .or_else(|| tokens_path.map(std::path::Path::to_path_buf))
+        .unwrap_or_else(crate::hub::tokens::default_tokens_path);
+    let registry_dir = crate::registry::registry_dir_path()?;
+    let target_chambers_root = cryo_home.join("chambers");
+    let push_path = crate::hub::paths::hub_push_store_path();
+    let extra_source_root = config.chamber_root.clone();
+    let db = {
+        let db_path_c = db_path.clone();
+        let tokens_for_fallback = effective_tokens_path.clone();
+        let sources = crate::db::migrate_v1::V1MigrationSources {
+            registry_dir,
+            target_chambers_root,
+            tokens_path: Some(effective_tokens_path),
+            push_path: Some(push_path),
+        };
+        let is_public = config.public;
+        tokio::task::spawn_blocking(move || -> anyhow::Result<Arc<crate::db::Db>> {
+            let db = Arc::new(crate::db::Db::open(&db_path_c)?);
+            let report = crate::db::migrate_v1::migrate_v1_into_db_with_extra_root(
+                &db,
+                &sources,
+                Some(&extra_source_root),
+            )?;
+            if !report.skipped_already_migrated && report.chambers_imported > 0 {
+                eprintln!(
+                    "[hub] migrated {} v1 chamber(s) into {}",
+                    report.chambers_imported,
+                    db_path_c.display()
                 );
-            None
-        }
-        Err(err) => {
-            eprintln!(
-                    "[hub] warning: could not acquire global serving lock {} ({err}); restricting startup recovery to dead-lease claims",
-                    serve_lock_path.display()
-                );
-            None
-        }
+            }
+            if is_public && db.get_active_owner_token()?.is_none() {
+                // If an explicit legacy tokens file carries a valid owner token
+                // (e.g., created before switching open -> public), import it
+                // before minting a fresh SQLite owner token.
+                let mut imported = false;
+                if tokens_for_fallback.is_file() {
+                    if let Ok(loaded) = crate::hub::tokens::load_tokens(&tokens_for_fallback) {
+                        if let Some(ref owner) = loaded.owner {
+                            if crate::hub::tokens::TokenFile::is_valid_owner_token(owner) {
+                                let now = chrono::Local::now()
+                                    .naive_local()
+                                    .format(crate::db::DB_TIMESTAMP_FMT)
+                                    .to_string();
+                                let _ = db.import_owner_token(owner, &now)?;
+                                imported = true;
+                            }
+                        }
+                    }
+                }
+                if !imported {
+                    let _ = db.ensure_owner_token()?;
+                    eprintln!(
+                        "Created a new owner token in {} — run `cryohub token owner` to print it.",
+                        db_path_c.display()
+                    );
+                }
+            }
+            Ok(db)
+        })
+        .await??
     };
 
-    // Subscribe the push dispatcher BEFORE starting chamber watchers so no
-    // early `CallRing` event can be dropped before subscription, record global
-    // serving ownership (with precision-consistent whole-second legacy cutoff),
-    // then refresh, recover orphaned claims, and run a deduplicated ringing
-    // reconciliation pass (Round 79 P2-14, Round 80 P2-6).
-    if _global_serve_lock.is_some() {
-        app.enable_legacy_orphan_recovery();
+    let supervisor = Arc::new(crate::supervisor::Supervisor::new(
+        Arc::clone(&db),
+        cryo_home,
+        hub_sock.clone(),
+        crate::supervisor::SupervisorConfig::default(),
+    )?);
+
+    let app = Arc::new(WebAppState::from_v2(
+        Arc::clone(&db),
+        Arc::clone(&supervisor),
+        &config,
+    ));
+    if let Some(dir_id) = prepared_app.pinned_config_dir_id() {
+        app.set_pinned_config_dir_id(dir_id);
     }
-    let push_dispatcher = crate::hub::voice::push::spawn_call_ring_dispatcher(app.clone());
-    let registry_had_err = app.refresh_async().await;
-    app.recover_orphaned_call_claims(_global_serve_lock.is_some());
+    let ctx = if config.public {
+        let v2_ctx = crate::hub::auth::AuthCtx::from_db(Arc::clone(&db));
+        app.set_auth_ctx(Arc::clone(&v2_ctx));
+        Some(v2_ctx)
+    } else {
+        None
+    };
+
+    // Bind `hub.sock` BEFORE resuming chambers so early worker RPCs succeed
+    // immediately; hold `Operator` commands until recovery completes.
+    let ipc_server =
+        crate::hub::ipc::HubIpcServer::start_unready(hub_sock, Arc::clone(&supervisor))?;
+
+    // Subscribe the push dispatcher BEFORE crash recovery / chamber startup so
+    // no early `CallRing` event can be missed.
+    let push_dispatcher = crate::hub::voice::push::spawn_call_ring_dispatcher(Arc::clone(&app));
+    let recovery = supervisor.recover_and_start_all().await?;
+    if recovery.recovered_sessions > 0 || recovery.resumed_chambers > 0 {
+        eprintln!(
+            "[hub] startup recovery: resumed={} recovered_sessions={} recovered_calls={}",
+            recovery.resumed_chambers, recovery.recovered_sessions, recovery.recovered_calls
+        );
+    }
     push_dispatcher.reconcile_now();
-    if registry_had_err {
-        let app_retry = Arc::downgrade(&app);
-        let push_retry = push_dispatcher.clone();
-        let allow_unleased = _global_serve_lock.is_some();
-        tokio::spawn(async move {
-            let mut backoff = std::time::Duration::from_secs(1);
-            loop {
-                tokio::time::sleep(backoff).await;
-                let Some(app) = app_retry.upgrade() else {
-                    return;
-                };
-                if !app.refresh_async().await {
-                    app.recover_orphaned_call_claims(allow_unleased);
-                    push_retry.reconcile_now();
-                    return;
-                }
-                backoff = backoff
-                    .saturating_mul(2)
-                    .min(std::time::Duration::from_secs(30));
-            }
-        });
-    }
-    app.spawn_registry_watch();
+    ipc_server.mark_ready();
+
     let router = match ctx {
         Some(ctx) => {
             println!("Cryochamber hub: PUBLIC mode (bearer auth enforced)");
-            build_router_public_with_config(app, ctx, config)
+            build_router_public_with_config(Arc::clone(&app), ctx, config)
         }
-        None => build_router_with_config(app, config),
+        None => build_router_with_config(Arc::clone(&app), config),
     };
     println!("Cryochamber hub: http://{bound}");
-    axum::serve(listener, router).await?;
+
+    let (http_shutdown_tx, http_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut serve_handle = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = http_shutdown_rx.await;
+            })
+            .await
+    });
+    let serve_res = tokio::select! {
+        res = &mut serve_handle => match res {
+            Ok(inner) => inner,
+            Err(e) => Err(std::io::Error::other(format!("HTTP server task panicked: {e}"))),
+        },
+        _ = hub_shutdown_signal() => {
+            // Terminate open SSE streams immediately, then drain active HTTP
+            // requests up to a bounded 5-second ceiling so an idle or stalled
+            // client connection can never hang hub shutdown.
+            app.signal_shutdown();
+            let _ = http_shutdown_tx.send(());
+            match tokio::time::timeout(std::time::Duration::from_secs(5), &mut serve_handle).await {
+                Ok(Ok(inner)) => inner,
+                Ok(Err(e)) => Err(std::io::Error::other(format!("HTTP server task panicked: {e}"))),
+                Err(_) => {
+                    eprintln!("[hub] HTTP graceful drain timed out after 5s; forcing shutdown");
+                    serve_handle.abort();
+                    Ok(())
+                }
+            }
+        }
+    };
+    // Stop supervised workers while `hub.sock` is still accepting in-flight
+    // agent finalization RPCs, then tear down `hub.sock`.
+    supervisor.shutdown_all().await;
+    ipc_server.shutdown().await;
+    serve_res?;
     Ok(())
+}
+
+async fn hub_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
 
 /// Format a duration in milliseconds as a human-readable relative string.

@@ -152,6 +152,32 @@ impl CapturedChamberTarget {
     }
 }
 
+/// Chamber target extractor that supports both v2 (SQLite `id` lookup inside
+/// handlers) and v1 (pre-body pinned open directory descriptor capture).
+pub(crate) enum MaybeCapturedChamber {
+    V2 { id: String },
+    V1(Box<CapturedChamberTarget>),
+}
+
+impl FromRequestParts<Arc<AppState>> for MaybeCapturedChamber {
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let AxumPath(id) = AxumPath::<String>::from_request_parts(parts, state)
+            .await
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        if state.v2().is_some() {
+            return Ok(Self::V2 { id });
+        }
+        Ok(Self::V1(Box::new(CapturedChamberTarget::resolve(
+            state, &id,
+        )?)))
+    }
+}
+
 impl FromRequestParts<Arc<AppState>> for CapturedChamberTarget {
     type Rejection = StatusCode;
 
@@ -213,6 +239,9 @@ pub async fn get_status(
     State(app): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, StatusCode> {
+    if let Some(v2) = app.v2() {
+        return crate::hub::v2::routes::get_status(v2, id).await;
+    }
     let (path, _) = app.resolve(&id).ok_or(StatusCode::NOT_FOUND)?;
     let workspace = app.workspace_dir.clone();
     tokio::task::spawn_blocking(move || {
@@ -240,10 +269,53 @@ pub async fn get_status_http(
     Ok(crate::hub::routes::json_with_etag(&value, &headers))
 }
 
+/// `GET /api/chambers/{id}/instructions` — read `<chamber>/AGENTS.md` (v2) or `plan.md` (v1).
+pub async fn get_instructions(
+    State(app): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Some(v2) = app.v2() {
+        return crate::hub::v2::routes::get_instructions(v2, id).await;
+    }
+    let Some((path, _)) = app.resolve(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let res =
+        tokio::task::spawn_blocking(move || crate::hub::v2::read_instructions_file_checked(&path))
+            .await;
+    match res {
+        Ok(Ok(content)) => {
+            let html = crate::chamber_status::render_markdown_safe(&content);
+            (
+                StatusCode::OK,
+                Json(json!({ "content": content, "html": html })),
+            )
+                .into_response()
+        }
+        Ok(Err(err)) => err.to_hub_error().into_response(),
+        Err(err) => HubError::from_join_err("instructions read task failed", err).into_response(),
+    }
+}
+
+/// `PUT /api/chambers/{id}/instructions` — write `<chamber>/AGENTS.md` (v2) or `plan.md` (v1).
+pub(crate) async fn put_instructions_http(
+    State(app): State<Arc<AppState>>,
+    target: MaybeCapturedChamber,
+    Json(req): Json<PlanRequest>,
+) -> Response {
+    match target {
+        MaybeCapturedChamber::V2 { id } => match app.v2() {
+            Some(v2) => crate::hub::v2::routes::put_instructions(v2, id, req).await,
+            None => StatusCode::NOT_FOUND.into_response(),
+        },
+        MaybeCapturedChamber::V1(v1) => post_plan_with_target(app, *v1, req).await,
+    }
+}
+
 #[derive(Deserialize)]
 pub struct MessageQuery {
-    limit: Option<usize>,
-    before: Option<String>,
+    pub(crate) limit: Option<usize>,
+    pub(crate) before: Option<String>,
 }
 
 pub async fn get_messages(
@@ -252,6 +324,9 @@ pub async fn get_messages(
     role: Option<axum::Extension<crate::hub::tokens::Role>>,
     axum::extract::Query(query): axum::extract::Query<MessageQuery>,
 ) -> Result<Json<Value>, StatusCode> {
+    if let Some(v2) = app.v2() {
+        return crate::hub::v2::routes::get_messages(v2, id, role, query).await;
+    }
     let (path, _) = app.resolve(&id).ok_or(StatusCode::NOT_FOUND)?;
     if query.limit.is_some_and(|n| !(1..=100).contains(&n))
         || query.before.as_ref().is_some_and(|value| value.len() > 512)
@@ -294,15 +369,18 @@ pub async fn get_todos(
     State(app): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, StatusCode> {
+    if let Some(v2) = app.v2() {
+        return crate::hub::v2::routes::get_todos(v2, id).await;
+    }
     let (path, _) = app.resolve(&id).ok_or(StatusCode::NOT_FOUND)?;
     Ok(Json(todos_json(&path)))
 }
 
 #[derive(Deserialize)]
 pub struct SendRequest {
-    body: String,
-    from: Option<String>,
-    subject: Option<String>,
+    pub(crate) body: String,
+    pub(crate) from: Option<String>,
+    pub(crate) subject: Option<String>,
 }
 
 /// Send a message into a chamber's inbox.
@@ -324,12 +402,20 @@ pub struct SendRequest {
 /// Argument order matters: axum requires the `Json` body extractor last.
 pub(crate) async fn post_send_http(
     State(app): State<Arc<AppState>>,
-    target: CapturedChamberTarget,
+    target: MaybeCapturedChamber,
     role: Option<axum::Extension<crate::hub::tokens::Role>>,
     owner_name: Option<axum::Extension<crate::hub::config::OwnerName>>,
     Json(req): Json<SendRequest>,
 ) -> Response {
-    post_send_with_target(app, target, role, owner_name, req).await
+    match target {
+        MaybeCapturedChamber::V2 { id } => match app.v2() {
+            Some(v2) => crate::hub::v2::routes::post_send(app, v2, id, role, owner_name, req).await,
+            None => StatusCode::NOT_FOUND.into_response(),
+        },
+        MaybeCapturedChamber::V1(v1) => {
+            post_send_with_target(app, *v1, role, owner_name, req).await
+        }
+    }
 }
 
 pub async fn post_send(
@@ -339,6 +425,9 @@ pub async fn post_send(
     owner_name: Option<axum::Extension<crate::hub::config::OwnerName>>,
     Json(req): Json<SendRequest>,
 ) -> Response {
+    if let Some(v2) = app.v2() {
+        return crate::hub::v2::routes::post_send(app, v2, id, role, owner_name, req).await;
+    }
     let target = match CapturedChamberTarget::resolve(&app, &id) {
         Ok(target) => target,
         Err(status) => return status.into_response(),
@@ -421,25 +510,22 @@ pub const MAX_PLAN_BYTES: usize = 1024 * 1024;
 
 #[derive(Deserialize)]
 pub struct PlanRequest {
-    content: String,
+    pub(crate) content: String,
 }
 
-/// Replace a chamber's `plan.md`.
-///
-/// Owner-only. Unlike the agent setting, this needs no restart and no daemon
-/// involvement: the agent is told to read `plan.md` at the top of every
-/// session, so the next wake sees the new brief.
-///
-/// Last write wins. The chamber's own agent can rewrite `plan.md` between the
-/// editor loading it and the operator saving — there is no revision token,
-/// because the agent is instructed to keep its running state in `NOTES.md` and
-/// the operator is the one who owns the plan.
+/// Replace a chamber's `plan.md` (or `<chamber>/AGENTS.md` in v2).
 pub(crate) async fn post_plan_http(
     State(app): State<Arc<AppState>>,
-    target: CapturedChamberTarget,
+    target: MaybeCapturedChamber,
     Json(req): Json<PlanRequest>,
 ) -> Response {
-    post_plan_with_target(app, target, req).await
+    match target {
+        MaybeCapturedChamber::V2 { id } => match app.v2() {
+            Some(v2) => crate::hub::v2::routes::put_instructions(v2, id, req).await,
+            None => StatusCode::NOT_FOUND.into_response(),
+        },
+        MaybeCapturedChamber::V1(v1) => post_plan_with_target(app, *v1, req).await,
+    }
 }
 
 pub async fn post_plan(
@@ -447,6 +533,9 @@ pub async fn post_plan(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<PlanRequest>,
 ) -> Response {
+    if let Some(v2) = app.v2() {
+        return crate::hub::v2::routes::put_instructions(v2, id, req).await;
+    }
     let target = match CapturedChamberTarget::resolve(&app, &id) {
         Ok(target) => target,
         Err(status) => return status.into_response(),
@@ -501,30 +590,21 @@ async fn post_plan_with_target(
 
 #[derive(Deserialize)]
 pub struct AgentRequest {
-    agent: String,
+    pub(crate) agent: String,
 }
 
-/// Set one chamber's `agent` command in its own `cryo.toml`.
-///
-/// Owner-only, like every other write to a chamber's working state. The command
-/// is checked for parseability and availability before it is persisted, so the
-/// Console cannot save a runner this host cannot launch.
-///
-/// Answers `{agent, restart_required, override_active}`. The daemon reads
-/// `cryo.toml` once when it starts, so a chamber that is already running keeps
-/// its old runner until it is restarted — the response says so rather than
-/// restarting a live session out from under a working agent. `override_active`
-/// is the case a restart would *not* fix: `cryo start --agent` parked an
-/// override in `timer.json`, and `apply_overrides` makes the daemon ignore
-/// `cryo.toml`'s `agent` for as long as it is there. Writing the file is still
-/// the right thing to do — it is where the override is eventually dropped back
-/// to — but the caller has to be told it is not what runs tonight.
 pub(crate) async fn post_agent_http(
     State(app): State<Arc<AppState>>,
-    target: CapturedChamberTarget,
+    target: MaybeCapturedChamber,
     Json(req): Json<AgentRequest>,
 ) -> Response {
-    post_agent_with_target(app, target, req).await
+    match target {
+        MaybeCapturedChamber::V2 { id } => match app.v2() {
+            Some(v2) => crate::hub::v2::routes::post_agent(v2, id, req).await,
+            None => StatusCode::NOT_FOUND.into_response(),
+        },
+        MaybeCapturedChamber::V1(v1) => post_agent_with_target(app, *v1, req).await,
+    }
 }
 
 pub async fn post_agent(
@@ -532,6 +612,9 @@ pub async fn post_agent(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<AgentRequest>,
 ) -> Response {
+    if let Some(v2) = app.v2() {
+        return crate::hub::v2::routes::post_agent(v2, id, req).await;
+    }
     let target = match CapturedChamberTarget::resolve(&app, &id) {
         Ok(target) => target,
         Err(status) => return status.into_response(),
@@ -679,21 +762,21 @@ async fn post_agent_with_target(
 
 #[derive(Deserialize)]
 pub struct ProjectDirsRequest {
-    project_dirs: Vec<String>,
+    pub(crate) project_dirs: Vec<String>,
 }
 
-/// Set the external project directories attached to a chamber in `cryo.toml`.
-///
-/// Owner-only. Each path must be absolute and point to an existing directory on
-/// the hub host; paths are trimmed and deduplicated in order. Takes effect
-/// immediately for new voice calls and on the next daemon wake without needing
-/// a daemon restart.
 pub(crate) async fn post_project_dirs_http(
     State(app): State<Arc<AppState>>,
-    target: CapturedChamberTarget,
+    target: MaybeCapturedChamber,
     Json(req): Json<ProjectDirsRequest>,
 ) -> Response {
-    post_project_dirs_with_target(app, target, req).await
+    match target {
+        MaybeCapturedChamber::V2 { id } => match app.v2() {
+            Some(v2) => crate::hub::v2::routes::post_project_dirs(v2, id, req).await,
+            None => StatusCode::NOT_FOUND.into_response(),
+        },
+        MaybeCapturedChamber::V1(v1) => post_project_dirs_with_target(app, *v1, req).await,
+    }
 }
 
 pub async fn post_project_dirs(
@@ -701,6 +784,9 @@ pub async fn post_project_dirs(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<ProjectDirsRequest>,
 ) -> Response {
+    if let Some(v2) = app.v2() {
+        return crate::hub::v2::routes::post_project_dirs(v2, id, req).await;
+    }
     let target = match CapturedChamberTarget::resolve(&app, &id) {
         Ok(target) => target,
         Err(status) => return status.into_response(),
@@ -774,6 +860,9 @@ pub async fn post_start(
     State(app): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, StatusCode> {
+    if let Some(v2) = app.v2() {
+        return crate::hub::v2::routes::post_start(v2, id).await;
+    }
     let target = CapturedChamberTarget::resolve(&app, &id)?;
     if target.entry.archived {
         return Ok(Json(json!({
@@ -798,6 +887,9 @@ pub async fn post_stop(
     State(app): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, StatusCode> {
+    if let Some(v2) = app.v2() {
+        return crate::hub::v2::routes::post_stop(v2, id).await;
+    }
     let target = CapturedChamberTarget::resolve(&app, &id)?;
     let expected_gen = target.generation;
     let require_existing = app.discovery_options.include_registry;
@@ -816,6 +908,9 @@ pub async fn post_restart(
     State(app): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, StatusCode> {
+    if let Some(v2) = app.v2() {
+        return crate::hub::v2::routes::post_restart(v2, id).await;
+    }
     let target = CapturedChamberTarget::resolve(&app, &id)?;
     if target.entry.archived {
         return Ok(Json(json!({
@@ -896,6 +991,9 @@ pub async fn post_reset(
     State(app): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, StatusCode> {
+    if let Some(v2) = app.v2() {
+        return crate::hub::v2::routes::post_reset(v2, id).await;
+    }
     let target = CapturedChamberTarget::resolve(&app, &id)?;
     let result = run_suppressed_lifecycle_pinned(
         app,
@@ -924,6 +1022,9 @@ pub async fn post_archive(
     State(app): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, StatusCode> {
+    if let Some(v2) = app.v2() {
+        return crate::hub::v2::routes::post_archive(v2, id).await;
+    }
     let target = CapturedChamberTarget::resolve(&app, &id)?;
     let result = run_suppressed_lifecycle_pinned(
         app,
@@ -945,6 +1046,9 @@ pub async fn post_unarchive(
     State(app): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, StatusCode> {
+    if let Some(v2) = app.v2() {
+        return crate::hub::v2::routes::post_unarchive(v2, id).await;
+    }
     let target = CapturedChamberTarget::resolve(&app, &id)?;
     let expected_gen = target.generation;
     let require_existing = app.discovery_options.include_registry;
@@ -963,6 +1067,9 @@ pub async fn post_delete(
     State(app): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, StatusCode> {
+    if let Some(v2) = app.v2() {
+        return crate::hub::v2::routes::post_delete(v2, id).await;
+    }
     let target = CapturedChamberTarget::resolve(&app, &id)?;
     // Execute the complete discovery-pin verification -> watcher suppression &
     // shared quiescence -> blocking delete -> async refresh -> final watcher

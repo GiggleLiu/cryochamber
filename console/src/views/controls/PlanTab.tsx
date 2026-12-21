@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { ChamberStatus } from '../../api/hubClient'
+import { isV2ChamberStatus, type ChamberStatus } from '../../api/hubClient'
 import { useAppStore } from '../../store/appStore'
 import { isUnauthorized } from '../../api/types'
 import { HtmlTab } from './HtmlTab'
@@ -45,7 +45,11 @@ export function PlanTab({
   const [error, setError] = useState<UiMessage | null>(null)
   const lastCloseAttemptRef = useRef(closeAttempt)
 
-  const dirty = draft !== null && draft !== status.plan_content
+  const isV2 = isV2ChamberStatus(status)
+  const uneditable = status.instructions_editable === false
+  const sourceContent = status.instructions_content ?? status.plan_content
+  const renderedHtml = status.instructions_html ?? status.plan_html
+  const dirty = draft !== null && draft !== sourceContent
 
   useEffect(() => {
     onDirtyChange?.(dirty)
@@ -83,7 +87,11 @@ export function PlanTab({
     setCloseAfterDiscard(false)
     const stale = () => useAppStore.getState().client !== client
     try {
-      await client.setChamberPlan(targetChamberId, draft)
+      if (client.setChamberInstructions) {
+        await client.setChamberInstructions(targetChamberId, draft)
+      } else {
+        await client.setChamberPlan(targetChamberId, draft)
+      }
       if (stale()) return
       setDraft(null)
       setEditingChamberId(null)
@@ -108,6 +116,13 @@ export function PlanTab({
   }
 
   if (draft === null) {
+    if (uneditable) {
+      return (
+        <p className="alert" role="alert">
+          {status.instructions_error || t('plan.uneditableFallback')}
+        </p>
+      )
+    }
     return (
       <>
         {client && (
@@ -118,7 +133,7 @@ export function PlanTab({
                 setConfirmDiscard(false)
                 setCloseAfterDiscard(false)
                 setEditingChamberId(chamberId)
-                setDraft(status.plan_content)
+                setDraft(sourceContent)
               }}
             >
               {t('plan.edit')}
@@ -128,7 +143,7 @@ export function PlanTab({
             </button>
           </div>
         )}
-        <HtmlTab html={status.plan_html} empty={t('plan.empty')} />
+        <HtmlTab html={renderedHtml} empty={t(isV2 ? 'plan.empty' : 'plan.emptyV1')} />
       </>
     )
   }
@@ -155,7 +170,9 @@ export function PlanTab({
         </button>
         {confirmDiscard ? (
           <div className="row confirm-row">
-            <span className="confirm-question">{t('plan.confirmDiscard')}</span>
+            <span className="confirm-question">
+              {t(isV2 ? 'plan.confirmDiscard' : 'plan.confirmDiscardV1')}
+            </span>
             <button className="row-action" onClick={() => setConfirmDiscard(false)}>
               {t('plan.keepEditing')}
             </button>

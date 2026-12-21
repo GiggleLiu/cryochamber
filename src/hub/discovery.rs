@@ -70,6 +70,7 @@ pub struct ChamberEntry {
     pub has_missed_call: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_missed_call: Option<crate::call_request::MissedCallSummary>,
+    pub open_feedback_count: u64,
     pub task: Option<String>,
     pub last_message_preview: Option<String>,
     pub completed: bool,
@@ -239,6 +240,7 @@ fn scan_workspace_checked(
                 has_open_question: false,
                 has_missed_call: false,
                 latest_missed_call: None,
+                open_feedback_count: 0,
                 task: None,
                 last_message_preview: None,
                 completed: false,
@@ -332,6 +334,7 @@ fn registry_entry_for_path(
         has_open_question: false,
         has_missed_call: false,
         latest_missed_call: None,
+        open_feedback_count: 0,
         task: None,
         last_message_preview: None,
         completed: false,
@@ -401,6 +404,17 @@ pub fn populate_runtime(idx: &mut ChamberIndex) {
         entry.has_open_question = overview.has_open_question;
         entry.has_missed_call = overview.has_missed_call;
         entry.latest_missed_call = overview.latest_missed_call;
+        entry.open_feedback_count = entry
+            .dir_pin
+            .as_ref()
+            .and_then(|pin| crate::feedback::FeedbackFile::load_in_pin(pin).ok())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter(|i| i.status == crate::feedback::FeedbackStatus::Open)
+                    .count() as u64
+            })
+            .unwrap_or(0);
         entry.task = overview.task;
         entry.last_message_preview = overview.last_message_preview;
         entry.completed = overview.completed;

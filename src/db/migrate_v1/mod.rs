@@ -115,6 +115,17 @@ impl JournalRow {
 
 /// Run the strict, non-destructive, resumable v1 → v2 migration into `db`.
 pub fn migrate_v1_into_db(db: &Db, sources: &V1MigrationSources) -> Result<V1MigrationReport> {
+    migrate_v1_into_db_with_extra_root(db, sources, None)
+}
+
+/// Like [`migrate_v1_into_db`], additionally scanning an optional legacy custom
+/// `chamber_root` (from `cryohub.toml`) alongside `registry_dir` and
+/// `target_chambers_root`.
+pub fn migrate_v1_into_db_with_extra_root(
+    db: &Db,
+    sources: &V1MigrationSources,
+    extra_source_root: Option<&Path>,
+) -> Result<V1MigrationReport> {
     if db.get_meta(META_V1_MIGRATED_AT)?.is_some() {
         return Ok(V1MigrationReport {
             skipped_already_migrated: true,
@@ -162,7 +173,7 @@ pub fn migrate_v1_into_db(db: &Db, sources: &V1MigrationSources) -> Result<V1Mig
     }
 
     // 2. Discover remaining v1 chambers using coordinated config-presence checks.
-    let discovered = discover_v1_chambers(sources, &canonical_root)?;
+    let discovered = discover_v1_chambers(sources, &canonical_root, extra_source_root)?;
     for entry in &discovered {
         let legacy_id = encode_id(&entry.source_dir);
         if handled_legacy_ids.contains(&legacy_id) {
@@ -325,6 +336,7 @@ fn require_chamber_config_present_or_skip(dir: &Path) -> Result<bool> {
 fn discover_v1_chambers(
     sources: &V1MigrationSources,
     canonical_root: &Path,
+    extra_source_root: Option<&Path>,
 ) -> Result<Vec<DiscoveredV1Chamber>> {
     let mut by_canon: BTreeMap<PathBuf, DiscoveredV1Chamber> = BTreeMap::new();
 
@@ -405,42 +417,50 @@ fn discover_v1_chambers(
         }
     }
 
-    match fs::read_dir(canonical_root) {
-        Ok(entries) => {
-            for entry_res in entries {
-                let dir_entry = entry_res.with_context(|| {
-                    format!("failed reading chambers root {}", canonical_root.display())
-                })?;
-                let path = dir_entry.path();
-                if path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with('.'))
-                {
-                    continue;
-                }
-                let meta = fs::symlink_metadata(&path)?;
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    continue;
-                }
-                if !require_chamber_config_present_or_skip(&path)? {
-                    continue;
-                }
-                let canon = path.canonicalize().unwrap_or(path);
-                by_canon
-                    .entry(canon.clone())
-                    .or_insert(DiscoveredV1Chamber {
-                        source_dir: canon,
-                        archived: false,
-                        intended_running: false,
-                    });
-            }
+    let mut scan_roots = vec![canonical_root.to_path_buf()];
+    if let Some(extra) = extra_source_root {
+        let extra_canon = extra.canonicalize().unwrap_or_else(|_| extra.to_path_buf());
+        if extra_canon != canonical_root && extra_canon.is_dir() {
+            scan_roots.push(extra_canon);
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(err).with_context(|| {
-                format!("failed opening chambers root {}", canonical_root.display())
-            });
+    }
+    for root in scan_roots {
+        match fs::read_dir(&root) {
+            Ok(entries) => {
+                for entry_res in entries {
+                    let dir_entry = entry_res.with_context(|| {
+                        format!("failed reading chambers root {}", root.display())
+                    })?;
+                    let path = dir_entry.path();
+                    if path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with('.'))
+                    {
+                        continue;
+                    }
+                    let meta = fs::symlink_metadata(&path)?;
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                        continue;
+                    }
+                    if !require_chamber_config_present_or_skip(&path)? {
+                        continue;
+                    }
+                    let canon = path.canonicalize().unwrap_or(path);
+                    by_canon
+                        .entry(canon.clone())
+                        .or_insert(DiscoveredV1Chamber {
+                            source_dir: canon,
+                            archived: false,
+                            intended_running: false,
+                        });
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed opening chambers root {}", root.display()));
+            }
         }
     }
 

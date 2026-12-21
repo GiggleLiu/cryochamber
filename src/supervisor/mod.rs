@@ -350,6 +350,19 @@ impl Supervisor {
         self: &Arc<Self>,
         input: CreateChamberInput,
     ) -> Result<ChamberRecord> {
+        self.create_chamber_with_staged_repo(input, None).await
+    }
+
+    /// Like [`Self::create_chamber`], additionally moving an already-cloned
+    /// staging repository directory into `<chamber>/repo` and attaching it to
+    /// `project_dirs` BEFORE inserting the chamber row into SQLite so failed or
+    /// concurrent clones never publish a half-built chamber or delete a
+    /// same-slug replacement.
+    pub async fn create_chamber_with_staged_repo(
+        self: &Arc<Self>,
+        input: CreateChamberInput,
+        staged_repo_dir: Option<PathBuf>,
+    ) -> Result<ChamberRecord> {
         self.ensure_not_shutting_down()?;
         validate_slug(&input.slug).map_err(anyhow::Error::new)?;
         let agent_cmd = input.agent_cmd.unwrap_or_else(|| DEFAULT_AGENT.to_string());
@@ -372,44 +385,66 @@ impl Supervisor {
 
         // Exclusive `fs::create_dir` on the leaf so concurrent creates for the
         // same slug can NEVER share or delete each other's workspace (P1-5).
-        let chamber_dir = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
-            fs::create_dir_all(&chambers_root).with_context(|| {
-                format!("failed to create chambers root {}", chambers_root.display())
-            })?;
-            let dir = chambers_root.join(&slug);
-            match fs::create_dir(&dir) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    bail!("chamber directory already exists: {}", dir.display());
-                }
-                Err(e) => {
-                    return Err(e).with_context(|| {
-                        format!("failed to create chamber directory {}", dir.display())
-                    });
-                }
-            }
-            if let Err(err) = (|| -> Result<()> {
-                fs::create_dir_all(v2_attachments_path(&dir)).with_context(|| {
-                    format!(
-                        "failed to create attachments directory under {}",
-                        dir.display()
-                    )
+        let (chamber_dir, attached_repo) =
+            tokio::task::spawn_blocking(move || -> Result<(PathBuf, Option<PathBuf>)> {
+                fs::create_dir_all(&chambers_root).with_context(|| {
+                    format!("failed to create chambers root {}", chambers_root.display())
                 })?;
-                if let Some(ref text) = instructions {
-                    let instructions_path = dir.join("AGENTS.md");
-                    fs::write(&instructions_path, text).with_context(|| {
-                        format!("failed to write {}", instructions_path.display())
-                    })?;
+                let dir = chambers_root.join(&slug);
+                match fs::create_dir(&dir) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        bail!("chamber directory already exists: {}", dir.display());
+                    }
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!("failed to create chamber directory {}", dir.display())
+                        });
+                    }
                 }
-                Ok(())
-            })() {
-                let _ = fs::remove_dir_all(&dir);
-                return Err(err);
+                let setup_res = (|| -> Result<Option<PathBuf>> {
+                    fs::create_dir_all(v2_attachments_path(&dir)).with_context(|| {
+                        format!(
+                            "failed to create attachments directory under {}",
+                            dir.display()
+                        )
+                    })?;
+                    if let Some(ref text) = instructions {
+                        let instructions_path = dir.join("AGENTS.md");
+                        fs::write(&instructions_path, text).with_context(|| {
+                            format!("failed to write {}", instructions_path.display())
+                        })?;
+                    }
+                    if let Some(staged) = staged_repo_dir {
+                        let repo_dest = dir.join("repo");
+                        fs::rename(&staged, &repo_dest).with_context(|| {
+                            format!(
+                                "failed moving cloned repo {} to {}",
+                                staged.display(),
+                                repo_dest.display()
+                            )
+                        })?;
+                        return Ok(Some(repo_dest));
+                    }
+                    Ok(None)
+                })();
+                match setup_res {
+                    Ok(repo) => Ok((dir, repo)),
+                    Err(err) => {
+                        let _ = fs::remove_dir_all(&dir);
+                        Err(err)
+                    }
+                }
+            })
+            .await
+            .context("create_chamber FS task panicked")??;
+
+        let mut project_dirs = input.project_dirs;
+        if let Some(repo) = attached_repo {
+            if !project_dirs.contains(&repo) {
+                project_dirs.push(repo);
             }
-            Ok(dir)
-        })
-        .await
-        .context("create_chamber FS task panicked")??;
+        }
 
         let mut spec = NewChamber::new(&input.slug, chamber_dir.clone());
         spec.name = input.name.unwrap_or_else(|| input.slug.clone());
@@ -417,7 +452,7 @@ impl Supervisor {
         spec.max_session_duration = input
             .max_session_duration
             .unwrap_or(DEFAULT_MAX_SESSION_DURATION_SECS);
-        spec.project_dirs = input.project_dirs;
+        spec.project_dirs = project_dirs;
         spec.watch_dirs = input.watch_dirs;
         spec.provider = input.provider;
         spec.status = ChamberStatus::Stopped;

@@ -176,7 +176,7 @@ fn redact_url_credentials(text: &str) -> String {
     out
 }
 
-async fn clone_git_repo(git_url: &str, dest: &std::path::Path) -> Result<(), String> {
+pub(crate) async fn clone_git_repo(git_url: &str, dest: &std::path::Path) -> Result<(), String> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .args([
@@ -223,6 +223,9 @@ pub async fn get_chambers(
     State(app): State<Arc<AppState>>,
     role: Option<Extension<Role>>,
 ) -> Json<Value> {
+    if let Some(v2) = app.v2() {
+        return crate::hub::v2::routes::get_chambers(v2, role).await;
+    }
     // Snapshot the index under a short-lived reader, then run blocking
     // per-chamber I/O (state/todos/inbox reads + libc::kill probes) off the
     // async worker. Keep this response out of the discovery index: a concurrent
@@ -264,10 +267,10 @@ pub async fn get_chambers(
                                     Value::String("Configuration error in chamber config".into()),
                                 );
                             }
-                            // Missed-call status is owner-only (guests cannot
-                            // receive or answer agent-initiated calls).
+                            // Missed-call status & open feedback count are owner-only.
                             obj.insert("has_missed_call".into(), Value::Bool(false));
                             obj.remove("latest_missed_call");
+                            obj.insert("open_feedback_count".into(), Value::from(0));
                         }
                         c
                     })
@@ -292,6 +295,9 @@ pub async fn get_chambers_http(
 }
 
 pub async fn post_refresh(State(app): State<Arc<AppState>>) -> Json<Value> {
+    if let Some(v2) = app.v2() {
+        return crate::hub::v2::routes::post_refresh(v2).await;
+    }
     app.refresh_async().await;
     let idx = app.chambers.read().unwrap_or_else(|e| e.into_inner());
     let list: Vec<&crate::hub::discovery::ChamberEntry> = idx.values().collect();
@@ -374,6 +380,9 @@ pub async fn post_new(
     State(app): State<Arc<AppState>>,
     Json(payload): Json<NewChamberPayload>,
 ) -> (StatusCode, Json<Value>) {
+    if let Some(v2) = app.v2() {
+        return crate::hub::v2::routes::post_new(app, v2, payload).await;
+    }
     post_new_with_cloner(app, payload, |url, dest| async move {
         clone_git_repo(&url, &dest).await
     })
@@ -796,14 +805,14 @@ where
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ProviderConfigInput {
-    provider: String,
-    api_key: String,
-    model: Option<String>,
+pub(crate) struct ProviderConfigInput {
+    pub(crate) provider: String,
+    pub(crate) api_key: String,
+    pub(crate) model: Option<String>,
 }
 
 impl ProviderConfigInput {
-    fn from_payload(payload: &NewChamberPayload) -> Result<Option<Self>, String> {
+    pub(crate) fn from_payload(payload: &NewChamberPayload) -> Result<Option<Self>, String> {
         let provider = trim_option(&payload.api_key_provider);
         let api_key = trim_option(&payload.api_key);
         let model = trim_option(&payload.model);
@@ -884,7 +893,7 @@ fn agent_executable(agent_cmd: &str) -> anyhow::Result<String> {
 /// and Cryohub knows those for `opencode` and `pi` alone. Writing the model
 /// nowhere and creating the chamber anyway would hand the owner a chamber that
 /// silently ignores the model they picked, so `post_new` refuses instead.
-fn model_refusal(agent_cmd: &str) -> Option<String> {
+pub(crate) fn model_refusal(agent_cmd: &str) -> Option<String> {
     match agent_executable(agent_cmd) {
         Ok(exe) if exe == "opencode" || exe == "pi" => None,
         Ok(_) => Some(format!(
@@ -909,6 +918,52 @@ fn attach_project_dir(
     }
     crate::config::save_config(&config_path, &config)?;
     Ok(())
+}
+
+impl ProviderConfigInput {
+    /// Apply provider/model wiring to `agent_cmd`, returning the updated agent
+    /// command and secret-bearing [`crate::config::ProviderConfig`].
+    pub(crate) fn apply_to_agent_and_provider(
+        &self,
+        agent_cmd: &str,
+    ) -> anyhow::Result<(String, crate::config::ProviderConfig)> {
+        let mut agent = agent_cmd.to_string();
+        let mut env = HashMap::new();
+        match agent_executable(&agent)?.as_str() {
+            "opencode" => {
+                env.insert("OPENCODE_PROVIDER".to_string(), self.provider.clone());
+                if let Some(model) = &self.model {
+                    env.insert("OPENCODE_MODEL".to_string(), model.clone());
+                }
+            }
+            "pi" => {
+                agent.push_str(" --provider ");
+                agent.push_str(&shell_words::quote(&self.provider));
+                if let Some(model) = &self.model {
+                    agent.push_str(" --model ");
+                    agent.push_str(&shell_words::quote(model));
+                }
+            }
+            other => {
+                if self.model.is_some() {
+                    anyhow::bail!(
+                        "`{other}` takes its model from its own command, not from Cryohub"
+                    );
+                }
+            }
+        }
+        env.insert(
+            api_key_env_for_provider(&self.provider),
+            self.api_key.clone(),
+        );
+        Ok((
+            agent,
+            crate::config::ProviderConfig {
+                name: self.provider.clone(),
+                env,
+            },
+        ))
+    }
 }
 
 fn write_provider_config(

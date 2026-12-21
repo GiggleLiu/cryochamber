@@ -391,6 +391,41 @@ impl Db {
         self.write_tx(|tx| Ok(insert_todo_conn(tx, chamber_id, text, at_input, now, op_id, 0)?.0))
     }
 
+    /// Atomically add a scheduled TODO ONLY if `chamber_id` still matches
+    /// `expected_generation` inside ONE `BEGIN IMMEDIATE` transaction.
+    /// Returns `(todo, chamber_is_running)`.
+    pub fn add_todo_if_generation(
+        &self,
+        chamber_id: &str,
+        text: &str,
+        at_input: &str,
+        now: NaiveDateTime,
+        op_id: Option<&str>,
+        expected_generation: u64,
+    ) -> DbResult<(TodoRecord, bool)> {
+        self.write_tx(|tx| {
+            let row: Option<(i64, String)> = tx
+                .query_row(
+                    "SELECT generation, status FROM chambers WHERE id = ?1",
+                    [chamber_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((live_gen, status)) = row else {
+                return Err(DbError::NotFound(format!(
+                    "chamber '{chamber_id}' no longer exists"
+                )));
+            };
+            if live_gen as u64 != expected_generation {
+                return Err(DbError::Conflict(format!(
+                    "chamber '{chamber_id}' was reset (generation {live_gen} != {expected_generation})"
+                )));
+            }
+            let (todo, _) = insert_todo_conn(tx, chamber_id, text, at_input, now, op_id, 0)?;
+            Ok((todo, status == "running"))
+        })
+    }
+
     /// List all non-removed TODOs for a chamber ordered by `seq_id`.
     pub fn list_todos(&self, chamber_id: &str) -> DbResult<Vec<TodoRecord>> {
         self.read(|conn| {

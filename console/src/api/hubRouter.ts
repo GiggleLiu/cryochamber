@@ -22,6 +22,7 @@ export interface ConsoleClient {
   chamberStatus(chamberKey: string): Promise<ChamberStatus>
   setChamberAgent(chamberKey: string, agent: string): Promise<ChamberAgentUpdate>
   setChamberPlan(chamberKey: string, content: string): Promise<void>
+  setChamberInstructions?(chamberKey: string, content: string): Promise<void>
   setProjectDirs?(chamberKey: string, projectDirs: string[]): Promise<string[]>
   createVoiceTicket?(chamberKey: string, opts?: VoiceTicketOptions): Promise<VoiceTicketResponse>
   declineCallRequest?(chamberKey: string, requestId: string): Promise<void>
@@ -127,6 +128,11 @@ export class HubRouter implements ConsoleClient {
   async setChamberPlan(key: string, content: string): Promise<void> {
     const { client, chamberId } = this.resolve(key)
     return client.setChamberPlan(chamberId, content)
+  }
+
+  async setChamberInstructions(key: string, content: string): Promise<void> {
+    const { client, chamberId } = this.resolve(key)
+    return client.setChamberInstructions(chamberId, content)
   }
 
   async setProjectDirs(key: string, projectDirs: string[]): Promise<string[]> {

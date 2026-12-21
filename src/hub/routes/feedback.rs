@@ -18,7 +18,9 @@ use serde_json::json;
 use crate::feedback::{
     validate_feedback_text, FeedbackFile, FeedbackSource, FeedbackStatus, FeedbackValidationError,
 };
-use crate::hub::routes::chamber::{run_pinned_chamber_write, CapturedChamberTarget, HubError};
+use crate::hub::routes::chamber::{
+    run_pinned_chamber_write, CapturedChamberTarget, HubError, MaybeCapturedChamber,
+};
 use crate::hub::state::{AppState, SseEvent};
 
 /// Default scheduled offset when an owner clicks one-click "Promote to TODO"
@@ -30,6 +32,29 @@ const MAX_PROMOTED_TODO_CHARS: usize = 500;
 /// Captures both the chamber target (`dir_pin` + `generation`) and the feedback
 /// item ID during request-parts extraction — strictly BEFORE JSON body reading
 /// so a concurrent chamber reset cannot be adopted mid-request.
+pub(crate) enum MaybeCapturedFeedbackTarget {
+    V2 { id: String, fb_id: String },
+    V1(Box<CapturedFeedbackTarget>),
+}
+
+impl FromRequestParts<Arc<AppState>> for MaybeCapturedFeedbackTarget {
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let AxumPath((id, fb_id)) = AxumPath::<(String, String)>::from_request_parts(parts, state)
+            .await
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        if state.v2().is_some() {
+            return Ok(Self::V2 { id, fb_id });
+        }
+        let target = CapturedChamberTarget::resolve(state, &id)?;
+        Ok(Self::V1(Box::new(CapturedFeedbackTarget { target, fb_id })))
+    }
+}
+
 pub(crate) struct CapturedFeedbackTarget {
     target: CapturedChamberTarget,
     fb_id: String,
@@ -106,7 +131,18 @@ fn is_ambiguous_todo_commit_err(err: &anyhow::Error) -> bool {
 /// Owner-only `GET /api/chambers/{id}/feedback` with ETag/304 support.
 /// Uses strict descriptor-anchored loading so corrupt/unreadable storage
 /// surfaces as `500` instead of silently appearing empty.
-pub(crate) async fn get_feedback(target: CapturedChamberTarget, headers: HeaderMap) -> Response {
+pub(crate) async fn get_feedback(
+    State(app): State<Arc<AppState>>,
+    target: MaybeCapturedChamber,
+    headers: HeaderMap,
+) -> Response {
+    let target = match target {
+        MaybeCapturedChamber::V2 { id } => match app.v2() {
+            Some(v2) => return crate::hub::v2::routes::get_feedback(v2, id, headers).await,
+            None => return StatusCode::NOT_FOUND.into_response(),
+        },
+        MaybeCapturedChamber::V1(t) => *t,
+    };
     let dir_pin = target.dir_pin;
     let res = tokio::task::spawn_blocking(move || {
         let items = FeedbackFile::load_in_pin(&dir_pin)
@@ -128,11 +164,24 @@ pub(crate) async fn get_feedback(target: CapturedChamberTarget, headers: HeaderM
 /// or waking the coding agent. Author is always server-derived.
 pub(crate) async fn post_feedback(
     State(app): State<Arc<AppState>>,
-    target: CapturedChamberTarget,
+    target: MaybeCapturedChamber,
     role: Option<axum::Extension<crate::hub::tokens::Role>>,
     owner_name: Option<axum::Extension<crate::hub::config::OwnerName>>,
+    bearer: Option<axum::Extension<crate::hub::auth::BearerToken>>,
     Json(req): Json<SubmitFeedbackRequest>,
 ) -> Response {
+    let target = match target {
+        MaybeCapturedChamber::V2 { id } => match app.v2() {
+            Some(v2) => {
+                return crate::hub::v2::routes::post_feedback(
+                    app, v2, id, role, owner_name, bearer, req.text,
+                )
+                .await;
+            }
+            None => return StatusCode::NOT_FOUND.into_response(),
+        },
+        MaybeCapturedChamber::V1(t) => *t,
+    };
     if let Some(throttled) = app.write_limiter.refuse(role.as_ref().map(|e| &e.0)) {
         return throttled;
     }
@@ -178,8 +227,15 @@ pub(crate) async fn post_feedback(
 /// or reserved for promotion with `409 Conflict`).
 pub(crate) async fn post_dismiss_feedback(
     State(app): State<Arc<AppState>>,
-    captured: CapturedFeedbackTarget,
+    captured: MaybeCapturedFeedbackTarget,
 ) -> Response {
+    let captured = match captured {
+        MaybeCapturedFeedbackTarget::V2 { id, fb_id } => match app.v2() {
+            Some(v2) => return crate::hub::v2::routes::post_dismiss_feedback(v2, id, fb_id).await,
+            None => return StatusCode::NOT_FOUND.into_response(),
+        },
+        MaybeCapturedFeedbackTarget::V1(c) => *c,
+    };
     let chamber_id = captured.target.entry.id;
     let fb_id = captured.fb_id;
     match run_pinned_chamber_write(
@@ -209,9 +265,19 @@ pub(crate) async fn post_dismiss_feedback(
 /// feedback item promoted.
 pub(crate) async fn post_promote_feedback(
     State(app): State<Arc<AppState>>,
-    captured: CapturedFeedbackTarget,
+    captured: MaybeCapturedFeedbackTarget,
     body: Option<Json<PromoteFeedbackRequest>>,
 ) -> Response {
+    let captured = match captured {
+        MaybeCapturedFeedbackTarget::V2 { id, fb_id } => match app.v2() {
+            Some(v2) => {
+                let at = body.and_then(|Json(r)| r.at);
+                return crate::hub::v2::routes::post_promote_feedback(v2, id, fb_id, at).await;
+            }
+            None => return StatusCode::NOT_FOUND.into_response(),
+        },
+        MaybeCapturedFeedbackTarget::V1(c) => *c,
+    };
     let raw_at = body
         .and_then(|Json(req)| req.at)
         .filter(|s| !s.trim().is_empty())

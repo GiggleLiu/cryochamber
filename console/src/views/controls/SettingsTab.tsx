@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import type { ChamberStatus } from '../../api/hubClient'
+import { isV2ChamberStatus, type ChamberStatus } from '../../api/hubClient'
 import { AgentSelect } from '../../components/AgentSelect'
 import { useAppStore } from '../../store/appStore'
 import { isUnauthorized } from '../../api/types'
@@ -27,11 +27,17 @@ export function SettingsTab({
   status,
   chamberId,
   onAgentChanged,
+  onOpenInstructions,
+  onOpenDiagnostics,
 }: {
   status: ChamberStatus
   chamberId: string
   /** Refetch the status so the rows below the dropdown catch up. */
   onAgentChanged: () => void
+  /** Navigate to the standing instructions (`AGENTS.md`) editor sub-view. */
+  onOpenInstructions?: () => void
+  /** Navigate to the maintainer diagnostics (`agent.log`) sub-view. */
+  onOpenDiagnostics?: () => void
 }) {
   const { locale, t } = useI18n()
   const client = useAppStore((s) => s.client)
@@ -81,7 +87,40 @@ export function SettingsTab({
     }
   }
 
-  if (!status.has_config) return <p className="tab-empty">{t('chamberSettings.noConfig')}</p>
+  const isV2 = isV2ChamberStatus(status)
+  const maintainerSection =
+    onOpenInstructions || onOpenDiagnostics ? (
+      <>
+        <p className="group-label">{t('chamberSettings.maintainer')}</p>
+        <div className="group">
+          {onOpenInstructions && (
+            <button type="button" className="row row-nav" onClick={onOpenInstructions}>
+              {t(isV2 ? 'controls.instructions' : 'controls.instructionsV1')}
+              <span className="row-chevron" aria-hidden="true">
+                ›
+              </span>
+            </button>
+          )}
+          {onOpenDiagnostics && (
+            <button type="button" className="row row-nav" onClick={onOpenDiagnostics}>
+              {t(isV2 ? 'controls.diagnostics' : 'controls.diagnosticsV1')}
+              <span className="row-chevron" aria-hidden="true">
+                ›
+              </span>
+            </button>
+          )}
+        </div>
+      </>
+    ) : null
+
+  if (!status.has_config) {
+    return (
+      <>
+        {maintainerSection}
+        <p className="tab-empty">{t('chamberSettings.noConfig')}</p>
+      </>
+    )
+  }
   const projectDirs = (status.project_dirs ?? []).filter((d) => d.trim().length > 0)
   const rows = status.settings_rows.filter(isVisibleConfigRow)
   return (
@@ -131,6 +170,8 @@ export function SettingsTab({
           </p>
         </>
       )}
+
+      {maintainerSection}
 
       {status.settings_rows.length === 0 ? (
         <p className="tab-empty">{t('chamberSettings.parseError')}</p>

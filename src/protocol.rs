@@ -2,9 +2,13 @@
 use anyhow::Result;
 use std::path::Path;
 
-/// Protocol content embedded into every runtime agent prompt.
+/// Protocol content embedded into every v2 runtime agent prompt.
 /// Source: templates/protocol.md
 pub const PROTOCOL_CONTENT: &str = include_str!("../templates/protocol.md");
+
+/// Legacy v1 protocol content embedded into v1 `build_prompt` until Stage 5 cleanup.
+/// Source: templates/protocol_v1.md
+pub const V1_PROTOCOL_CONTENT: &str = include_str!("../templates/protocol_v1.md");
 
 /// Template plan written by `cryo init` if no plan.md exists.
 /// Source: templates/plan.md

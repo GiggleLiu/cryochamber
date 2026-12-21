@@ -16,7 +16,7 @@ pub mod tools;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
@@ -127,6 +127,9 @@ pub struct VoiceHub {
     active_sessions: Arc<Mutex<HashMap<String, usize>>>,
     /// Global concurrency cap on executing voice tools across sessions.
     tool_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Optional weak reference to the v2 runtime so expired un-upgraded voice
+    /// tickets release their SQLite call reservations cleanly.
+    v2_runtime: RwLock<Option<Weak<crate::hub::v2::V2Runtime>>>,
 }
 
 impl Default for VoiceHub {
@@ -144,6 +147,7 @@ impl VoiceHub {
             tickets: Mutex::new(HashMap::new()),
             active_sessions: Arc::new(Mutex::new(HashMap::new())),
             tool_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_VOICE_TOOLS)),
+            v2_runtime: RwLock::new(None),
         }
     }
 
@@ -155,6 +159,7 @@ impl VoiceHub {
             tickets: Mutex::new(HashMap::new()),
             active_sessions: Arc::new(Mutex::new(HashMap::new())),
             tool_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_VOICE_TOOLS)),
+            v2_runtime: RwLock::new(None),
         }
     }
 
@@ -166,7 +171,18 @@ impl VoiceHub {
             tickets: Mutex::new(HashMap::new()),
             active_sessions: Arc::new(Mutex::new(HashMap::new())),
             tool_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_VOICE_TOOLS)),
+            v2_runtime: RwLock::new(None),
         }
+    }
+
+    pub fn attach_v2(&self, v2: &Arc<crate::hub::v2::V2Runtime>) {
+        if let Ok(mut slot) = self.v2_runtime.write() {
+            *slot = Some(Arc::downgrade(v2));
+        }
+    }
+
+    fn v2_runtime(&self) -> Option<Arc<crate::hub::v2::V2Runtime>> {
+        self.v2_runtime.read().ok()?.as_ref()?.upgrade()
     }
 
     pub fn tool_semaphore(&self) -> Arc<tokio::sync::Semaphore> {
@@ -252,12 +268,12 @@ impl VoiceHub {
             let pending = guard.values().filter(|t| t.cred_key == cred_key).count();
             if pending >= MAX_PENDING_TICKETS_PER_CRED {
                 drop(guard);
-                release_expired_ticket_reservations(expired);
+                release_expired_ticket_reservations(expired, self.v2_runtime());
                 return Err(MintTicketError::TooManyPendingTickets);
             }
             expired
         };
-        release_expired_ticket_reservations(expired);
+        release_expired_ticket_reservations(expired, self.v2_runtime());
         Ok(())
     }
 
@@ -374,7 +390,7 @@ impl VoiceHub {
                 }
             }
         };
-        release_expired_ticket_reservations(expired);
+        release_expired_ticket_reservations(expired, self.v2_runtime());
         result
     }
 
@@ -399,14 +415,15 @@ impl VoiceHub {
             let entry = guard.remove(token);
             (entry, expired)
         };
-        release_expired_ticket_reservations(expired);
+        let v2 = self.v2_runtime();
+        release_expired_ticket_reservations(expired, v2.clone());
         let entry = entry?;
         if entry.expires_at <= now {
-            release_expired_ticket_reservations(vec![entry]);
+            release_expired_ticket_reservations(vec![entry], v2);
             return None;
         }
         if entry.chamber_id != resolved_chamber_id {
-            release_expired_ticket_reservations(vec![entry]);
+            release_expired_ticket_reservations(vec![entry], v2);
             return None;
         }
         Some(entry)
@@ -447,7 +464,10 @@ fn drain_expired_tickets(map: &mut HashMap<String, VoiceTicket>, now: Instant) -
     expired
 }
 
-fn release_expired_ticket_reservations(expired: Vec<VoiceTicket>) {
+fn release_expired_ticket_reservations(
+    expired: Vec<VoiceTicket>,
+    v2: Option<Arc<crate::hub::v2::V2Runtime>>,
+) {
     let to_release: Vec<VoiceTicket> = expired
         .into_iter()
         .filter(|t| {
@@ -455,26 +475,41 @@ fn release_expired_ticket_reservations(expired: Vec<VoiceTicket>) {
                 .as_ref()
                 .and_then(|r| r.reservation_id.as_deref())
                 .is_some()
-                && !t.chamber_path.as_os_str().is_empty()
+                && (v2.is_some() || !t.chamber_path.as_os_str().is_empty())
         })
         .collect();
     if to_release.is_empty() {
         return;
     }
-    // Offload blocking filesystem lock + reservation cleanup onto Tokio's
-    // blocking pool so an expired ticket for chamber A (e.g. while A's
-    // `.reset.lock` is held) NEVER blocks Tokio async worker threads or
-    // unrelated chamber B admission (Round 70 P2-19).
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn_blocking(move || {
-            for ticket in &to_release {
+    let release_all = move || {
+        let now = chrono::Local::now().naive_local();
+        for ticket in &to_release {
+            if let Some(ref v2) = v2 {
+                if let Some(ref req) = ticket.call_request {
+                    if let Some(ref res_id) = req.reservation_id {
+                        if let Ok(released) =
+                            v2.db
+                                .release_call_reservation(&ticket.chamber_id, &req.id, res_id, now)
+                        {
+                            v2.supervisor.events().emit(
+                                crate::supervisor::HubEvent::CallRequestChanged {
+                                    chamber_id: ticket.chamber_id.clone(),
+                                    call_id: released.id,
+                                    status: released.status,
+                                },
+                            );
+                        }
+                    }
+                }
+            } else {
                 let _ = release_ticket_reservation(ticket);
             }
-        });
-    } else {
-        for ticket in &to_release {
-            let _ = release_ticket_reservation(ticket);
         }
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(release_all);
+    } else {
+        release_all();
     }
 }
 

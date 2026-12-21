@@ -145,9 +145,9 @@ fn format_wake_source_for_prompt(source: &str) -> String {
 
 pub fn build_prompt(config: &AgentConfig) -> String {
     let current_time = Local::now().format("%Y-%m-%dT%H:%M:%S");
-    let protocol = crate::protocol::PROTOCOL_CONTENT
+    let protocol = crate::protocol::V1_PROTOCOL_CONTENT
         .strip_prefix("# Cryochamber Protocol\n\n")
-        .unwrap_or(crate::protocol::PROTOCOL_CONTENT);
+        .unwrap_or(crate::protocol::V1_PROTOCOL_CONTENT);
 
     let delayed_section = match &config.delayed_wake {
         Some(notice) => format!("\n## System Notice\n\n{notice}\n"),

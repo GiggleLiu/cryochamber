@@ -202,6 +202,22 @@ fn import_invite_in_tx(
 }
 
 impl Db {
+    /// Return the active owner plaintext token if one exists without minting one.
+    pub fn get_active_owner_token(&self) -> DbResult<Option<String>> {
+        self.read(|conn| {
+            let existing: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT token_plain FROM tokens
+                     WHERE role = 'owner' AND revoked_at IS NULL
+                     LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(existing.flatten())
+        })
+    }
+
     /// Return the active owner token string, creating one atomically if absent.
     pub fn ensure_owner_token(&self) -> DbResult<String> {
         let now = now_timestamp();
@@ -227,6 +243,24 @@ impl Db {
                 params![id, hash, plain, now],
             )?;
             Ok(plain)
+        })
+    }
+
+    /// Delete an active owner token ONLY if its plaintext matches `expected_plain`
+    /// (used to cleanly roll back a freshly minted SQLite owner token if OS
+    /// service installation fails during `cryohub start --public`).
+    pub fn delete_owner_token_if_matches(&self, expected_plain: &str) -> DbResult<bool> {
+        let hash = hash_token(expected_plain);
+        self.write_tx(|tx| {
+            let deleted = tx.execute(
+                "DELETE FROM tokens
+                 WHERE role = 'owner'
+                   AND revoked_at IS NULL
+                   AND token_hash = ?1
+                   AND token_plain = ?2",
+                params![hash, expected_plain],
+            )?;
+            Ok(deleted > 0)
         })
     }
 

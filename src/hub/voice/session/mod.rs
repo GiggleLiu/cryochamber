@@ -75,93 +75,27 @@ pub async fn run_voice_session(
 ) {
     let (raw_client_tx, mut client_rx) = socket.split();
     let client_out = OutboundClient::spawn(raw_client_tx);
-    // Reuse and re-verify the directory pin captured at ticket issuance (or
-    // capture one for unpinned legacy test tickets) AND verify the checked
-    // generation (including legitimate empty `Some("")`) so a ticket can never
-    // cross the first reset or same-path directory replacement (Round 64 P2-9,
-    // Round 68 P2-14).
-    let chamber_dir_pin = match ticket.chamber_dir_pin.clone() {
-        Some(pin) => match pin.verify("starting voice session") {
-            Ok(()) => pin,
-            Err(err) => {
-                eprintln!(
-                    "[voice:session] aborted room={chamber_name}: chamber directory changed after ticket issuance ({err:#})"
-                );
-                client_out
-                    .send_json_and_close(Some(&json!({
-                        "type": "error",
-                        "message": "Chamber directory was deleted or replaced."
-                    })))
-                    .await;
-                return;
-            }
-        },
-        None => match crate::lifecycle::ChamberDirPin::capture(&chamber_path) {
-            Ok(pin) => pin,
-            Err(err) => {
-                eprintln!(
-                    "[voice:session] aborted room={chamber_name}: chamber directory unavailable ({err:#})"
-                );
-                client_out
-                    .send_json_and_close(Some(&json!({
-                        "type": "error",
-                        "message": "Chamber directory is no longer available."
-                    })))
-                    .await;
-                return;
-            }
-        },
-    };
-    match crate::lifecycle::has_pending_reset_marker_in_pin(&chamber_dir_pin) {
-        Ok(false) => {}
-        Ok(true) => {
-            eprintln!(
-                "[voice:session] aborted room={chamber_name}: chamber has a pending interrupted reset"
-            );
+    let v2_runtime = app.v2();
+    let (chamber_dir_pin, chamber_generation, v2_project_dirs) = if let Some(ref v2) = v2_runtime {
+        let cid = chamber_id.clone();
+        let chamber_opt = v2
+            .db
+            .run_blocking(move |db| db.get_chamber(&cid))
+            .await
+            .ok()
+            .flatten();
+        let Some(chamber) = chamber_opt else {
             client_out
                 .send_json_and_close(Some(&json!({
                     "type": "error",
-                    "message": "Chamber has a pending interrupted reset; retry after recovery."
+                    "message": "Chamber is no longer available."
                 })))
                 .await;
             return;
-        }
-        Err(err) => {
-            eprintln!(
-                "[voice:session] aborted room={chamber_name}: chamber reset state unreadable ({err:#})"
-            );
-            client_out
-                .send_json_and_close(Some(&json!({
-                    "type": "error",
-                    "message": "Chamber reset state is unreadable."
-                })))
-                .await;
-            return;
-        }
-    }
-    let current_generation = match crate::lifecycle::chamber_generation_checked(
-        chamber_dir_pin.canonical_path(),
-    ) {
-        Ok(gen) => gen,
-        Err(err) => {
-            eprintln!(
-                    "[voice:session] aborted room={chamber_name}: chamber generation unreadable ({err:#})"
-                );
-            client_out
-                .send_json_and_close(Some(&json!({
-                    "type": "error",
-                    "message": "Chamber generation state is unreadable."
-                })))
-                .await;
-            return;
-        }
-    };
-    let chamber_generation = match ticket.chamber_generation {
-        Some(ref expected_gen) => {
-            if current_generation != *expected_gen {
-                eprintln!(
-                    "[voice:session] aborted room={chamber_name}: chamber generation rotated before session start"
-                );
+        };
+        let current_gen = chamber.generation.to_string();
+        if let Some(ref expected) = ticket.chamber_generation {
+            if *expected != current_gen {
                 client_out
                     .send_json_and_close(Some(&json!({
                         "type": "error",
@@ -170,82 +104,187 @@ pub async fn run_voice_session(
                     .await;
                 return;
             }
-            expected_gen.clone()
         }
-        None => current_generation,
+        (None, current_gen, Some(chamber.project_dirs))
+    } else {
+        let chamber_dir_pin = match ticket.chamber_dir_pin.clone() {
+            Some(pin) => match pin.verify("starting voice session") {
+                Ok(()) => pin,
+                Err(err) => {
+                    eprintln!(
+                        "[voice:session] aborted room={chamber_name}: chamber directory changed after ticket issuance ({err:#})"
+                    );
+                    client_out
+                        .send_json_and_close(Some(&json!({
+                            "type": "error",
+                            "message": "Chamber directory was deleted or replaced."
+                        })))
+                        .await;
+                    return;
+                }
+            },
+            None => match crate::lifecycle::ChamberDirPin::capture(&chamber_path) {
+                Ok(pin) => pin,
+                Err(err) => {
+                    eprintln!(
+                        "[voice:session] aborted room={chamber_name}: chamber directory unavailable ({err:#})"
+                    );
+                    client_out
+                        .send_json_and_close(Some(&json!({
+                            "type": "error",
+                            "message": "Chamber directory is no longer available."
+                        })))
+                        .await;
+                    return;
+                }
+            },
+        };
+        match crate::lifecycle::has_pending_reset_marker_in_pin(&chamber_dir_pin) {
+            Ok(false) => {}
+            Ok(true) => {
+                eprintln!(
+                    "[voice:session] aborted room={chamber_name}: chamber has a pending interrupted reset"
+                );
+                client_out
+                    .send_json_and_close(Some(&json!({
+                        "type": "error",
+                        "message": "Chamber has a pending interrupted reset; retry after recovery."
+                    })))
+                    .await;
+                return;
+            }
+            Err(err) => {
+                eprintln!(
+                    "[voice:session] aborted room={chamber_name}: chamber reset state unreadable ({err:#})"
+                );
+                client_out
+                    .send_json_and_close(Some(&json!({
+                        "type": "error",
+                        "message": "Chamber reset state is unreadable."
+                    })))
+                    .await;
+                return;
+            }
+        }
+        let current_generation = match crate::lifecycle::chamber_generation_checked(
+            chamber_dir_pin.canonical_path(),
+        ) {
+            Ok(gen) => gen,
+            Err(err) => {
+                eprintln!(
+                    "[voice:session] aborted room={chamber_name}: chamber generation unreadable ({err:#})"
+                );
+                client_out
+                    .send_json_and_close(Some(&json!({
+                        "type": "error",
+                        "message": "Chamber generation state is unreadable."
+                    })))
+                    .await;
+                return;
+            }
+        };
+        let chamber_generation = match ticket.chamber_generation {
+            Some(ref expected_gen) => {
+                if current_generation != *expected_gen {
+                    eprintln!(
+                        "[voice:session] aborted room={chamber_name}: chamber generation rotated before session start"
+                    );
+                    client_out
+                        .send_json_and_close(Some(&json!({
+                            "type": "error",
+                            "message": "Chamber was reset before the call connected."
+                        })))
+                        .await;
+                    return;
+                }
+                expected_gen.clone()
+            }
+            None => current_generation,
+        };
+        (Some(chamber_dir_pin), chamber_generation, None)
     };
 
-    // Commit the ticket's call-request reservation now that the WebSocket is
-    // live and the session permit is held, strictly under `.reset.lock` ->
-    // `.call-requests.lock` with pinned directory identity + checked generation
-    // verification so a concurrent reset or replacement can never commit a
-    // stale claim across a generation boundary (Round 69 P2-14).
     if let Some(ref req) = ticket.call_request {
         if let Some(ref res_id) = req.reservation_id {
-            let path_for_commit = chamber_path.clone();
-            let pin_for_commit = chamber_dir_pin.clone();
-            let gen_for_commit = chamber_generation.clone();
-            let req_id = req.id.clone();
-            let res_id_owned = res_id.clone();
-            let commit_outcome = tokio::task::spawn_blocking(move || {
-                crate::call_request::commit_call_request_claim_checked_with_pin(
-                    &path_for_commit,
-                    Some(&pin_for_commit),
-                    &req_id,
-                    &res_id_owned,
-                    Some(&gen_for_commit),
-                )
-            })
-            .await;
-            let committed = match commit_outcome {
-                Ok(Ok(true)) => true,
-                Ok(Ok(false)) => false,
-                Ok(Err(err)) => {
-                    eprintln!(
-                        "[voice:session] call claim commit errored for room={chamber_name} ({err:#}); attempting guarded finalization before closing"
-                    );
-                    let unreconciled_recovery = err
-                        .chain()
-                        .find_map(|c| {
-                            c.downcast_ref::<crate::call_request::CallClaimUnreconciledError>()
-                        })
-                        .map(|unrec| {
-                            (
-                                unrec.displaced_recovery_path.clone(),
-                                unrec.emergency_receipt.clone(),
-                            )
-                        });
-                    if let Some((displaced_path, emergency_receipt)) = unreconciled_recovery {
-                        let mut cleanup_guard =
-                            OutboundCallGuard::new_with_lease_and_emergency_receipt(
+            let committed = if let Some(ref v2) = v2_runtime {
+                let cid = chamber_id.clone();
+                let rid = req.id.clone();
+                let res_owned = res_id.clone();
+                let now = Local::now().naive_local();
+                v2.db
+                    .run_blocking(move |db| db.commit_call_reservation(&cid, &rid, &res_owned, now))
+                    .await
+                    .is_ok()
+            } else {
+                let pin_for_commit = chamber_dir_pin.clone().expect("v1 pin present");
+                let path_for_commit = chamber_path.clone();
+                let gen_for_commit = chamber_generation.clone();
+                let req_id = req.id.clone();
+                let res_id_owned = res_id.clone();
+                let commit_outcome = tokio::task::spawn_blocking(move || {
+                    crate::call_request::commit_call_request_claim_checked_with_pin(
+                        &path_for_commit,
+                        Some(&pin_for_commit),
+                        &req_id,
+                        &res_id_owned,
+                        Some(&gen_for_commit),
+                    )
+                })
+                .await;
+                match commit_outcome {
+                    Ok(Ok(true)) => true,
+                    Ok(Ok(false)) => false,
+                    Ok(Err(err)) => {
+                        eprintln!(
+                            "[voice:session] call claim commit errored for room={chamber_name} ({err:#}); attempting guarded finalization before closing"
+                        );
+                        let unreconciled_recovery = err
+                            .chain()
+                            .find_map(|c| {
+                                c.downcast_ref::<crate::call_request::CallClaimUnreconciledError>()
+                            })
+                            .map(|unrec| {
+                                (
+                                    unrec.displaced_recovery_path.clone(),
+                                    unrec.emergency_receipt.clone(),
+                                )
+                            });
+                        if let (Some((displaced_path, emergency_receipt)), Some(ref pin)) =
+                            (unreconciled_recovery, &chamber_dir_pin)
+                        {
+                            let mut cleanup_guard =
+                                OutboundCallGuard::new_with_lease_and_emergency_receipt(
+                                    &app,
+                                    &chamber_id,
+                                    pin,
+                                    &chamber_generation,
+                                    req,
+                                    ticket.call_claim_lease.clone(),
+                                    displaced_path,
+                                    emergency_receipt,
+                                );
+                            cleanup_guard.finalize_now().await;
+                        }
+                        false
+                    }
+                    Err(join_err) => {
+                        eprintln!(
+                            "[voice:session] call claim commit task failed for room={chamber_name} ({join_err}); attempting guarded finalization before closing"
+                        );
+                        if let Some(ref pin) = chamber_dir_pin {
+                            let mut cleanup_guard = OutboundCallGuard::new_with_lease_and_recovery(
                                 &app,
                                 &chamber_id,
-                                &chamber_dir_pin,
+                                pin,
                                 &chamber_generation,
                                 req,
                                 ticket.call_claim_lease.clone(),
-                                displaced_path,
-                                emergency_receipt,
+                                None,
                             );
-                        cleanup_guard.finalize_now().await;
+                            cleanup_guard.finalize_now().await;
+                        }
+                        false
                     }
-                    false
-                }
-                Err(join_err) => {
-                    eprintln!(
-                        "[voice:session] call claim commit task failed for room={chamber_name} ({join_err}); attempting guarded finalization before closing"
-                    );
-                    let mut cleanup_guard = OutboundCallGuard::new_with_lease_and_recovery(
-                        &app,
-                        &chamber_id,
-                        &chamber_dir_pin,
-                        &chamber_generation,
-                        req,
-                        ticket.call_claim_lease.clone(),
-                        None,
-                    );
-                    cleanup_guard.finalize_now().await;
-                    false
                 }
             };
             if !committed {
@@ -264,15 +303,19 @@ pub async fn run_voice_session(
     }
 
     let mut outbound_guard = ticket.call_request.as_ref().map(|req| {
-        OutboundCallGuard::new_with_lease_and_recovery(
-            &app,
-            &chamber_id,
-            &chamber_dir_pin,
-            &chamber_generation,
-            req,
-            ticket.call_claim_lease.clone(),
-            None,
-        )
+        if v2_runtime.is_some() {
+            OutboundCallGuard::new_v2(&app, &chamber_id, &chamber_generation, req)
+        } else {
+            OutboundCallGuard::new_with_lease_and_recovery(
+                &app,
+                &chamber_id,
+                chamber_dir_pin.as_ref().expect("v1 pin present"),
+                &chamber_generation,
+                req,
+                ticket.call_claim_lease.clone(),
+                None,
+            )
+        }
     });
 
     let (factory, voice_cfg) = match app.voice.resolve_factory() {
@@ -306,12 +349,20 @@ pub async fn run_voice_session(
     // enforcing caller-role file policy even if `project_dirs` overlaps the chamber.
     let path_for_ctx = chamber_path.clone();
     let name_for_ctx = chamber_name.clone();
+    let cid_for_ctx = chamber_id.clone();
+    let v2_for_ctx = v2_runtime.clone();
     let call_req_for_ctx = ticket.call_request.clone();
     let (project, hot_brief, hotwords, outbound_brief) =
         match tokio::task::spawn_blocking(move || {
-            let project =
-                ProjectContext::load(path_for_ctx, name_for_ctx).with_owner_access(is_owner);
-            let brief = project.build_hot_brief(is_owner);
+            let project = match v2_project_dirs {
+                Some(dirs) => ProjectContext::with_project_dirs(path_for_ctx, name_for_ctx, dirs),
+                None => ProjectContext::load(path_for_ctx, name_for_ctx),
+            }
+            .with_owner_access(is_owner);
+            let brief = match v2_for_ctx {
+                Some(ref v2) => project.build_hot_brief_v2(&v2.db, &cid_for_ctx, is_owner),
+                None => project.build_hot_brief(is_owner),
+            };
             let hotwords = project.extract_hotwords(32);
             let outbound_brief = call_req_for_ctx
                 .as_ref()
@@ -446,7 +497,7 @@ pub async fn run_voice_session(
     let mutation_tracker = Arc::new(VoiceMutationTracker::new());
     let tool_ctx = Arc::new(ToolExecCtx {
         chamber_id: chamber_id.clone(),
-        chamber_dir_pin: Some(chamber_dir_pin.clone()),
+        chamber_dir_pin: chamber_dir_pin.clone(),
         chamber_generation: chamber_generation.clone(),
         caller_name: ticket.caller_name.clone(),
         call_id: call_id.clone(),
@@ -463,11 +514,15 @@ pub async fn run_voice_session(
         app: app.clone(),
     });
 
+    let record_chamber_dir = chamber_dir_pin
+        .as_ref()
+        .map(|p| p.canonical_path().to_path_buf())
+        .unwrap_or_else(|| chamber_path.clone());
     let mut record = CallRecord {
         call_id: call_id.clone(),
         chamber_id: chamber_id.clone(),
-        chamber_dir: chamber_dir_pin.canonical_path().to_path_buf(),
-        chamber_dir_pin: Some(chamber_dir_pin),
+        chamber_dir: record_chamber_dir,
+        chamber_dir_pin,
         chamber_name: chamber_name.clone(),
         chamber_generation,
         caller: ticket.caller_name.clone(),
@@ -1097,6 +1152,23 @@ pub async fn run_voice_session(
         // agent is already woken to post a concise text summary — skip writing
         // a redundant assistant-only greeting Call Summary.
         None
+    } else if let Some(ref v2) = v2_runtime {
+        match crate::hub::voice::summary::finalize_call_v2(
+            Arc::clone(v2),
+            record,
+            voice_cfg.summarizer.clone(),
+        )
+        .await
+        {
+            Ok(Some(message_id)) if client_alive => Some(
+                json!({ "type": "summary_ready", "message_id": message_id, "reason": exit_reason }),
+            ),
+            Ok(_) => None,
+            Err(err) => {
+                eprintln!("[voice:{short_id}] failed to finalize v2 voice call summary: {err:#}");
+                None
+            }
+        }
     } else {
         let retry_record = record.clone();
         match finalize_call(record, voice_cfg.summarizer.clone(), app.tx.clone()).await {

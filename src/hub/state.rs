@@ -150,6 +150,12 @@ pub struct AppState {
     /// resurrect removed external chambers and tombstones never grow unbounded
     /// (Round 81 P2-7, Round 82 P2-6, Round 83 P3-3).
     removed_paths: Mutex<HashSet<PathBuf>>,
+    /// Live v2 SQLite + Supervisor runtime (present in production `cryohub`
+    /// and v2 integration tests; `None` only in legacy v1 filesystem tests).
+    pub v2: Option<Arc<crate::hub::v2::V2Runtime>>,
+    /// Shutdown broadcast signal used to terminate open SSE streams promptly
+    /// during graceful hub shutdown.
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
     /// Tracks whether real OS watchers have been wired on this `AppState` so
     /// drift detection catches failed watcher replacements without starting
     /// OS watchers in unrelated unit tests (Round 81 P2-9).
@@ -207,6 +213,7 @@ impl AppState {
         default_agent: String,
     ) -> Self {
         let (tx, _rx) = tokio::sync::broadcast::channel::<SseEvent>(256);
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
         Self {
             workspace_dir,
             default_agent: RwLock::new(default_agent),
@@ -230,8 +237,50 @@ impl AppState {
             last_refresh_failed: std::sync::atomic::AtomicBool::new(false),
             last_consumed_registry_fp: Mutex::new(RegistryCursor::Unseeded),
             removed_paths: Mutex::new(HashSet::new()),
+            v2: None,
+            shutdown_tx,
             watchers_wired: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Construct a Cryohub v2 `AppState` backed by SQLite + in-process `Supervisor`
+    /// and wire the zero-latency `HubEvent` → `SseEvent` bridge immediately.
+    pub fn from_v2(
+        db: Arc<crate::db::Db>,
+        supervisor: Arc<crate::supervisor::Supervisor>,
+        config: &crate::hub::config::HubConfig,
+    ) -> Self {
+        let mut state = Self::with_discovery_options_and_agent(
+            supervisor.chambers_root().to_path_buf(),
+            DiscoveryOptions::local_only(),
+            config.default_agent.clone(),
+        );
+        let sse_bridge = crate::hub::v2::spawn_hub_event_sse_bridge(
+            Arc::clone(&db),
+            Arc::clone(&supervisor),
+            state.tx.clone(),
+        );
+        let runtime = Arc::new(crate::hub::v2::V2Runtime::new(db, supervisor, sse_bridge));
+        state.voice.attach_v2(&runtime);
+        state.v2 = Some(runtime);
+        state
+    }
+
+    pub fn v2(&self) -> Option<Arc<crate::hub::v2::V2Runtime>> {
+        self.v2.clone()
+    }
+
+    pub fn auth_ctx(&self) -> Option<Arc<crate::hub::auth::AuthCtx>> {
+        self.auth_ctx.read().ok()?.clone()
+    }
+
+    /// Signal all open SSE connections to close cleanly during hub shutdown.
+    pub fn signal_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    pub fn subscribe_shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
     }
 
     /// Record explicit removal of `path` serialized with `refresh_lock` and
