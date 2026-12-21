@@ -78,7 +78,7 @@ When Voice Rooms are enabled, each chamber separates **low-latency conversation*
 ```
 
 - **Why split the roles?** A realtime voice model is fast and conversational, but should not run arbitrary shell commands mid-sentence. Giving it read-only visibility plus `add_todo` and `delegate_to_agent` lets you discuss results naturally while walking, queue concrete tasks, and let the full coding agent execute safely in the background.
-- **Shared memory:** Every finished voice call writes a **Call Summary** (with newly created TODOs listed explicitly) back into the room stream, so both you and the chamber agent see the exact outcome on the next session.
+- **Shared memory:** Finished Owner and Collaborator voice calls write a **Call Summary** (with newly created TODOs listed explicitly) back into the room stream, so both you and the chamber agent see the exact outcome on the next session. Discuss-only visitor calls stay private and unrecorded unless the visitor explicitly leaves feedback.
 
 ## Workspace & controls
 
