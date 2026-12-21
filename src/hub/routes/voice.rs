@@ -95,14 +95,50 @@ impl axum::extract::FromRequestParts<Arc<AppState>> for CapturedVoiceTicketTarge
     }
 }
 
+pub(crate) enum MaybeCapturedVoiceTicketTarget {
+    V2 { id: String },
+    V1(Box<CapturedVoiceTicketTarget>),
+}
+
+impl axum::extract::FromRequestParts<Arc<AppState>> for MaybeCapturedVoiceTicketTarget {
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        if state.v2().is_some() {
+            let AxumPath(id) = AxumPath::<String>::from_request_parts(parts, state)
+                .await
+                .map_err(|_| StatusCode::BAD_REQUEST)?;
+            return Ok(Self::V2 { id });
+        }
+        Ok(Self::V1(Box::new(
+            CapturedVoiceTicketTarget::from_request_parts(parts, state).await?,
+        )))
+    }
+}
+
 pub(crate) async fn post_voice_ticket(
     State(app): State<Arc<AppState>>,
-    captured: CapturedVoiceTicketTarget,
+    captured: MaybeCapturedVoiceTicketTarget,
     role: Option<Extension<Role>>,
     owner_name: Option<Extension<OwnerName>>,
     bearer: Option<Extension<BearerToken>>,
     body: Bytes,
 ) -> Response {
+    let captured = match captured {
+        MaybeCapturedVoiceTicketTarget::V2 { id } => match app.v2() {
+            Some(v2) => {
+                return crate::hub::v2::routes::post_voice_ticket(
+                    app, v2, id, role, owner_name, bearer, body,
+                )
+                .await;
+            }
+            None => return StatusCode::NOT_FOUND.into_response(),
+        },
+        MaybeCapturedVoiceTicketTarget::V1(c) => *c,
+    };
     let target = captured.target;
     let pre_body_generation = captured.pre_body_generation;
     let chamber_path = target.path;
@@ -400,6 +436,17 @@ pub async fn get_voice_ws(
         eprintln!("[voice:ws] rejected: missing ticket");
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    if let Some(v2) = app.v2() {
+        return crate::hub::v2::routes::get_voice_ws(
+            app,
+            v2,
+            id,
+            ticket_token.to_string(),
+            auth_ctx,
+            ws,
+        )
+        .await;
+    }
     // Resolve the chamber first so the ticket is verified against the exact
     // canonical encoded chamber ID (`entry.id`) rather than re-decoding Axum's
     // already-decoded path segment. Unknown chambers still return 401 so
@@ -597,6 +644,9 @@ pub async fn get_voice_ws(
 /// rings along the way. Blocking call-request locks/IO run on Tokio's blocking
 /// pool so a slow reset or clean never stalls async workers (Round 77 P2-5).
 pub async fn get_ringing_calls(State(app): State<Arc<AppState>>) -> Response {
+    if let Some(v2) = app.v2() {
+        return crate::hub::v2::routes::get_ringing_calls(v2).await;
+    }
     let require_registered = app.discovery_options.include_registry;
     let entries: Vec<_> = {
         let idx = app.chambers.read().unwrap_or_else(|e| e.into_inner());
@@ -708,6 +758,9 @@ pub async fn post_decline_call_request(
     State(app): State<Arc<AppState>>,
     AxumPath((id, req_id)): AxumPath<(String, String)>,
 ) -> Response {
+    if let Some(v2) = app.v2() {
+        return crate::hub::v2::routes::post_decline_call_request(v2, id, req_id).await;
+    }
     let target = match crate::hub::routes::chamber::CapturedChamberTarget::resolve(&app, &id) {
         Ok(target) => target,
         Err(status) => return status.into_response(),
@@ -791,6 +844,9 @@ pub async fn post_dismiss_call_request(
     State(app): State<Arc<AppState>>,
     AxumPath((id, req_id)): AxumPath<(String, String)>,
 ) -> Response {
+    if let Some(v2) = app.v2() {
+        return crate::hub::v2::routes::post_dismiss_call_request(v2, id, req_id).await;
+    }
     let target = match crate::hub::routes::chamber::CapturedChamberTarget::resolve(&app, &id) {
         Ok(target) => target,
         Err(status) => return status.into_response(),

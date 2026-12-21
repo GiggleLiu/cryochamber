@@ -356,25 +356,40 @@ impl Db {
 
     /// Auto-resolve a chamber when a CLI user runs `cryohub ch ...` from inside
     /// an attached `project_dir` (exact match or deepest ancestor prefix match).
+    /// Returns [`DbError::Conflict`] listing all tied candidates when multiple
+    /// chambers share the exact deepest matching prefix.
     pub fn find_chamber_for_cwd(&self, cwd: &Path) -> DbResult<Option<ChamberRecord>> {
         let canonical_cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
         let all = self.list_chambers()?;
-        let mut best: Option<(usize, ChamberRecord)> = None;
+        let mut best_depth: usize = 0;
+        let mut matches: Vec<ChamberRecord> = Vec::new();
         for chamber in all {
+            let mut chamber_best: Option<usize> = None;
             for pdir in &chamber.project_dirs {
                 let canon = pdir.canonicalize().unwrap_or_else(|_| pdir.clone());
                 if canonical_cwd.starts_with(&canon) {
                     let depth = canon.components().count();
-                    let replace = best
-                        .as_ref()
-                        .is_none_or(|(best_depth, _)| depth > *best_depth);
-                    if replace {
-                        best = Some((depth, chamber.clone()));
-                    }
+                    chamber_best = Some(chamber_best.map_or(depth, |d| d.max(depth)));
+                }
+            }
+            if let Some(depth) = chamber_best {
+                if depth > best_depth {
+                    best_depth = depth;
+                    matches.clear();
+                    matches.push(chamber);
+                } else if depth == best_depth {
+                    matches.push(chamber);
                 }
             }
         }
-        Ok(best.map(|(_, c)| c))
+        if matches.len() > 1 {
+            let slugs: Vec<&str> = matches.iter().map(|c| c.slug.as_str()).collect();
+            return Err(DbError::Conflict(format!(
+                "current directory matches multiple chambers ({}) — pass the chamber name explicitly",
+                slugs.join(", ")
+            )));
+        }
+        Ok(matches.into_iter().next())
     }
 
     /// List all chambers ordered by name.
@@ -439,6 +454,46 @@ impl Db {
                 return Err(DbError::NotFound(format!("chamber '{id}' not found")));
             }
             Ok(())
+        })
+    }
+
+    /// Atomically update only `agent_cmd` for `id` (never overwriting concurrent
+    /// edits to `project_dirs` or other columns).
+    pub fn update_chamber_agent_cmd(&self, id: &str, agent_cmd: &str) -> DbResult<ChamberRecord> {
+        let now = now_timestamp();
+        self.write_tx(|tx| {
+            let changed = tx.execute(
+                "UPDATE chambers SET agent_cmd = ?1, updated_at = ?2 WHERE id = ?3",
+                params![agent_cmd, now, id],
+            )?;
+            if changed == 0 {
+                return Err(DbError::NotFound(format!("chamber '{id}' not found")));
+            }
+            get_chamber_conn(tx, id)?
+                .ok_or_else(|| DbError::NotFound(format!("chamber '{id}' not found")))
+        })
+    }
+
+    /// Atomically update only `project_dirs` for `id` (never overwriting
+    /// concurrent edits to `agent_cmd` or other columns).
+    pub fn update_chamber_project_dirs(
+        &self,
+        id: &str,
+        project_dirs: &[PathBuf],
+    ) -> DbResult<ChamberRecord> {
+        let now = now_timestamp();
+        let project_dirs_json = serde_json::to_string(project_dirs)
+            .map_err(|e| DbError::Internal(anyhow::Error::new(e)))?;
+        self.write_tx(|tx| {
+            let changed = tx.execute(
+                "UPDATE chambers SET project_dirs_json = ?1, updated_at = ?2 WHERE id = ?3",
+                params![project_dirs_json, now, id],
+            )?;
+            if changed == 0 {
+                return Err(DbError::NotFound(format!("chamber '{id}' not found")));
+            }
+            get_chamber_conn(tx, id)?
+                .ok_or_else(|| DbError::NotFound(format!("chamber '{id}' not found")))
         })
     }
 

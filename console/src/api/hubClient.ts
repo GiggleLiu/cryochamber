@@ -42,6 +42,12 @@ export function toChamber(raw: Record<string, unknown>): Chamber {
     hasOpenQuestion: raw.has_open_question === true,
     hasMissedCall: raw.has_missed_call === true,
     latestMissedCall: parseMissedCallSummary(raw.latest_missed_call),
+    openFeedbackCount:
+      typeof raw.open_feedback_count === 'number' &&
+      Number.isFinite(raw.open_feedback_count) &&
+      raw.open_feedback_count > 0
+        ? Math.floor(raw.open_feedback_count)
+        : 0,
   }
 }
 
@@ -244,6 +250,14 @@ export interface ChamberStatus {
   /** Raw `plan.md`, which the plan editor writes back. Safe to ship (unlike
    * `cryo.toml`): a plan holds no credentials. */
   plan_content: string
+  /** Cryohub v2 standing instructions (`AGENTS.md`) raw + rendered HTML. */
+  instructions_content?: string
+  instructions_html?: string
+  /** False when `AGENTS.md` is oversized, binary/invalid UTF-8, or a non-regular file. */
+  instructions_editable?: boolean
+  instructions_error?: string | null
+  /** Open visitor feedback items for this chamber (owner-only). */
+  open_feedback_count?: number
   has_config: boolean
   settings_rows: SettingsRow[]
   project_dirs?: string[]
@@ -254,6 +268,15 @@ export interface ChamberStatus {
   session_summary: string | null
   completed: boolean
   completion_summary: string | null
+}
+
+/** True when a `/status` payload came from a Cryohub v2 runtime (SQLite + AGENTS.md). */
+export function isV2ChamberStatus(status: ChamberStatus): boolean {
+  return (
+    status.instructions_content !== undefined ||
+    status.instructions_html !== undefined ||
+    status.instructions_editable !== undefined
+  )
 }
 
 /** Every lifecycle route the hub actually serves. There is no `wake` route. */
@@ -680,14 +703,31 @@ export class HubClient {
     }
   }
 
-  /** Replace a chamber's `plan.md`. No restart: the agent is told to read the
-   * plan at the top of every session, so the next wake sees it. */
+  /** Replace a chamber's `plan.md` (legacy v1 endpoint). */
   async setChamberPlan(chamberId: string, content: string): Promise<void> {
     await this.request(`/api/chambers/${encodeURIComponent(chamberId)}/plan`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ content }),
     })
+  }
+
+  /** Replace a chamber's standing instructions (`AGENTS.md` on v2 hubs),
+   * falling back transparently to `POST /plan` on older v1 hubs. */
+  async setChamberInstructions(chamberId: string, content: string): Promise<void> {
+    try {
+      await this.request(`/api/chambers/${encodeURIComponent(chamberId)}/instructions`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content }),
+      })
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 404 || err.status === 405)) {
+        await this.setChamberPlan(chamberId, content)
+        return
+      }
+      throw err
+    }
   }
 
   async chamberTodos(chamberId: string): Promise<TodoItem[]> {

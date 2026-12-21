@@ -337,6 +337,146 @@ impl PushHub {
         }))
     }
 
+    /// Deliver a JSON push payload to all SQLite-stored owner push subscriptions
+    /// matching `owner_gen` (Cryohub v2), pruning rotated/404/410 entries safely
+    /// by revision. Returns `(delivered_count, pruned_count)`.
+    pub fn send_to_db_for_owner(
+        &self,
+        db: &crate::db::Db,
+        payload: &Value,
+        ttl_secs: u64,
+        owner_gen: Option<&str>,
+    ) -> Result<(usize, usize)> {
+        let (delivered, pruned, _) = self.send_to_db_for_owner_detailed(
+            db,
+            payload,
+            PushDeliveryTtl::FixedSecs(ttl_secs),
+            owner_gen,
+            &|| chrono::Utc::now().timestamp_millis(),
+            None,
+        )?;
+        Ok((delivered, pruned))
+    }
+
+    fn send_to_db_for_owner_detailed(
+        &self,
+        db: &crate::db::Db,
+        payload: &Value,
+        ttl_mode: PushDeliveryTtl,
+        owner_gen: Option<&str>,
+        now_ms: &(dyn Fn() -> i64 + Sync),
+        still_eligible: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<(usize, usize, PushBatchOutcome)> {
+        if still_eligible.is_some_and(|ok| !ok())
+            || resolve_live_ttl_secs(ttl_mode, now_ms).is_none()
+        {
+            return Ok((0, 0, PushBatchOutcome::Suppressed));
+        }
+        let Some(kp) = db.get_vapid_keypair()? else {
+            return Ok((0, 0, PushBatchOutcome::NoTargets));
+        };
+        if let Some(current_gen) = owner_gen {
+            let _ = db.prune_push_subscriptions_for_other_owners(current_gen);
+        }
+        let db_subs = db.list_push_subscriptions()?;
+        let subs: Vec<PushSubscription> = db_subs
+            .into_iter()
+            .filter(|s| match owner_gen {
+                Some(expected) => s.owner_gen.as_deref() == Some(expected),
+                None => true,
+            })
+            .map(|s| PushSubscription {
+                endpoint: s.endpoint,
+                p256dh: s.p256dh,
+                auth: s.auth,
+                label: s.label,
+                created_at: s.created_at,
+                revision: s.revision,
+                owner_gen: s.owner_gen,
+            })
+            .collect();
+        if subs.is_empty() {
+            return Ok((0, 0, PushBatchOutcome::NoTargets));
+        }
+        let pkcs8 = URL_SAFE_NO_PAD
+            .decode(kp.pkcs8_b64.as_bytes())
+            .context("decode vapid pkcs8")?;
+        let rng = SystemRandom::new();
+        let key_pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8, &rng)
+            .map_err(|_| anyhow::anyhow!("corrupt VAPID private key in SQLite"))?;
+        let plaintext = encode_bounded_push_payload(payload)?;
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(PUSH_HTTP_TIMEOUT_SECS)))
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
+
+        #[cfg(test)]
+        let allow_http = self.allow_http_for_test;
+        #[cfg(not(test))]
+        let allow_http = false;
+
+        let mut delivered = 0usize;
+        let mut attempted = 0usize;
+        let mut suppressed = false;
+        let mut stale: Vec<(String, u64)> = Vec::new();
+        for sub in &subs {
+            if still_eligible.is_some_and(|ok| !ok())
+                || resolve_live_ttl_secs(ttl_mode, now_ms).is_none()
+            {
+                suppressed = true;
+                break;
+            }
+            match send_one_web_push_inner(
+                &agent,
+                &key_pair,
+                &kp.public_key_b64,
+                sub,
+                &plaintext,
+                ttl_mode,
+                now_ms,
+                still_eligible,
+                allow_http,
+                None,
+            ) {
+                Ok(PushSendOutcome::Delivered) => {
+                    attempted += 1;
+                    delivered += 1;
+                }
+                Ok(PushSendOutcome::Gone) => {
+                    attempted += 1;
+                    stale.push((sub.endpoint.clone(), sub.revision));
+                }
+                Ok(PushSendOutcome::Expired) => {
+                    suppressed = true;
+                    break;
+                }
+                Err(err) => {
+                    attempted += 1;
+                    eprintln!("[push] web push delivery failed: {err:#}");
+                }
+            }
+        }
+        let mut pruned = 0usize;
+        for (gone, rev) in stale {
+            if db
+                .delete_push_subscription(&gone, Some(rev))
+                .unwrap_or(false)
+            {
+                pruned += 1;
+            }
+        }
+        let outcome = if attempted > 0 {
+            PushBatchOutcome::DeliveredOrAttempted
+        } else if suppressed {
+            PushBatchOutcome::Suppressed
+        } else {
+            PushBatchOutcome::NoTargets
+        };
+        Ok((delivered, pruned, outcome))
+    }
+
     /// Deliver a JSON push payload to all subscribed owner browsers/PWAs.
     /// Returns `(delivered_count, pruned_count)`.
     pub fn send_to_all(&self, payload: &Value, ttl_secs: u64) -> Result<(usize, usize)> {
@@ -761,6 +901,10 @@ fn is_non_public_ip(ip: IpAddr) -> bool {
                 || (segs[0] == 0x2001 && segs[1] == 0x0db8)
         }
     }
+}
+
+pub(crate) fn decode_base64url_checked(raw: &str) -> Result<Vec<u8>> {
+    decode_base64url(raw)
 }
 
 fn decode_base64url(raw: &str) -> Result<Vec<u8>> {
@@ -1334,55 +1478,20 @@ fn spawn_call_ring_dispatcher_inner(
                 // honor queued `recheck` flags on every suppression path
                 // (Round 85 P2-13, P2-14).
                 loop {
-                    let check_utc_ms = now_ms();
-                    let candidate = if expires_at_ms <= check_utc_ms {
-                        None
-                    } else if let Some((path, entry)) = app.resolve(&chamber_id) {
-                        if entry.archived {
-                            None
-                        } else {
-                            let req_id_for_check = request_id.clone();
-                            let expected_dir_id = entry.dir_id();
-                            let expected_gen = entry.generation.clone();
-                            tokio::task::spawn_blocking(move || {
-                                let captured =
-                                    RingNotificationTarget::capture(&path, &req_id_for_check)?;
-                                if captured.dir_pin.dir_id() != expected_dir_id
-                                    || expected_gen.as_deref()
-                                        != Some(captured.expected_generation.as_str())
-                                {
-                                    return None;
-                                }
-                                Some(captured)
-                            })
-                            .await
-                            .ok()
-                            .flatten()
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some(captured) = candidate {
-                        #[cfg(test)]
-                        if let Some(ref h) = hooks {
-                            if let Some(ref notify) = h.post_peek_reached {
-                                notify.notify_one();
-                            }
-                            if let Some(ref gate) = h.post_peek_release {
-                                gate.notified().await;
-                            }
-                        }
+                    if let Some(v2) = app.v2() {
+                        let cid_check = chamber_id.clone();
+                        let rid_check = request_id.clone();
                         let still_ok = if expires_at_ms <= now_ms() {
                             false
                         } else {
-                            let check_target = captured.clone();
-                            let app_check = app.clone();
-                            let cid_check = chamber_id.clone();
-                            tokio::task::spawn_blocking(move || {
-                                check_target.is_eligible_in_app(&app_check, &cid_check)
-                            })
-                            .await
-                            .unwrap_or(false)
+                            v2.db
+                                .run_blocking(move |db| {
+                                    Ok(crate::hub::v2::is_call_still_ringing_v2(
+                                        db, &cid_check, &rid_check,
+                                    ))
+                                })
+                                .await
+                                .unwrap_or(false)
                         };
                         if still_ok && expires_at_ms > now_ms() {
                             let outbound = app
@@ -1393,70 +1502,50 @@ fn spawn_call_ring_dispatcher_inner(
                                 .map(|c| c.outbound_calls)
                                 .unwrap_or_default();
                             let owner_gen = app.owner_generation();
-
-                            // Dispatch Web Push and optional Webhook
-                            // independently so slow Web Push endpoints never
-                            // stall the webhook.
                             let app_for_push = app.clone();
+                            let db_for_push = v2.db.clone();
                             let payload_for_push = payload.clone();
                             let now_for_push = now_ms.clone();
-                            let target_for_push = captured.clone();
-                            let chamber_id_for_push = chamber_id.clone();
+                            let cid_for_push = chamber_id.clone();
+                            let rid_for_push = request_id.clone();
                             let push_task = tokio::task::spawn_blocking(move || {
                                 let still_eligible = || {
-                                    target_for_push
-                                        .is_eligible_in_app(&app_for_push, &chamber_id_for_push)
-                                };
-                                if !still_eligible() || expires_at_ms <= now_for_push() {
-                                    return PushBatchOutcome::Suppressed;
-                                }
-                                #[cfg(test)]
-                                let allow_http = app_for_push.push.allow_http_for_test;
-                                #[cfg(not(test))]
-                                let allow_http = false;
-                                let sender = |agent: &ureq::Agent,
-                                              kp: &EcdsaKeyPair,
-                                              pub_b64: &str,
-                                              sub: &PushSubscription,
-                                              body: &[u8],
-                                              ttl_mode: PushDeliveryTtl,
-                                              clock: &(dyn Fn() -> i64 + Sync),
-                                              eligible: Option<&(dyn Fn() -> bool + Sync)>|
-                                 -> Result<PushSendOutcome> {
-                                    send_one_web_push_inner(
-                                        agent, kp, pub_b64, sub, body, ttl_mode, clock, eligible,
-                                        allow_http, None,
+                                    crate::hub::v2::is_call_still_ringing_v2(
+                                        &db_for_push,
+                                        &cid_for_push,
+                                        &rid_for_push,
                                     )
                                 };
-                                match app_for_push.push.send_to_all_for_owner_inner_detailed(
+                                match app_for_push.push.send_to_db_for_owner_detailed(
+                                    &db_for_push,
                                     &payload_for_push,
                                     PushDeliveryTtl::UntilUtcMs(expires_at_ms),
                                     owner_gen.as_deref(),
                                     now_for_push.as_ref(),
                                     Some(&still_eligible),
-                                    &sender,
                                 ) {
                                     Ok((_, _, outcome)) => outcome,
                                     Err(err) => {
                                         eprintln!(
-                                            "[push] failed sending call_ring web push: {err:#}"
+                                            "[push] failed sending v2 call_ring web push: {err:#}"
                                         );
                                         PushBatchOutcome::DeliveredOrAttempted
                                     }
                                 }
                             });
-
                             let webhook_task = outbound.webhook_url.map(|url| {
                                 let bearer = outbound.webhook_bearer;
                                 let payload_for_hook = payload.clone();
                                 let now_for_hook = now_ms.clone();
-                                let target_for_hook = captured;
-                                let app_for_hook = app.clone();
-                                let chamber_id_for_hook = chamber_id.clone();
+                                let db_for_hook = v2.db.clone();
+                                let cid_for_hook = chamber_id.clone();
+                                let rid_for_hook = request_id.clone();
                                 tokio::task::spawn_blocking(move || {
-                                    if !target_for_hook
-                                        .is_eligible_in_app(&app_for_hook, &chamber_id_for_hook)
-                                        || expires_at_ms <= now_for_hook()
+                                    if !crate::hub::v2::is_call_still_ringing_v2(
+                                        &db_for_hook,
+                                        &cid_for_hook,
+                                        &rid_for_hook,
+                                    ) || expires_at_ms <= now_for_hook()
                                     {
                                         return PushBatchOutcome::Suppressed;
                                     }
@@ -1470,7 +1559,6 @@ fn spawn_call_ring_dispatcher_inner(
                                     PushBatchOutcome::DeliveredOrAttempted
                                 })
                             });
-
                             let push_outcome =
                                 push_task.await.unwrap_or(PushBatchOutcome::Suppressed);
                             let hook_outcome = match webhook_task {
@@ -1482,7 +1570,6 @@ fn spawn_call_ring_dispatcher_inner(
                                 || hook_outcome == PushBatchOutcome::DeliveredOrAttempted;
                             let any_suppressed = push_outcome == PushBatchOutcome::Suppressed
                                 || hook_outcome == PushBatchOutcome::Suppressed;
-
                             if transmitted {
                                 let mut st = dedup.lock().unwrap_or_else(|e| e.into_inner());
                                 st.pending.remove(&request_id);
@@ -1491,14 +1578,175 @@ fn spawn_call_ring_dispatcher_inner(
                                 return;
                             }
                             if !any_suppressed {
-                                // Neither subscriptions nor webhook configured.
                                 let mut st = dedup.lock().unwrap_or_else(|e| e.into_inner());
                                 st.pending.remove(&request_id);
                                 pending_guard.disarm();
                                 return;
                             }
-                            // Suppressed before any transmission: do NOT mark
-                            // `dispatched`; fall through to `should_recheck`!
+                        }
+                    } else {
+                        let check_utc_ms = now_ms();
+                        let candidate = if expires_at_ms <= check_utc_ms {
+                            None
+                        } else if let Some((path, entry)) = app.resolve(&chamber_id) {
+                            if entry.archived {
+                                None
+                            } else {
+                                let req_id_for_check = request_id.clone();
+                                let expected_dir_id = entry.dir_id();
+                                let expected_gen = entry.generation.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let captured =
+                                        RingNotificationTarget::capture(&path, &req_id_for_check)?;
+                                    if captured.dir_pin.dir_id() != expected_dir_id
+                                        || expected_gen.as_deref()
+                                            != Some(captured.expected_generation.as_str())
+                                    {
+                                        return None;
+                                    }
+                                    Some(captured)
+                                })
+                                .await
+                                .ok()
+                                .flatten()
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(captured) = candidate {
+                            #[cfg(test)]
+                            if let Some(ref h) = hooks {
+                                if let Some(ref notify) = h.post_peek_reached {
+                                    notify.notify_one();
+                                }
+                                if let Some(ref gate) = h.post_peek_release {
+                                    gate.notified().await;
+                                }
+                            }
+                            let still_ok = if expires_at_ms <= now_ms() {
+                                false
+                            } else {
+                                let check_target = captured.clone();
+                                let app_check = app.clone();
+                                let cid_check = chamber_id.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    check_target.is_eligible_in_app(&app_check, &cid_check)
+                                })
+                                .await
+                                .unwrap_or(false)
+                            };
+                            if still_ok && expires_at_ms > now_ms() {
+                                let outbound = app
+                                    .voice
+                                    .load_config()
+                                    .ok()
+                                    .flatten()
+                                    .map(|c| c.outbound_calls)
+                                    .unwrap_or_default();
+                                let owner_gen = app.owner_generation();
+
+                                let app_for_push = app.clone();
+                                let payload_for_push = payload.clone();
+                                let now_for_push = now_ms.clone();
+                                let target_for_push = captured.clone();
+                                let chamber_id_for_push = chamber_id.clone();
+                                let push_task = tokio::task::spawn_blocking(move || {
+                                    let still_eligible = || {
+                                        target_for_push
+                                            .is_eligible_in_app(&app_for_push, &chamber_id_for_push)
+                                    };
+                                    if !still_eligible() || expires_at_ms <= now_for_push() {
+                                        return PushBatchOutcome::Suppressed;
+                                    }
+                                    #[cfg(test)]
+                                    let allow_http = app_for_push.push.allow_http_for_test;
+                                    #[cfg(not(test))]
+                                    let allow_http = false;
+                                    let sender = |agent: &ureq::Agent,
+                                                  kp: &EcdsaKeyPair,
+                                                  pub_b64: &str,
+                                                  sub: &PushSubscription,
+                                                  body: &[u8],
+                                                  ttl_mode: PushDeliveryTtl,
+                                                  clock: &(dyn Fn() -> i64 + Sync),
+                                                  eligible: Option<&(dyn Fn() -> bool + Sync)>|
+                                     -> Result<PushSendOutcome> {
+                                        send_one_web_push_inner(
+                                            agent, kp, pub_b64, sub, body, ttl_mode, clock,
+                                            eligible, allow_http, None,
+                                        )
+                                    };
+                                    match app_for_push.push.send_to_all_for_owner_inner_detailed(
+                                        &payload_for_push,
+                                        PushDeliveryTtl::UntilUtcMs(expires_at_ms),
+                                        owner_gen.as_deref(),
+                                        now_for_push.as_ref(),
+                                        Some(&still_eligible),
+                                        &sender,
+                                    ) {
+                                        Ok((_, _, outcome)) => outcome,
+                                        Err(err) => {
+                                            eprintln!(
+                                                "[push] failed sending call_ring web push: {err:#}"
+                                            );
+                                            PushBatchOutcome::DeliveredOrAttempted
+                                        }
+                                    }
+                                });
+
+                                let webhook_task = outbound.webhook_url.map(|url| {
+                                    let bearer = outbound.webhook_bearer;
+                                    let payload_for_hook = payload.clone();
+                                    let now_for_hook = now_ms.clone();
+                                    let target_for_hook = captured;
+                                    let app_for_hook = app.clone();
+                                    let chamber_id_for_hook = chamber_id.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        if !target_for_hook
+                                            .is_eligible_in_app(&app_for_hook, &chamber_id_for_hook)
+                                            || expires_at_ms <= now_for_hook()
+                                        {
+                                            return PushBatchOutcome::Suppressed;
+                                        }
+                                        if let Err(err) =
+                                            send_webhook(&url, bearer.as_deref(), &payload_for_hook)
+                                        {
+                                            eprintln!(
+                                                "[push] failed sending call_ring webhook: {err:#}"
+                                            );
+                                        }
+                                        PushBatchOutcome::DeliveredOrAttempted
+                                    })
+                                });
+
+                                let push_outcome =
+                                    push_task.await.unwrap_or(PushBatchOutcome::Suppressed);
+                                let hook_outcome = match webhook_task {
+                                    Some(hook) => {
+                                        hook.await.unwrap_or(PushBatchOutcome::Suppressed)
+                                    }
+                                    None => PushBatchOutcome::NoTargets,
+                                };
+                                let transmitted = push_outcome
+                                    == PushBatchOutcome::DeliveredOrAttempted
+                                    || hook_outcome == PushBatchOutcome::DeliveredOrAttempted;
+                                let any_suppressed = push_outcome == PushBatchOutcome::Suppressed
+                                    || hook_outcome == PushBatchOutcome::Suppressed;
+
+                                if transmitted {
+                                    let mut st = dedup.lock().unwrap_or_else(|e| e.into_inner());
+                                    st.pending.remove(&request_id);
+                                    pending_guard.disarm();
+                                    st.dispatched.insert(request_id.clone(), expires_at_ms);
+                                    return;
+                                }
+                                if !any_suppressed {
+                                    let mut st = dedup.lock().unwrap_or_else(|e| e.into_inner());
+                                    st.pending.remove(&request_id);
+                                    pending_guard.disarm();
+                                    return;
+                                }
+                            }
                         }
                     }
                     let should_recheck = {
@@ -1530,32 +1778,50 @@ fn spawn_call_ring_dispatcher_inner(
              dedup: Arc<Mutex<PushDispatchDedup>>,
              now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
              #[cfg(test)] hooks: Option<Arc<PushDispatcherTestHooks>>| async move {
-                let entries: Vec<_> = {
-                    let idx = app.chambers.read().unwrap_or_else(|e| e.into_inner());
-                    idx.values()
-                        .filter(|e| !e.archived)
-                        .map(|e| (e.id.clone(), e.name.clone(), e.path.clone()))
-                        .collect()
-                };
-                let collected = tokio::task::spawn_blocking(move || {
-                    let mut out = Vec::new();
-                    for (chamber_id, chamber_name, path) in entries {
-                        let (ringing, clock) =
-                            crate::call_request::list_ringing_readonly_with_utc(&path);
-                        for req in ringing {
-                            let expires_at_ms = req.expires_at_utc_ms_pair(clock);
-                            out.push((
-                                chamber_id.clone(),
-                                chamber_name.clone(),
-                                req,
-                                expires_at_ms,
-                            ));
+                let collected = if let Some(v2) = app.v2() {
+                    v2.db
+                        .run_blocking(|db| {
+                            let clock = crate::call_request::ClockPair::now();
+                            let rows = db.list_ringing_calls_readonly(clock.local)?;
+                            let mut out = Vec::with_capacity(rows.len());
+                            for (cid, cname, rec) in rows {
+                                let expires_at_ms =
+                                    crate::hub::v2::call_expires_at_utc_ms(&rec.expires_at, clock);
+                                let v1_req = crate::hub::v2::call_request_record_to_v1(&rec);
+                                out.push((cid, cname, v1_req, expires_at_ms));
+                            }
+                            Ok(out)
+                        })
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    let entries: Vec<_> = {
+                        let idx = app.chambers.read().unwrap_or_else(|e| e.into_inner());
+                        idx.values()
+                            .filter(|e| !e.archived)
+                            .map(|e| (e.id.clone(), e.name.clone(), e.path.clone()))
+                            .collect()
+                    };
+                    tokio::task::spawn_blocking(move || {
+                        let mut out = Vec::new();
+                        for (chamber_id, chamber_name, path) in entries {
+                            let (ringing, clock) =
+                                crate::call_request::list_ringing_readonly_with_utc(&path);
+                            for req in ringing {
+                                let expires_at_ms = req.expires_at_utc_ms_pair(clock);
+                                out.push((
+                                    chamber_id.clone(),
+                                    chamber_name.clone(),
+                                    req,
+                                    expires_at_ms,
+                                ));
+                            }
                         }
-                    }
-                    out
-                })
-                .await
-                .unwrap_or_default();
+                        out
+                    })
+                    .await
+                    .unwrap_or_default()
+                };
                 let emit_utc_ms = now_ms();
                 for (chamber_id, chamber_name, req, expires_at_ms) in collected {
                     if expires_at_ms <= emit_utc_ms {
@@ -1620,6 +1886,17 @@ fn spawn_call_ring_dispatcher_inner(
                             expires_at,
                             expires_at_ms,
                         );
+                    }
+                    Ok(SseEvent::IndexChanged) => {
+                        reconcile_snapshot(
+                            app.clone(),
+                            sem.clone(),
+                            dedup.clone(),
+                            now_ms_fn.clone(),
+                            #[cfg(test)]
+                            test_hooks.clone(),
+                        )
+                        .await;
                     }
                     Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {

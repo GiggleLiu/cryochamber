@@ -64,7 +64,7 @@ static TEST_UPLOAD_SLOTS_OVERRIDES: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<PathBuf, Arc<tokio::sync::Semaphore>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-fn upload_slots() -> &'static Arc<tokio::sync::Semaphore> {
+pub(crate) fn upload_slots() -> &'static Arc<tokio::sync::Semaphore> {
     static SLOTS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
     SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_UPLOADS)))
 }
@@ -237,7 +237,7 @@ fn sha12(bytes: &[u8]) -> String {
 /// the common 255-byte filesystem component limit.
 const MAX_STORED_NAME_BYTES: usize = 180;
 
-fn stored_attachment_name(original: &str, bytes: &[u8]) -> String {
+pub(crate) fn stored_attachment_name(original: &str, bytes: &[u8]) -> String {
     let prefix = format!("{}_", sha12(bytes));
     let safe = safe_name(original);
     let available = MAX_STORED_NAME_BYTES - prefix.len();
@@ -270,9 +270,29 @@ fn stored_attachment_name(original: &str, bytes: &[u8]) -> String {
 /// worker so a slow disk cannot stall the async runtime.
 pub(crate) async fn post_upload(
     State(app): State<Arc<AppState>>,
-    target: crate::hub::routes::chamber::CapturedChamberTarget,
+    target: crate::hub::routes::chamber::MaybeCapturedChamber,
     role: Option<axum::Extension<crate::hub::tokens::Role>>,
     mut multipart: Multipart,
+) -> Response {
+    let target = match target {
+        crate::hub::routes::chamber::MaybeCapturedChamber::V2 { id } => match app.v2() {
+            Some(v2) => {
+                return crate::hub::v2::routes::post_upload(app, v2, id, role, multipart).await
+            }
+            None => return StatusCode::NOT_FOUND.into_response(),
+        },
+        crate::hub::routes::chamber::MaybeCapturedChamber::V1(t) => *t,
+    };
+    post_upload_v1(app, target, role, &mut multipart)
+        .await
+        .into_response()
+}
+
+async fn post_upload_v1(
+    app: Arc<AppState>,
+    target: crate::hub::routes::chamber::CapturedChamberTarget,
+    role: Option<axum::Extension<crate::hub::tokens::Role>>,
+    multipart: &mut Multipart,
 ) -> Result<Json<serde_json::Value>, UploadError> {
     let entry = target.entry;
     // Same bucket as `send`: an upload is the other way a guest writes to the
@@ -408,7 +428,7 @@ pub(crate) async fn post_upload(
 /// Attachments are downloads, never documents: anything a browser could run
 /// or render as markup goes out as an opaque byte stream, on top of the
 /// `Content-Disposition: attachment` every attachment already carries.
-fn attachment_content_type(name: &str) -> &'static str {
+pub(crate) fn attachment_content_type(name: &str) -> &'static str {
     match name
         .rsplit('.')
         .next()
@@ -435,6 +455,9 @@ pub async fn get_file(
     State(app): State<Arc<AppState>>,
     AxumPath((id, name)): AxumPath<(String, String)>,
 ) -> Result<Response, StatusCode> {
+    if let Some(v2) = app.v2() {
+        return crate::hub::v2::routes::get_file(v2, id, name).await;
+    }
     let (chamber, _) = app.resolve(&id).ok_or(StatusCode::NOT_FOUND)?;
     // Containment: exactly one sanitized segment, no separators, no dotfiles.
     if name.contains('/')
@@ -479,7 +502,7 @@ const SHAREABLE_DIRS: &[&str] = &["articles", ".knowledge", "calls"];
 /// backslashes, no NUL, and no `.`/`..`/empty path components. Containment is
 /// still re-checked against the canonicalized chamber root before serving, so
 /// this is the cheap first gate, not the boundary.
-fn safe_rel_path(rel: &str) -> bool {
+pub(crate) fn safe_rel_path(rel: &str) -> bool {
     if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') || rel.contains('\0') {
         return false;
     }
@@ -508,7 +531,7 @@ fn disposition_filename(name: &str) -> String {
 
 /// ASCII-safe fallback for every client, plus RFC 5987's UTF-8 form when the
 /// real filename is non-ASCII. Header values themselves must remain ASCII.
-fn attachment_disposition(name: &str) -> String {
+pub(crate) fn attachment_disposition(name: &str) -> String {
     let fallback = disposition_filename(name);
     let safe_name: String = name
         .chars()
@@ -537,6 +560,9 @@ pub async fn get_chamber_file(
     AxumPath(id): AxumPath<String>,
     Query(query): Query<ChamberFileQuery>,
 ) -> Result<Response, StatusCode> {
+    if let Some(v2) = app.v2() {
+        return crate::hub::v2::routes::get_chamber_file(v2, id, query.path).await;
+    }
     let path = query.path;
     let (chamber, _) = app.resolve(&id).ok_or(StatusCode::NOT_FOUND)?;
     if !safe_rel_path(&path) {

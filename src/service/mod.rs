@@ -73,7 +73,7 @@ fn run_service_cmd(
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-const OPTIONAL_PROPAGATED_XDG_VARS: &[&str] = &["XDG_STATE_HOME", "XDG_DATA_HOME"];
+const OPTIONAL_PROPAGATED_XDG_VARS: &[&str] = &["XDG_STATE_HOME", "XDG_DATA_HOME", "CRYO_HOME"];
 
 /// Collect XDG environment variables to pin into generated OS service files.
 ///

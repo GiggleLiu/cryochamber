@@ -203,8 +203,18 @@ fn decode_message(row: &Row<'_>) -> rusqlite::Result<MessageRecord> {
     })
 }
 
+/// Generate a monotonic, lexicographically sortable message ID (`msg-<ms_hex12>-<seq_hex6>-<rand_hex6>`)
+/// so `(created_at, id)` sorting on the Console matches SQLite insertion order identically.
 pub(crate) fn new_message_id() -> String {
-    format!("msg-{}", uuid::Uuid::new_v4().simple())
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed) & 0xFF_FFFF;
+    let rand_tail = &uuid::Uuid::new_v4().simple().to_string()[..6];
+    format!("msg-{ms:012x}-{seq:06x}-{rand_tail}")
 }
 
 /// Normalize `--since` timestamp inputs (ISO8601 `T`, space separator, minute
@@ -651,6 +661,110 @@ impl Db {
         self.read(|conn| session_sent_outbox_conn(conn, session_id))
     }
 
+    /// Insert a message ONLY if `chamber_id` still exists at `expected_generation`
+    /// inside ONE `BEGIN IMMEDIATE` transaction (preventing stale voice writes
+    /// after a chamber reset or delete).
+    pub fn insert_message_if_generation(
+        &self,
+        msg: &NewMessage,
+        expected_generation: u64,
+    ) -> DbResult<MessageRecord> {
+        let consumed = msg.direction == MessageDirection::Out;
+        let replied = msg.direction == MessageDirection::Out;
+        self.write_tx(|tx| {
+            let gen: Option<i64> = tx
+                .query_row(
+                    "SELECT generation FROM chambers WHERE id = ?1",
+                    [&msg.chamber_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(live_gen) = gen else {
+                return Err(DbError::NotFound(format!(
+                    "chamber '{}' no longer exists",
+                    msg.chamber_id
+                )));
+            };
+            if live_gen as u64 != expected_generation {
+                return Err(DbError::Conflict(format!(
+                    "chamber '{}' was reset (generation {live_gen} != {expected_generation})",
+                    msg.chamber_id
+                )));
+            }
+            insert_message_conn(tx, msg, consumed, replied, None, None, None)
+        })
+    }
+
+    /// Atomically persist a `call_summary` outbox message ONLY if `chamber_id`
+    /// still matches `expected_generation` AND no summary for `call_id` already
+    /// exists (idempotent on `call_id` inside ONE `BEGIN IMMEDIATE` transaction).
+    /// Returns `(record, newly_inserted)`.
+    pub fn insert_call_summary_if_generation(
+        &self,
+        msg: &NewMessage,
+        call_id: &str,
+        expected_generation: u64,
+    ) -> DbResult<(MessageRecord, bool)> {
+        self.write_tx(|tx| {
+            let gen: Option<i64> = tx
+                .query_row(
+                    "SELECT generation FROM chambers WHERE id = ?1",
+                    [&msg.chamber_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(live_gen) = gen else {
+                return Err(DbError::NotFound(format!(
+                    "chamber '{}' no longer exists",
+                    msg.chamber_id
+                )));
+            };
+            if live_gen as u64 != expected_generation {
+                return Err(DbError::Conflict(format!(
+                    "chamber '{}' was reset (generation {live_gen} != {expected_generation})",
+                    msg.chamber_id
+                )));
+            }
+            let existing_sql = format!(
+                "SELECT {MESSAGE_COLUMNS} FROM messages
+                 WHERE chamber_id = ?1
+                   AND kind = 'call_summary'
+                   AND json_extract(metadata_json, '$.call_id') = ?2
+                 LIMIT 1"
+            );
+            if let Some(existing) = tx
+                .query_row(
+                    &existing_sql,
+                    params![msg.chamber_id, call_id],
+                    decode_message,
+                )
+                .optional()?
+            {
+                return Ok((existing, false));
+            }
+            let created = insert_message_conn(tx, msg, true, true, None, None, None)?;
+            Ok((created, true))
+        })
+    }
+
+    /// Fetch one message by chamber + primary ID.
+    pub fn get_message(
+        &self,
+        chamber_id: &str,
+        message_id: &str,
+    ) -> DbResult<Option<MessageRecord>> {
+        self.read(|conn| {
+            let sql = format!(
+                "SELECT {MESSAGE_COLUMNS} FROM messages
+                 WHERE chamber_id = ?1 AND id = ?2
+                 LIMIT 1"
+            );
+            Ok(conn
+                .query_row(&sql, params![chamber_id, message_id], decode_message)
+                .optional()?)
+        })
+    }
+
     /// List room messages chronologically (optionally capped to the most recent `limit`).
     pub fn list_messages(
         &self,
@@ -663,6 +777,91 @@ impl Db {
                 None => DialogFilter::All,
             };
             query_messages_filtered(conn, chamber_id, false, None, &filter, None)
+        })
+    }
+
+    /// Keyset-paginated chronological message page matching v1 `GET /messages?limit=&before=`.
+    ///
+    /// `before` is a `message_id` cursor returned in the previous page's `next`.
+    /// Returns `(chronological_messages, next_before_cursor)`.
+    pub fn list_messages_page(
+        &self,
+        chamber_id: &str,
+        before: Option<&str>,
+        limit: usize,
+        exclude_call_requests: bool,
+    ) -> DbResult<(Vec<MessageRecord>, Option<String>)> {
+        if !(1..=100).contains(&limit) {
+            return Err(DbError::Validation(
+                "limit must be between 1 and 100".into(),
+            ));
+        }
+        self.read(|conn| {
+            let cursor: Option<(String, String)> = match before {
+                Some(before_id) => {
+                    let row = conn
+                        .query_row(
+                            "SELECT created_at, id FROM messages
+                             WHERE chamber_id = ?1 AND id = ?2
+                             LIMIT 1",
+                            params![chamber_id, before_id],
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                        )
+                        .optional()?;
+                    if row.is_none() {
+                        return Ok((Vec::new(), None));
+                    }
+                    row
+                }
+                None => None,
+            };
+
+            let kind_clause = if exclude_call_requests {
+                "AND kind != 'call_request'"
+            } else {
+                ""
+            };
+            let fetch_limit = (limit as i64) + 1;
+            let mut rows = match cursor {
+                Some((ref ts, ref cid)) => {
+                    let sql = format!(
+                        "SELECT {MESSAGE_COLUMNS} FROM messages
+                         WHERE chamber_id = ?1
+                           {kind_clause}
+                           AND (created_at < ?2 OR (created_at = ?2 AND id < ?3))
+                         ORDER BY created_at DESC, id DESC
+                         LIMIT ?4"
+                    );
+                    query_vec(
+                        conn,
+                        &sql,
+                        params![chamber_id, ts, cid, fetch_limit],
+                        decode_message,
+                    )?
+                }
+                None => {
+                    let sql = format!(
+                        "SELECT {MESSAGE_COLUMNS} FROM messages
+                         WHERE chamber_id = ?1
+                           {kind_clause}
+                         ORDER BY created_at DESC, id DESC
+                         LIMIT ?2"
+                    );
+                    query_vec(conn, &sql, params![chamber_id, fetch_limit], decode_message)?
+                }
+            };
+
+            let has_more = rows.len() > limit;
+            if has_more {
+                rows.truncate(limit);
+            }
+            rows.reverse();
+            let next = if has_more {
+                rows.first().map(|m| m.id.clone())
+            } else {
+                None
+            };
+            Ok((rows, next))
         })
     }
 

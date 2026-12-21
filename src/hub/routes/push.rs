@@ -18,6 +18,9 @@ use crate::hub::state::AppState;
 /// `GET /api/push/vapid-key` — return the hub's base64url P-256 VAPID public
 /// key (auto-generated on first call) and active subscription count.
 pub async fn get_vapid_key(State(app): State<Arc<AppState>>) -> Response {
+    if let Some(v2) = app.v2() {
+        return crate::hub::v2::routes::get_vapid_key(app, v2).await;
+    }
     let owner_gen = app.owner_generation();
     match app.push.vapid_public_info_for_owner(owner_gen.as_deref()) {
         Ok((public_key, subscription_count)) => (
@@ -56,6 +59,17 @@ pub async fn post_subscribe(
     State(app): State<Arc<AppState>>,
     Json(body): Json<SubscribeBody>,
 ) -> Response {
+    if let Some(v2) = app.v2() {
+        return crate::hub::v2::routes::post_subscribe(
+            app,
+            v2,
+            body.endpoint,
+            body.keys.p256dh,
+            body.keys.auth,
+            body.label,
+        )
+        .await;
+    }
     let owner_gen = app.owner_generation();
     match app.push.subscribe_for_owner(
         &body.endpoint,
@@ -87,6 +101,9 @@ pub async fn post_unsubscribe(
     State(app): State<Arc<AppState>>,
     Json(body): Json<UnsubscribeBody>,
 ) -> Response {
+    if let Some(v2) = app.v2() {
+        return crate::hub::v2::routes::post_unsubscribe(v2, body.endpoint).await;
+    }
     match app.push.unsubscribe(&body.endpoint) {
         Ok(count) => (
             StatusCode::OK,
@@ -104,6 +121,9 @@ pub async fn post_unsubscribe(
 /// `POST /api/push/test` — send a test background notification to all
 /// subscribed owner browsers/PWAs (and optional configured webhook).
 pub async fn post_test_push(State(app): State<Arc<AppState>>) -> Response {
+    if let Some(v2) = app.v2() {
+        return crate::hub::v2::routes::post_test_push(app, v2).await;
+    }
     let app_clone = app.clone();
     let payload = json!({
         "type": "test",

@@ -607,6 +607,10 @@ pub struct AuthCtx {
     pub path: PathBuf,
     /// Stamp and load validity of `path` as of the last load, failed reload, or save.
     stamp: Mutex<CachedStamp>,
+    /// Optional Cryohub v2 SQLite token backend. When set, all live token
+    /// verification, owner fingerprinting, and `/api/tokens` mutations operate
+    /// directly on SQLite with zero JSON file reloads.
+    v2_db: Option<Arc<crate::db::Db>>,
 }
 
 impl AuthCtx {
@@ -616,7 +620,22 @@ impl AuthCtx {
             store: RwLock::new(tokens),
             stamp: Mutex::new(CachedStamp::Loaded(stamp)),
             path: path.to_path_buf(),
+            v2_db: None,
         }))
+    }
+
+    /// Construct a Cryohub v2 `AuthCtx` backed directly by SQLite `tokens` table.
+    pub fn from_db(db: Arc<crate::db::Db>) -> Arc<Self> {
+        Arc::new(Self {
+            store: RwLock::new(TokenFile::default()),
+            stamp: Mutex::new(CachedStamp::Loaded(DiskStamp::Missing)),
+            path: PathBuf::new(),
+            v2_db: Some(db),
+        })
+    }
+
+    pub fn v2_db(&self) -> Option<&Arc<crate::db::Db>> {
+        self.v2_db.as_ref()
     }
 
     /// Pull in any out-of-band edit to the tokens file. Cheap in the common
@@ -713,6 +732,9 @@ impl AuthCtx {
 
     /// Resolve a bearer token against the *live* store.
     pub fn resolve(&self, bearer: &str) -> Option<Role> {
+        if let Some(ref db) = self.v2_db {
+            return db.verify_bearer(bearer).ok().flatten().map(|v| v.role);
+        }
         self.sync();
         self.store
             .read()
@@ -720,11 +742,32 @@ impl AuthCtx {
             .resolve(bearer)
     }
 
+    /// Resolve a bearer token into its SQLite [`crate::db::tokens::VerifiedToken`]
+    /// (carrying both `token_id` and `Role`) when backed by v2 SQLite.
+    pub fn resolve_verified(&self, bearer: &str) -> Option<crate::db::tokens::VerifiedToken> {
+        let db = self.v2_db.as_ref()?;
+        db.verify_bearer(bearer).ok().flatten()
+    }
+
     /// Stable non-secret fingerprint (SHA-256 hex) of the currently active owner
     /// token. Used to bind Web Push subscriptions to the owner credential so
     /// rotating or replacing the owner token immediately invalidates old
     /// subscriptions without storing the raw secret in `cryohub-push.json`.
     pub fn owner_generation(&self) -> Option<String> {
+        if let Some(ref db) = self.v2_db {
+            let tok = db.get_active_owner_token().ok().flatten()?;
+            if !TokenFile::is_valid_owner_token(&tok) {
+                return None;
+            }
+            let digest = ring::digest::digest(&ring::digest::SHA256, tok.as_bytes());
+            return Some(
+                digest
+                    .as_ref()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
+            );
+        }
         self.sync();
         let store = self.store.read().unwrap_or_else(|e| e.into_inner());
         store
@@ -743,6 +786,11 @@ impl AuthCtx {
 
     /// Compute a path-bound readiness proof binding `(pid, path, nonce)` to the live owner token.
     pub fn setup_challenge_proof(&self, pid: u32, path: &str, nonce: &str) -> Option<String> {
+        if let Some(ref db) = self.v2_db {
+            let owner = db.get_active_owner_token().ok().flatten()?;
+            return TokenFile::is_valid_owner_token(&owner)
+                .then(|| compute_setup_challenge_proof(&owner, pid, path, nonce));
+        }
         self.sync();
         let store = self.store.read().unwrap_or_else(|e| e.into_inner());
         store
@@ -826,6 +874,7 @@ impl AuthCtx {
             store: RwLock::new(TokenFile::default()),
             stamp: Mutex::new(CachedStamp::Failed(DiskStamp::Missing)),
             path: path.to_path_buf(),
+            v2_db: None,
         };
         ctx.mutate_with_locker(
             |lock_path| {
@@ -855,6 +904,7 @@ impl AuthCtx {
             store: RwLock::new(TokenFile::default()),
             stamp: Mutex::new(CachedStamp::Failed(DiskStamp::Missing)),
             path: path.to_path_buf(),
+            v2_db: None,
         };
         ctx.mutate_cancellable(timeout, is_cancelled, f)
     }
@@ -1303,11 +1353,23 @@ async fn guard(ctx: &AuthCtx, mut req: Request, next: Next) -> Response {
         }
         return resp;
     };
+    let scope_matches_id = |chambers: &[String], id: &str| -> bool {
+        if scope_covers(chambers, id) {
+            return true;
+        }
+        if let Some(db) = ctx.v2_db() {
+            let decoded = decode_chamber_id(id);
+            if let Ok(Some(rec)) = db.resolve_chamber(&decoded) {
+                return scope_covers(chambers, &rec.id);
+            }
+        }
+        false
+    };
     let allowed = match (&access, &role) {
         (_, Role::Owner) => true,
         (Access::AnyToken, _) => true,
         (Access::ChamberRead(id), Role::Invite { chambers, .. }) => {
-            if scope_covers(chambers, id) {
+            if scope_matches_id(chambers, id) {
                 true
             } else {
                 // 404, not 403: invites must not be able to probe chamber ids.
@@ -1320,7 +1382,7 @@ async fn guard(ctx: &AuthCtx, mut req: Request, next: Next) -> Response {
                 chambers, access, ..
             },
         ) => {
-            if !scope_covers(chambers, id) {
+            if !scope_matches_id(chambers, id) {
                 // 404, not 403: invites must not be able to probe chamber ids.
                 return StatusCode::NOT_FOUND.into_response();
             }

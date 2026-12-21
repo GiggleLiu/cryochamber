@@ -18,7 +18,7 @@ function status(overrides: Partial<ChamberStatus> = {}): ChamberStatus {
 
 function ownerHub() {
   const client = new HubClient({ token: 'k', fetch: vi.fn() })
-  vi.spyOn(client, 'setChamberPlan').mockResolvedValue(undefined)
+  vi.spyOn(client, 'setChamberInstructions').mockResolvedValue(undefined)
   useAppStore.setState({ client })
   return client
 }
@@ -27,19 +27,40 @@ function renderTab(over: Partial<ChamberStatus> = {}, onSaved = vi.fn()) {
   return render(<PlanTab status={status(over)} chamberId="cham-a" onSaved={onSaved} />)
 }
 
-test('the plan is rendered, not editable, until Edit is pressed', () => {
+test('the instructions are rendered, not editable, until Edit is pressed', () => {
   ownerHub()
   const { container } = renderTab()
   expect(container.querySelector('.tab-html')?.innerHTML).toContain('Brief')
-  expect(screen.queryByRole('textbox', { name: 'Plan markdown' })).not.toBeInTheDocument()
-  expect(screen.getByRole('button', { name: 'Edit plan' })).toBeInTheDocument()
+  expect(screen.queryByRole('textbox', { name: 'Instructions markdown' })).not.toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Edit instructions' })).toBeInTheDocument()
 })
 
-test('an empty plan says which file is missing and still offers to write one', () => {
+test('empty instructions say which file is missing and still offer to write one', () => {
   ownerHub()
-  renderTab({ plan_html: '', plan_content: '' })
+  const { rerender } = renderTab({
+    plan_html: '',
+    plan_content: '',
+    instructions_html: '',
+    instructions_content: '',
+  })
+  expect(screen.getByText('No AGENTS.md in this chamber.')).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Edit instructions' })).toBeInTheDocument()
+
+  // V1 hubs omit instructions_* fields and reference plan.md accurately.
+  rerender(<PlanTab status={status({ plan_html: '', plan_content: '' })} chamberId="cham-a" onSaved={vi.fn()} />)
   expect(screen.getByText('No plan.md in this chamber.')).toBeInTheDocument()
-  expect(screen.getByRole('button', { name: 'Edit plan' })).toBeInTheDocument()
+})
+
+test('uneditable oversized or invalid instructions disable editing and display the error', () => {
+  ownerHub()
+  renderTab({
+    instructions_content: '',
+    instructions_html: '',
+    instructions_editable: false,
+    instructions_error: 'AGENTS.md is 2000000 bytes, exceeding the 1048576-byte editor limit.',
+  })
+  expect(screen.getByRole('alert')).toHaveTextContent(/exceeding the 1048576-byte editor limit/)
+  expect(screen.queryByRole('button', { name: 'Edit instructions' })).not.toBeInTheDocument()
 })
 
 test('Edit opens the source — not the rendered HTML — and Save posts it', async () => {
@@ -47,65 +68,61 @@ test('Edit opens the source — not the rendered HTML — and Save posts it', as
   const onSaved = vi.fn()
   renderTab({}, onSaved)
 
-  await userEvent.click(screen.getByRole('button', { name: 'Edit plan' }))
-  const editor = screen.getByRole('textbox', { name: 'Plan markdown' })
+  await userEvent.click(screen.getByRole('button', { name: 'Edit instructions' }))
+  const editor = screen.getByRole('textbox', { name: 'Instructions markdown' })
   expect(editor).toHaveValue('# Brief\n')
 
   await userEvent.clear(editor)
   await userEvent.type(editor, '# New brief')
-  await userEvent.click(screen.getByRole('button', { name: 'Save plan' }))
+  await userEvent.click(screen.getByRole('button', { name: 'Save instructions' }))
 
-  expect(client.setChamberPlan).toHaveBeenCalledWith('cham-a', '# New brief')
-  // Back to the rendered view, and the sheet refetches so what is shown is the
-  // hub's copy rather than the draft that was just sent.
+  expect(client.setChamberInstructions).toHaveBeenCalledWith('cham-a', '# New brief')
   await waitFor(() => expect(onSaved).toHaveBeenCalled())
-  expect(screen.queryByRole('textbox', { name: 'Plan markdown' })).not.toBeInTheDocument()
+  expect(screen.queryByRole('textbox', { name: 'Instructions markdown' })).not.toBeInTheDocument()
 })
 
 test('Cancel asks before discarding dirty edits and writes nothing', async () => {
   const client = ownerHub()
   renderTab()
 
-  await userEvent.click(screen.getByRole('button', { name: 'Edit plan' }))
-  await userEvent.type(screen.getByRole('textbox', { name: 'Plan markdown' }), ' extra')
+  await userEvent.click(screen.getByRole('button', { name: 'Edit instructions' }))
+  await userEvent.type(screen.getByRole('textbox', { name: 'Instructions markdown' }), ' extra')
   await userEvent.click(screen.getByRole('button', { name: 'Cancel' }))
 
   expect(screen.getByText(/discard unsaved changes/i)).toBeInTheDocument()
   await userEvent.click(screen.getByRole('button', { name: 'Keep editing' }))
-  expect(screen.getByRole('textbox', { name: 'Plan markdown' })).toHaveValue('# Brief\n extra')
+  expect(screen.getByRole('textbox', { name: 'Instructions markdown' })).toHaveValue('# Brief\n extra')
 
   await userEvent.click(screen.getByRole('button', { name: 'Cancel' }))
   await userEvent.click(screen.getByRole('button', { name: 'Discard' }))
 
-  expect(client.setChamberPlan).not.toHaveBeenCalled()
-  // Re-opening starts from the file again, not from the abandoned draft.
-  await userEvent.click(screen.getByRole('button', { name: 'Edit plan' }))
-  expect(screen.getByRole('textbox', { name: 'Plan markdown' })).toHaveValue('# Brief\n')
+  expect(client.setChamberInstructions).not.toHaveBeenCalled()
+  await userEvent.click(screen.getByRole('button', { name: 'Edit instructions' }))
+  expect(screen.getByRole('textbox', { name: 'Instructions markdown' })).toHaveValue('# Brief\n')
 
-  // Unmodified cancel exits immediately without asking.
   await userEvent.click(screen.getByRole('button', { name: 'Cancel' }))
-  expect(screen.queryByRole('textbox', { name: 'Plan markdown' })).not.toBeInTheDocument()
+  expect(screen.queryByRole('textbox', { name: 'Instructions markdown' })).not.toBeInTheDocument()
 })
 
 test('a rejected save keeps the editor open with the draft intact', async () => {
   const client = ownerHub()
-  vi.mocked(client.setChamberPlan).mockRejectedValue(
-    new ApiError(413, 'plan is 1048577 bytes; the limit is 1048576'),
+  vi.mocked(client.setChamberInstructions).mockRejectedValue(
+    new ApiError(413, 'instructions are 1048577 bytes; the limit is 1048576'),
   )
   const onSaved = vi.fn()
   renderTab({}, onSaved)
 
-  await userEvent.click(screen.getByRole('button', { name: 'Edit plan' }))
-  await userEvent.type(screen.getByRole('textbox', { name: 'Plan markdown' }), ' more')
-  await userEvent.click(screen.getByRole('button', { name: 'Save plan' }))
+  await userEvent.click(screen.getByRole('button', { name: 'Edit instructions' }))
+  await userEvent.type(screen.getByRole('textbox', { name: 'Instructions markdown' }), ' more')
+  await userEvent.click(screen.getByRole('button', { name: 'Save instructions' }))
 
   expect(await screen.findByRole('alert')).toHaveTextContent('the limit is 1048576')
-  expect(screen.getByRole('textbox', { name: 'Plan markdown' })).toHaveValue('# Brief\n more')
+  expect(screen.getByRole('textbox', { name: 'Instructions markdown' })).toHaveValue('# Brief\n more')
   expect(onSaved).not.toHaveBeenCalled()
 })
 
-test('a guest client gets the plan to read and no way to change it', () => {
+test('a guest client gets the instructions to read and no way to change them', () => {
   useAppStore.setState({ client: null })
   renderTab()
-  expect(screen.queryByRole('button', { name: 'Edit plan' })).not.toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: 'Edit instructions' })).not.toBeInTheDocument()
 })

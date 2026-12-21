@@ -25,6 +25,7 @@ test('listChambers maps the hub index; absent flags stay unknown; stopped chambe
       archived: false,
       has_open_question: true,
       has_missed_call: true,
+      open_feedback_count: 2,
       latest_missed_call: {
         request_id: 'req-1',
         subject: 'Check rollout',
@@ -35,7 +36,7 @@ test('listChambers maps the hub index; absent flags stay unknown; stopped chambe
   ])
   const list = await new HubClient({ ...OPTS, fetch: fetchFn }).listChambers()
   expect(list).toEqual([
-    { id: 'cham-b', name: 'beta', running: false, agentRunning: undefined, nextWakeDisplay: null, completed: false, archived: false, hasOpenQuestion: false, hasMissedCall: false, latestMissedCall: null },
+    { id: 'cham-b', name: 'beta', running: false, agentRunning: undefined, nextWakeDisplay: null, completed: false, archived: false, hasOpenQuestion: false, hasMissedCall: false, latestMissedCall: null, openFeedbackCount: 0 },
     {
       id: 'cham-a',
       name: 'alpha',
@@ -46,6 +47,7 @@ test('listChambers maps the hub index; absent flags stay unknown; stopped chambe
       archived: false,
       hasOpenQuestion: true,
       hasMissedCall: true,
+      openFeedbackCount: 2,
       latestMissedCall: {
         requestId: 'req-1',
         subject: 'Check rollout',
@@ -55,6 +57,22 @@ test('listChambers maps the hub index; absent flags stay unknown; stopped chambe
     },
   ])
   expect(vi.mocked(fetchFn).mock.calls[0][1]?.headers).toMatchObject({ Authorization: 'Bearer tok123' })
+})
+
+test('setChamberInstructions uses PUT /instructions and falls back to POST /plan on 404', async () => {
+  const calls: string[] = []
+  const fetchFn = mockFetch((url, init) => {
+    calls.push(`${init?.method ?? 'GET'} ${url}`)
+    if (String(url).endsWith('/instructions')) {
+      return new Response('', { status: 404 })
+    }
+    return { bytes: 5 }
+  })
+  await new HubClient({ ...OPTS, fetch: fetchFn }).setChamberInstructions('cham-a', 'hello')
+  expect(calls).toEqual([
+    'PUT /api/chambers/cham-a/instructions',
+    'POST /api/chambers/cham-a/plan',
+  ])
 })
 
 test('getMessages maps and sorts by messageKey (timestamp, then id)', async () => {

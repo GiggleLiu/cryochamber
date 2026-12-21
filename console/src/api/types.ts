@@ -68,6 +68,8 @@ export interface Chamber {
   hasOpenQuestion: boolean
   hasMissedCall?: boolean
   latestMissedCall?: MissedCallSummary | null
+  /** Number of unreviewed visitor feedback items (owner-only; 0 for guests). */
+  openFeedbackCount?: number
 }
 
 export interface ChamberMessage {

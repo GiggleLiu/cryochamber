@@ -587,7 +587,7 @@ struct OutboundFinalization {
     runtime: tokio::runtime::Handle,
     app_tx: tokio::sync::broadcast::Sender<SseEvent>,
     chamber_id: String,
-    chamber_dir_pin: ChamberDirPin,
+    chamber_dir_pin: Option<ChamberDirPin>,
     chamber_generation: String,
     request_id: String,
     reservation_id: Option<String>,
@@ -640,6 +640,29 @@ impl OutboundCallGuard {
         )
     }
 
+    pub(super) fn new_v2(
+        app: &Arc<AppState>,
+        chamber_id: &str,
+        chamber_generation: &str,
+        req: &CallRequest,
+    ) -> Self {
+        Self {
+            pending: Some(OutboundFinalization {
+                app: Arc::downgrade(app),
+                runtime: tokio::runtime::Handle::current(),
+                app_tx: app.tx.clone(),
+                chamber_id: chamber_id.to_owned(),
+                chamber_dir_pin: None,
+                chamber_generation: chamber_generation.to_owned(),
+                request_id: req.id.clone(),
+                reservation_id: req.reservation_id.clone(),
+                final_status: CallRequestStatus::Missed,
+                progress: FinalizationProgress::with_emergency_receipt(None, None),
+                _claim_lease: None,
+            }),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new_with_lease_and_emergency_receipt(
         app: &Arc<AppState>,
@@ -657,7 +680,7 @@ impl OutboundCallGuard {
                 runtime: tokio::runtime::Handle::current(),
                 app_tx: app.tx.clone(),
                 chamber_id: chamber_id.to_owned(),
-                chamber_dir_pin: chamber_dir_pin.clone(),
+                chamber_dir_pin: Some(chamber_dir_pin.clone()),
                 chamber_generation: chamber_generation.to_owned(),
                 request_id: req.id.clone(),
                 reservation_id: req.reservation_id.clone(),
@@ -817,9 +840,66 @@ impl OutboundFinalization {
         attempts: usize,
         backoff: Duration,
     ) -> anyhow::Result<FinishCallRequestOutcome> {
+        if let Some(app) = self.app.upgrade() {
+            if let Some(v2) = app.v2() {
+                let Some(ref res_id) = self.reservation_id else {
+                    return Ok(FinishCallRequestOutcome::Skipped);
+                };
+                let now = chrono::Local::now().naive_local();
+                let outcome_res = if self.final_status == CallRequestStatus::Completed {
+                    v2.db
+                        .complete_call_request(&self.chamber_id, &self.request_id, res_id, now)
+                } else {
+                    v2.db
+                        .abandon_call_request(&self.chamber_id, &self.request_id, res_id, now)
+                };
+                match outcome_res {
+                    Ok(rec) => {
+                        v2.supervisor.events().emit(
+                            crate::supervisor::HubEvent::CallRequestChanged {
+                                chamber_id: self.chamber_id.clone(),
+                                call_id: rec.id.clone(),
+                                status: rec.status,
+                            },
+                        );
+                        if rec.status == CallRequestStatus::Missed {
+                            let notice =
+                                crate::supervisor::format::unanswered_call_notice_body(&rec);
+                            if let Ok(Some(msg)) = v2.db.notify_unanswered_call_in_inbox(
+                                &self.chamber_id,
+                                &rec.id,
+                                &notice,
+                                now,
+                            ) {
+                                v2.supervisor.events().emit(
+                                    crate::supervisor::HubEvent::MessageAdded {
+                                        chamber_id: self.chamber_id.clone(),
+                                        message_id: msg.id,
+                                        direction: crate::db::messages::MessageDirection::In,
+                                    },
+                                );
+                                let sup = Arc::clone(&v2.supervisor);
+                                let cid = self.chamber_id.clone();
+                                self.runtime.spawn(async move {
+                                    sup.wake_chamber(&cid).await;
+                                });
+                            }
+                        }
+                        return Ok(FinishCallRequestOutcome::Skipped);
+                    }
+                    Err(crate::db::DbError::Conflict(_) | crate::db::DbError::NotFound(_)) => {
+                        return Ok(FinishCallRequestOutcome::Skipped);
+                    }
+                    Err(err) => return Err(anyhow::Error::new(err)),
+                }
+            }
+        }
+        let Some(ref pin) = self.chamber_dir_pin else {
+            return Ok(FinishCallRequestOutcome::Skipped);
+        };
         call_request::retry_call_finalization(
-            self.chamber_dir_pin.canonical_path(),
-            Some(&self.chamber_dir_pin),
+            pin.canonical_path(),
+            Some(pin),
             &self.request_id,
             self.reservation_id.as_deref(),
             self.final_status,

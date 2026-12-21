@@ -1885,6 +1885,7 @@ async fn supervisor_operator_ipc_lifecycle_scoped_read_ack_and_eof_log_tail() {
                     max_session_duration: Some(30),
                     project_dirs: vec![],
                     watch_dirs: vec![],
+                    git_url: None,
                     instructions: Some("# Goals\nOperator IPC test.".into()),
                     start: false,
                 },

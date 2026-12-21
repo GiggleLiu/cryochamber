@@ -2155,7 +2155,7 @@ pub(super) async fn sweep_chamber_calls(
     let cid = chamber_id.to_string();
     let res = db
         .run_blocking(move |db| {
-            let expired = db.expire_stale_call_requests_for_chamber(&cid, now)?;
+            let sweep = db.expire_stale_call_requests_for_chamber_detailed(&cid, now)?;
             let unnotified = db.list_unnotified_unanswered_calls(Some(&cid))?;
             let mut inserted_notices = Vec::new();
             let mut notify_failed = false;
@@ -2167,13 +2167,20 @@ pub(super) async fn sweep_chamber_calls(
                     Err(_) => notify_failed = true,
                 }
             }
-            Ok((expired, inserted_notices, notify_failed))
+            Ok((sweep, inserted_notices, notify_failed))
         })
         .await;
 
     match res {
-        Ok((expired, notices, notify_failed)) => {
-            for call in expired {
+        Ok((sweep, notices, notify_failed)) => {
+            for call in sweep.restored_ringing {
+                events.emit(HubEvent::CallRequestChanged {
+                    chamber_id: call.chamber_id,
+                    call_id: call.id,
+                    status: CallRequestStatus::Ringing,
+                });
+            }
+            for call in sweep.missed {
                 events.emit(HubEvent::CallRequestChanged {
                     chamber_id: call.chamber_id,
                     call_id: call.id,

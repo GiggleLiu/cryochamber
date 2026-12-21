@@ -72,6 +72,25 @@ pub async fn get_whoami(
 
 pub async fn get_tokens(ctx: Option<Extension<Arc<AuthCtx>>>) -> Result<Json<Value>, StatusCode> {
     let ctx = ctx.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    if let Some(db) = ctx.v2_db() {
+        let records = db
+            .run_blocking(|db| db.list_invites(true))
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let invites: Vec<Value> = records
+            .into_iter()
+            .map(|i| {
+                json!({
+                    "name": i.name,
+                    "chambers": i.chambers,
+                    "access": i.role,
+                    "created_at": i.created_at,
+                    "revoked_at": i.revoked_at,
+                })
+            })
+            .collect();
+        return Ok(Json(json!({ "invites": invites })));
+    }
     // `with_store` picks up invites the CLI created in another process, so the
     // list is not a stale snapshot from server start.
     let invites = ctx.with_store(|store| {
@@ -108,6 +127,44 @@ pub async fn post_token(
     Json(req): Json<CreateTokenRequest>,
 ) -> Result<Json<Value>, StatusCode> {
     let ctx = ctx.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    if let Some(db) = ctx.v2_db() {
+        let name = req.name;
+        let raw_chambers = req.chambers;
+        let access = req.access;
+        let (rec, raw_token) = db
+            .run_blocking(move |db| {
+                if raw_chambers.is_empty() {
+                    return Err(crate::db::DbError::Validation(
+                        "invite must grant access to at least one chamber".into(),
+                    ));
+                }
+                let mut resolved_ids = Vec::with_capacity(raw_chambers.len());
+                for ch_ref in &raw_chambers {
+                    let decoded = crate::hub::auth::decode_chamber_id(ch_ref);
+                    let chamber = db.resolve_chamber(&decoded)?.ok_or_else(|| {
+                        crate::db::DbError::Validation(format!("chamber '{ch_ref}' not found"))
+                    })?;
+                    if !resolved_ids.contains(&chamber.id) {
+                        resolved_ids.push(chamber.id);
+                    }
+                }
+                db.create_invite(&name, &resolved_ids, access)
+            })
+            .await
+            .map_err(|e| match e {
+                crate::db::DbError::Validation(_) | crate::db::DbError::Conflict(_) => {
+                    StatusCode::BAD_REQUEST
+                }
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            })?;
+        return Ok(Json(json!({
+            "ok": true,
+            "name": rec.name,
+            "access": rec.role,
+            "token": raw_token,
+            "link_fragment": format!("#invite={}", raw_token),
+        })));
+    }
     let invite = ctx
         .mutate(|store| store.create_invite_with_access(&req.name, req.chambers, req.access))
         .map_err(|e| mutate_status(e, StatusCode::BAD_REQUEST))?;
@@ -125,6 +182,16 @@ pub async fn post_revoke(
     AxumPath(name): AxumPath<String>,
 ) -> Result<Json<Value>, StatusCode> {
     let ctx = ctx.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    if let Some(db) = ctx.v2_db() {
+        let revoked = db
+            .run_blocking(move |db| db.revoke_invite_by_name(&name))
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if !revoked {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        return Ok(Json(json!({ "ok": true })));
+    }
     ctx.mutate(|store| {
         anyhow::ensure!(store.revoke(&name), "no active invite named '{name}'");
         Ok(())

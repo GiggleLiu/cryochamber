@@ -480,6 +480,85 @@ pub async fn execute_tool_with_ipc_timeout(
                 .and_then(Value::as_str)
                 .unwrap_or(default_kind)
                 .to_string();
+            if let Some(v2) = ctx.app.v2() {
+                if !ctx.is_owner && kind != "recent_messages" {
+                    return ToolOutcome {
+                        output: "Permission denied: guests can only read recent_messages.".into(),
+                        ..Default::default()
+                    };
+                }
+                let cid = ctx.chamber_id.clone();
+                let chamber_dir = ctx.project.chamber_dir.clone();
+                let is_owner = ctx.is_owner;
+                let res = v2
+                    .db
+                    .run_blocking(move |db| {
+                        let text = match kind.as_str() {
+                            "plan" | "instructions" => {
+                                let body = crate::hub::v2::read_instructions_file(&chamber_dir);
+                                if body.trim().is_empty() {
+                                    "No standing instructions (AGENTS.md) configured yet.".into()
+                                } else {
+                                    truncate_chars(body.trim(), 8_000)
+                                }
+                            }
+                            "notes" => {
+                                let p = chamber_dir.join("NOTES.md");
+                                match std::fs::read_to_string(&p) {
+                                    Ok(s) if !s.trim().is_empty() => {
+                                        truncate_chars(s.trim(), 8_000)
+                                    }
+                                    _ => "No NOTES.md file present in this chamber.".into(),
+                                }
+                            }
+                            "todos" => {
+                                let todos = db.list_todos(&cid)?;
+                                if todos.is_empty() {
+                                    "No TODOs scheduled.".into()
+                                } else {
+                                    crate::db::todos::format_todos_for_prompt(&todos)
+                                }
+                            }
+                            "recent_messages" => {
+                                let msgs = db.list_messages(&cid, Some(20))?;
+                                let lines: Vec<String> = msgs
+                                    .into_iter()
+                                    .filter(|m| {
+                                        is_owner
+                                            || m.kind
+                                                != crate::db::messages::MessageKind::CallRequest
+                                    })
+                                    .map(|m| {
+                                        format!(
+                                            "[{}] {}: {}",
+                                            m.created_at,
+                                            m.from_name,
+                                            truncate_chars(m.body.trim(), 400)
+                                        )
+                                    })
+                                    .collect();
+                                if lines.is_empty() {
+                                    "No recent messages in this room.".into()
+                                } else {
+                                    truncate_chars(&lines.join("\n"), 8_000)
+                                }
+                            }
+                            other => format!("Unknown chamber context kind '{other}'."),
+                        };
+                        Ok(text)
+                    })
+                    .await;
+                return match res {
+                    Ok(output) => ToolOutcome {
+                        output,
+                        ..Default::default()
+                    },
+                    Err(e) => ToolOutcome {
+                        output: format!("Error: {e}"),
+                        ..Default::default()
+                    },
+                };
+            }
             let project = ctx.project.clone();
             let is_owner = ctx.is_owner;
             let res =
@@ -652,6 +731,106 @@ pub async fn execute_tool_with_ipc_timeout(
                 };
             }
 
+            if let Some(v2) = ctx.app.v2() {
+                let Ok(expected_gen) = ctx.chamber_generation.parse::<u64>() else {
+                    return ToolOutcome {
+                        output: "Failed to add TODO: invalid chamber generation.".into(),
+                        ..Default::default()
+                    };
+                };
+                let cid = ctx.chamber_id.clone();
+                let text_db = text.clone();
+                let at_db = normalized_at.clone();
+                let now_db = chrono::Local::now().naive_local();
+                let op_id = uuid::Uuid::new_v4().simple().to_string();
+                let created_log = Arc::clone(&ctx.created_todos_log);
+                let tracker = Arc::clone(&ctx.mutation_tracker);
+                let v2_worker = Arc::clone(&v2);
+                let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                let worker = tokio::spawn(async move {
+                    if tracker.is_cancelled() {
+                        let _ = done_tx.send(Err("Voice call ended before TODO was saved.".into()));
+                        return;
+                    }
+                    let cid_db = cid.clone();
+                    let text_for_log = text_db.clone();
+                    let at_fallback = at_db.clone();
+                    let res = v2_worker
+                        .db
+                        .run_blocking(move |db| {
+                            db.add_todo_if_generation(
+                                &cid_db,
+                                &text_db,
+                                &at_db,
+                                now_db,
+                                Some(&op_id),
+                                expected_gen,
+                            )
+                        })
+                        .await;
+                    match res {
+                        Ok((todo, running)) => {
+                            let id = todo.seq_id;
+                            let effective_at = todo.due_at.unwrap_or(at_fallback);
+                            {
+                                let mut guard =
+                                    created_log.lock().unwrap_or_else(|p| p.into_inner());
+                                if !guard.iter().any(|existing| existing.id == id) {
+                                    guard.push(CreatedTodo {
+                                        id,
+                                        text: text_for_log,
+                                        at: effective_at.clone(),
+                                    });
+                                }
+                            }
+                            v2_worker.supervisor.events().emit(
+                                crate::supervisor::HubEvent::TodosChanged {
+                                    chamber_id: cid.clone(),
+                                },
+                            );
+                            v2_worker.supervisor.wake_chamber(&cid).await;
+                            let _ = done_tx.send(Ok((id, effective_at, running)));
+                        }
+                        Err(err) => {
+                            let _ = done_tx.send(Err(format!("Failed to add TODO: {err}")));
+                        }
+                    }
+                });
+                ctx.mutation_tracker.track(worker);
+                return match done_rx
+                    .await
+                    .unwrap_or_else(|_| Err("Voice call ended before TODO was saved.".into()))
+                {
+                    Ok((id, effective_at, running)) => {
+                        let card = VisualCard {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            kind: "delegated".into(),
+                            title: format!("TODO #{id} ({effective_at})"),
+                            body: text,
+                            source: None,
+                        };
+                        let detail = if running {
+                            format!(
+                                "Added TODO #{id} scheduled for {effective_at}. The running chamber updated its wake schedule automatically."
+                            )
+                        } else {
+                            format!(
+                                "Added TODO #{id} scheduled for {effective_at}. Note: the chamber is currently stopped, so it will run once started."
+                            )
+                        };
+                        ToolOutcome {
+                            output: detail,
+                            cards: vec![card],
+                            ..Default::default()
+                        }
+                    }
+                    Err(msg) => ToolOutcome {
+                        output: msg,
+                        ..Default::default()
+                    },
+                };
+            }
+
             let chamber_dir = ctx.project.chamber_dir.clone();
             let dir_pin = ctx.chamber_dir_pin.clone();
             let expected_gen = ctx.chamber_generation.clone();
@@ -768,6 +947,94 @@ pub async fn execute_tool_with_ipc_timeout(
                 };
             }
 
+            if let Some(v2) = ctx.app.v2() {
+                let Ok(expected_gen) = ctx.chamber_generation.parse::<u64>() else {
+                    return ToolOutcome {
+                        output: "Failed to record feedback: invalid chamber generation.".into(),
+                        ..Default::default()
+                    };
+                };
+                let token_id = match (&ctx.auth_ctx, &ctx.bearer) {
+                    (Some(auth_ctx), Some(bearer)) => match auth_ctx.resolve_verified(bearer) {
+                        Some(v) => Some(v.token_id),
+                        None => {
+                            return ToolOutcome {
+                                output: "Permission denied: access token was revoked.".into(),
+                                ..Default::default()
+                            };
+                        }
+                    },
+                    _ => None,
+                };
+                let cid = ctx.chamber_id.clone();
+                let author = ctx.caller_name.clone();
+                let call_id = ctx.call_id.clone();
+                let text_db = text.clone();
+                let op_id = uuid::Uuid::new_v4().simple().to_string();
+                let tracker = Arc::clone(&ctx.mutation_tracker);
+                let v2_worker = Arc::clone(&v2);
+                let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                let worker = tokio::spawn(async move {
+                    if tracker.is_cancelled() {
+                        let _ = done_tx
+                            .send(Err("Voice call ended before feedback was recorded.".into()));
+                        return;
+                    }
+                    let cid_db = cid.clone();
+                    let res = v2_worker
+                        .db
+                        .run_blocking(move |db| {
+                            db.submit_feedback_if_generation(
+                                &cid_db,
+                                &author,
+                                &text_db,
+                                crate::feedback::FeedbackSource::Voice,
+                                Some(&call_id),
+                                Some(&op_id),
+                                token_id.as_deref(),
+                                Some(expected_gen),
+                            )
+                        })
+                        .await;
+                    match res {
+                        Ok(item) => {
+                            v2_worker.supervisor.events().emit(
+                                crate::supervisor::HubEvent::FeedbackChanged { chamber_id: cid },
+                            );
+                            let _ = done_tx.send(Ok(item.id));
+                        }
+                        Err(err) => {
+                            let _ = done_tx.send(Err(format!("Failed to record feedback: {err}")));
+                        }
+                    }
+                });
+                ctx.mutation_tracker.track(worker);
+                return match done_rx.await.unwrap_or_else(|_| {
+                    Err("Voice call ended before feedback was recorded.".into())
+                }) {
+                    Ok(item_id) => {
+                        let card = VisualCard {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            kind: "markdown".into(),
+                            title: format!("Feedback ({item_id})"),
+                            body: text,
+                            source: None,
+                        };
+                        ToolOutcome {
+                            output: format!(
+                                "Recorded feedback {item_id} for the room owner to review later (no coding agent was woken)."
+                            ),
+                            cards: vec![card],
+                            ..Default::default()
+                        }
+                    }
+                    Err(msg) => ToolOutcome {
+                        output: msg,
+                        ..Default::default()
+                    },
+                };
+            }
+
             let chamber_dir = ctx.project.chamber_dir.clone();
             let dir_pin = ctx.chamber_dir_pin.clone();
             let expected_gen = ctx.chamber_generation.clone();
@@ -878,6 +1145,90 @@ pub async fn execute_tool_with_ipc_timeout(
                     ..Default::default()
                 };
             }
+            if let Some(v2) = ctx.app.v2() {
+                let Ok(expected_gen) = ctx.chamber_generation.parse::<u64>() else {
+                    return ToolOutcome {
+                        output: "Failed to delegate task: invalid chamber generation.".into(),
+                        ..Default::default()
+                    };
+                };
+                let cid = ctx.chamber_id.clone();
+                let caller = ctx.caller_name.clone();
+                let body = format!(
+                    "[Voice call {} — {}]\n\n{}",
+                    ctx.call_id, summary, instruction
+                );
+                let summary_for_worker = summary.clone();
+                let delegated_log = Arc::clone(&ctx.delegated_log);
+                let tracker = Arc::clone(&ctx.mutation_tracker);
+                let v2_worker = Arc::clone(&v2);
+                let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                let worker = tokio::spawn(async move {
+                    if tracker.is_cancelled() {
+                        let _ = done_tx
+                            .send(Err("Voice call ended before task could be queued.".into()));
+                        return;
+                    }
+                    let cid_db = cid.clone();
+                    let res = v2_worker
+                        .db
+                        .run_blocking(move |db| {
+                            let mut msg =
+                                crate::db::messages::NewMessage::inbound(&cid_db, &caller, &body);
+                            msg.subject = summary_for_worker.clone();
+                            db.insert_message_if_generation(&msg, expected_gen)
+                        })
+                        .await;
+                    match res {
+                        Ok(saved) => {
+                            delegated_log
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .push(saved.subject);
+                            v2_worker.supervisor.events().emit(
+                                crate::supervisor::HubEvent::MessageAdded {
+                                    chamber_id: cid.clone(),
+                                    message_id: saved.id,
+                                    direction: crate::db::messages::MessageDirection::In,
+                                },
+                            );
+                            v2_worker.supervisor.wake_chamber(&cid).await;
+                            let _ = done_tx.send(Ok(()));
+                        }
+                        Err(err) => {
+                            let _ = done_tx.send(Err(format!("Failed to delegate task: {err}")));
+                        }
+                    }
+                });
+                ctx.mutation_tracker.track(worker);
+                return match done_rx
+                    .await
+                    .unwrap_or_else(|_| Err("Voice call ended before task could be queued.".into()))
+                {
+                    Ok(()) => {
+                        let card = VisualCard {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            kind: "delegated".into(),
+                            title: format!("Delegated: {summary}"),
+                            body: instruction,
+                            source: None,
+                        };
+                        ToolOutcome {
+                            output: format!(
+                                "Task \"{summary}\" handed to the chamber agent. It will run asynchronously and post its reply in this room."
+                            ),
+                            cards: vec![card],
+                            delegated: Some(summary),
+                            ..Default::default()
+                        }
+                    }
+                    Err(msg) => ToolOutcome {
+                        output: msg,
+                        ..Default::default()
+                    },
+                };
+            }
+
             // Offload blocking lock acquisition, validation, pinned mailbox
             // publication, and delegated_log accounting to a tracked blocking
             // worker so Tokio async workers never stall on `.reset.lock` and

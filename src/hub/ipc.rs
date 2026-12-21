@@ -16,7 +16,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,6 +38,8 @@ pub const MAX_IPC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const SERVER_IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Client-side read timeout for operator commands (covers graceful 2s PGID stop waits).
 const OPERATOR_CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Client-side read timeout for `ChamberCreate` with `--git` (120s clone + 15s headroom).
+const OPERATOR_GIT_CLONE_READ_TIMEOUT: Duration = Duration::from_secs(135);
 /// Bounded drain grace window for active IPC handlers during hub shutdown.
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -77,9 +79,14 @@ pub enum OperatorCommand {
         #[serde(default)]
         watch_dirs: Vec<PathBuf>,
         #[serde(default)]
+        git_url: Option<String>,
+        #[serde(default)]
         instructions: Option<String>,
         #[serde(default)]
         start: bool,
+    },
+    ResolveChamberForCwd {
+        cwd: PathBuf,
     },
     ChamberList,
     ChamberStatus {
@@ -205,6 +212,9 @@ pub struct HubIpcServer {
     /// `(dev, ino)` of the exact socket we bound so cleanup never unlinks a
     /// socket owned by another instance (P2-3).
     bound_id: (u64, u64),
+    /// Gates `Operator` commands until hub startup recovery completes while
+    /// allowing `Agent` RPCs from resumed workers immediately.
+    operator_ready: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
     active_handlers: Arc<ActiveHandlers>,
     join: Option<JoinHandle<()>>,
@@ -212,8 +222,28 @@ pub struct HubIpcServer {
 
 impl HubIpcServer {
     /// Bind `path` safely (mode `0600`, symlink-safe) and start accepting
-    /// connections on the current Tokio runtime.
+    /// both agent and operator connections immediately.
     pub fn start(path: PathBuf, supervisor: Arc<Supervisor>) -> Result<Self> {
+        Self::start_with_readiness(path, supervisor, true)
+    }
+
+    /// Bind `path` safely before startup recovery so resumed worker agents can
+    /// reach `hub.sock` immediately, while holding local `Operator` commands
+    /// until [`Self::mark_ready`] is called after recovery finishes.
+    pub fn start_unready(path: PathBuf, supervisor: Arc<Supervisor>) -> Result<Self> {
+        Self::start_with_readiness(path, supervisor, false)
+    }
+
+    /// Open the operator gate once startup recovery has completed.
+    pub fn mark_ready(&self) {
+        self.operator_ready.store(true, Ordering::Release);
+    }
+
+    fn start_with_readiness(
+        path: PathBuf,
+        supervisor: Arc<Supervisor>,
+        initially_ready: bool,
+    ) -> Result<Self> {
         prepare_socket_path(&path)?;
         let listener = UnixListener::bind(&path)
             .with_context(|| format!("failed to bind hub IPC socket at {}", path.display()))?;
@@ -225,8 +255,10 @@ impl HubIpcServer {
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let active_handlers = ActiveHandlers::new();
+        let operator_ready = Arc::new(AtomicBool::new(initially_ready));
         let serve_path = path.clone();
         let handlers_for_loop = Arc::clone(&active_handlers);
+        let ready_for_loop = Arc::clone(&operator_ready);
 
         let join = tokio::spawn(async move {
             loop {
@@ -241,9 +273,10 @@ impl HubIpcServer {
                             Ok((stream, _)) => {
                                 let sup = Arc::clone(&supervisor);
                                 let guard = handlers_for_loop.enter();
+                                let ready = Arc::clone(&ready_for_loop);
                                 tokio::spawn(async move {
                                     let _guard = guard;
-                                    handle_connection(stream, sup).await;
+                                    handle_connection(stream, sup, ready).await;
                                 });
                             }
                             Err(err) => {
@@ -262,6 +295,7 @@ impl HubIpcServer {
         Ok(Self {
             path,
             bound_id,
+            operator_ready,
             shutdown_tx,
             active_handlers,
             join: Some(join),
@@ -355,7 +389,11 @@ fn verify_same_uid(stream: &UnixStream) -> Result<()> {
     Ok(())
 }
 
-async fn handle_connection(stream: UnixStream, supervisor: Arc<Supervisor>) {
+async fn handle_connection(
+    stream: UnixStream,
+    supervisor: Arc<Supervisor>,
+    operator_ready: Arc<AtomicBool>,
+) {
     let peer_same_uid = verify_same_uid(&stream).is_ok();
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = TokioBufReader::new(read_half);
@@ -448,6 +486,14 @@ async fn handle_connection(stream: UnixStream, supervisor: Arc<Supervisor>) {
                     &OperatorResponse::err(
                         "Unauthorized: local Unix socket peer UID does not match cryohub owner.",
                     ),
+                )
+                .await;
+                return;
+            }
+            if !operator_ready.load(Ordering::Acquire) {
+                let _ = write_operator_response(
+                    &mut write_half,
+                    &OperatorResponse::err("cryohub is starting up — retry in a moment"),
                 )
                 .await;
                 return;
@@ -565,9 +611,35 @@ async fn dispatch_operator_command(
             max_session_duration,
             project_dirs,
             watch_dirs,
+            git_url,
             instructions,
             start,
         } => {
+            if let Err(err) = crate::db::chambers::validate_slug(&slug) {
+                return OperatorResponse::err(format!("{err}"));
+            }
+            let valid_git = match git_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => match crate::hub::routes::chambers::validate_git_url(raw) {
+                    Ok(u) => Some(u),
+                    Err(err) => return OperatorResponse::err(err),
+                },
+                None => None,
+            };
+            // Stage git clone in a hidden directory BEFORE creating or publishing
+            // any chamber row so a failed clone or concurrent slug recreation can
+            // never delete a replacement chamber.
+            let staged_clone = match valid_git {
+                Some(ref url) => {
+                    match crate::hub::v2::stage_git_clone(supervisor.chambers_root(), &slug, url)
+                        .await
+                    {
+                        Ok(guard) => Some(guard),
+                        Err(err) => return OperatorResponse::err(err),
+                    }
+                }
+                None => None,
+            };
+            let staged_path = staged_clone.as_ref().map(|g| g.path().to_path_buf());
             let input = CreateChamberInput {
                 slug,
                 name,
@@ -579,7 +651,10 @@ async fn dispatch_operator_command(
                 instructions,
                 start,
             };
-            match supervisor.create_chamber(input).await {
+            match supervisor
+                .create_chamber_with_staged_repo(input, staged_path)
+                .await
+            {
                 Ok(chamber) => {
                     let info = crate::db::chambers::ChamberSummaryInfo::from(chamber);
                     OperatorResponse::ok(
@@ -588,6 +663,20 @@ async fn dispatch_operator_command(
                     )
                 }
                 Err(err) => OperatorResponse::err(format!("{err:#}")),
+            }
+        }
+        OperatorCommand::ResolveChamberForCwd { cwd } => {
+            match supervisor
+                .db()
+                .run_blocking(move |db| db.find_chamber_for_cwd(&cwd))
+                .await
+            {
+                Ok(Some(chamber)) => {
+                    let info = crate::db::chambers::ChamberSummaryInfo::from(chamber);
+                    OperatorResponse::ok(info.slug.clone(), serde_json::to_value(info).ok())
+                }
+                Ok(None) => OperatorResponse::err("No chamber attached to current directory"),
+                Err(err) => OperatorResponse::err(format!("{err}")),
             }
         }
         OperatorCommand::ChamberList => match supervisor.list_summaries().await {
@@ -742,6 +831,12 @@ pub fn send_operator_command(
     sock_path: &Path,
     command: &OperatorCommand,
 ) -> Result<OperatorResponse> {
+    let read_timeout = match command {
+        OperatorCommand::ChamberCreate {
+            git_url: Some(_), ..
+        } => OPERATOR_GIT_CLONE_READ_TIMEOUT,
+        _ => OPERATOR_CLIENT_READ_TIMEOUT,
+    };
     let envelope = HubIpcEnvelope::Operator {
         command: command.clone(),
     };
@@ -749,7 +844,7 @@ pub fn send_operator_command(
         sock_path,
         &envelope,
         Some(DEFAULT_CLIENT_IO_TIMEOUT),
-        Some(OPERATOR_CLIENT_READ_TIMEOUT),
+        Some(read_timeout),
     )
 }
 

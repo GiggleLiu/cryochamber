@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { ChamberStatus, LifecycleAction } from '../api/hubClient'
+import { isV2ChamberStatus, type ChamberStatus, type LifecycleAction } from '../api/hubClient'
 import { useAppStore } from '../store/appStore'
 import { subscribeChamberEvents } from '../store/chamberEvents'
 import { ApiError, isUnauthorized } from '../api/types'
@@ -7,7 +7,6 @@ import { Sheet } from '../components/Sheet'
 import { AlertCircle } from '../components/Icon'
 import { TodosTab } from './controls/TodosTab'
 import { FeedbackTab } from './controls/FeedbackTab'
-import { HtmlTab } from './controls/HtmlTab'
 import { PlanTab } from './controls/PlanTab'
 import { SettingsTab } from './controls/SettingsTab'
 import { LogTab } from './controls/LogTab'
@@ -20,9 +19,10 @@ import {
   type UiMessage,
 } from '../lib/i18n'
 
-const WORKSPACE_TABS = ['Plan', 'Notes', 'Todos', 'Feedback', 'Log'] as const
+const WORKSPACE_TABS = ['Todos', 'Feedback'] as const
 export type WorkspaceTab = (typeof WORKSPACE_TABS)[number]
 export type ControlsSection = 'Workspace' | 'Settings'
+type SettingsSubView = 'Instructions' | 'Diagnostics' | null
 
 /** What the hub said, when it said nothing: the panel's status words. */
 const FALLBACK_KEY: Record<LifecycleAction, MessageKey> = {
@@ -82,11 +82,8 @@ const STATE_KEY: Record<'Working' | 'Asleep' | 'Stopped' | 'Archived', MessageKe
 }
 
 const TAB_KEY: Record<WorkspaceTab, MessageKey> = {
-  Plan: 'controls.tab.Plan',
-  Notes: 'controls.tab.Notes',
   Todos: 'controls.tab.Todos',
   Feedback: 'controls.tab.Feedback',
-  Log: 'controls.tab.Log',
 }
 
 export function statePillLabel(
@@ -134,14 +131,15 @@ export function ControlsSheet({
   const [actionError, setActionError] = useState<ActionErrorState | null>(null)
   const [pending, setPending] = useState(false)
   const [confirmAction, setConfirmAction] = useState<'reset' | 'stop' | 'delete' | null>(null)
-  // The detail sheet on top of this one, if any. `Workspace` unifies Plan,
-  // Notes, Todos, and Log into a single tabbed page; `Settings` holds agent
-  // selection and read-only project folder / config details.
+  // The detail sheet on top of this one, if any. `Workspace` focuses on
+  // `Todos` + `Feedback`; `Settings` holds agent selection, project folders,
+  // standing instructions (`AGENTS.md`), and maintainer diagnostics (`agent.log`).
   const [section, setSection] = useState<ControlsSection | null>(null)
-  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('Plan')
-  const [planDirty, setPlanDirty] = useState(false)
-  const [planCloseAttempt, setPlanCloseAttempt] = useState(0)
-  const pendingWorkspaceTargetRef = useRef<WorkspaceTab | 'close' | null>(null)
+  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('Todos')
+  const [settingsSubView, setSettingsSubView] = useState<SettingsSubView>(null)
+  const [instructionsDirty, setInstructionsDirty] = useState(false)
+  const [instructionsCloseAttempt, setInstructionsCloseAttempt] = useState(0)
+  const pendingCloseActionRef = useRef<'subview' | null>(null)
 
   const load = useCallback(async () => {
     if (!client) return
@@ -205,29 +203,23 @@ export function ControlsSheet({
   }
 
   function openWorkspace() {
-    pendingWorkspaceTargetRef.current = null
-    setWorkspaceTab('Plan')
+    setWorkspaceTab((status?.open_feedback_count ?? 0) > 0 ? 'Feedback' : 'Todos')
     setSection('Workspace')
   }
 
-  function selectWorkspaceTab(next: WorkspaceTab) {
-    if (next === workspaceTab) return
-    if (workspaceTab === 'Plan' && planDirty) {
-      pendingWorkspaceTargetRef.current = next
-      setPlanCloseAttempt((n) => n + 1)
-      return
-    }
-    setWorkspaceTab(next)
+  function closeDetailSheet() {
+    setSettingsSubView(null)
+    setSection(null)
   }
 
-  function closeDetailSheet() {
-    if (section === 'Workspace' && workspaceTab === 'Plan' && planDirty) {
-      pendingWorkspaceTargetRef.current = 'close'
-      setPlanCloseAttempt((n) => n + 1)
+  function closeSettingsSubView() {
+    if (settingsSubView === 'Instructions' && instructionsDirty) {
+      pendingCloseActionRef.current = 'subview'
+      setInstructionsCloseAttempt((n) => n + 1)
       return
     }
-    pendingWorkspaceTargetRef.current = null
-    setSection(null)
+    pendingCloseActionRef.current = null
+    setSettingsSubView(null)
   }
 
   const pill = status ? statePillLabel(status, archived) : null
@@ -244,8 +236,16 @@ export function ControlsSheet({
   const renderedNotice = renderLifecycleNotice(notice, locale)
   const inActiveCall = activeCallChamberId === chamberId
 
+  const isV2 = status ? isV2ChamberStatus(status) : false
+  const openFeedbackCount = status?.open_feedback_count ?? 0
   const sectionTitle =
     section === 'Workspace' ? t('controls.workspace') : section === 'Settings' ? t('controls.settings') : ''
+  const subViewTitle =
+    settingsSubView === 'Instructions'
+      ? t(isV2 ? 'controls.instructions' : 'controls.instructionsV1')
+      : settingsSubView === 'Diagnostics'
+        ? t(isV2 ? 'controls.diagnostics' : 'controls.diagnosticsV1')
+        : ''
 
   return (
     <Sheet title={chamberName} label={t('controls.label')} onClose={onClose}>
@@ -366,7 +366,13 @@ export function ControlsSheet({
             <button className="row row-nav" onClick={openWorkspace}>
               {t('controls.workspace')}
               <span className="row-value" aria-hidden="true">
-                {t('controls.workspaceSub')}
+                {openFeedbackCount > 0 ? (
+                  <span className="feedback-count-badge">
+                    {t('projects.feedbackBadge', { count: openFeedbackCount })}
+                  </span>
+                ) : (
+                  t('controls.workspaceSub')
+                )}
               </span>
               <span className="row-chevron" aria-hidden="true">
                 ›
@@ -386,7 +392,9 @@ export function ControlsSheet({
               (confirmAction === 'reset' ? (
                 <div className="row confirm-row">
                   <span className="confirm-question">
-                    {t('controls.confirmReset', { name: chamberName })}
+                    {t(isV2 ? 'controls.confirmResetV2' : 'controls.confirmReset', {
+                      name: chamberName,
+                    })}
                   </span>
                   <button className="row-action" onClick={() => setConfirmAction(null)}>
                     {t('common.cancel')}
@@ -408,7 +416,7 @@ export function ControlsSheet({
                 >
                   {t('controls.resetButton')}
                   <span className="row-value" aria-hidden="true">
-                    {t('controls.clearHistory')}
+                    {t(isV2 ? 'controls.clearHistoryV2' : 'controls.clearHistory')}
                   </span>
                 </button>
               ))}
@@ -467,52 +475,62 @@ export function ControlsSheet({
                     role="tab"
                     aria-selected={workspaceTab === tab}
                     className={`workspace-tab${workspaceTab === tab ? ' is-active' : ''}`}
-                    onClick={() => selectWorkspaceTab(tab)}
+                    onClick={() => setWorkspaceTab(tab)}
                   >
                     {t(TAB_KEY[tab])}
+                    {tab === 'Feedback' && openFeedbackCount > 0 && (
+                      <span className="feedback-count-badge is-inline">{openFeedbackCount}</span>
+                    )}
                   </button>
                 ))}
               </div>
               <div role="tabpanel" aria-label={t(TAB_KEY[workspaceTab])}>
-                {workspaceTab === 'Plan' && (
-                  <PlanTab
-                    key={chamberId}
-                    status={status}
-                    chamberId={chamberId}
-                    onSaved={load}
-                    onDirtyChange={setPlanDirty}
-                    closeAttempt={planCloseAttempt}
-                    onDiscardAndClose={() => {
-                      const target = pendingWorkspaceTargetRef.current
-                      pendingWorkspaceTargetRef.current = null
-                      setPlanDirty(false)
-                      if (target && target !== 'close') {
-                        setWorkspaceTab(target)
-                      } else {
-                        setSection(null)
-                      }
-                    }}
-                  />
-                )}
-                {workspaceTab === 'Notes' && (
-                  <HtmlTab html={status.notes_html} empty={t('controls.noNotes')} />
-                )}
                 {workspaceTab === 'Todos' && <TodosTab chamberId={chamberId} />}
                 {workspaceTab === 'Feedback' && <FeedbackTab chamberId={chamberId} />}
-                {workspaceTab === 'Log' && (
-                  <LogTab
-                    chamberId={chamberId}
-                    session={status.session}
-                    sessionSummary={status.session_summary}
-                    digests={status.daily_digests}
-                    logTail={status.log_tail}
-                  />
-                )}
               </div>
             </>
           )}
           {section === 'Settings' && (
-            <SettingsTab status={status} chamberId={chamberId} onAgentChanged={load} />
+            <SettingsTab
+              status={status}
+              chamberId={chamberId}
+              onAgentChanged={load}
+              onOpenInstructions={() => setSettingsSubView('Instructions')}
+              onOpenDiagnostics={() => setSettingsSubView('Diagnostics')}
+            />
+          )}
+        </Sheet>
+      )}
+
+      {section === 'Settings' && settingsSubView !== null && status !== null && (
+        <Sheet
+          title={subViewTitle}
+          label={`${chamberName} ${subViewTitle}`}
+          onClose={closeSettingsSubView}
+        >
+          {settingsSubView === 'Instructions' && (
+            <PlanTab
+              key={chamberId}
+              status={status}
+              chamberId={chamberId}
+              onSaved={load}
+              onDirtyChange={setInstructionsDirty}
+              closeAttempt={instructionsCloseAttempt}
+              onDiscardAndClose={() => {
+                pendingCloseActionRef.current = null
+                setInstructionsDirty(false)
+                setSettingsSubView(null)
+              }}
+            />
+          )}
+          {settingsSubView === 'Diagnostics' && (
+            <LogTab
+              chamberId={chamberId}
+              session={status.session}
+              sessionSummary={status.session_summary}
+              digests={status.daily_digests}
+              logTail={status.log_tail}
+            />
           )}
         </Sheet>
       )}

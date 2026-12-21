@@ -306,6 +306,14 @@ export function ProjectsView() {
                 {t('projects.missedBadge')}
               </span>
             )}
+            {ownerFor(c) && (c.openFeedbackCount ?? 0) > 0 && (
+              <span
+                className="feedback-count-badge"
+                aria-label={t('projects.feedbackBadgeAria', { count: c.openFeedbackCount! })}
+              >
+                {t('projects.feedbackBadge', { count: c.openFeedbackCount! })}
+              </span>
+            )}
           </span>
           {last && <span className="stream-meta">{listTimeLabel(messageSeconds(last), undefined, locale)}</span>}
           {count > 0 && (

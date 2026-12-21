@@ -1079,6 +1079,42 @@
   background: #d93025;
   border-radius: var(--r-full);
 }
+.feedback-count-badge {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  padding: 2px 7px;
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  color: var(--brand);
+  background: var(--brand-tint);
+  border-radius: var(--r-full);
+}
+.feedback-count-badge.is-inline {
+  margin-left: 6px;
+  padding: 0 6px;
+  line-height: 16px;
+}
+.icon-btn-with-badge {
+  position: relative;
+}
+.icon-btn-badge {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: var(--r-full);
+  background: var(--brand);
+  color: var(--on-brand);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+  pointer-events: none;
+}
 
 .incoming-call-overlay {
   position: fixed;

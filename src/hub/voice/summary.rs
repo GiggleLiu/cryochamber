@@ -73,6 +73,168 @@ impl CallRecord {
     }
 }
 
+/// Cryohub v2 post-call finalization: persists full transcript under
+/// `<chamber>/calls/<ts>_<caller>_<id>.md`, inserts `kind = 'call_summary'`
+/// directly into SQLite `messages` (idempotent on `call_id`), and emits
+/// `HubEvent::MessageAdded`.
+pub async fn finalize_call_v2(
+    v2: std::sync::Arc<crate::hub::v2::V2Runtime>,
+    record: CallRecord,
+    summarizer: Option<SummarizerConfig>,
+) -> Result<Option<String>> {
+    if !record.has_meaningful_content() {
+        return Ok(None);
+    }
+    let Ok(expected_gen) = record.chamber_generation.parse::<u64>() else {
+        return Ok(None);
+    };
+    let rec_for_blocking = record.clone();
+    let db = std::sync::Arc::clone(&v2.db);
+    let inserted = tokio::task::spawn_blocking(move || -> Result<Option<(String, bool)>> {
+        let Some(chamber) = db.get_chamber(&rec_for_blocking.chamber_id)? else {
+            return Ok(None);
+        };
+        if chamber.generation != expected_gen {
+            return Ok(None);
+        }
+        let raw_summary = match summarizer {
+            Some(cfg) => match summarize_via_llm(&cfg, &rec_for_blocking) {
+                Ok(text) if !text.trim().is_empty() => {
+                    ensure_created_todos_section(text, &rec_for_blocking.created_todos)
+                }
+                Ok(_) => fallback_summary(&rec_for_blocking),
+                Err(err) => {
+                    eprintln!("Voice call summarizer fell back after error: {err:#}");
+                    fallback_summary(&rec_for_blocking)
+                }
+            },
+            None => fallback_summary(&rec_for_blocking),
+        };
+        let summary_body = bound_summary_body(neutralize_local_markdown_links(&raw_summary));
+        let transcript_rel = write_transcript_v2(&chamber.dir_path, &rec_for_blocking)?;
+
+        let mut metadata = BTreeMap::new();
+        metadata.insert("kind".into(), "call_summary".into());
+        metadata.insert("caller".into(), rec_for_blocking.caller.clone());
+        metadata.insert(
+            "duration_secs".into(),
+            rec_for_blocking.duration_secs.to_string(),
+        );
+        metadata.insert("call_id".into(), rec_for_blocking.call_id.clone());
+        metadata.insert("transcript".into(), transcript_rel.clone());
+        if let Some(ref req_id) = rec_for_blocking.call_request_id {
+            metadata.insert("call_request_id".into(), req_id.clone());
+        }
+
+        let subject = match &rec_for_blocking.call_request_subject {
+            Some(topic) => format!(
+                "Agent call: {} ({})",
+                topic,
+                format_duration(rec_for_blocking.duration_secs)
+            ),
+            None => format!(
+                "Voice call with {} ({})",
+                rec_for_blocking.caller,
+                format_duration(rec_for_blocking.duration_secs)
+            ),
+        };
+
+        let mut msg = crate::db::messages::NewMessage::outbound(
+            &rec_for_blocking.chamber_id,
+            "voice",
+            &summary_body,
+        );
+        msg.subject = subject;
+        msg.kind = crate::db::messages::MessageKind::CallSummary;
+        msg.metadata = metadata;
+
+        // Re-verify expected_gen AND call_id idempotency atomically inside one
+        // BEGIN IMMEDIATE transaction so a reset or deletion occurring during
+        // LLM summarization can never repopulate the chamber.
+        match db.insert_call_summary_if_generation(&msg, &rec_for_blocking.call_id, expected_gen) {
+            Ok((saved, newly_inserted)) => Ok(Some((saved.id, newly_inserted))),
+            Err(crate::db::DbError::Conflict(_)) | Err(crate::db::DbError::NotFound(_)) => {
+                let _ = std::fs::remove_file(chamber.dir_path.join(&transcript_rel));
+                Ok(None)
+            }
+            Err(err) => Err(err.into()),
+        }
+    })
+    .await??;
+
+    if let Some((ref message_id, newly_inserted)) = inserted {
+        if newly_inserted {
+            v2.supervisor
+                .events()
+                .emit(crate::supervisor::HubEvent::MessageAdded {
+                    chamber_id: record.chamber_id,
+                    message_id: message_id.clone(),
+                    direction: crate::db::messages::MessageDirection::Out,
+                });
+        }
+    }
+    Ok(inserted.map(|(id, _)| id))
+}
+
+fn write_transcript_v2(chamber_dir: &std::path::Path, record: &CallRecord) -> Result<String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let calls_dir = chamber_dir.join("calls");
+    if let Ok(meta) = std::fs::symlink_metadata(&calls_dir) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            anyhow::bail!("calls directory is not a regular directory");
+        }
+    } else {
+        std::fs::create_dir_all(&calls_dir)?;
+        let _ = std::fs::set_permissions(&calls_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let ts = record.started_at.format("%Y-%m-%dT%H-%M-%S").to_string();
+    let safe_caller: String = record
+        .caller
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(32)
+        .collect();
+    let caller_part = if safe_caller.is_empty() {
+        "caller"
+    } else {
+        &safe_caller
+    };
+    let short_id = &record.call_id[..record.call_id.len().min(8)];
+    let filename = format!("{ts}_{caller_part}_{short_id}.md");
+    let target = calls_dir.join(&filename);
+    let body = render_transcript_markdown(record);
+    let tmp = calls_dir.join(format!(
+        ".transcript.tmp.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)?;
+    if let Err(err) = f.write_all(body.as_bytes()).and_then(|()| f.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    drop(f);
+    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    if let Err(err) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(format!("calls/{filename}"))
+}
+
 /// Persist transcript + shared Call Summary outbox message.
 /// Returns `Ok(Some(message_id))` when a summary was written, or `Ok(None)` if
 /// the call ended with no conversation turns or delegated tasks.
@@ -507,28 +669,7 @@ fn transcript_matches_call_id(bytes: &[u8], call_id: &str) -> bool {
         .any(|line| line.trim() == expected_line)
 }
 
-fn write_transcript_in_pinned_dir(
-    dir_pin: &crate::lifecycle::ChamberDirPin,
-    record: &CallRecord,
-) -> Result<String> {
-    let calls_pin = dir_pin.open_or_create_child_dir_pin("calls")?;
-    dir_pin.verify_child_dir_pin(&calls_pin, "calls", "preparing voice call transcript")?;
-    let ts = record.started_at.format("%Y-%m-%dT%H-%M-%S");
-    let safe_caller = sanitize_slug(&record.caller);
-    let full_sanitized_id: String = record
-        .call_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect();
-    let short_id: String = full_sanitized_id.chars().take(8).collect();
-    let primary_name = format!("{ts}_{safe_caller}_{short_id}.md");
-    let fallback_name = format!("{ts}_{safe_caller}_{full_sanitized_id}.md");
-    let candidates: Vec<String> = if fallback_name == primary_name {
-        vec![primary_name]
-    } else {
-        vec![primary_name, fallback_name]
-    };
-
+fn render_transcript_markdown(record: &CallRecord) -> String {
     let mut doc = format!(
         "# Voice Call Transcript — {}\n\n- **Caller:** {}\n- **Started:** {}\n- **Duration:** {}\n- **Call ID:** {}\n\n",
         record.chamber_name,
@@ -579,6 +720,32 @@ fn write_transcript_in_pinned_dir(
             turn.text.trim()
         ));
     }
+    doc
+}
+
+fn write_transcript_in_pinned_dir(
+    dir_pin: &crate::lifecycle::ChamberDirPin,
+    record: &CallRecord,
+) -> Result<String> {
+    let calls_pin = dir_pin.open_or_create_child_dir_pin("calls")?;
+    dir_pin.verify_child_dir_pin(&calls_pin, "calls", "preparing voice call transcript")?;
+    let ts = record.started_at.format("%Y-%m-%dT%H-%M-%S");
+    let safe_caller = sanitize_slug(&record.caller);
+    let full_sanitized_id: String = record
+        .call_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    let short_id: String = full_sanitized_id.chars().take(8).collect();
+    let primary_name = format!("{ts}_{safe_caller}_{short_id}.md");
+    let fallback_name = format!("{ts}_{safe_caller}_{full_sanitized_id}.md");
+    let candidates: Vec<String> = if fallback_name == primary_name {
+        vec![primary_name]
+    } else {
+        vec![primary_name, fallback_name]
+    };
+
+    let doc = render_transcript_markdown(record);
 
     // For each candidate filename (8-char short ID first, then full-ID
     // fallback): inspect header prefix in O(1) (never failing on large

@@ -77,6 +77,12 @@ enum Commands {
     Restart,
     /// Show whether the global hub service is installed.
     Status,
+    /// Manage chambers (create, ls, status, start, stop, send, receive, log, export)
+    #[command(visible_alias = "ch")]
+    Chamber {
+        #[command(subcommand)]
+        action: cryochamber::hub::cli_chamber::ChamberAction,
+    },
     /// Manage access tokens for --public mode
     Token {
         #[command(subcommand)]
@@ -156,6 +162,7 @@ fn main() -> Result<()> {
         Commands::Stop => cmd_stop(),
         Commands::Restart => cmd_restart(),
         Commands::Status => cmd_status(),
+        Commands::Chamber { action } => cryochamber::hub::cli_chamber::run(action),
         Commands::Token { action } => cmd_token(action),
         Commands::Daemon { host, port, public } => cmd_daemon(host, port, public.then_some(true)),
     }
@@ -300,27 +307,53 @@ fn cmd_start(
     // announcing a newly minted token until installation succeeds so a clean
     // installation failure or verified rollback can undo the token without
     // printing stale credentials (Round 50 P3-1, Round 51 P2-2).
+    let v2_db_path = cryochamber::db::default_cryo_home()
+        .ok()
+        .map(|h| h.join("cryohub.db"));
+    let use_v2_sqlite_tokens = v2_db_path
+        .as_deref()
+        .is_some_and(cryochamber::hub::v2_db_is_authoritative_for_tokens);
     let mut foreground_token_receipt: Option<cryochamber::hub::auth::TokenMutationReceipt> = None;
+    let mut minted_v2_owner_token: Option<(std::path::PathBuf, String)> = None;
     let minted_token = if config.public {
         if let Err(e) = hub_lock.verify_config_dir_unchanged() {
             return Err(rollback_on_err(&mut start_guard, e));
         }
-        let tokens_path = hub_lock.pinned_config_dir().join("cryohub-tokens.json");
-        match cryochamber::hub::ensure_owner_token_with_receipt_cancellable_at(
-            &tokens_path,
-            std::time::Duration::from_secs(30),
-            || !foreground && cryochamber::process::is_mutation_cancelled(),
-        ) {
-            Ok(Some((tok, tok_receipt))) => {
-                if let Some(ref mut g) = start_guard {
-                    g.set_token_receipt(tok_receipt);
-                } else {
-                    foreground_token_receipt = Some(tok_receipt);
-                }
-                Some(tok)
+        if use_v2_sqlite_tokens {
+            let db_path = v2_db_path.clone().expect("checked v2 db path");
+            let db = match cryochamber::db::Db::open(&db_path) {
+                Ok(db) => db,
+                Err(e) => return Err(rollback_on_err(&mut start_guard, e)),
+            };
+            match db.get_active_owner_token() {
+                Ok(Some(_)) => None,
+                Ok(None) => match db.ensure_owner_token() {
+                    Ok(tok) => {
+                        minted_v2_owner_token = Some((db_path, tok.clone()));
+                        Some(tok)
+                    }
+                    Err(e) => return Err(rollback_on_err(&mut start_guard, e.into())),
+                },
+                Err(e) => return Err(rollback_on_err(&mut start_guard, e.into())),
             }
-            Ok(None) => None,
-            Err(e) => return Err(rollback_on_err(&mut start_guard, e)),
+        } else {
+            let tokens_path = hub_lock.pinned_config_dir().join("cryohub-tokens.json");
+            match cryochamber::hub::ensure_owner_token_with_receipt_cancellable_at(
+                &tokens_path,
+                std::time::Duration::from_secs(30),
+                || !foreground && cryochamber::process::is_mutation_cancelled(),
+            ) {
+                Ok(Some((tok, tok_receipt))) => {
+                    if let Some(ref mut g) = start_guard {
+                        g.set_token_receipt(tok_receipt);
+                    } else {
+                        foreground_token_receipt = Some(tok_receipt);
+                    }
+                    Some(tok)
+                }
+                Ok(None) => None,
+                Err(e) => return Err(rollback_on_err(&mut start_guard, e)),
+            }
         }
     } else {
         None
@@ -332,6 +365,15 @@ fn cmd_start(
         // announce a token from directory A while `serve()` reloads directory B
         // (Round 58 P2-4).
         if let Err(e) = hub_lock.verify_config_dir_unchanged() {
+            if let Some((ref db_path, ref tok)) = minted_v2_owner_token {
+                if let Err(re) = cryochamber::db::Db::open(db_path)
+                    .and_then(|db| Ok(db.delete_owner_token_if_matches(tok)?))
+                {
+                    return Err(e.context(format!(
+                        "also failed to roll back newly created SQLite owner token: {re:#}"
+                    )));
+                }
+            }
             if let Some(ref tok_receipt) = foreground_token_receipt {
                 if let Err(re) = cryochamber::hub::auth::rollback_token_mutation(tok_receipt) {
                     return Err(e.context(format!(
@@ -345,7 +387,11 @@ fn cmd_start(
         let pinned_tokens_path = hub_lock.pinned_config_dir().join("cryohub-tokens.json");
         let pinned_dir_id = hub_lock.pinned_config_dir_id();
         if let Some(token) = minted_token {
-            cryochamber::hub::announce_owner_token(&token);
+            if let Some((ref db_path, _)) = minted_v2_owner_token {
+                cryochamber::hub::announce_owner_token_at(&token, db_path);
+            } else {
+                cryochamber::hub::announce_owner_token(&token);
+            }
         }
         // Release the transaction lock before blocking in the HTTP server so
         // in-daemon Console Settings updates (`POST /api/config`) can acquire it.
@@ -361,12 +407,37 @@ fn cmd_start(
         ));
     }
 
+    let rollback_v2_token_if_minted =
+        |v2_minted: &Option<(std::path::PathBuf, String)>| -> Result<()> {
+            if let Some((ref db_path, ref tok)) = v2_minted {
+                let db = cryochamber::db::Db::open(db_path)?;
+                let _ = db.delete_owner_token_if_matches(tok)?;
+            }
+            Ok(())
+        };
+    let rollback_on_err = |guard: &mut Option<cryochamber::hub::config::HubStartRollbackGuard>,
+                           v2_minted: &Option<(std::path::PathBuf, String)>,
+                           err: anyhow::Error|
+     -> anyhow::Error {
+        let mut err = rollback_on_err(guard, err);
+        if let Err(rb_err) = rollback_v2_token_if_minted(v2_minted) {
+            err = err.context(format!(
+                "also failed to roll back newly created SQLite owner token: {rb_err:#}"
+            ));
+        }
+        err
+    };
+
     let exe = match std::env::current_exe().context("Failed to resolve cryohub executable path") {
         Ok(exe) => exe,
-        Err(e) => return Err(rollback_on_err(&mut start_guard, e)),
+        Err(e) => return Err(rollback_on_err(&mut start_guard, &minted_v2_owner_token, e)),
     };
     if let Err(e) = std::fs::create_dir_all(&service_dir) {
-        return Err(rollback_on_err(&mut start_guard, e.into()));
+        return Err(rollback_on_err(
+            &mut start_guard,
+            &minted_v2_owner_token,
+            e.into(),
+        ));
     }
     // The installed unit re-invokes this binary. The mode is persisted in
     // cryohub.toml, but pass it explicitly too so the unit is self-describing.
@@ -378,14 +449,18 @@ fn cmd_start(
     let log_path = cryochamber::hub::paths::hub_log_path();
     if let Some(parent) = log_path.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
-            return Err(rollback_on_err(&mut start_guard, e.into()));
+            return Err(rollback_on_err(
+                &mut start_guard,
+                &minted_v2_owner_token,
+                e.into(),
+            ));
         }
     }
     if let Err(e) = check_cancelled() {
-        return Err(rollback_on_err(&mut start_guard, e));
+        return Err(rollback_on_err(&mut start_guard, &minted_v2_owner_token, e));
     }
     if let Err(e) = hub_lock.verify_config_dir_unchanged() {
-        return Err(rollback_on_err(&mut start_guard, e));
+        return Err(rollback_on_err(&mut start_guard, &minted_v2_owner_token, e));
     }
     let rollback_service_install = |mut err: anyhow::Error,
                                     receipt: Option<
@@ -397,11 +472,12 @@ fn cmd_start(
                                     mut start_guard: Option<
         cryochamber::hub::config::HubStartRollbackGuard,
     >,
-                                    minted_token: Option<String>|
+                                    minted_token: Option<String>,
+                                    minted_v2_owner_token: Option<(std::path::PathBuf, String)>|
      -> anyhow::Error {
         let _suppress = cryochamber::process::enter_rollback_cancel_suppress();
         if cryochamber::service::is_clean_install_error(&err) {
-            return rollback_on_err(&mut start_guard, err);
+            return rollback_on_err(&mut start_guard, &minted_v2_owner_token, err);
         }
         if cryochamber::service::is_shutdown_in_progress_error(&err) {
             if let Some(ref mut snap) = service_snap {
@@ -451,6 +527,11 @@ fn cmd_start(
                         "also failed to restore cryohub-tokens.json before service rollback: {tok_rb_err:#}"
                     ));
                 }
+            }
+            if let Err(tok_rb_err) = rollback_v2_token_if_minted(&minted_v2_owner_token) {
+                err = err.context(format!(
+                    "also failed to roll back SQLite owner token before service rollback: {tok_rb_err:#}"
+                ));
             }
             let abs_cfg_path = if prior_cfg_path.is_absolute() {
                 prior_cfg_path.clone()
@@ -510,22 +591,30 @@ fn cmd_start(
                 None,
             ) {
                 Ok(cryochamber::service::ServiceRestoreOutcome::Removed) => {
-                    rollback_on_err(&mut start_guard, err)
+                    rollback_on_err(&mut start_guard, &minted_v2_owner_token, err)
                 }
                 Ok(other) => {
-                    announce_minted_token_if_still_active(
-                        &hub_lock.pinned_config_dir().join("cryohub-tokens.json"),
-                        minted_token.as_deref(),
-                    );
+                    if let Some((ref db_path, ref tok)) = minted_v2_owner_token {
+                        announce_minted_v2_token_if_still_active(db_path, tok);
+                    } else {
+                        announce_minted_token_if_still_active(
+                            &hub_lock.pinned_config_dir().join("cryohub-tokens.json"),
+                            minted_token.as_deref(),
+                        );
+                    }
                     err.context(format!(
                         "newly created OS service rollback ended in {other:?}; preserved startup state"
                     ))
                 }
                 Err(svc_rb_err) => {
-                    announce_minted_token_if_still_active(
-                        &hub_lock.pinned_config_dir().join("cryohub-tokens.json"),
-                        minted_token.as_deref(),
-                    );
+                    if let Some((ref db_path, ref tok)) = minted_v2_owner_token {
+                        announce_minted_v2_token_if_still_active(db_path, tok);
+                    } else {
+                        announce_minted_token_if_still_active(
+                            &hub_lock.pinned_config_dir().join("cryohub-tokens.json"),
+                            minted_token.as_deref(),
+                        );
+                    }
                     err.context(format!(
                         "also failed to remove newly created OS service: {svc_rb_err:#}"
                     ))
@@ -574,6 +663,7 @@ fn cmd_start(
                 service_snap,
                 start_guard,
                 minted_token,
+                minted_v2_owner_token,
             ));
         }
     };
@@ -602,6 +692,7 @@ fn cmd_start(
             service_snap,
             start_guard,
             minted_token,
+            minted_v2_owner_token,
         ));
     }
     let pinned_cfg_path = hub_lock.pinned_config_path();
@@ -611,8 +702,15 @@ fn cmd_start(
     // cancellation + dir + config checks BEFORE printing success so a
     // concurrent change or signal during the token-lock wait rolls back
     // cleanly (Round 68 P3-6, Round 69 P3-3, Round 69 P3-4).
-    let confirmed_minted_token =
-        reconfirm_minted_owner_token(&pinned_tokens_path, minted_token.as_deref());
+    let confirmed_minted_token = if let Some((ref db_path, ref tok)) = minted_v2_owner_token {
+        Some(
+            cryochamber::db::Db::open(db_path)
+                .and_then(|db| Ok(db.get_active_owner_token()?))
+                .map(|cur| cur.as_deref() == Some(tok.as_str())),
+        )
+    } else {
+        reconfirm_minted_owner_token(&pinned_tokens_path, minted_token.as_deref())
+    };
     if minted_token.is_some() {
         if let Err(post_tok_err) = verify_post_install_unchanged() {
             return Err(rollback_service_install(
@@ -621,11 +719,16 @@ fn cmd_start(
                 service_snap,
                 start_guard,
                 minted_token,
+                minted_v2_owner_token,
             ));
         }
     }
     if let Some(status) = confirmed_minted_token {
-        emit_reconfirmed_owner_token(&pinned_tokens_path, minted_token.as_deref(), status);
+        if let Some((ref db_path, ref tok)) = minted_v2_owner_token {
+            emit_reconfirmed_owner_token_at(db_path, Some(tok.as_str()), status);
+        } else {
+            emit_reconfirmed_owner_token(&pinned_tokens_path, minted_token.as_deref(), status);
+        }
     }
     drop(hub_lock);
     let actual_log = cryochamber::service::stdio_log_path(SERVICE_LABEL, &service_dir, &log_path);
@@ -665,24 +768,39 @@ fn emit_reconfirmed_owner_token(
     minted: Option<&str>,
     status: Result<bool>,
 ) {
+    emit_reconfirmed_owner_token_at(tokens_path, minted, status);
+}
+
+fn emit_reconfirmed_owner_token_at(
+    store_path: &std::path::Path,
+    minted: Option<&str>,
+    status: Result<bool>,
+) {
     let Some(token) = minted else {
         return;
     };
     match status {
-        Ok(true) => cryochamber::hub::announce_owner_token(token),
+        Ok(true) => cryochamber::hub::announce_owner_token_at(token, store_path),
         Ok(false) => {
             println!(
                 "Note: {} changed during service installation; run `cryohub token owner` to inspect the active owner token.",
-                tokens_path.display()
+                store_path.display()
             );
         }
         Err(e) => {
             println!(
                 "Note: could not reconfirm owner token in {} after installation ({e:#}); run `cryohub token owner` to verify.",
-                tokens_path.display()
+                store_path.display()
             );
         }
     }
+}
+
+fn announce_minted_v2_token_if_still_active(db_path: &std::path::Path, minted: &str) {
+    let status = cryochamber::db::Db::open(db_path)
+        .and_then(|db| Ok(db.get_active_owner_token()?))
+        .map(|cur| cur.as_deref() == Some(minted));
+    emit_reconfirmed_owner_token_at(db_path, Some(minted), status);
 }
 
 fn announce_minted_token_if_still_active(tokens_path: &std::path::Path, minted: Option<&str>) {
@@ -765,18 +883,32 @@ fn cmd_restart() -> Result<()> {
         // ownerless invite store that cannot add an owner fails cleanly without
         // stopping a healthy running daemon (Round 67 P2-13, Round 68 P2-19).
         if effective.public {
-            let tokens_path = svc.config_root.join("cryo").join("cryohub-tokens.json");
-            cryochamber::hub::auth::preflight_owner_provisioning_feasible_cancellable(
-                &tokens_path,
-                std::time::Duration::from_secs(5),
-                cryochamber::process::is_mutation_cancelled,
-            )
-            .with_context(|| {
-                format!(
-                    "Failed to validate Cryohub token store / owner provisioning feasibility at {} before restarting public service",
-                    tokens_path.display()
+            let v2_db_path = cryochamber::db::default_cryo_home()
+                .ok()
+                .map(|h| h.join("cryohub.db"));
+            if let Some(ref db_path) =
+                v2_db_path.filter(|p| cryochamber::hub::v2_db_is_authoritative_for_tokens(p))
+            {
+                let _ = cryochamber::db::Db::open(db_path).with_context(|| {
+                    format!(
+                        "Failed to open Cryohub SQLite database at {} before restarting public service",
+                        db_path.display()
+                    )
+                })?;
+            } else {
+                let tokens_path = svc.config_root.join("cryo").join("cryohub-tokens.json");
+                cryochamber::hub::auth::preflight_owner_provisioning_feasible_cancellable(
+                    &tokens_path,
+                    std::time::Duration::from_secs(5),
+                    cryochamber::process::is_mutation_cancelled,
                 )
-            })?;
+                .with_context(|| {
+                    format!(
+                        "Failed to validate Cryohub token store / owner provisioning feasibility at {} before restarting public service",
+                        tokens_path.display()
+                    )
+                })?;
+            }
             hub_lock.verify_config_dir_unchanged()?;
         }
         Ok(())
@@ -876,6 +1008,75 @@ fn unwrap_mutation<T>(result: Result<T, cryochamber::hub::auth::MutateError>) ->
 
 fn cmd_token(action: TokenAction) -> Result<()> {
     use cryochamber::hub::{auth::AuthCtx, tokens};
+
+    // When a v2 SQLite DB is authoritative under CRYO_HOME, operate directly on
+    // SQLite so CLI token operations stay 100% consistent with Cryohub v2.
+    if let Ok(cryo_home) = cryochamber::db::default_cryo_home() {
+        let db_path = cryo_home.join("cryohub.db");
+        if cryochamber::hub::v2_db_is_authoritative_for_tokens(&db_path) {
+            let db = cryochamber::db::Db::open(&db_path)?;
+            match action {
+                TokenAction::Owner => {
+                    let token = db.ensure_owner_token()?;
+                    println!("{token}");
+                    eprintln!("Owner token stored in {}", db_path.display());
+                }
+                TokenAction::Create {
+                    name,
+                    chambers,
+                    access,
+                } => {
+                    let access: tokens::InviteAccess = access.parse()?;
+                    let mut resolved = Vec::with_capacity(chambers.len());
+                    for ch_ref in &chambers {
+                        let decoded = cryochamber::hub::auth::decode_chamber_id(ch_ref);
+                        let rec = db.resolve_chamber(&decoded)?.ok_or_else(|| {
+                            anyhow::anyhow!("chamber '{ch_ref}' not found in cryohub.db")
+                        })?;
+                        if !resolved.contains(&rec.id) {
+                            resolved.push(rec.id);
+                        }
+                    }
+                    let (rec, raw_token) = db.create_invite(&name, &resolved, access)?;
+                    println!("token: {raw_token}");
+                    println!("access: {}", rec.role);
+                    println!("link fragment: #invite={raw_token}");
+                }
+                TokenAction::List => {
+                    let invites = db.list_invites(true)?;
+                    if invites.is_empty() {
+                        println!("(no invites)");
+                        return Ok(());
+                    }
+                    println!("NAME\tACCESS\tSTATUS\tCHAMBERS\tCREATED\tREVOKED");
+                    for i in invites {
+                        let status = if i.revoked_at.is_some() {
+                            "revoked"
+                        } else {
+                            "active"
+                        };
+                        println!(
+                            "{}\t{}\t{}\t{}\t{}\t{}",
+                            i.name,
+                            i.role,
+                            status,
+                            i.chambers.join(","),
+                            i.created_at,
+                            i.revoked_at.as_deref().unwrap_or("-")
+                        );
+                    }
+                }
+                TokenAction::Revoke { name } => {
+                    anyhow::ensure!(
+                        db.revoke_invite_by_name(&name)?,
+                        "no active invite named '{name}'"
+                    );
+                    println!("revoked {name}");
+                }
+            }
+            return Ok(());
+        }
+    }
 
     // Go through `AuthCtx` rather than load/mutate/save by hand, so the CLI
     // gets the same transaction as the API: the change is persisted before it

@@ -124,6 +124,9 @@ enum Tick {
     /// evicted is gone; the client is told to refetch rather than left
     /// believing it is current.
     Resync,
+    /// Hub is shutting down; close the SSE response immediately so graceful
+    /// shutdown never hangs waiting on idle EventSource connections.
+    Shutdown,
 }
 
 /// One SSE stream per client. An invite only sees events for the chambers its
@@ -157,13 +160,23 @@ pub async fn get_events(
     };
     let rx = app.tx.subscribe();
     let initial_rings: Vec<Tick> = if is_owner_stream {
-        let app_for_scan = app.clone();
-        tokio::task::spawn_blocking(move || collect_initial_ringing_calls(&app_for_scan))
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(ev, target)| Tick::InitialCallRing(Box::new(ev), target))
-            .collect()
+        if let Some(v2) = app.v2() {
+            v2.db
+                .run_blocking(|db| Ok(crate::hub::v2::collect_initial_ringing_calls_v2(db)))
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|ev| Tick::Event(Box::new(ev)))
+                .collect()
+        } else {
+            let app_for_scan = app.clone();
+            tokio::task::spawn_blocking(move || collect_initial_ringing_calls(&app_for_scan))
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(ev, target)| Tick::InitialCallRing(Box::new(ev), target))
+                .collect()
+        }
     } else {
         Vec::new()
     };
@@ -176,22 +189,23 @@ pub async fn get_events(
     // the initial connect free of an extra check that the guard just did.
     interval.reset();
     let reauth = IntervalStream::new(interval).map(|_| Tick::Reauth);
+    let mut shutdown_rx = app.subscribe_shutdown();
+    let shutdown_stream = tokio_stream::wrappers::WatchStream::new(shutdown_rx.clone())
+        .filter(|&done| done)
+        .map(|_| Tick::Shutdown);
     let scope_for_end = std::sync::Arc::new(scope);
     let scope = scope_for_end.clone();
     // Deduplicate active CallRing IDs per SSE connection so an initial snapshot
     // ring followed closely by the watcher's first broadcast never rings twice.
     let mut active_ring_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let app_for_validate = app.clone();
-    // `take_while` ends the response the first time the credential no longer
-    // resolves — on the next event, or on the next re-auth tick if idle. The
-    // client sees EOF, reconnects, and is told 401.
-    // Revalidate EVERY queued `CallRing` (both initial snapshot AND live
-    // broadcast) against active unarchived index membership, reset marker,
-    // generation, and live ringing state right before emission, keeping the
-    // UTC expiry check LAST (Round 84 P2-8, Round 85 P2-12, P2-13).
+    // `take_while` ends the response immediately on hub shutdown or the first
+    // time the credential no longer resolves — on the next event, or on the
+    // next re-auth tick if idle.
+    let _ = &mut shutdown_rx;
     let stream = tokio_stream::iter(initial_rings)
-        .chain(events.merge(reauth))
-        .take_while(move |_| scope_for_end.still_authorized())
+        .chain(events.merge(reauth).merge(shutdown_stream))
+        .take_while(move |tick| !matches!(tick, Tick::Shutdown) && scope_for_end.still_authorized())
         .then(move |tick| {
             let app = app_for_validate.clone();
             async move {
@@ -217,21 +231,30 @@ pub async fn get_events(
                         {
                             let cid = chamber_id.clone();
                             let rid = request_id.clone();
-                            let ok = tokio::task::spawn_blocking(move || {
-                                let Some((path, entry)) = app.resolve(&cid) else {
-                                    return false;
-                                };
-                                if entry.archived {
-                                    return false;
-                                }
-                                let Some(target) = RingNotificationTarget::capture(&path, &rid)
-                                else {
-                                    return false;
-                                };
-                                target.is_eligible_in_app(&app, &cid)
-                            })
-                            .await
-                            .unwrap_or(false);
+                            let ok = if let Some(v2) = app.v2() {
+                                v2.db
+                                    .run_blocking(move |db| {
+                                        Ok(crate::hub::v2::is_call_still_ringing_v2(db, &cid, &rid))
+                                    })
+                                    .await
+                                    .unwrap_or(false)
+                            } else {
+                                tokio::task::spawn_blocking(move || {
+                                    let Some((path, entry)) = app.resolve(&cid) else {
+                                        return false;
+                                    };
+                                    if entry.archived {
+                                        return false;
+                                    }
+                                    let Some(target) = RingNotificationTarget::capture(&path, &rid)
+                                    else {
+                                        return false;
+                                    };
+                                    target.is_eligible_in_app(&app, &cid)
+                                })
+                                .await
+                                .unwrap_or(false)
+                            };
                             ok.then_some(Tick::Event(event))
                         } else {
                             Some(Tick::Event(event))
@@ -246,7 +269,7 @@ pub async fn get_events(
             let event = match tick {
                 Tick::Event(event) => *event,
                 Tick::InitialCallRing(event, _) => *event,
-                Tick::Reauth => return None,
+                Tick::Reauth | Tick::Shutdown => return None,
                 Tick::Resync => {
                     active_ring_ids.clear();
                     return Some(Ok(Event::default().event("resync").data("{}")));

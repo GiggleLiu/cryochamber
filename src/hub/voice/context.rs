@@ -47,6 +47,10 @@ const BLOCKED_EXACT_NAMES: &[&str] = &[
     "cryohub-tokens.json",
     "cryohub-voice.toml",
     "cryohub-push.json",
+    "cryohub.db",
+    "cryohub.db-wal",
+    "cryohub.db-shm",
+    "hub.sock",
     "zuliprc",
     ".env",
     ".npmrc",
@@ -84,16 +88,22 @@ pub struct ProjectRoot {
 /// read through attached `project_dirs` even if a `project_dir` overlaps the
 /// chamber directory itself.
 const PRIVATE_CHAMBER_TOP_LEVEL: &[&str] = &[
+    "agents.md",
+    "agent.log",
     "plan.md",
     "notes.md",
     "todo.json",
     "timer.json",
     "cryo.log",
     "cryo-agent.log",
+    "cryohub.db",
+    "cryohub.db-wal",
+    "cryohub.db-shm",
     "messages",
     "calls",
     "history",
     ".cryo",
+    ".cryo-v1-backup",
 ];
 
 #[derive(Debug, Clone)]
@@ -190,6 +200,170 @@ impl ProjectContext {
         (!self.include_private_chamber_docs).then_some(self.canonical_chamber_dir.as_path())
     }
 
+    /// Cryohub v2 variant of [`Self::build_hot_brief`] reading live chamber
+    /// status, pending TODOs, and recent room history directly from SQLite.
+    ///
+    /// Guests (`include_private_chamber_docs == false`) NEVER receive
+    /// `AGENTS.md`, `TODOs`, `agent.log`, or private `call_request` cards.
+    pub fn build_hot_brief_v2(
+        &self,
+        db: &crate::db::Db,
+        chamber_id: &str,
+        include_private_chamber_docs: bool,
+    ) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("# Project Room: {}\n\n", self.chamber_name));
+
+        if include_private_chamber_docs {
+            if let Ok(Some(chamber)) = db.get_chamber(chamber_id) {
+                let latest = db.latest_session(chamber_id).ok().flatten();
+                let todos = db.list_todos(chamber_id).unwrap_or_default();
+                let mut status_lines = vec![format!(
+                    "- State: {} (agent_cmd: {})",
+                    chamber.status.as_str(),
+                    chamber.agent_cmd
+                )];
+                if let Some(ref s) = latest {
+                    status_lines.push(format!(
+                        "- Latest session: #{} ({})",
+                        s.session_num,
+                        s.status.as_str()
+                    ));
+                    if let Some(ref sum) = s.summary {
+                        if !sum.trim().is_empty() {
+                            status_lines.push(format!(
+                                "- Last summary: {}",
+                                truncate_chars(sum.trim(), 240)
+                            ));
+                        }
+                    }
+                }
+                let pending: Vec<_> = todos
+                    .iter()
+                    .filter(|t| {
+                        matches!(
+                            t.status,
+                            crate::db::todos::TodoStatus::Pending
+                                | crate::db::todos::TodoStatus::Claimed
+                        )
+                    })
+                    .take(8)
+                    .collect();
+                if !pending.is_empty() {
+                    status_lines.push("- Open TODOs:".into());
+                    for t in pending {
+                        let mark = if t.status == crate::db::todos::TodoStatus::Claimed {
+                            "~"
+                        } else {
+                            " "
+                        };
+                        status_lines.push(format!(
+                            "  - #{}: [{}] {} (at: {})",
+                            t.seq_id,
+                            mark,
+                            truncate_chars(&t.text, 120),
+                            t.due_at.as_deref().unwrap_or("unscheduled")
+                        ));
+                    }
+                }
+                out.push_str("## Live Chamber Status\n");
+                out.push_str(&status_lines.join("\n"));
+                out.push_str("\n\n");
+            }
+
+            let instructions = crate::hub::v2::read_instructions_file(&self.chamber_dir);
+            if !instructions.trim().is_empty() {
+                out.push_str("## Chamber Instructions (AGENTS.md)\n");
+                out.push_str(&truncate_chars(instructions.trim(), 3_000));
+                out.push_str("\n\n");
+            }
+        }
+
+        if let Ok(msgs) = db.list_messages(chamber_id, Some(12)) {
+            let mut recent_lines = Vec::new();
+            for m in msgs.iter().rev() {
+                if !include_private_chamber_docs
+                    && m.kind == crate::db::messages::MessageKind::CallRequest
+                {
+                    continue;
+                }
+                recent_lines.push(format!(
+                    "- [{}] {}: {}",
+                    m.created_at,
+                    m.from_name,
+                    truncate_chars(m.body.trim(), 300)
+                ));
+                if recent_lines.len() >= 8 {
+                    break;
+                }
+            }
+            recent_lines.reverse();
+            if !recent_lines.is_empty() {
+                out.push_str("## Recent Room Timeline\n");
+                out.push_str(&truncate_chars(&recent_lines.join("\n"), 2_500));
+                out.push_str("\n\n");
+            }
+        }
+
+        if self.roots.is_empty() {
+            if include_private_chamber_docs {
+                out.push_str(
+                    "## Attached Project Codebases\nNone attached yet. You can still discuss the chamber instructions and room history, or search the web.\n",
+                );
+            } else {
+                out.push_str(
+                    "## Attached Project Codebases\nNone attached yet. You can still discuss the recent room history or search the web.\n",
+                );
+            }
+        } else {
+            out.push_str("## Attached Project Codebases (Read-Only)\n");
+            let per_root_doc = (4_500 / self.roots.len()).max(1_000);
+            for pr in &self.roots {
+                out.push_str(&format!("\n### Codebase: {}\n", pr.label));
+                let allow_git = include_private_chamber_docs
+                    && !is_inside_hub_config_dir(&pr.root)
+                    && !self.private_chamber_guard().is_some_and(|chamber| {
+                        pr.root == chamber
+                            || chamber.starts_with(&pr.root)
+                            || pr.root.starts_with(chamber)
+                    });
+                if allow_git {
+                    if let Some(git_summary) = read_git_snapshot(&pr.root) {
+                        out.push_str(&format!("#### Git Snapshot\n{git_summary}\n\n"));
+                    }
+                }
+                for doc in ["README.md", "CLAUDE.md", "AGENTS.md"] {
+                    if let Ok(Some((_, resolved))) = check_contained_file(
+                        pr,
+                        Path::new(doc),
+                        false,
+                        self.private_chamber_guard(),
+                    ) {
+                        if let Some(txt) = read_trimmed_file(&resolved, per_root_doc / 2) {
+                            out.push_str(&format!("#### {doc}\n{txt}\n\n"));
+                        }
+                    }
+                }
+                let tree = walk_tree_entries(
+                    &pr.root,
+                    &pr.root,
+                    3,
+                    MAX_TREE_ENTRIES / self.roots.len(),
+                    self.private_chamber_guard(),
+                );
+                if !tree.is_empty() {
+                    out.push_str("#### File Map\n");
+                    for entry in tree {
+                        out.push_str(&format!("- {entry}\n"));
+                    }
+                    out.push('\n');
+                }
+            }
+        }
+
+        truncate_chars(&out, MAX_HOT_BRIEF_CHARS)
+    }
+
     /// Build the Tier 1 Hot Project Brief loaded into the realtime model's
     /// system instructions when the call connects.
     ///
@@ -207,7 +381,13 @@ impl ProjectContext {
                 out.push_str("\n\n");
             }
 
-            if let Some(plan) = read_trimmed_file(&self.chamber_dir.join("plan.md"), 3_000) {
+            if let Some(instructions) =
+                read_trimmed_file(&self.chamber_dir.join("AGENTS.md"), 3_000)
+            {
+                out.push_str("## Chamber Instructions (AGENTS.md)\n");
+                out.push_str(&instructions);
+                out.push_str("\n\n");
+            } else if let Some(plan) = read_trimmed_file(&self.chamber_dir.join("plan.md"), 3_000) {
                 out.push_str("## Chamber Plan (plan.md)\n");
                 out.push_str(&plan);
                 out.push_str("\n\n");

@@ -781,11 +781,20 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
                 <UserPlus />
               </button>
               <button
-                className="icon-btn"
-                aria-label={t('conv.controls')}
+                className="icon-btn icon-btn-with-badge"
+                aria-label={
+                  (chamber.openFeedbackCount ?? 0) > 0
+                    ? t('conv.controlsWithFeedback', { count: chamber.openFeedbackCount! })
+                    : t('conv.controls')
+                }
                 onClick={() => setSheet('controls')}
               >
                 <Dots />
+                {(chamber.openFeedbackCount ?? 0) > 0 && (
+                  <span className="icon-btn-badge" aria-hidden="true">
+                    {chamber.openFeedbackCount! > 9 ? '9+' : chamber.openFeedbackCount}
+                  </span>
+                )}
               </button>
             </>
           )}
