@@ -471,8 +471,10 @@
 .message-body .katex-display {
   display: block;
   margin: 0.85em 0;
-  padding: 0.4rem 0;
+  /* Tall glyphs can extend beyond KaTeX's line box. */
+  padding-block: 0.55em;
   overflow-x: auto;
+  overflow-y: hidden;
   overscroll-behavior-x: contain;
   -webkit-overflow-scrolling: touch;
   text-align: center;
