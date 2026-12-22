@@ -74,7 +74,7 @@ export interface VoiceCallbacks {
   onLevel(source: 'mic' | 'agent', level: number): void
   onWarning(message: string): void
   onError(message: string): void
-  onSummaryReady(messageId: string, reason?: string): void
+  onSummaryReady(messageId: string, reason?: string, privateHistory?: boolean): void
   onClosed(): void
 }
 
@@ -904,6 +904,7 @@ export class VoiceSession {
             this.cb.onSummaryReady(
               msg.message_id,
               typeof msg.reason === 'string' ? msg.reason : undefined,
+              msg.private_history === true,
             )
           }
         }

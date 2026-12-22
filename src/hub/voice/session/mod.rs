@@ -877,15 +877,12 @@ pub async fn run_voice_session(
                         }
                     }
                     ProviderEvent::ToolCalls(calls) => {
-                        let tool_summary: Vec<String> = calls
-                            .iter()
-                            .map(|c| {
-                                format!("{}({})", c.name, truncate_chars(c.arguments.trim(), 120))
-                            })
-                            .collect();
+                        // Log tool names only — never raw arguments — so private
+                        // visitor queries, cards, or feedback never land in daemon logs.
+                        let tool_names: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
                         eprintln!(
                             "[voice:{short_id}] room={chamber_name} tool_calls=[{}]",
-                            tool_summary.join(", ")
+                            tool_names.join(", ")
                         );
                         pending_user.flush_if_pending(
                             &mut record,
@@ -1175,12 +1172,18 @@ pub async fn run_voice_session(
             )
             .await
             {
-                Ok(Some(cid)) if client_alive => Some(
-                    json!({ "type": "summary_ready", "message_id": cid, "reason": exit_reason }),
-                ),
-                Ok(_) if client_alive => Some(
-                    json!({ "type": "summary_ready", "message_id": "", "reason": exit_reason }),
-                ),
+                Ok(Some(cid)) if client_alive => Some(json!({
+                    "type": "summary_ready",
+                    "message_id": cid,
+                    "private_history": true,
+                    "reason": exit_reason,
+                })),
+                Ok(_) if client_alive => Some(json!({
+                    "type": "summary_ready",
+                    "message_id": "",
+                    "private_history": true,
+                    "reason": exit_reason,
+                })),
                 Ok(_) => None,
                 Err(err) => {
                     eprintln!(

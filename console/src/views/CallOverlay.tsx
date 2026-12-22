@@ -112,6 +112,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   const sessionRef = useRef<VoiceSession | null>(null)
   const userHungUpRef = useRef(false)
   const hasErrorRef = useRef(false)
+  const privateHistoryRef = useRef(false)
   const cardsOpenRef = useRef(cardsOpen)
   cardsOpenRef.current = cardsOpen
   const stateRef = useRef({ noteOpen, cardsOpen, phase, error, notice, confirmEnd })
@@ -213,6 +214,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
     }
     userHungUpRef.current = false
     hasErrorRef.current = false
+    privateHistoryRef.current = false
     setMuted(false)
     setRecorded(true)
     setPrivateHistory(false)
@@ -241,6 +243,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
         if (cancelled) return
         setCanAct(info.canAct)
         setRecorded(info.recorded)
+        privateHistoryRef.current = info.privateHistory === true
         setPrivateHistory(info.privateHistory === true)
         setMaxSecs(info.maxSecs)
         callStartedAt = Date.now()
@@ -284,7 +287,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
         hasErrorRef.current = true
         setError({ raw: msg })
       },
-      onSummaryReady: (messageId, reason) => {
+      onSummaryReady: (messageId, reason, summaryPrivate) => {
         if (cancelled) return
         freezeElapsed()
         session.dispose()
@@ -294,8 +297,15 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
         }
         setPhase('ended')
         const savedSummary = messageId !== ''
+        const isPrivate = summaryPrivate === true || privateHistoryRef.current
         if (isDurationLimitReason(reason) && !hasErrorRef.current) {
-          setNotice({ key: savedSummary ? 'call.timeLimitNotice' : 'call.timeLimitPrivate' })
+          setNotice({
+            key: savedSummary
+              ? isPrivate
+                ? 'call.timeLimitSavedPrivate'
+                : 'call.timeLimitNotice'
+              : 'call.timeLimitPrivate',
+          })
           return
         }
         // Unexpected server/provider disconnect: keep the overlay up with the
@@ -306,13 +316,17 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
             reason && reason !== 'client hangup'
               ? {
                   key: savedSummary
-                    ? 'call.disconnectedWithReason'
+                    ? isPrivate
+                      ? 'call.disconnectedSavedPrivateWithReason'
+                      : 'call.disconnectedWithReason'
                     : 'call.disconnectedPrivateWithReason',
                   vars: { reason },
                 }
               : {
                   key: savedSummary
-                    ? 'call.disconnectedUnexpected'
+                    ? isPrivate
+                      ? 'call.disconnectedSavedPrivateUnexpected'
+                      : 'call.disconnectedUnexpected'
                     : 'call.disconnectedPrivateUnexpected',
                 },
           )

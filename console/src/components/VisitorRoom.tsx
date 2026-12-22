@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { isUnauthorized, type ChamberMessage } from '../api/types'
-import { useAppStore } from '../store/appStore'
+import { useAppStore, useHubCapabilities } from '../store/appStore'
 import { useI18n } from '../lib/i18n'
 import { CallSummaryCard } from './CallSummaryCard'
 import { Phone } from './Icon'
@@ -43,51 +43,79 @@ export function VisitorRoom({
 }) {
   const { t } = useI18n()
   const client = useAppStore((s) => s.client)
+  const caps = useHubCapabilities(chamberId)
+  const historySupported = caps?.visitor_call_history === true
   const [sentNotes, setSentNotes] = useState<SubmittedNote[]>([])
   const [myCalls, setMyCalls] = useState<ChamberMessage[]>([])
   const [callsLoading, setCallsLoading] = useState(false)
   const [callsError, setCallsError] = useState(false)
   const prevActiveCallRef = useRef(activeCallHere)
+  const myCallsCountRef = useRef(0)
   const reqSeqRef = useRef(0)
 
-  const loadMyCalls = useCallback(async () => {
-    const fn = client?.chamberMyCalls
-    if (!fn) {
-      setMyCalls([])
-      setCallsLoading(false)
+  const loadMyCalls = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      const fn = client?.chamberMyCalls
+      if (!historySupported || !fn) {
+        myCallsCountRef.current = 0
+        setMyCalls([])
+        setCallsLoading(false)
+        setCallsError(false)
+        return 0
+      }
+      const seq = ++reqSeqRef.current
+      if (!opts?.silent) setCallsLoading(true)
       setCallsError(false)
-      return
-    }
-    const seq = ++reqSeqRef.current
-    setCallsLoading(true)
-    setCallsError(false)
-    try {
-      const list = await fn.call(client, chamberId)
-      if (reqSeqRef.current !== seq) return
-      setMyCalls(list)
-    } catch (e) {
-      if (reqSeqRef.current !== seq) return
-      if (isUnauthorized(e)) return
-      setCallsError(true)
-    } finally {
-      if (reqSeqRef.current === seq) setCallsLoading(false)
-    }
-  }, [client, chamberId])
+      try {
+        const list = await fn.call(client, chamberId)
+        if (reqSeqRef.current !== seq) return myCallsCountRef.current
+        myCallsCountRef.current = list.length
+        setMyCalls(list)
+        return list.length
+      } catch (e) {
+        if (reqSeqRef.current !== seq) return myCallsCountRef.current
+        if (isUnauthorized(e)) return myCallsCountRef.current
+        if (!opts?.silent) setCallsError(true)
+        return myCallsCountRef.current
+      } finally {
+        if (reqSeqRef.current === seq) setCallsLoading(false)
+      }
+    },
+    [client, chamberId, historySupported],
+  )
 
   useEffect(() => {
     setSentNotes([])
+    myCallsCountRef.current = 0
     setMyCalls([])
-    void loadMyCalls()
-  }, [chamberId, loadMyCalls])
+    if (historySupported) void loadMyCalls()
+  }, [chamberId, historySupported, loadMyCalls])
 
-  // Refresh the visitor's own call history automatically when their voice call ends.
+  // Refresh the visitor's own call history when their voice call ends, with
+  // bounded follow-up polls so slow remote summarization still lands cleanly.
   useEffect(() => {
     const wasActive = prevActiveCallRef.current
     prevActiveCallRef.current = activeCallHere
-    if (wasActive && !activeCallHere) {
-      void loadMyCalls()
+    if (!wasActive || activeCallHere || !historySupported) return
+    const baselineCount = myCallsCountRef.current
+    let cancelled = false
+    const timers: ReturnType<typeof setTimeout>[] = []
+    void loadMyCalls().then((count) => {
+      if (cancelled || count > baselineCount) return
+      for (const delayMs of [3_000, 8_000, 18_000]) {
+        timers.push(
+          setTimeout(() => {
+            if (cancelled || myCallsCountRef.current > baselineCount) return
+            void loadMyCalls({ silent: true })
+          }, delayMs),
+        )
+      }
+    })
+    return () => {
+      cancelled = true
+      for (const id of timers) clearTimeout(id)
     }
-  }, [activeCallHere, loadMyCalls])
+  }, [activeCallHere, historySupported, loadMyCalls])
 
   return (
     <div className="visitor-room">
@@ -151,9 +179,19 @@ export function VisitorRoom({
           )}
         </section>
 
-        {(voiceEnabled || myCalls.length > 0) && (
+        {historySupported && (voiceEnabled || myCalls.length > 0) && (
           <section className="visitor-room-calls" aria-label={t('visitor.callsHeading')}>
-            <h3 className="visitor-room-section-title">{t('visitor.callsHeading')}</h3>
+            <div className="visitor-calls-head">
+              <h3 className="visitor-room-section-title">{t('visitor.callsHeading')}</h3>
+              <button
+                type="button"
+                className="visitor-calls-refresh-btn"
+                disabled={callsLoading}
+                onClick={() => void loadMyCalls()}
+              >
+                {t('visitor.callsRefresh')}
+              </button>
+            </div>
             <p className="visitor-room-section-hint">{t('visitor.callsHint')}</p>
             {callsLoading && myCalls.length === 0 ? (
               <p className="visitor-room-section-hint">{t('common.loading')}</p>

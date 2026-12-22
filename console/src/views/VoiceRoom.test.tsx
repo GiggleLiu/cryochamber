@@ -1920,6 +1920,14 @@ describe('Agent-initiated calls UI', () => {
       // Tapping the center orb while speaking still triggers interrupt.
       await userEvent.click(screen.getByRole('button', { name: 'Interrupt agent' }))
       expect(interruptSpy).toHaveBeenCalledTimes(1)
+
+      // Nonempty private visitor call ID on duration limit must say saved to
+      // private call history, NEVER "Summary saved to the room".
+      act(() => {
+        capturedCallbacks?.onSummaryReady('call-vis-99', 'duration limit reached', true)
+      })
+      expect(screen.getByText(/Saved to your private call history/i)).toBeInTheDocument()
+      expect(screen.queryByText(/Summary saved to the room/i)).toBeNull()
       unmount()
     } finally {
       startSpy.mockRestore()
@@ -2003,12 +2011,13 @@ describe('Agent-initiated calls UI', () => {
       selfName: visitorCreds.name,
       hubRole: 'invite',
       hubAccess: 'visitor',
+      hubCapabilities: { visitor_isolated: true, visitor_call_history: true },
       voiceEnabled: true,
       client,
       chambers: [makeChamber()],
     })
 
-    render(<ConversationView chamberId="cham-a" />)
+    const { unmount } = render(<ConversationView chamberId="cham-a" />)
     expect(await screen.findByRole('heading', { name: 'Your calls' })).toBeInTheDocument()
     const pill = await screen.findByRole('button', { name: 'Expand summary for Voice call' })
     expect(pill).toHaveTextContent('1m 35s')
@@ -2025,6 +2034,23 @@ describe('Agent-initiated calls UI', () => {
       ),
     )
     expect(await screen.findByText(/Hello/)).toBeInTheDocument()
+    unmount()
+
+    // Older hub without `visitor_call_history` hides "Your calls" and skips `/my-calls`.
+    const legacyMyCalls = vi.fn(async () => [])
+    useAppStore.setState({
+      creds: visitorCreds,
+      selfName: visitorCreds.name,
+      hubRole: 'invite',
+      hubAccess: 'visitor',
+      hubCapabilities: { visitor_isolated: true },
+      voiceEnabled: true,
+      client: fakeClient({ chamberMyCalls: legacyMyCalls }),
+      chambers: [makeChamber()],
+    })
+    render(<ConversationView chamberId="cham-a" />)
+    expect(screen.queryByRole('heading', { name: 'Your calls' })).toBeNull()
+    expect(legacyMyCalls).not.toHaveBeenCalled()
   })
 
   test('compact call pill highlights TODOs, preserves focus on toggle, and Follow up in Chat uses date+time without auto-sending', async () => {

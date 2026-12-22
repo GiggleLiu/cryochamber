@@ -304,6 +304,12 @@ md.block.ruler.before('fence', 'math_block', (state, start, end, silent) => {
   let last = start
   let content = ''
   if (!includeEnv && first.length > openLen && first.endsWith(closeToken)) {
+    const firstClose = findClosingDelimiter(first, openLen, closeToken)
+    if (firstClose !== first.length - closeToken.length) {
+      // Multiple inline math expressions on one line (e.g. `\[x\] and \[y\]`):
+      // let the inline parser handle each expression separately.
+      return false
+    }
     content = first.slice(openLen, -closeToken.length)
   } else if (includeEnv && first.endsWith(closeToken)) {
     content = first

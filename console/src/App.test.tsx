@@ -417,6 +417,21 @@ describe('invite-link onboarding', () => {
     expect(useAppStore.getState().creds?.token).toBe(TOKEN)
 
     // Pasting a valid different invite hash prompts again; confirming switches cleanly.
+    // Open the chamber conversation, then paste a different invite hash: canceling
+    // must preserve the open conversation instead of bouncing back to Projects!
+    await userEvent.click(await screen.findByRole('button', { name: /alpha/ }))
+    await waitFor(() => expect(useAppStore.getState().view.name).toBe('conversation'))
+    act(() => {
+      window.location.hash = `#invite=${COLLAB_TOK}`
+      window.dispatchEvent(new HashChangeEvent('hashchange'))
+    })
+    await screen.findByRole('dialog', { name: 'Switch session?' })
+    expect(useAppStore.getState().view.name).toBe('conversation')
+    await userEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(useAppStore.getState().view.name).toBe('conversation')
+    expect(useAppStore.getState().creds?.token).toBe(TOKEN)
+
+    // Pasting again and confirming switches to Collaborator.
     act(() => {
       window.location.hash = `#invite=${COLLAB_TOK}`
       window.dispatchEvent(new HashChangeEvent('hashchange'))

@@ -23,6 +23,9 @@ const MAX_SEARCH_HITS: usize = 30;
 const MAX_SEARCH_FILE_BYTES: u64 = 512 * 1024;
 const MAX_READ_LINES: usize = 200;
 const MAX_READ_CHARS: usize = 8_000;
+const MAX_PDF_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_PDF_STDOUT_BYTES: usize = 256 * 1024;
+const PDF_EXTRACT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Directory names never entered during traversal or direct reads.
 const BLOCKED_DIRS: &[&str] = &[".git", ".cryo", ".ssh", ".aws", ".gnupg"];
@@ -255,7 +258,9 @@ impl ProjectContext {
     }
 
     /// List non-private files inside `<chamber>/` (e.g. `attachments/`,
-    /// `reports/`, `articles/`) for Owner/Collaborator voice sessions.
+    /// `reports/`, `articles/`) for Owner/Collaborator voice sessions,
+    /// excluding any subtree already managed as an attached project root
+    /// (such as `<chamber>/repo`) so `.gitignore` rules are never bypassed.
     fn list_chamber_workspace_entries(
         &self,
         start_dir: &Path,
@@ -270,6 +275,7 @@ impl ProjectContext {
         walk_chamber_entries(
             &self.canonical_chamber_dir,
             start_dir,
+            &self.roots,
             max_depth,
             limit,
             guard,
@@ -838,6 +844,7 @@ impl ProjectContext {
                 let Ok(Some((display_path, resolved))) = check_contained_chamber_file(
                     &self.canonical_chamber_dir,
                     Path::new(&rel_str),
+                    &self.roots,
                     guard,
                 ) else {
                     continue;
@@ -873,6 +880,12 @@ impl ProjectContext {
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
         if ext_lower == "pdf" {
+            if meta.len() > MAX_PDF_BYTES {
+                bail!(
+                    "{display_path} is larger than {} MiB; cannot extract PDF text in a live call",
+                    MAX_PDF_BYTES / (1024 * 1024)
+                );
+            }
             if let Some(pdf_text) = extract_pdf_text(&resolved) {
                 return Ok(slice_text_lines(
                     display_path,
@@ -1123,6 +1136,7 @@ impl ProjectContext {
                         if let Ok(Some((disp, _))) = check_contained_chamber_file(
                             &self.canonical_chamber_dir,
                             rel,
+                            &self.roots,
                             self.chamber_workspace_guard(),
                         ) {
                             return Some(disp);
@@ -1158,9 +1172,12 @@ impl ProjectContext {
         if has_chamber {
             if let Some(chat_rel) = parse_chamber_chat_file_url(req_path) {
                 let guard = self.chamber_workspace_guard();
-                if let Some(found) =
-                    check_contained_chamber_file(&self.canonical_chamber_dir, &chat_rel, guard)?
-                {
+                if let Some(found) = check_contained_chamber_file(
+                    &self.canonical_chamber_dir,
+                    &chat_rel,
+                    &self.roots,
+                    guard,
+                )? {
                     return Ok(found);
                 }
                 bail!("chat file not found in chamber: {req_path}");
@@ -1172,23 +1189,11 @@ impl ProjectContext {
             bail!("access denied: {req_path} is blocked by secret-file policy");
         }
 
-        // Explicit `chamber/<rel>` prefix resolves inside `<chamber>/` for
-        // Owner/Collaborator sessions (excluding internal runtime docs & secrets).
-        if has_chamber {
-            if let Some(chamber_rel) = strip_root_label(&cleaned, "chamber") {
-                let guard = self.chamber_workspace_guard();
-                if let Some(found) =
-                    check_contained_chamber_file(&self.canonical_chamber_dir, &chamber_rel, guard)?
-                {
-                    return Ok(found);
-                }
-                bail!("file not found in chamber workspace: {req_path}");
-            }
-        }
-
         let guard = self.chamber_file_guard();
 
-        // First try explicit `<label>/...` prefix when multiple roots exist.
+        // First try attached project roots (explicit `<label>/...`, then direct
+        // inside each root) so attached repos containing `chamber/...` or
+        // labeled `chamber` are never shadowed by the chamber workspace namespace.
         for pr in &self.roots {
             if let Some(stripped) = strip_root_label(&cleaned, &pr.label) {
                 if let Some(found) =
@@ -1199,20 +1204,33 @@ impl ProjectContext {
             }
         }
 
-        // Next try directly inside each root.
         for pr in &self.roots {
             if let Some(found) = check_contained_file(pr, &cleaned, self.roots.len() > 1, guard)? {
                 return Ok(found);
             }
         }
 
-        // Finally, for Owner/Collaborator sessions, fall back to non-private
-        // chamber workspace files (e.g. `attachments/...`, `reports/...`).
+        // Finally, for Owner/Collaborator sessions, check non-private chamber
+        // workspace files under both `chamber/<rel>` and direct `<rel>`
+        // (e.g. `attachments/...`, `reports/...`).
         if has_chamber {
             let ws_guard = self.chamber_workspace_guard();
-            if let Some(found) =
-                check_contained_chamber_file(&self.canonical_chamber_dir, &cleaned, ws_guard)?
-            {
+            if let Some(chamber_rel) = strip_root_label(&cleaned, "chamber") {
+                if let Some(found) = check_contained_chamber_file(
+                    &self.canonical_chamber_dir,
+                    &chamber_rel,
+                    &self.roots,
+                    ws_guard,
+                )? {
+                    return Ok(found);
+                }
+            }
+            if let Some(found) = check_contained_chamber_file(
+                &self.canonical_chamber_dir,
+                &cleaned,
+                &self.roots,
+                ws_guard,
+            )? {
                 return Ok(found);
             }
         }
@@ -1319,19 +1337,56 @@ fn slice_text_lines(
     }
 }
 
-/// Best-effort PDF text extraction via `pdftotext` when installed on the host.
+/// Best-effort PDF text extraction via `pdftotext` when installed on the host,
+/// strictly bounded by output bytes and wall-clock deadline so large PDFs never
+/// exhaust memory or wedge a blocking worker thread.
 fn extract_pdf_text(path: &Path) -> Option<String> {
-    let out = Command::new("pdftotext")
+    use std::io::Read as _;
+
+    let mut child = Command::new("pdftotext")
         .arg("-layout")
         .arg(path)
         .arg("-")
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    if !out.status.success() {
+    let stdout = child.stdout.take()?;
+    let reader_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout
+            .take(MAX_PDF_STDOUT_BYTES as u64)
+            .read_to_end(&mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + PDF_EXTRACT_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let bytes = reader_handle.join().ok()?;
+    if status.is_none() && bytes.is_empty() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if let Some(st) = status {
+        if !st.success() && bytes.is_empty() {
+            return None;
+        }
+    }
+    let text = String::from_utf8_lossy(&bytes).trim().to_string();
     if text.is_empty() {
         None
     } else {
@@ -1395,9 +1450,14 @@ fn percent_decode_path(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+fn is_inside_attached_project_root(resolved: &Path, roots: &[ProjectRoot]) -> bool {
+    roots.iter().any(|pr| resolved.starts_with(&pr.root))
+}
+
 fn check_contained_chamber_file(
     chamber_root: &Path,
     rel: &Path,
+    roots: &[ProjectRoot],
     guard: ChamberFileGuard<'_>,
 ) -> Result<Option<(String, PathBuf)>> {
     if rel.as_os_str().is_empty() {
@@ -1413,6 +1473,12 @@ fn check_contained_chamber_file(
     if !resolved.starts_with(chamber_root) {
         bail!("access denied: path escapes chamber directory");
     }
+    // Never bypass `.gitignore` for an attached project root nested inside the
+    // chamber (e.g. `<chamber>/repo` created via `--git`); those files are
+    // served strictly through `self.roots` + `check_contained_file`.
+    if is_inside_attached_project_root(&resolved, roots) {
+        return Ok(None);
+    }
     if is_blocked_chamber_path(&resolved, Some(guard)) {
         bail!("access denied: chamber document is not accessible at this permission level");
     }
@@ -1422,6 +1488,12 @@ fn check_contained_chamber_file(
     let canonical_rel = resolved.strip_prefix(chamber_root).unwrap_or(rel);
     if is_secret_path(canonical_rel) {
         bail!("access denied: file is blocked by secret-file policy");
+    }
+    if chamber_root.join(".git").exists()
+        && (is_gitignored(chamber_root, &candidate, false)
+            || is_gitignored(chamber_root, &resolved, false))
+    {
+        bail!("access denied: file is excluded by .gitignore");
     }
     if !resolved.is_file() {
         return Ok(None);
@@ -1435,18 +1507,20 @@ fn check_contained_chamber_file(
 fn walk_chamber_entries(
     chamber_root: &Path,
     start_dir: &Path,
+    roots: &[ProjectRoot],
     max_depth: usize,
     limit: usize,
     guard: ChamberFileGuard<'_>,
     files_only: bool,
 ) -> Vec<String> {
+    let respect_git = chamber_root.join(".git").exists();
     let mut builder = WalkBuilder::new(start_dir);
     builder
         .hidden(true)
         .require_git(false)
-        .git_ignore(false)
-        .git_global(false)
-        .git_exclude(false)
+        .git_ignore(respect_git)
+        .git_global(respect_git)
+        .git_exclude(respect_git)
         .parents(false)
         .max_depth(Some(max_depth))
         .sort_by_file_path(|a, b| a.cmp(b))
@@ -1491,6 +1565,7 @@ fn walk_chamber_entries(
             continue;
         };
         if !resolved.starts_with(chamber_root)
+            || is_inside_attached_project_root(&resolved, roots)
             || is_blocked_chamber_path(&resolved, Some(guard))
             || is_inside_hub_config_dir(&resolved)
         {
@@ -1500,6 +1575,9 @@ fn walk_chamber_entries(
             .strip_prefix(chamber_root)
             .unwrap_or(rel_from_chamber);
         if is_secret_path(canonical_rel) {
+            continue;
+        }
+        if respect_git && is_gitignored(chamber_root, &resolved, resolved.is_dir()) {
             continue;
         }
         let mut s = rel_from_start.display().to_string();
@@ -2265,7 +2343,7 @@ mod tests {
         }
 
         // Discuss Visitor is completely isolated from chamber workspace & chat files.
-        let visitor = ProjectContext::with_project_dirs(chamber, "fugu".into(), vec![repo])
+        let visitor = ProjectContext::with_project_dirs(chamber.clone(), "fugu".into(), vec![repo])
             .with_access(false, false);
         let v_brief = visitor.build_hot_brief(false, false);
         assert!(!v_brief.contains("## Chamber Workspace & Chat Files"));
@@ -2283,5 +2361,45 @@ mod tests {
             .search_files("PR #62 merged", None)
             .unwrap()
             .is_empty());
+
+        // Regression: nested `<chamber>/repo` attached as a project root must
+        // keep enforcing `.gitignore`, and attached project paths under
+        // `chamber/...` must never be shadowed by the workspace namespace!
+        let nested_repo = chamber.join("repo");
+        std::fs::create_dir_all(nested_repo.join("chamber/src")).unwrap();
+        git(&nested_repo, &["init", "-b", "main"]);
+        std::fs::write(nested_repo.join(".gitignore"), "ignored-secret.txt\n").unwrap();
+        std::fs::write(
+            nested_repo.join("ignored-secret.txt"),
+            "GITIGNORED_REPO_SECRET",
+        )
+        .unwrap();
+        std::fs::write(
+            nested_repo.join("chamber/src/lib.rs"),
+            "pub fn project_chamber_mod() {}\n",
+        )
+        .unwrap();
+        let nested_ctx =
+            ProjectContext::with_project_dirs(chamber, "cloned".into(), vec![nested_repo])
+                .with_access(false, true);
+        let nested_brief = nested_ctx.build_hot_brief(false, true);
+        assert!(
+            !nested_brief.contains("ignored-secret.txt"),
+            "{nested_brief}"
+        );
+        assert!(nested_ctx
+            .read_file("chamber/repo/ignored-secret.txt", None, None)
+            .is_err());
+        assert!(nested_ctx
+            .read_file("repo/ignored-secret.txt", None, None)
+            .is_err());
+        assert!(nested_ctx
+            .search_files("GITIGNORED_REPO_SECRET", None)
+            .unwrap()
+            .is_empty());
+        let shadowed = nested_ctx
+            .read_file("chamber/src/lib.rs", None, None)
+            .unwrap();
+        assert!(shadowed.content.contains("project_chamber_mod"));
     }
 }

@@ -529,6 +529,27 @@
 .visitor-calls-list .call-pill-meta {
   margin-left: auto;
 }
+.visitor-calls-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+.visitor-calls-refresh-btn {
+  padding: 2px 8px;
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+  color: var(--ink-3);
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: var(--r-full);
+  transition: color var(--dur-1) var(--ease), background-color var(--dur-1) var(--ease);
+}
+.visitor-calls-refresh-btn:hover:not(:disabled) {
+  color: var(--ink);
+  background: var(--surface-2);
+}
+.visitor-calls-refresh-btn:disabled { opacity: 0.45; cursor: default; }
 .visitor-calls-error {
   display: flex;
   align-items: center;

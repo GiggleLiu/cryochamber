@@ -7,7 +7,6 @@ import {
   applyHubWhoami,
   INVALID_INVITE_REASON,
   MALFORMED_INVITE_REASON,
-  signInWithHubToken,
 } from './lib/hubSignIn'
 import { downloadUpload, filenameFromHref, HUB_FILES_RE } from './lib/download'
 import { isUnauthorized, type AccessLevel } from './api/types'
@@ -155,37 +154,52 @@ export default function App() {
   // user before switching so an existing session is never silently overwritten.
   useEffect(() => {
     if (isTauri() || !inviteEvent) return
+    const exchangeSeq = ++switchProbeSeqRef.current
     const currentCreds = useAppStore.getState().creds
+    const startingToken = currentCreds?.token ?? null
     if (!currentCreds) {
       if (inviteEvent.value === MALFORMED_INVITE) {
         useAppStore.getState().logout(MALFORMED_INVITE_REASON)
         return
       }
-      void signInWithHubToken(inviteEvent.value).catch(() =>
-        useAppStore.getState().logout(INVALID_INVITE_REASON),
-      )
+      const incomingToken = inviteEvent.value
+      void new HubClient({ token: incomingToken })
+        .whoami()
+        .then((who) => {
+          if (switchProbeSeqRef.current !== exchangeSeq) return
+          if ((useAppStore.getState().creds?.token ?? null) !== startingToken) return
+          applyHubWhoami(incomingToken, who)
+        })
+        .catch(() => {
+          if (switchProbeSeqRef.current !== exchangeSeq) return
+          if ((useAppStore.getState().creds?.token ?? null) !== startingToken) return
+          useAppStore.getState().logout(INVALID_INVITE_REASON)
+        })
       return
     }
     if (inviteEvent.value === MALFORMED_INVITE) {
+      setPendingSwitch(null)
       setDownloadNote({ key: 'notice.malformedInvite' })
       return
     }
     if (inviteEvent.value === currentCreds.token) {
+      setPendingSwitch(null)
       return
     }
-    const probeSeq = ++switchProbeSeqRef.current
     const incomingToken = inviteEvent.value
     // Probe with a bare HubClient (no `onAuthFailure` hook) so a revoked
     // incoming link never signs out the active session.
     void new HubClient({ token: incomingToken })
       .whoami()
       .then((who) => {
-        if (switchProbeSeqRef.current !== probeSeq) return
+        if (switchProbeSeqRef.current !== exchangeSeq) return
+        if ((useAppStore.getState().creds?.token ?? null) !== startingToken) return
         if (useAppStore.getState().creds?.token === incomingToken) return
         setPendingSwitch({ token: incomingToken, who })
       })
       .catch(() => {
-        if (switchProbeSeqRef.current !== probeSeq) return
+        if (switchProbeSeqRef.current !== exchangeSeq) return
+        if ((useAppStore.getState().creds?.token ?? null) !== startingToken) return
         setDownloadNote({ key: 'notice.invalidInvite' })
       })
   }, [inviteEvent])
@@ -260,6 +274,12 @@ export default function App() {
       if (!isTauri()) {
         const incoming = takeInviteToken()
         if (incoming) {
+          // If already signed in, restore the active view's hash immediately so
+          // probing an invite never unmounts an open conversation or drops drafts.
+          const store = useAppStore.getState()
+          if (store.creds) {
+            window.history.replaceState(null, '', window.location.pathname + hashForView(store.view))
+          }
           setInviteEvent({ id: ++inviteSeqRef.current, value: incoming })
           return
         }
@@ -303,7 +323,7 @@ export default function App() {
     if (store.view.name !== 'projects' || window.location.hash !== hashForView(projects)) {
       store.navigate(projects, { replace: true })
     }
-  }, [creds, chambers, chambersLoaded, inviteToken, routeRevision])
+  }, [creds, chambers, chambersLoaded, routeRevision])
 
   // A guest's link is tied to one chamber, so landing them in a list of one is
   // a step that says nothing. Once per app start, and only from the default

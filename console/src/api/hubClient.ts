@@ -788,7 +788,7 @@ export class HubClient {
         },
       }))
     } catch (e) {
-      if (e instanceof ApiError && e.status === 404) return []
+      if (e instanceof ApiError && (e.status === 404 || e.status === 403)) return []
       throw e
     }
   }

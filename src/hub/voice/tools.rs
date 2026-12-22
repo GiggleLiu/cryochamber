@@ -738,7 +738,16 @@ pub async fn execute_tool_with_ipc_timeout(
                     ..Default::default()
                 };
             }
-            let text = truncate_chars(raw_text, 500);
+            const MAX_TODO_CHARS: usize = 4_000;
+            if raw_text.chars().count() > MAX_TODO_CHARS {
+                return ToolOutcome {
+                    output: format!(
+                        "Error: TODO text exceeds {MAX_TODO_CHARS}-character limit; summarize concisely while preserving requirements and retry add_todo."
+                    ),
+                    ..Default::default()
+                };
+            }
+            let text = raw_text.to_string();
             let now = chrono::Local::now().naive_local();
             let (normalized_at, is_immediate) = if !ctx.is_owner {
                 // Collaborators always queue immediate work (`now`) without arbitrary future scheduling.

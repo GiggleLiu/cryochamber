@@ -25,6 +25,11 @@ test('renders inline and display math via KaTeX across $, $$, \\(...\\), \\[...\
   expect(renderMarkdown('Inline display $$x^2 + y^2 = r^2$$ works')).toContain('katex-display')
   // Escaped dollar inside math does not prematurely terminate
   expect(renderMarkdown('$\\text{\\$} + x$')).toContain('katex')
+  // Multiple display-math delimiters on one line split cleanly instead of erroring
+  const twoOnOneLine = renderMarkdown('\\[x\\] and \\[y\\]')
+  expect(twoOnOneLine).not.toContain('katex-error')
+  expect(twoOnOneLine).toContain('and')
+  expect((twoOnOneLine.match(/katex-display/g) ?? []).length).toBe(2)
 })
 
 test('syntax-highlights fenced code blocks while safely escaping HTML', () => {

@@ -4,6 +4,7 @@ export type AccessLevel = 'owner' | InviteAccess
 export interface HubCapabilities {
   visitor_isolated?: boolean
   collaborator_todos?: boolean
+  visitor_call_history?: boolean
 }
 
 export interface CallSummaryMeta {
