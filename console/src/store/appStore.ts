@@ -7,6 +7,7 @@ import {
   type Chamber,
   type ChamberMessage,
   type Credentials,
+  type HubCapabilities,
   type IncomingCall,
   type MissedCallSummary,
 } from '../api/types'
@@ -93,6 +94,8 @@ const initialData = {
   hubsBackend: null as HubsBackend | null,
   roleByHub: {} as Record<string, HubRole>,
   accessByHub: {} as Record<string, AccessLevel>,
+  accessPendingHubs: [] as string[],
+  capabilitiesByHub: {} as Record<string, HubCapabilities>,
   voiceEnabledByHub: {} as Record<string, boolean>,
   selfNameByHub: {} as Record<string, string>,
   versionByHub: {} as Record<string, string | null>,
@@ -123,6 +126,8 @@ const initialData = {
   selfName: '',
   hubRole: null as HubRole | null,
   hubAccess: null as AccessLevel | null,
+  hubAccessPending: false,
+  hubCapabilities: null as HubCapabilities | null,
   voiceEnabled: false,
   activeCallChamberId: null as string | null,
   activeCallRequestId: null as string | null,
@@ -216,7 +221,9 @@ export const useAppStore = create<AppState>()((set, get) => {
         client: nextClient,
         selfName: c.name,
         hubRole: c.role,
-        hubAccess: c.role === 'owner' ? 'owner' : 'collaborator',
+        hubAccess: c.role === 'owner' ? 'owner' : null,
+        hubAccessPending: c.role !== 'owner',
+        hubCapabilities: null,
         view: { name: 'projects' },
         chambersLoaded: false,
         loadedChambers: [],
@@ -312,7 +319,15 @@ export const useAppStore = create<AppState>()((set, get) => {
         hubsBackend: backend,
         client: routerOver(hubs),
         // What the stored accounts last knew; `bootApp`'s whoami refreshes it.
+        // Saved invite accounts stay access-pending until `whoami` confirms
+        // whether they are `visitor` or `collaborator`, preventing stale
+        // cached messages from flashing or firing a 403 history fetch.
         roleByHub: Object.fromEntries(hubs.map((h) => [h.id, h.role])),
+        accessByHub: Object.fromEntries(
+          hubs.filter((h) => h.role === 'owner').map((h) => [h.id, 'owner' as AccessLevel]),
+        ),
+        accessPendingHubs: hubs.filter((h) => h.role !== 'owner').map((h) => h.id),
+        capabilitiesByHub: {},
         selfNameByHub: Object.fromEntries(hubs.map((h) => [h.id, h.name])),
         versionByHub: {},
         connectionByHub: Object.fromEntries(hubs.map((h) => [h.id, 'connecting' as Connection])),
@@ -332,13 +347,26 @@ export const useAppStore = create<AppState>()((set, get) => {
       const state = get()
       const known = state.hubs.find((h) => h.id === hub.id)
       const hubs = known ? state.hubs.map((h) => (h.id === hub.id ? hub : h)) : [...state.hubs, hub]
-      const fallbackAccess: AccessLevel = hub.role === 'owner' ? 'owner' : 'collaborator'
-      const accessByHub =
+      const resolvedAccess: AccessLevel | undefined =
         identity?.access !== undefined
-          ? { ...state.accessByHub, [hub.id]: identity.access }
-          : state.accessByHub[hub.id] !== undefined
-            ? state.accessByHub
-            : { ...state.accessByHub, [hub.id]: fallbackAccess }
+          ? identity.access
+          : hub.role === 'owner'
+            ? 'owner'
+            : state.accessByHub[hub.id]
+      const accessByHub =
+        resolvedAccess !== undefined
+          ? { ...state.accessByHub, [hub.id]: resolvedAccess }
+          : state.accessByHub
+      const accessPendingHubs =
+        resolvedAccess !== undefined
+          ? state.accessPendingHubs.filter((id) => id !== hub.id)
+          : state.accessPendingHubs.includes(hub.id)
+            ? state.accessPendingHubs
+            : [...state.accessPendingHubs, hub.id]
+      const capabilitiesByHub =
+        identity?.capabilities !== undefined
+          ? { ...state.capabilitiesByHub, [hub.id]: identity.capabilities }
+          : state.capabilitiesByHub
       const voiceEnabledByHub =
         identity?.voiceEnabled !== undefined
           ? { ...state.voiceEnabledByHub, [hub.id]: identity.voiceEnabled }
@@ -347,14 +375,31 @@ export const useAppStore = create<AppState>()((set, get) => {
         identity?.version !== undefined
           ? { ...state.versionByHub, [hub.id]: identity.version }
           : state.versionByHub
+      const onThisHub = (key: string) => splitChamberKey(key).hubId === hub.id
+      const purgeVisitor = resolvedAccess === 'visitor'
       set({
         hubs,
         client: routerOver(hubs),
         roleByHub: { ...state.roleByHub, [hub.id]: hub.role },
         accessByHub,
+        accessPendingHubs,
+        capabilitiesByHub,
         voiceEnabledByHub,
         selfNameByHub: { ...state.selfNameByHub, [hub.id]: hub.name },
         versionByHub,
+        ...(purgeVisitor
+          ? {
+              messagesByChamber: withoutHub(state.messagesByChamber, hub.id),
+              lastReadByChamber: withoutHub(state.lastReadByChamber, hub.id),
+              outboxByChamber: withoutHub(state.outboxByChamber, hub.id),
+              loadedChambers: state.loadedChambers.filter((id) => !onThisHub(id)),
+              nextPageByChamber: withoutHub(state.nextPageByChamber, hub.id),
+              loadedOlderChambers: state.loadedOlderChambers.filter((id) => !onThisHub(id)),
+              verifiedHistoryIdsByChamber: withoutHub(state.verifiedHistoryIdsByChamber, hub.id),
+              liveMsgSeqByChamber: withoutHub(state.liveMsgSeqByChamber, hub.id),
+              unconfirmedSentSeqByChamber: withoutHub(state.unconfirmedSentSeqByChamber, hub.id),
+            }
+          : {}),
         connectionByHub: {
           ...state.connectionByHub,
           [hub.id]: state.connectionByHub[hub.id] ?? 'connecting',
@@ -366,6 +411,7 @@ export const useAppStore = create<AppState>()((set, get) => {
         hubLoadFailed: false,
         loginReason: null,
       })
+      if (purgeVisitor) persist()
       await state.hubsBackend?.save(hubs)
     },
 
@@ -383,12 +429,14 @@ export const useAppStore = create<AppState>()((set, get) => {
       const connectionByHub = { ...state.connectionByHub }
       const roleByHub = { ...state.roleByHub }
       const accessByHub = { ...state.accessByHub }
+      const capabilitiesByHub = { ...state.capabilitiesByHub }
       const voiceEnabledByHub = { ...state.voiceEnabledByHub }
       const selfNameByHub = { ...state.selfNameByHub }
       const versionByHub = { ...state.versionByHub }
       delete connectionByHub[hubId]
       delete roleByHub[hubId]
       delete accessByHub[hubId]
+      delete capabilitiesByHub[hubId]
       delete voiceEnabledByHub[hubId]
       delete selfNameByHub[hubId]
       delete versionByHub[hubId]
@@ -433,6 +481,8 @@ export const useAppStore = create<AppState>()((set, get) => {
         ),
         roleByHub,
         accessByHub,
+        accessPendingHubs: state.accessPendingHubs.filter((id) => id !== hubId),
+        capabilitiesByHub,
         voiceEnabledByHub,
         selfNameByHub,
         versionByHub,
@@ -457,26 +507,61 @@ export const useAppStore = create<AppState>()((set, get) => {
       await state.hubsBackend?.save(hubs)
     },
 
-    setHubIdentity: (hubId, who) =>
-      set((state) => ({
-        roleByHub: { ...state.roleByHub, [hubId]: who.role },
-        accessByHub:
-          who.access === undefined
-            ? state.accessByHub
-            : { ...state.accessByHub, [hubId]: who.access },
-        voiceEnabledByHub:
-          who.voiceEnabled === undefined
-            ? state.voiceEnabledByHub
-            : { ...state.voiceEnabledByHub, [hubId]: who.voiceEnabled },
-        selfNameByHub:
-          who.name === undefined
-            ? state.selfNameByHub
-            : { ...state.selfNameByHub, [hubId]: who.name },
-        versionByHub:
-          who.version === undefined
-            ? state.versionByHub
-            : { ...state.versionByHub, [hubId]: who.version },
-      })),
+    setHubIdentity: (hubId, who) => {
+      let purgedVisitor = false
+      set((state) => {
+        const nextAccess: AccessLevel | undefined =
+          who.access !== undefined
+            ? who.access
+            : who.role === 'owner'
+              ? 'owner'
+              : state.accessByHub[hubId]
+        const onThisHub = (key: string) => splitChamberKey(key).hubId === hubId
+        const purgeVisitor = nextAccess === 'visitor'
+        purgedVisitor = purgeVisitor
+        return {
+          roleByHub: { ...state.roleByHub, [hubId]: who.role },
+          accessByHub:
+            nextAccess === undefined
+              ? state.accessByHub
+              : { ...state.accessByHub, [hubId]: nextAccess },
+          accessPendingHubs:
+            nextAccess !== undefined
+              ? state.accessPendingHubs.filter((id) => id !== hubId)
+              : state.accessPendingHubs,
+          capabilitiesByHub:
+            who.capabilities === undefined
+              ? state.capabilitiesByHub
+              : { ...state.capabilitiesByHub, [hubId]: who.capabilities },
+          voiceEnabledByHub:
+            who.voiceEnabled === undefined
+              ? state.voiceEnabledByHub
+              : { ...state.voiceEnabledByHub, [hubId]: who.voiceEnabled },
+          selfNameByHub:
+            who.name === undefined
+              ? state.selfNameByHub
+              : { ...state.selfNameByHub, [hubId]: who.name },
+          versionByHub:
+            who.version === undefined
+              ? state.versionByHub
+              : { ...state.versionByHub, [hubId]: who.version },
+          ...(purgeVisitor
+            ? {
+                messagesByChamber: withoutHub(state.messagesByChamber, hubId),
+                lastReadByChamber: withoutHub(state.lastReadByChamber, hubId),
+                outboxByChamber: withoutHub(state.outboxByChamber, hubId),
+                loadedChambers: state.loadedChambers.filter((id) => !onThisHub(id)),
+                nextPageByChamber: withoutHub(state.nextPageByChamber, hubId),
+                loadedOlderChambers: state.loadedOlderChambers.filter((id) => !onThisHub(id)),
+                verifiedHistoryIdsByChamber: withoutHub(state.verifiedHistoryIdsByChamber, hubId),
+                liveMsgSeqByChamber: withoutHub(state.liveMsgSeqByChamber, hubId),
+                unconfirmedSentSeqByChamber: withoutHub(state.unconfirmedSentSeqByChamber, hubId),
+              }
+            : {}),
+        }
+      })
+      if (purgedVisitor) persist()
+    },
 
     startCall: (chamberId, opts) => {
       const current = get()
@@ -1214,7 +1299,27 @@ export const useAppStore = create<AppState>()((set, get) => {
       }),
 
     setHubRole: (role) => set({ hubRole: role }),
-    setHubAccess: (access) => set({ hubAccess: access }),
+    setHubAccess: (access) => {
+      set((state) => ({
+        hubAccess: access,
+        hubAccessPending: false,
+        ...(access === 'visitor'
+          ? {
+              messagesByChamber: {},
+              lastReadByChamber: {},
+              outboxByChamber: {},
+              loadedChambers: [],
+              nextPageByChamber: {},
+              loadedOlderChambers: [],
+              verifiedHistoryIdsByChamber: {},
+              liveMsgSeqByChamber: {},
+              unconfirmedSentSeqByChamber: {},
+            }
+          : {}),
+      }))
+      if (access === 'visitor') persist()
+    },
+    setHubCapabilities: (caps) => set({ hubCapabilities: caps }),
     setVoiceEnabled: (enabled) => set({ voiceEnabled: enabled }),
     setHubVersion: (v) => set({ hubVersion: v }),
 
@@ -1319,18 +1424,80 @@ export function isOwnerFor(
   return (s.roleByHub[splitChamberKey(scope).hubId] ?? s.hubRole) === 'owner'
 }
 
-/** True unless the token for this chamber's hub is explicitly a read-only
- * `visitor` discuss link. Older hubs omit `access`, which stays `collaborator`. */
+/** Resolve the caller's access state for a chamber (or browser session).
+ * Returns `'pending'` while a restored invite credential is still waiting for
+ * `/api/whoami` to distinguish `visitor` from `collaborator`, so cached
+ * internal dev messages never flash and no 403 `/messages` fetch fires. */
+export function accessStateFor(
+  s: Pick<
+    AppState,
+    | 'hubRole'
+    | 'roleByHub'
+    | 'hubAccess'
+    | 'accessByHub'
+    | 'hubAccessPending'
+    | 'accessPendingHubs'
+  >,
+  scope?: string,
+): AccessLevel | 'pending' {
+  if (scope !== undefined) {
+    const hubId = splitChamberKey(scope).hubId
+    if (hubId !== '') {
+      const resolved = s.accessByHub[hubId]
+      if (resolved !== undefined) return resolved
+      if (s.accessPendingHubs.includes(hubId)) return 'pending'
+      if (s.roleByHub[hubId] === 'owner') return 'owner'
+      if (s.hubAccess !== null) return s.hubAccess
+      if (s.hubAccessPending) return 'pending'
+      return 'collaborator'
+    }
+  }
+  if (s.hubAccess !== null) return s.hubAccess
+  if (s.hubAccessPending) return 'pending'
+  if (s.hubRole === 'owner') return 'owner'
+  return 'collaborator'
+}
+
+export function useAccessState(scope?: string): AccessLevel | 'pending' {
+  return useAppStore((s) => accessStateFor(s, scope))
+}
+
+/** True only when the token for this chamber's hub can access the shared dev
+ * stream (`owner` or verified `collaborator`). Discuss `visitor` links and
+ * unverified restored invite sessions (`pending`) both return `false`. */
 export function canActFor(
-  s: Pick<AppState, 'hubAccess' | 'accessByHub'>,
+  s: Pick<
+    AppState,
+    | 'hubRole'
+    | 'roleByHub'
+    | 'hubAccess'
+    | 'accessByHub'
+    | 'hubAccessPending'
+    | 'accessPendingHubs'
+  >,
   scope?: string,
 ): boolean {
-  const access = scope === undefined ? s.hubAccess : (s.accessByHub[splitChamberKey(scope).hubId] ?? s.hubAccess)
-  return access !== 'visitor'
+  const access = accessStateFor(s, scope)
+  return access !== 'visitor' && access !== 'pending'
 }
 
 export function useCanAct(scope?: string): boolean {
   return useAppStore((s) => canActFor(s, scope))
+}
+
+export function hubCapabilitiesFor(
+  s: Pick<AppState, 'hubCapabilities' | 'capabilitiesByHub'>,
+  scope?: string,
+): HubCapabilities | null {
+  if (scope !== undefined) {
+    const hubId = splitChamberKey(scope).hubId
+    if (hubId !== '') return s.capabilitiesByHub[hubId] ?? null
+  }
+  return s.hubCapabilities
+}
+
+export function useHubCapabilities(scope?: string): HubCapabilities | null {
+  return useAppStore((s) => hubCapabilitiesFor(s, scope))
 }
 
 export function voiceEnabledFor(

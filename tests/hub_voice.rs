@@ -118,6 +118,9 @@ impl VoiceProviderFactory for MockVoiceFactory {
                                         .await;
                                     break;
                                 }
+                                ProviderCommand::InjectContext(ctx) => {
+                                    recorded.injected_contexts.lock().unwrap().push(ctx);
+                                }
                                 ProviderCommand::Close => return,
                                 _ => {}
                             }
@@ -144,6 +147,9 @@ impl VoiceProviderFactory for MockVoiceFactory {
                                             is_final: true,
                                         })
                                         .await;
+                                }
+                                ProviderCommand::InjectContext(ctx) => {
+                                    recorded.injected_contexts.lock().unwrap().push(ctx);
                                 }
                                 ProviderCommand::SendAudioPcm16k(_)
                                 | ProviderCommand::CancelResponse => {
@@ -284,7 +290,7 @@ fn project_context_enforces_containment_and_blocks_secrets() {
     );
     assert_eq!(ctx.roots.len(), 1);
 
-    let owner_brief = ctx.build_hot_brief(true);
+    let owner_brief = ctx.build_hot_brief(true, true);
     assert!(owner_brief.contains("Great architecture."));
     assert!(owner_brief.contains("PRIVATE OWNER PLAN"));
     assert!(owner_brief.contains("PRIVATE AGENT NOTES"));
@@ -292,21 +298,31 @@ fn project_context_enforces_containment_and_blocks_secrets() {
     assert!(!owner_brief.contains("SECRET OUTSIDE"));
     assert!(!owner_brief.contains(".env"));
 
-    // Guest brief omits owner-only plan.md and NOTES.md.
-    let guest_brief = ctx.build_hot_brief(false);
+    // Collaborator brief omits owner-only plan.md and NOTES.md.
+    let guest_brief = ctx.build_hot_brief(false, true);
     assert!(guest_brief.contains("Great architecture."));
     assert!(!guest_brief.contains("PRIVATE OWNER PLAN"));
     assert!(!guest_brief.contains("PRIVATE AGENT NOTES"));
 
-    // Owner vs guest chamber doc access.
+    // Discuss Visitor brief additionally omits internal room message history.
+    let visitor_brief = ctx.build_hot_brief(false, false);
+    assert!(visitor_brief.contains("Great architecture."));
+    assert!(!visitor_brief.contains("## Recent Room Timeline"));
+
+    // Owner vs collaborator vs visitor chamber doc access.
     assert!(ctx
-        .read_chamber_doc("plan", true)
+        .read_chamber_doc("plan", true, true)
         .unwrap()
         .contains("PRIVATE OWNER PLAN"));
-    assert!(ctx.read_chamber_doc("plan", false).is_err());
-    assert!(ctx.read_chamber_doc("notes", false).is_err());
-    assert!(ctx.read_chamber_doc("todos", false).is_err());
-    assert!(ctx.read_chamber_doc("recent_messages", false).is_ok());
+    assert!(ctx.read_chamber_doc("plan", false, true).is_err());
+    assert!(ctx.read_chamber_doc("notes", false, true).is_err());
+    assert!(ctx.read_chamber_doc("todos", false, true).is_ok());
+    assert!(ctx.read_chamber_doc("recent_messages", false, true).is_ok());
+    // Discuss visitor is denied all internal chamber context (including todos & messages).
+    assert!(ctx.read_chamber_doc("todos", false, false).is_err());
+    assert!(ctx
+        .read_chamber_doc("recent_messages", false, false)
+        .is_err());
 
     // Legitimate reads work
     let slice = ctx.read_file("src/tokens.rs", Some(1), Some(10)).unwrap();
@@ -467,7 +483,7 @@ fn doubao_session_create_omits_volc_websearch_without_fusion_key() {
         "Cryochamber"
     );
     assert!(payload["extension"].get("dialog").is_none());
-    // Visitor tool list excludes delegate_to_agent
+    // Visitor tool list excludes delegate_to_agent and read_chamber_context
     let names: Vec<&str> = payload["session"]["tools"]
         .as_array()
         .unwrap()
@@ -477,6 +493,7 @@ fn doubao_session_create_omits_volc_websearch_without_fusion_key() {
     assert!(names.contains(&"read_project_file"));
     assert!(names.contains(&"web_search"));
     assert!(!names.contains(&"delegate_to_agent"));
+    assert!(!names.contains(&"read_chamber_context"));
 
     // Owner tools include front-desk `add_todo` and `delegate_to_agent`
     // advertising `cryo-agent call`; collaborator tools exclude `add_todo` and
@@ -492,6 +509,16 @@ fn doubao_session_create_omits_volc_websearch_without_fusion_key() {
 
     let collab_tools = cryochamber::hub::voice::tools::tool_definitions(false, true);
     assert!(!collab_tools.iter().any(|t| t.name == "add_todo"));
+    let collab_ctx_tool = collab_tools
+        .iter()
+        .find(|t| t.name == "read_chamber_context")
+        .unwrap();
+    let collab_ctx_enum = collab_ctx_tool.parameters["properties"]["kind"]["enum"]
+        .as_array()
+        .unwrap();
+    assert!(collab_ctx_enum.iter().any(|v| v == "todos"));
+    assert!(collab_ctx_enum.iter().any(|v| v == "recent_messages"));
+    assert!(!collab_ctx_enum.iter().any(|v| v == "plan"));
     let collab_delegate = collab_tools
         .iter()
         .find(|t| t.name == "delegate_to_agent")
@@ -535,19 +562,23 @@ async fn visitor_and_collaborator_permissions_and_project_dirs_api() {
     ));
     let app = Arc::new(AppState::local_only(tmp.path().to_path_buf()).with_voice(voice_hub));
     app.refresh();
-    let router = cryochamber::hub::build_router_public_with_config(app, ctx, HubConfig::default());
+    let router =
+        cryochamber::hub::build_router_public_with_config(app.clone(), ctx, HubConfig::default());
 
-    // whoami reports access tier & voice_enabled
+    // whoami reports access tier, capabilities, & voice_enabled
     let (st, v) = http_req(&router, "GET", "/api/whoami", Some(&visitor.token), None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(v["access"], "visitor");
     assert_eq!(v["voice_enabled"], true);
+    assert_eq!(v["capabilities"]["visitor_isolated"], true);
+    assert_eq!(v["capabilities"]["collaborator_todos"], true);
 
     let (st, v) = http_req(&router, "GET", "/api/whoami", Some(&collab.token), None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(v["access"], "collaborator");
 
-    // Visitor can read messages and mint a voice ticket for alpha...
+    // Discuss Visitor CANNOT read internal dev messages or TODOs (403), while
+    // Collaborator CAN read both (200).
     let (st, _) = http_req(
         &router,
         "GET",
@@ -556,8 +587,39 @@ async fn visitor_and_collaborator_permissions_and_project_dirs_api() {
         None,
     )
     .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = http_req(
+        &router,
+        "GET",
+        &format!("/api/chambers/{alpha}/todos"),
+        Some(&visitor.token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = http_req(
+        &router,
+        "GET",
+        &format!("/api/chambers/{alpha}/messages"),
+        Some(&collab.token),
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
 
+    let (st, _) = http_req(
+        &router,
+        "GET",
+        &format!("/api/chambers/{alpha}/todos"),
+        Some(&collab.token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Visitor CAN still mint a voice ticket for alpha.
     let (st, ticket_v) = http_req(
         &router,
         "POST",
@@ -704,7 +766,8 @@ async fn visitor_voice_call_reads_repo_refuses_delegation_and_stays_private() {
     ));
     let app = Arc::new(AppState::local_only(tmp.path().to_path_buf()).with_voice(voice_hub));
     app.refresh();
-    let router = cryochamber::hub::build_router_public_with_config(app, ctx, HubConfig::default());
+    let router =
+        cryochamber::hub::build_router_public_with_config(app.clone(), ctx, HubConfig::default());
 
     // Mint single-use ticket via HTTP
     let (st, ticket_json) = http_req(
@@ -729,6 +792,7 @@ async fn visitor_voice_call_reads_repo_refuses_delegation_and_stays_private() {
     // Wait for ready, send audio, collect card + binary audio + barge_in
     let mut saw_ready = false;
     let mut saw_code_card = false;
+    let mut saw_leaked_agent_card = false;
     let mut saw_audio_out = false;
     let mut saw_barge_in = false;
     let mut summary_msg_id = None;
@@ -757,11 +821,37 @@ async fn visitor_voice_call_reads_repo_refuses_delegation_and_stays_private() {
                         saw_ready = true;
                         assert_eq!(v["can_act"], false);
                         assert_eq!(v["recorded"], false);
+                        // Broadcast an internal background-agent reply during
+                        // the live Visitor call; it must NEVER surface as a WS
+                        // card or provider InjectContext.
+                        let _ = app.tx.send(SseEvent::NewMessage {
+                            id: "outbox/secret-reply.md".into(),
+                            chamber_id: alpha.clone(),
+                            direction: "outbox".into(),
+                            from: "chamber-agent".into(),
+                            subject: "Internal status".into(),
+                            body: "SECRET_INTERNAL_AGENT_REPLY".into(),
+                            timestamp: "2026-12-22T01:00:00".into(),
+                            is_question: false,
+                            thread_id: None,
+                            shared_from: None,
+                            kind: None,
+                            call_meta: None,
+                            call_request: None,
+                        });
                         ws.send(WsMsg::Binary(vec![0u8; 640].into())).await.unwrap();
                     }
-                    "card" if v["kind"] == "code" => {
-                        saw_code_card = true;
-                        assert!(v["body"].as_str().unwrap().contains("9.9.9"));
+                    "card" => {
+                        if v["body"]
+                            .as_str()
+                            .is_some_and(|b| b.contains("SECRET_INTERNAL_AGENT_REPLY"))
+                        {
+                            saw_leaked_agent_card = true;
+                        }
+                        if v["kind"] == "code" {
+                            saw_code_card = true;
+                            assert!(v["body"].as_str().unwrap().contains("9.9.9"));
+                        }
                     }
                     "barge_in" => {
                         saw_barge_in = true;
@@ -783,6 +873,19 @@ async fn visitor_voice_call_reads_repo_refuses_delegation_and_stays_private() {
 
     assert!(saw_ready, "expected ready event");
     assert!(saw_code_card, "expected read_project_file visual card");
+    assert!(
+        !saw_leaked_agent_card,
+        "live Visitor call must never receive internal agent reply WS cards"
+    );
+    assert!(
+        !recorded
+            .injected_contexts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.contains("SECRET_INTERNAL_AGENT_REPLY")),
+        "live Visitor call must never inject internal agent replies into provider context"
+    );
     assert!(saw_audio_out, "expected binary 24kHz PCM audio");
     assert!(saw_barge_in, "expected barge_in flush event");
     assert_eq!(
@@ -803,21 +906,18 @@ async fn visitor_voice_call_reads_repo_refuses_delegation_and_stays_private() {
         assert!(!params[0]
             .instructions
             .contains("Architecture note: uses Axum WS."));
-        let ctx_tool = params[0]
+        assert!(!params[0]
             .tools
             .iter()
-            .find(|t| t.name == "read_chamber_context")
-            .unwrap();
-        assert_eq!(
-            ctx_tool.parameters["properties"]["kind"]["enum"],
-            json!(["recent_messages"])
-        );
+            .any(|t| t.name == "read_chamber_context"));
     }
     {
         let outputs = recorded.tool_outputs.lock().unwrap();
         assert!(outputs["c_read"].contains("9.9.9"));
         assert!(outputs["c_deny"].contains("Permission denied"));
-        assert!(outputs["c_notes"].contains("permission denied"));
+        assert!(outputs["c_notes"]
+            .to_ascii_lowercase()
+            .contains("permission denied"));
     }
 
     // Zero inbox files (no spurious daemon wake!)
@@ -984,7 +1084,8 @@ async fn voice_ticket_binds_exact_chamber_id_and_limits_concurrent_sessions() {
     ));
     let app = Arc::new(AppState::local_only(tmp.path().to_path_buf()).with_voice(voice_hub));
     app.refresh();
-    let router = cryochamber::hub::build_router_public_with_config(app, ctx, HubConfig::default());
+    let router =
+        cryochamber::hub::build_router_public_with_config(app.clone(), ctx, HubConfig::default());
 
     let encoded_pct = urlencoding::encode(&room_pct);
     let encoded_a = urlencoding::encode(&room_a);
@@ -1116,7 +1217,8 @@ async fn collaborator_voice_delegation_respects_shared_write_limiter() {
     ));
     let app = Arc::new(AppState::local_only(tmp.path().to_path_buf()).with_voice(voice_hub));
     app.refresh();
-    let router = cryochamber::hub::build_router_public_with_config(app, ctx, HubConfig::default());
+    let router =
+        cryochamber::hub::build_router_public_with_config(app.clone(), ctx, HubConfig::default());
 
     // Exhaust Carol's write_limiter burst via ordinary POST /send requests.
     for i in 0..cryochamber::hub::ratelimit::WRITE_BURST {
@@ -1670,7 +1772,7 @@ async fn guest_isolation_ticket_cap_and_secret_push_store_hardening() {
         .unwrap();
 
     // Also verify guest hot brief omits call_request messages.
-    let guest_brief = ctx_proj.build_hot_brief(false);
+    let guest_brief = ctx_proj.build_hot_brief(false, true);
     assert!(!guest_brief.contains("Sensitive owner brief"));
 
     let voice_hub = Arc::new(VoiceHub::with_factory(
@@ -1849,14 +1951,21 @@ async fn owner_add_todo_tool_persists_todo_and_lists_new_todos_after_call() {
         "Ring owner via cryo-agent call to review PR #37"
     );
 
-    // Owner hot brief includes Live Chamber Status + pending TODO; guest brief hides it.
-    let owner_brief = project.build_hot_brief(true);
+    // Owner hot brief includes full Live Chamber Status + pending TODO;
+    // Collaborator brief includes safe Worker Status & Open TODOs;
+    // Discuss Visitor brief hides both status and TODOs.
+    let owner_brief = project.build_hot_brief(true, true);
     assert!(owner_brief.contains("## Live Chamber Status"));
     assert!(owner_brief.contains("#1 ("));
     assert!(owner_brief.contains("review PR #37"));
-    let guest_brief = project.build_hot_brief(false);
-    assert!(!guest_brief.contains("## Live Chamber Status"));
-    assert!(!guest_brief.contains("review PR #37"));
+    let collab_brief = project.build_hot_brief(false, true);
+    assert!(!collab_brief.contains("## Live Chamber Status"));
+    assert!(collab_brief.contains("## Worker Status & Open TODOs"));
+    assert!(collab_brief.contains("review PR #37"));
+    let visitor_brief = project.build_hot_brief(false, false);
+    assert!(!visitor_brief.contains("## Live Chamber Status"));
+    assert!(!visitor_brief.contains("## Worker Status & Open TODOs"));
+    assert!(!visitor_brief.contains("review PR #37"));
 
     // Finalizing the call lists the newly created TODOs explicitly in BOTH the
     // shared room summary and the saved call transcript.
@@ -1899,6 +2008,10 @@ async fn owner_add_todo_tool_persists_todo_and_lists_new_todos_after_call() {
         .1
         .body
         .contains("Ring owner via cryo-agent call to review PR #37"));
+    let meta = cryochamber::chamber_status::call_summary_meta(&outbox[0].1).unwrap();
+    assert_eq!(meta.created_todos_count, Some(1));
+    assert_eq!(meta.delegated_tasks_count, Some(0));
+    assert!(meta.started_at.is_some());
 
     let transcript_rel = outbox[0].1.metadata.get("transcript").unwrap();
     let transcript = std::fs::read_to_string(chamber.join(transcript_rel)).unwrap();

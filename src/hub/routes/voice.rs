@@ -2,7 +2,7 @@
 //!
 //! Authentication flow:
 //! 1. Client calls `POST /api/chambers/{id}/voice/ticket` through the normal
-//!    bearer-auth + CSRF middleware (`Access::ChamberRead`).
+//!    bearer-auth + CSRF middleware (`Access::ChamberDiscuss`).
 //! 2. Server mints a 30-second single-use ticket bound to `(chamber_id, role,
 //!    bearer)`.
 //! 3. Client opens `GET /api/chambers/{id}/voice?ticket=<hex>`. Because browser

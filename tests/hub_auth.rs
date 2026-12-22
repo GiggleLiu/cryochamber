@@ -305,9 +305,9 @@ async fn drain(stream: &mut axum::body::BodyDataStream, frames: usize, ms: u64) 
 async fn matrix_chamber_routes() {
     let m = setup();
 
-    // Conversation history is chamber-scoped; `status`/`todos` are working
-    // state and belong to the owner-only matrix below.
-    for verb in ["messages"] {
+    // Conversation history & worker TODO schedule are chamber-scoped for
+    // Owners and Collaborators; `status` remains owner-only below.
+    for verb in ["messages", "todos"] {
         let alpha = format!("/api/chambers/{}/{verb}", m.alpha);
         let beta = format!("/api/chambers/{}/{verb}", m.beta);
 
@@ -634,10 +634,9 @@ const OWNER_ONLY: &[(&str, &str)] = &[
     ("POST", "/api/chambers/{id}/reset"),
     ("POST", "/api/chambers/{id}/archive"),
     ("POST", "/api/chambers/{id}/unarchive"),
-    // Working state — log tail, plan/notes, settings, todos — is the owner's,
+    // Working state — log tail, plan/notes, settings — is the owner's,
     // even for a chamber the invite can chat in.
     ("GET", "/api/chambers/{id}/status"),
-    ("GET", "/api/chambers/{id}/todos"),
     ("POST", "/api/chambers/{id}/agent"),
     ("POST", "/api/chambers/{id}/plan"),
     ("POST", "/api/chambers/refresh"),

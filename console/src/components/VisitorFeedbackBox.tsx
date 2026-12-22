@@ -11,7 +11,15 @@ export const MAX_VISITOR_FEEDBACK_CHARS = 2000
  * visitors who cannot (or prefer not to) start a voice call can leave
  * feedback for the room owner without waking the coding agent.
  */
-export function VisitorFeedbackBox({ chamberId }: { chamberId: string }) {
+export function VisitorFeedbackBox({
+  chamberId,
+  multiline = false,
+  onSubmitted,
+}: {
+  chamberId: string
+  multiline?: boolean
+  onSubmitted?: (text: string) => void
+}) {
   const { t } = useI18n()
   const client = useAppStore((s) => s.client)
   const [draft, setDraft] = useState('')
@@ -46,6 +54,7 @@ export function VisitorFeedbackBox({ chamberId }: { chamberId: string }) {
       await client.submitFeedback(chamberId, trimmed)
       setDraft('')
       setSent(true)
+      onSubmitted?.(trimmed)
     } catch (e) {
       if (isUnauthorized(e)) return
       setError(e instanceof ApiError && e.hubSaid ? e.message : t('visitor.feedbackError'))
@@ -67,11 +76,14 @@ export function VisitorFeedbackBox({ chamberId }: { chamberId: string }) {
   }
 
   return (
-    <form className="visitor-feedback-form" onSubmit={handleSubmit}>
+    <form
+      className={`visitor-feedback-form${multiline ? ' is-multiline' : ''}`}
+      onSubmit={handleSubmit}
+    >
       <div className="visitor-feedback-row">
         <textarea
           className="visitor-feedback-input"
-          rows={1}
+          rows={multiline ? 3 : 1}
           value={draft}
           disabled={submitting}
           aria-label={t('visitor.feedbackLabel')}

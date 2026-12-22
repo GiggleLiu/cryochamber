@@ -310,10 +310,12 @@ test('an owner launches a chamber from Controls and sees it working', async ({ p
   // The pill moves because the refetched status says so, not because we clicked.
   await expect(page.getByText('Working')).toBeVisible()
 
-  // Workspace now focuses on Todos + Feedback; Instructions and Diagnostics live under Settings.
+  // Workspace now focuses on Todos + Calls + Feedback; Instructions and Diagnostics live under Settings.
   await page.getByRole('button', { name: /Workspace/ }).click()
   const workspace = page.locator('.sheet[role="dialog"]').last()
   await expect(workspace).toContainText('No todos in this chamber.')
+  await workspace.getByRole('tab', { name: 'Calls' }).click()
+  await expect(workspace).toContainText('No recorded calls yet.')
   await workspace.getByRole('tab', { name: 'Feedback' }).click()
   await expect(workspace).toContainText('No visitor feedback yet.')
   await workspace.getByRole('button', { name: 'Close' }).click()

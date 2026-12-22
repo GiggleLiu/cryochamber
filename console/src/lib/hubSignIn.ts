@@ -23,6 +23,7 @@ export async function signInWithHubToken(token: string): Promise<void> {
   const access = who.access ?? (who.role === 'owner' ? 'owner' : 'collaborator')
   store.setCreds({ token, name: who.name ?? 'human', role: who.role })
   store.setHubAccess(access)
+  store.setHubCapabilities(who.capabilities ?? {})
   store.setVoiceEnabled(who.voice_enabled === true)
   store.setHubVersion(who.hub_version ?? null)
 }

@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react'
-import type { Chamber, ChamberMessage } from '../api/types'
+import type { AccessLevel, Chamber, ChamberMessage } from '../api/types'
 import {
+  accessStateFor,
   hubIdOf,
   isOwnerFor,
   isVoiceCallable,
@@ -79,13 +80,25 @@ export function foldedLabel(
   return parts.join(' · ')
 }
 
+function credentialRank(
+  hubId: string,
+  roleByHub: Record<string, 'owner' | 'invite'>,
+  accessByHub?: Record<string, AccessLevel>,
+): number {
+  if (roleByHub[hubId] === 'owner' || accessByHub?.[hubId] === 'owner') return 3
+  if (accessByHub?.[hubId] === 'collaborator') return 2
+  if (accessByHub?.[hubId] === 'visitor') return 0
+  return 1
+}
+
 /** One hub can be saved through several scoped links. If their scopes overlap,
- * show the chamber once; admin access wins because it carries the controls the
- * joined copy cannot offer. */
+ * show the chamber once; higher privilege wins (Owner > Collaborator > Visitor)
+ * so a saved Discuss link never masks valid Collaborator or Owner access. */
 export function dedupeChambers(
   chambers: Chamber[],
   hubs: Array<{ id: string; url: string }>,
   roleByHub: Record<string, 'owner' | 'invite'>,
+  accessByHub?: Record<string, AccessLevel>,
 ): Chamber[] {
   const byHub = new Map(hubs.map((h) => [h.id, h]))
   const visible = new Map<string, Chamber>()
@@ -95,7 +108,11 @@ export function dedupeChambers(
     const key = hub ? `${hub.url}\n${chamberId}` : chamber.id
     const previous = visible.get(key)
     const previousHubId = previous ? splitChamberKey(previous.id).hubId : ''
-    if (!previous || (roleByHub[hubId] === 'owner' && roleByHub[previousHubId] !== 'owner')) {
+    if (
+      !previous ||
+      credentialRank(hubId, roleByHub, accessByHub) >
+        credentialRank(previousHubId, roleByHub, accessByHub)
+    ) {
       visible.set(key, chamber)
     }
   }
@@ -142,6 +159,10 @@ export function ProjectsView() {
   // folded nothing while Settings still offered the switch.
   const hubRole = useAppStore((s) => s.hubRole)
   const roleByHub = useAppStore((s) => s.roleByHub)
+  const hubAccess = useAppStore((s) => s.hubAccess)
+  const accessByHub = useAppStore((s) => s.accessByHub)
+  const hubAccessPending = useAppStore((s) => s.hubAccessPending)
+  const accessPendingHubs = useAppStore((s) => s.accessPendingHubs)
   const voiceEnabled = useAppStore((s) => s.voiceEnabled)
   const voiceEnabledByHub = useAppStore((s) => s.voiceEnabledByHub)
   const activeCallChamberId = useAppStore((s) => s.activeCallChamberId)
@@ -150,6 +171,11 @@ export function ProjectsView() {
   const client = useAppStore((s) => s.client)
   const updateChamberStatus = useAppStore((s) => s.updateChamberStatus)
   const ownerFor = (c: Chamber) => isOwnerFor({ hubRole, roleByHub }, c.id)
+  const accessFor = (c: Chamber) =>
+    accessStateFor(
+      { hubRole, roleByHub, hubAccess, accessByHub, hubAccessPending, accessPendingHubs },
+      c.id,
+    )
   const callableFor = (c: Chamber) =>
     isVoiceCallable(
       {
@@ -206,7 +232,7 @@ export function ProjectsView() {
   // Every chamber this token can reach. The Completed/Archived fold below is
   // the only filing there is — a second, per-project hide switch used to live
   // in Settings and could leave a guest staring at an empty list.
-  const visible = isApp ? dedupeChambers(chambers, hubs, roleByHub) : chambers
+  const visible = isApp ? dedupeChambers(chambers, hubs, roleByHub, accessByHub) : chambers
   // The folds are an owner's filing system, never a filter on anyone else's
   // list: a guest scoped to a finished chamber still sees it as a plain row,
   // so their whole list can never disappear behind a preference they cannot
@@ -262,12 +288,18 @@ export function ProjectsView() {
     // app has not got yet.
     const pinFailed = hub ? pinFailedHubs.includes(hub.id) : false
     const unreachable = hub ? !pinFailed && connectionByHub[hub.id] === 'offline' : false
-    const count = unreadCount(
-      { messagesByChamber, lastReadByChamber, selfName, selfNameByHub },
-      c.id,
-    )
-    const last = messagesByChamber[c.id]?.at(-1)
-    const preview = rowPreview(last, locale)
+    const rowAccess = accessFor(c)
+    const isVisitorRow = rowAccess === 'visitor'
+    const hideMessages = rowAccess === 'visitor' || rowAccess === 'pending'
+    const count = hideMessages
+      ? 0
+      : unreadCount({ messagesByChamber, lastReadByChamber, selfName, selfNameByHub }, c.id)
+    const last = hideMessages ? undefined : messagesByChamber[c.id]?.at(-1)
+    const preview = isVisitorRow
+      ? t('projects.visitorDesc')
+      : hideMessages
+        ? ''
+        : rowPreview(last, locale)
     const inCallHere = activeCallChamberId === c.id
     const showQuickCall = inCallHere || callableFor(c)
     const rowLabelSuffix = showHubs && hub ? ` (${hub.label})` : ''

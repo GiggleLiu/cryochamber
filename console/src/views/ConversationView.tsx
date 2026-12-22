@@ -11,8 +11,8 @@ import {
 import {
   ACCESS_REVOKED_NOTICE,
   selfNameFor,
+  useAccessState,
   useAppStore,
-  useCanAct,
   useIsOwner,
   useVoiceCallable,
   useVoiceEnabled,
@@ -22,15 +22,17 @@ import { ApiError, isUnauthorized, messageKey, type ChamberMessage } from '../ap
 import { rawChamberId, splitChamberKey } from '../lib/hubKeys'
 import { MessageBody } from '../components/MessageBody'
 import { CallRequestCard } from '../components/CallRequestCard'
-import { CallSummaryCard } from '../components/CallSummaryCard'
+import { buildCallFollowUpDraft, CallSummaryCard } from '../components/CallSummaryCard'
 import { Composer, hasSavedDraft, type VoiceDockProps } from '../components/Composer'
-import { VisitorFeedbackBox } from '../components/VisitorFeedbackBox'
+import { isSystemNoticeMessage, SystemNoticeRow } from '../components/SystemNoticeRow'
+import { VisitorRoom } from '../components/VisitorRoom'
 import { TranscriptSheet, type TranscriptState } from '../components/TranscriptSheet'
 import {
   AlertCircle,
   ArrowDown,
   ChevronLeft,
   Dots,
+  Layers,
   Message,
   Phone,
   UserPlus,
@@ -39,7 +41,7 @@ import { StatusDot } from '../components/StatusDot'
 import { exactTimestamp, initial, messageSeconds, separatorLabel, tileColor } from '../lib/format'
 import { retryOutboxItem } from '../lib/outbox'
 import { InviteSheet, inviteScopeFor } from './InviteSheet'
-import { ControlsSheet } from './ControlsSheet'
+import { CollaboratorWorkspaceSheet, ControlsSheet } from './ControlsSheet'
 import { renderUiMessage, useI18n, type UiMessage } from '../lib/i18n'
 
 /** Messages this far apart start a new time-stamped block. */
@@ -168,11 +170,18 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
   const updateChamberStatus = useAppStore((s) => s.updateChamberStatus)
   const creds = useAppStore((s) => s.creds)
   const isOwner = useIsOwner(chamberId)
-  const canAct = useCanAct(chamberId)
+  const accessState = useAccessState(chamberId)
+  const isPendingAccess = accessState === 'pending'
+  const isVisitor = accessState === 'visitor'
+  const canAct = accessState === 'owner' || accessState === 'collaborator'
   const voiceEnabled = useVoiceEnabled(chamberId)
   const voiceCallable = useVoiceCallable(chamberId)
   const [composerOpen, setComposerOpen] = useState(() => hasSavedDraft(creds, chamberId))
-  const [sheet, setSheet] = useState<'invite' | 'controls' | null>(null)
+  const [pendingDraftInsert, setPendingDraftInsert] = useState<{ id: number; text: string } | null>(
+    null,
+  )
+  const draftInsertSeqRef = useRef(0)
+  const [sheet, setSheet] = useState<'invite' | 'controls' | 'workspace' | null>(null)
   const [transcriptSheet, setTranscriptSheet] = useState<TranscriptState | null>(null)
 
   const fetchBlob = useMemo(
@@ -349,16 +358,12 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
     if (pinned) setHasNew(false)
   }
 
-  async function revealEarlier() {
-    const el = scrollRef.current
-    if (firstVisible > 0) {
-      if (el) prependHeightRef.current = el.scrollHeight
-      setVisibleCount((count) => Math.min(streamMessages.length, count + PAGE))
-      return
-    }
+  async function fetchEarlierPage(opts?: { adjustScroll?: boolean }) {
     const reqClient = client
     const getMessagePage = reqClient?.getMessagePage
     if (!reqClient || !getMessagePage || !nextPage || loadingEarlier || !fetchedCurrentEpoch) return
+    const adjustScroll = opts?.adjustScroll === true
+    const el = adjustScroll ? scrollRef.current : null
     const reqChamberId = chamberId
     const reqCursor = nextPage
     const reqEpoch = useAppStore.getState().hubEpochByHub[hubId] ?? 0
@@ -391,8 +396,10 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
           cursor: reqCursor,
         })
       if (committed) {
-        pinnedRef.current = false
-        setVisibleCount((count) => count + page.messages.length)
+        if (adjustScroll) {
+          pinnedRef.current = false
+          setVisibleCount((count) => count + page.messages.length)
+        }
       } else {
         prependHeightRef.current = null
       }
@@ -406,6 +413,24 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
       }
     } finally {
       if (mountedRef.current && earlierReqIdRef.current === reqId) setLoadingEarlier(false)
+    }
+  }
+
+  async function revealEarlier() {
+    const el = scrollRef.current
+    if (firstVisible > 0) {
+      if (el) prependHeightRef.current = el.scrollHeight
+      setVisibleCount((count) => Math.min(streamMessages.length, count + PAGE))
+      return
+    }
+    await fetchEarlierPage({ adjustScroll: true })
+  }
+
+  function retryHistoryLoad() {
+    if (failedLoadKind === 'earlier') {
+      void fetchEarlierPage({ adjustScroll: sheet === null && firstVisible === 0 })
+    } else {
+      setRetryToken((n) => n + 1)
     }
   }
 
@@ -445,6 +470,17 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
       void openTranscript(caller, relPath)
     },
     [openTranscript],
+  )
+
+  const handleFollowUpCall = useCallback(
+    (message: ChamberMessage) => {
+      if (!canAct) return
+      const text = buildCallFollowUpDraft(message, locale)
+      setSheet(null)
+      setComposerOpen(true)
+      setPendingDraftInsert({ id: ++draftInsertSeqRef.current, text })
+    },
+    [canAct, locale],
   )
 
   const handleCallBack = useCallback(
@@ -490,6 +526,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
     setFailedLoadKind(null)
     transcriptReqRef.current += 1
     setTranscriptSheet(null)
+    setPendingDraftInsert(null)
     setComposerOpen(hasSavedDraft(useAppStore.getState().creds, chamberId))
   }, [chamberId])
 
@@ -598,7 +635,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
 
   useEffect(() => {
     const isExplicitRetry = retryToken !== consumedRetryRef.current
-    if (!client || !chamberExists || (!needsHistoryFetch && !isExplicitRetry)) return
+    if (!client || !chamberExists || !canAct || (!needsHistoryFetch && !isExplicitRetry)) return
     consumedRetryRef.current = retryToken
     let cancelled = false
     const reqClient = client
@@ -686,6 +723,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
   }, [
     client,
     chamberExists,
+    canAct,
     needsHistoryFetch,
     hubId,
     hubEpoch,
@@ -706,8 +744,8 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
   }, [latestUnconfirmedSendSeq])
 
   useEffect(() => {
-    if (loaded) useAppStore.getState().markRead(chamberId)
-  }, [chamberId, loaded, messageCount, newestMessageKey])
+    if (canAct && loaded) useAppStore.getState().markRead(chamberId)
+  }, [canAct, chamberId, loaded, messageCount, newestMessageKey])
 
   useEffect(() => {
     if (chamber) return
@@ -798,160 +836,186 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
               </button>
             </>
           )}
+          {!isOwner && canAct && (
+            <button
+              className="icon-btn"
+              aria-label={t('conv.workspace')}
+              onClick={() => setSheet('workspace')}
+            >
+              <Layers />
+            </button>
+          )}
         </div>
       </header>
 
       <div className="thread">
-        <div className="message-scroll" ref={scrollRef} onScroll={onScroll}>
-          {loadError && (
-            <div className="alert" role="alert">
-              <AlertCircle size={18} />
-              <div className="alert-body">
-                <strong>{t('conv.loadErrorTitle')}</strong>
-                <p className="alert-detail">{renderUiMessage(loadError, locale)}</p>
-                <button
-                  className="alert-action"
-                  onClick={() => {
-                    if (failedLoadKind === 'earlier') {
-                      void revealEarlier()
-                    } else {
-                      setRetryToken((n) => n + 1)
-                    }
-                  }}
-                >
-                  {t('common.retry')}
-                </button>
-              </div>
-            </div>
-          )}
-
-          {!loaded && !loadError && <SkeletonThread />}
-
-          {loaded && messages.length === 0 && !loadError && (
-            <div className="empty-state">
-              {voiceEnabled ? <Phone size={40} /> : <Message size={40} />}
-              <h2>{voiceEnabled ? t('conv.readyToTalk') : t('conv.noMessagesYet')}</h2>
-              <p>
-                {voiceEnabled
-                  ? canAct
-                    ? t('conv.emptyVoiceCanAct')
-                    : t('conv.emptyVoiceReadOnly')
-                  : canAct
-                    ? t('conv.emptyTextOnly')
-                    : t('conv.emptyVisitorTextOnly')}
-              </p>
-            </div>
-          )}
-
-          {(firstVisible > 0 || (nextPage !== null && fetchedCurrentEpoch)) && (
-            <button
-              type="button"
-              className="stream-reveal"
-              onClick={revealEarlier}
-              disabled={loadingEarlier}
-            >
-              {loadingEarlier
-                ? t('conv.loadingEarlier')
-                : firstVisible > 0
-                  ? t('conv.earlierCount', { count: firstVisible })
-                  : t('conv.earlier')}
-            </button>
-          )}
-
-          {visibleMessages.map((m, i) => {
-            const prev = visibleMessages[i - 1]
-            const seconds = messageSeconds(m)
-            const gap = !prev || seconds - messageSeconds(prev) >= GAP_SECONDS
-            const isCallSummary = m.kind === 'call_summary'
-            const isCallRequest = m.kind === 'call_request'
-            const isCard = isCallSummary || isCallRequest
-            const isSelf = !isCard && m.sender === selfName
-            const grouped =
-              !isCard &&
-              !gap &&
-              !!prev &&
-              prev.kind !== 'call_summary' &&
-              prev.kind !== 'call_request' &&
-              prev.sender === m.sender
-            return (
-              <Fragment key={m.id}>
-                {gap && (
-                  <div className="time-pill">
-                    {separatorLabel(seconds, undefined, prev ? messageSeconds(prev) : undefined, locale)}
+        {isPendingAccess ? (
+          <div className="message-scroll">
+            <SkeletonThread />
+          </div>
+        ) : isVisitor ? (
+          <VisitorRoom
+            chamberId={chamberId}
+            chamberName={chamber.name}
+            voiceEnabled={voiceEnabled}
+            voiceCallable={voiceCallable}
+            activeCallHere={activeCallHere}
+            onTalk={handlePrimaryTalk}
+          />
+        ) : (
+          <>
+            <div className="message-scroll" ref={scrollRef} onScroll={onScroll}>
+              {loadError && (
+                <div className="alert" role="alert">
+                  <AlertCircle size={18} />
+                  <div className="alert-body">
+                    <strong>{t('conv.loadErrorTitle')}</strong>
+                    <p className="alert-detail">{renderUiMessage(loadError, locale)}</p>
+                    <button
+                      className="alert-action"
+                      onClick={retryHistoryLoad}
+                    >
+                      {t('common.retry')}
+                    </button>
                   </div>
-                )}
-                {isCallSummary ? (
-                  <CallSummaryCard
-                    message={m}
-                    fetchBlob={fetchBlob}
-                    hubChamberId={hubChamberId}
-                    onOpenTranscript={handleOpenTranscript}
-                  />
-                ) : isCallRequest ? (
-                  <CallRequestCard
-                    message={m}
-                    fetchBlob={fetchBlob}
-                    hubChamberId={hubChamberId}
-                    canCallBack={voiceCallable && isOwner}
-                    onCallBack={handleCallBack}
-                    onDismiss={
-                      chamber && latestMissedCall?.requestId === m.callRequest?.request_id
-                        ? handleDismissMissed
-                        : undefined
-                    }
-                  />
-                ) : (
-                  <ChatMessageRow
-                    message={m}
-                    isSelf={isSelf}
-                    grouped={grouped}
-                    canCopy={canCopy}
-                    isCopied={copiedMessageId === m.id}
-                    fetchBlob={fetchBlob}
-                    hubChamberId={hubChamberId}
-                    onCopy={copyMessage}
-                  />
-                )}
-              </Fragment>
-            )
-          })}
-
-          {(outbox ?? []).map((o) => (
-            <div className="msg-row msg-self msg-pending" key={o.clientId}>
-              <div className="msg-col">
-                <div className="bubble">
-                  <MessageBody source={o.body} chamberId={hubChamberId} />
                 </div>
-                {o.state === 'sending' ? (
-                  <div className="send-state">{t('conv.sending')}</div>
-                ) : o.state === 'sent' ? (
-                  <div className="send-state">{t('conv.sent')}</div>
-                ) : (
-                  <button
-                    className="send-state send-failed"
-                    onClick={() => retryOutboxItem(o)}
-                  >
-                    {t('conv.failedRetry')}
-                    {o.error ? ` · ${o.error}` : ''}
-                  </button>
-                )}
-              </div>
-            </div>
-          ))}
-        </div>
+              )}
 
-        {showJump && (
-          <button
-            className={`jump-latest${hasNew ? ' has-new' : ''}`}
-            onClick={() => scrollToLatest()}
-          >
-            <ArrowDown size={16} />
-            {hasNew ? t('conv.newMessages') : t('conv.latest')}
-          </button>
+              {!loaded && !loadError && <SkeletonThread />}
+
+              {loaded && messages.length === 0 && !loadError && (
+                <div className="empty-state">
+                  {voiceEnabled ? <Phone size={40} /> : <Message size={40} />}
+                  <h2>{voiceEnabled ? t('conv.readyToTalk') : t('conv.noMessagesYet')}</h2>
+                  <p>
+                    {voiceEnabled
+                      ? t('conv.emptyVoiceCanAct')
+                      : t('conv.emptyTextOnly')}
+                  </p>
+                </div>
+              )}
+
+              {(firstVisible > 0 || (nextPage !== null && fetchedCurrentEpoch)) && (
+                <button
+                  type="button"
+                  className="stream-reveal"
+                  onClick={revealEarlier}
+                  disabled={loadingEarlier}
+                >
+                  {loadingEarlier
+                    ? t('conv.loadingEarlier')
+                    : firstVisible > 0
+                      ? t('conv.earlierCount', { count: firstVisible })
+                      : t('conv.earlier')}
+                </button>
+              )}
+
+              {visibleMessages.map((m, i) => {
+                const prev = visibleMessages[i - 1]
+                const seconds = messageSeconds(m)
+                const gap = !prev || seconds - messageSeconds(prev) >= GAP_SECONDS
+                const isCallSummary = m.kind === 'call_summary'
+                const isCallRequest = m.kind === 'call_request'
+                const isSystemNotice = isSystemNoticeMessage(m)
+                const isCard = isCallSummary || isCallRequest || isSystemNotice
+                const isSelf = !isCard && m.sender === selfName
+                const grouped =
+                  !isCard &&
+                  !gap &&
+                  !!prev &&
+                  prev.kind !== 'call_summary' &&
+                  prev.kind !== 'call_request' &&
+                  !isSystemNoticeMessage(prev) &&
+                  prev.sender === m.sender
+                return (
+                  <Fragment key={m.id}>
+                    {gap && (
+                      <div className="time-pill">
+                        {separatorLabel(seconds, undefined, prev ? messageSeconds(prev) : undefined, locale)}
+                      </div>
+                    )}
+                    {isCallSummary ? (
+                      <CallSummaryCard
+                        message={m}
+                        compact
+                        fetchBlob={fetchBlob}
+                        hubChamberId={hubChamberId}
+                        onOpenTranscript={handleOpenTranscript}
+                        onFollowUp={handleFollowUpCall}
+                      />
+                    ) : isCallRequest ? (
+                      <CallRequestCard
+                        message={m}
+                        fetchBlob={fetchBlob}
+                        hubChamberId={hubChamberId}
+                        canCallBack={voiceCallable && isOwner}
+                        onCallBack={handleCallBack}
+                        onDismiss={
+                          chamber && latestMissedCall?.requestId === m.callRequest?.request_id
+                            ? handleDismissMissed
+                            : undefined
+                        }
+                      />
+                    ) : isSystemNotice ? (
+                      <SystemNoticeRow
+                        message={m}
+                        fetchBlob={fetchBlob}
+                        hubChamberId={hubChamberId}
+                      />
+                    ) : (
+                      <ChatMessageRow
+                        message={m}
+                        isSelf={isSelf}
+                        grouped={grouped}
+                        canCopy={canCopy}
+                        isCopied={copiedMessageId === m.id}
+                        fetchBlob={fetchBlob}
+                        hubChamberId={hubChamberId}
+                        onCopy={copyMessage}
+                      />
+                    )}
+                  </Fragment>
+                )
+              })}
+
+              {(outbox ?? []).map((o) => (
+                <div className="msg-row msg-self msg-pending" key={o.clientId}>
+                  <div className="msg-col">
+                    <div className="bubble">
+                      <MessageBody source={o.body} chamberId={hubChamberId} />
+                    </div>
+                    {o.state === 'sending' ? (
+                      <div className="send-state">{t('conv.sending')}</div>
+                    ) : o.state === 'sent' ? (
+                      <div className="send-state">{t('conv.sent')}</div>
+                    ) : (
+                      <button
+                        className="send-state send-failed"
+                        onClick={() => retryOutboxItem(o)}
+                      >
+                        {t('conv.failedRetry')}
+                        {o.error ? ` · ${o.error}` : ''}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {showJump && (
+              <button
+                className={`jump-latest${hasNew ? ' has-new' : ''}`}
+                onClick={() => scrollToLatest()}
+              >
+                <ArrowDown size={16} />
+                {hasNew ? t('conv.newMessages') : t('conv.latest')}
+              </button>
+            )}
+          </>
         )}
       </div>
 
-      {canAct ? (
+      {canAct && (
         <>
           {(!voiceEnabled || composerOpen) &&
             (chamber.running === false ? (
@@ -968,42 +1032,10 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
           <Composer
             chamberId={chamberId}
             voiceDock={voiceDock}
+            pendingInsert={pendingDraftInsert}
             onUserActivity={handleComposerUserActivity}
           />
         </>
-      ) : (
-        <div className="visitor-call-dock">
-          {voiceEnabled ? (
-            <button
-              type="button"
-              className={`visitor-call-hero${activeCallHere ? ' is-live' : ''}`}
-              aria-label={
-                activeCallHere
-                  ? t('conv.returnToCall')
-                  : t('conv.callChamber', { name: chamber.name })
-              }
-              disabled={!activeCallHere && !voiceCallable}
-              onClick={handlePrimaryTalk}
-            >
-              {activeCallHere ? (
-                <>
-                  <span className="voice-live-dot" aria-hidden="true" />
-                  <span className="voice-talk-label">{t('conv.returnToCall')}</span>
-                </>
-              ) : (
-                <>
-                  <Phone size={20} />
-                  <span className="voice-talk-label">{t('conv.call')}</span>
-                </>
-              )}
-            </button>
-          ) : (
-            <p className="visitor-readonly-note" role="status">
-              {t('conv.visitorNoVoice')}
-            </p>
-          )}
-          <VisitorFeedbackBox chamberId={chamberId} />
-        </div>
       )}
 
       {transcriptSheet && (
@@ -1030,6 +1062,37 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
           chamberId={chamberId}
           chamberName={chamber.name}
           archived={chamber.archived}
+          hubChamberId={hubChamberId}
+          fetchBlob={fetchBlob}
+          canCallBack={voiceCallable && isOwner}
+          latestMissedCallId={latestMissedCall?.requestId ?? null}
+          historyLoading={!loaded && !loadError}
+          historyError={loadError ? renderUiMessage(loadError, locale) : null}
+          onRetryHistory={retryHistoryLoad}
+          hasEarlier={nextPage !== null && fetchedCurrentEpoch}
+          loadingEarlier={loadingEarlier}
+          onLoadEarlier={() => void fetchEarlierPage()}
+          onOpenTranscript={handleOpenTranscript}
+          onFollowUp={handleFollowUpCall}
+          onCallBack={handleCallBack}
+          onDismissMissed={handleDismissMissed}
+          onClose={() => setSheet(null)}
+        />
+      )}
+
+      {sheet === 'workspace' && !isOwner && canAct && (
+        <CollaboratorWorkspaceSheet
+          chamber={chamber}
+          hubChamberId={hubChamberId}
+          fetchBlob={fetchBlob}
+          historyLoading={!loaded && !loadError}
+          historyError={loadError ? renderUiMessage(loadError, locale) : null}
+          onRetryHistory={retryHistoryLoad}
+          hasEarlier={nextPage !== null && fetchedCurrentEpoch}
+          loadingEarlier={loadingEarlier}
+          onLoadEarlier={() => void fetchEarlierPage()}
+          onOpenTranscript={handleOpenTranscript}
+          onFollowUp={handleFollowUpCall}
           onClose={() => setSheet(null)}
         />
       )}

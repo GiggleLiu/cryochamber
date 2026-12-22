@@ -121,6 +121,21 @@ pub async fn finalize_call_v2(
             rec_for_blocking.duration_secs.to_string(),
         );
         metadata.insert("call_id".into(), rec_for_blocking.call_id.clone());
+        metadata.insert(
+            "started_at".into(),
+            rec_for_blocking
+                .started_at
+                .format("%Y-%m-%dT%H:%M:%S")
+                .to_string(),
+        );
+        metadata.insert(
+            "created_todos_count".into(),
+            rec_for_blocking.created_todos.len().to_string(),
+        );
+        metadata.insert(
+            "delegated_tasks_count".into(),
+            rec_for_blocking.delegated_tasks.len().to_string(),
+        );
         metadata.insert("transcript".into(), transcript_rel.clone());
         if let Some(ref req_id) = rec_for_blocking.call_request_id {
             metadata.insert("call_request_id".into(), req_id.clone());
@@ -411,6 +426,21 @@ pub async fn finalize_call(
                 rec_for_blocking.duration_secs.to_string(),
             );
             metadata.insert("call_id".into(), rec_for_blocking.call_id.clone());
+            metadata.insert(
+                "started_at".into(),
+                rec_for_blocking
+                    .started_at
+                    .format("%Y-%m-%dT%H:%M:%S")
+                    .to_string(),
+            );
+            metadata.insert(
+                "created_todos_count".into(),
+                rec_for_blocking.created_todos.len().to_string(),
+            );
+            metadata.insert(
+                "delegated_tasks_count".into(),
+                rec_for_blocking.delegated_tasks.len().to_string(),
+            );
             metadata.insert("transcript".into(), transcript_rel);
             if let Some(ref req_id) = rec_for_blocking.call_request_id {
                 metadata.insert("call_request_id".into(), req_id.clone());

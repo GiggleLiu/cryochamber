@@ -246,7 +246,9 @@ pub async fn get_chambers(
     .await
     .unwrap_or(Value::Array(vec![]));
     let value = match role {
-        Some(Extension(Role::Invite { chambers, .. })) => match value {
+        Some(Extension(Role::Invite {
+            chambers, access, ..
+        })) => match value {
             Value::Array(items) => Value::Array(
                 items
                     .into_iter()
@@ -271,6 +273,11 @@ pub async fn get_chambers(
                             obj.insert("has_missed_call".into(), Value::Bool(false));
                             obj.remove("latest_missed_call");
                             obj.insert("open_feedback_count".into(), Value::from(0));
+                            // Discuss-only Visitors do not see internal dev chat snippets.
+                            if !access.can_act() {
+                                obj.insert("last_message_preview".into(), Value::Null);
+                                obj.insert("has_open_question".into(), Value::Bool(false));
+                            }
                         }
                         c
                     })

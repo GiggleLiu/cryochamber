@@ -42,6 +42,10 @@ pub async fn get_whoami(
 ) -> Json<Value> {
     let version = env!("CARGO_PKG_VERSION");
     let voice_enabled = app.voice_enabled();
+    let capabilities = json!({
+        "visitor_isolated": true,
+        "collaborator_todos": true,
+    });
     match role {
         Some(Extension(Role::Invite {
             name,
@@ -54,6 +58,7 @@ pub async fn get_whoami(
             "chambers": chambers,
             "hub_version": version,
             "voice_enabled": voice_enabled,
+            "capabilities": capabilities,
         })),
         _ => {
             let name = owner_name
@@ -65,6 +70,7 @@ pub async fn get_whoami(
                 "name": name,
                 "hub_version": version,
                 "voice_enabled": voice_enabled,
+                "capabilities": capabilities,
             }))
         }
     }
@@ -161,6 +167,7 @@ pub async fn post_token(
             "ok": true,
             "name": rec.name,
             "access": rec.role,
+            "visitor_isolated": true,
             "token": raw_token,
             "link_fragment": format!("#invite={}", raw_token),
         })));
@@ -172,6 +179,7 @@ pub async fn post_token(
         "ok": true,
         "name": invite.name,
         "access": invite.access.as_str(),
+        "visitor_isolated": true,
         "token": invite.token,
         "link_fragment": format!("#invite={}", invite.token),
     })))

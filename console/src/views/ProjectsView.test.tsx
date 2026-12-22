@@ -556,6 +556,36 @@ describe('hub chips in app mode', () => {
     expect(screen.getByRole('heading', { name: 'Joined (0)' })).toBeInTheDocument()
   })
 
+  test('overlapping Visitor and Collaborator links prefer Collaborator even when Visitor is listed first', () => {
+    const visitorHub = makeHubAccount({
+      url: 'https://same.example', token: 'vis-tok', role: 'invite', trust: { kind: 'https' },
+    })
+    const collabHub = makeHubAccount({
+      url: 'https://same.example', token: 'col-tok', role: 'invite', trust: { kind: 'https' },
+    })
+    useAppStore.setState({
+      mode: 'app',
+      creds: null,
+      hubs: [visitorHub, collabHub],
+      roleByHub: { [visitorHub.id]: 'invite', [collabHub.id]: 'invite' },
+      accessByHub: { [visitorHub.id]: 'visitor', [collabHub.id]: 'collaborator' },
+      chambers: [
+        chamber(`${visitorHub.id}:shared`, 'shared', { hubId: visitorHub.id }),
+        chamber(`${collabHub.id}:shared`, 'shared', { hubId: collabHub.id }),
+      ],
+      messagesByChamber: {
+        [`${collabHub.id}:shared`]: [msg(1, `${collabHub.id}:shared`, 'agent', 'Build passed')],
+      },
+    })
+
+    render(<ProjectsView />)
+
+    expect(screen.getAllByText('shared')).toHaveLength(1)
+    // Kept the Collaborator copy (shows real message preview instead of visitor subtitle).
+    expect(screen.getByText('Build passed')).toBeInTheDocument()
+    expect(screen.queryByText('Voice call & private feedback')).toBeNull()
+  })
+
   test('the switch unfolds the owned hub’s finished chambers', () => {
     useAppStore.setState({
       mode: 'app',

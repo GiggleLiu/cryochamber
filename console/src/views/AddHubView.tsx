@@ -245,6 +245,7 @@ export function AddHubView({
             saved,
             {
               access: who.access ?? (who.role === 'owner' ? 'owner' : 'collaborator'),
+              capabilities: who.capabilities ?? {},
               voiceEnabled: who.voice_enabled === true,
               version: who.hub_version ?? null,
             },
@@ -291,6 +292,7 @@ export function AddHubView({
             saved,
             {
               access: who.access ?? (who.role === 'owner' ? 'owner' : 'collaborator'),
+              capabilities: who.capabilities ?? {},
               voiceEnabled: who.voice_enabled === true,
               version: who.hub_version ?? null,
             },

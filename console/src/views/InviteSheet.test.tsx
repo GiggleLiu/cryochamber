@@ -45,6 +45,7 @@ function makeHub(invites: Invite[] = [ALICE, BOTH, GONE]): HubClient {
           name: 'x',
           token: NEW_TOKEN,
           access: payload.access ?? 'collaborator',
+          visitor_isolated: true,
         }),
         { status: 200 },
       )
@@ -194,6 +195,47 @@ test('refuses to show a Discuss link when an older hub omits access confirmation
   expect(await screen.findByRole('alert')).toHaveTextContent(/older version.*Discuss/i)
   expect(screen.queryByLabelText('Invite link')).toBeNull()
   expect(writeText).not.toHaveBeenCalled()
+  await waitFor(() => expect(revoke).toHaveBeenCalledWith('guest-1'))
+})
+
+test('refuses to advertise or mint an isolated Discuss link on an older hub that lacks visitor_isolated capability', async () => {
+  const fetchFn = vi.fn(async (url: string, init?: RequestInit) => {
+    if (String(url).endsWith('/api/tokens') && init?.method === 'POST') {
+      // Simulate an older cryohub that already returns `access: "visitor"`
+      // without isolating internal messages/files (`visitor_isolated` omitted).
+      return new Response(
+        JSON.stringify({ ok: true, name: 'guest-1', token: NEW_TOKEN, access: 'visitor' }),
+        { status: 200 },
+      )
+    }
+    if (String(url).includes('/revoke')) {
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ invites: [] }), { status: 200 })
+  })
+  const hub = new HubClient({ token: creds.token, fetch: fetchFn as unknown as typeof fetch })
+  const create = vi.spyOn(hub, 'createInvite')
+  const revoke = vi.spyOn(hub, 'revokeInvite')
+  // Case 1: whoami already answered without `visitor_isolated` -> warns upfront
+  // and blocks minting before POST /api/tokens is even called.
+  useAppStore.setState({ client: hub, hubCapabilities: {} })
+
+  const { unmount } = renderSheet()
+  await screen.findByText(/Nobody else has access/)
+  expect(screen.getByText(/does not isolate Discuss links/i)).toBeInTheDocument()
+  await userEvent.click(screen.getByRole('button', { name: 'Copy invite link' }))
+  expect(await screen.findByRole('alert')).toHaveTextContent(/older version.*Discuss/i)
+  expect(create).not.toHaveBeenCalled()
+  unmount()
+
+  // Case 2: capabilities unknown at click time -> POST response lacking
+  // `visitor_isolated: true` revokes the token and refuses to display it.
+  useAppStore.setState({ client: hub, hubCapabilities: null })
+  renderSheet()
+  await screen.findByText(/Nobody else has access/)
+  await userEvent.click(screen.getByRole('button', { name: 'Copy invite link' }))
+  expect(await screen.findByRole('alert')).toHaveTextContent(/older version.*Discuss/i)
+  expect(screen.queryByLabelText('Invite link')).toBeNull()
   await waitFor(() => expect(revoke).toHaveBeenCalledWith('guest-1'))
 })
 
@@ -425,6 +467,7 @@ describe('app mode', () => {
             name: 'x',
             token: NEW_TOKEN,
             access: body.access ?? 'collaborator',
+            visitor_isolated: true,
           }),
           { status: 200 },
         )
@@ -560,8 +603,8 @@ describe('QR code for the invite link', () => {
     const hub = useAppStore.getState().client as HubClient
     const create = vi
       .spyOn(hub, 'createInvite')
-      .mockResolvedValueOnce({ token: 'aa', access: 'visitor' } as never)
-      .mockResolvedValueOnce({ token: 'bb', access: 'visitor' } as never)
+      .mockResolvedValueOnce({ token: 'aa', access: 'visitor', visitorIsolated: true })
+      .mockResolvedValueOnce({ token: 'bb', access: 'visitor', visitorIsolated: true })
 
     await userEvent.click(screen.getByRole('button', { name: 'Copy invite link' }))
     const first = await screen.findByRole('img', { name: 'QR code for the invite link' })

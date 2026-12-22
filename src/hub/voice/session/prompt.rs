@@ -81,7 +81,7 @@ pub(super) fn build_voice_instructions(
          - Use `add_todo` for reminders, follow-up checks, or timed callbacks (e.g. \"remind me at 3pm\" or \"call me in 1 minute\" → `add_todo` with `at: \"+1 minutes\"` and `text` explicitly instructing the chamber agent to use `cryo-agent call` when it wakes). That records a visible TODO immediately without waking a full coding session prematurely.\n\
          - Never claim the system cannot call the owner back: when outbound calling is enabled and outside quiet hours/cooldown, the background chamber agent can ring the owner via `cryo-agent call` (and falls back to a room message if a call is missed or blocked). Every TODO added with `add_todo` is also listed explicitly in the post-call summary."
     } else if can_act {
-        "- You have `delegate_to_agent`: when the caller asks you to run commands, modify code, run tests, or schedule follow-up work, call `delegate_to_agent` and tell them it is running asynchronously in this room."
+        "- You can check the worker's live status and scheduled TODOs via `read_chamber_context` (`kind: \"todos\"` or `\"recent_messages\"`), and you have `delegate_to_agent`: when the caller asks you to run commands, modify code, run tests, or schedule follow-up work, call `delegate_to_agent` and tell them it is running asynchronously in this room."
     } else {
         "- This caller is on a private, read-only discuss link: this call is NOT recorded to the shared room stream or archived transcripts. Explain the project, inspect files, and search the web, but do NOT claim you edited code, ran commands, or added TODOs.\n\
          - When the visitor wants to share feedback, bug reports, suggestions, or requests with the project owner, call `submit_feedback` — that is how notes from this private call are saved privately for the owner to review later (without waking the background coding agent)."
@@ -98,12 +98,18 @@ pub(super) fn build_voice_instructions(
         None => String::new(),
     };
 
+    let local_tools_hint = if can_act {
+        "(`read_chamber_context`, `list_project_files`, `search_project`, `read_project_file`)"
+    } else {
+        "(`list_project_files`, `search_project`, `read_project_file`)"
+    };
+
     format!(
         "{role_line}\n\
          Style:\n\
          - Speak naturally, concisely, and conversationally — like a sharp teammate on a real phone call. Match the caller's language (Chinese, English, or mixed).\n\
          - Answer architecture, repository status, and high-level questions immediately from the Project Brief below (including its Git Snapshot) without wasting time on unnecessary tool calls.\n\
-         - For questions about THIS project's code, symbols, git status, or chamber state, ALWAYS check the Project Brief and local tools (`read_chamber_context`, `list_project_files`, `search_project`, `read_project_file`) first rather than guessing or searching the web.\n\
+         - For questions about THIS project's code, symbols, git status, or chamber state, ALWAYS check the Project Brief and local tools {local_tools_hint} first rather than guessing or searching the web.\n\
          - Only call `web_search` for external libraries, papers, benchmarks, recent external releases, or facts genuinely outside the local repository. If you ever search the web about this project, ALWAYS disambiguate the query with its repository or domain from the Project Brief — never search a bare short project name like \"{chamber_name}\" alone, which can collide with unrelated projects.\n\
          - When explaining a non-trivial code flow, file excerpt, or comparison, use `show_card` so the caller can see the exact snippet or diagram on their phone screen while you talk.\n\
          {action_rule}\n\
