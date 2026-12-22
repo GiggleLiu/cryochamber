@@ -20,6 +20,7 @@ test('listChambers maps the hub index; absent flags stay unknown; stopped chambe
       name: 'alpha',
       running: true,
       agent_running: true,
+      session: 5,
       next_wake_display: 'in 1 h',
       completed: true,
       archived: false,
@@ -36,12 +37,13 @@ test('listChambers maps the hub index; absent flags stay unknown; stopped chambe
   ])
   const list = await new HubClient({ ...OPTS, fetch: fetchFn }).listChambers()
   expect(list).toEqual([
-    { id: 'cham-b', name: 'beta', running: false, agentRunning: undefined, nextWakeDisplay: null, completed: false, archived: false, hasOpenQuestion: false, hasMissedCall: false, latestMissedCall: null, openFeedbackCount: 0 },
+    { id: 'cham-b', name: 'beta', running: false, agentRunning: undefined, session: null, nextWakeDisplay: null, completed: false, archived: false, hasOpenQuestion: false, hasMissedCall: false, latestMissedCall: null, openFeedbackCount: 0 },
     {
       id: 'cham-a',
       name: 'alpha',
       running: true,
       agentRunning: true,
+      session: 5,
       nextWakeDisplay: 'in 1 h',
       completed: true,
       archived: false,
