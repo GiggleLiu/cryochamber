@@ -76,7 +76,12 @@ async function mockHub(page: Page, opts: HubOptions = {}): Promise<HubMock> {
     opts.whoamiStatus
       ? r.fulfill({ status: opts.whoamiStatus, body: '' })
       : r.fulfill({
-          json: { role: opts.role ?? 'invite', name: 'Alice', hub_version: '0.4.0' },
+          json: {
+            role: opts.role ?? 'invite',
+            name: 'Alice',
+            hub_version: '0.4.0',
+            capabilities: { visitor_isolated: true, collaborator_todos: true },
+          },
         }),
   )
 
@@ -111,7 +116,12 @@ async function mockHub(page: Page, opts: HubOptions = {}): Promise<HubMock> {
       const payload = JSON.parse(r.request().postData() ?? 'null') as { access?: string } | null
       mock.created.push(payload)
       return r.fulfill({
-        json: { ok: true, token: 'ff'.repeat(16), access: payload?.access ?? 'collaborator' },
+        json: {
+          ok: true,
+          token: 'ff'.repeat(16),
+          access: payload?.access ?? 'collaborator',
+          visitor_isolated: true,
+        },
       })
     }
     return r.fulfill({ json: { invites: opts.invites ?? [] } })
