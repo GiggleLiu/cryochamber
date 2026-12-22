@@ -362,6 +362,71 @@ describe('invite-link onboarding', () => {
       role: 'owner',
     })
   })
+
+  test('opening a different #invite link while already signed in prompts to switch sessions (on mount and hashchange)', async () => {
+    const COLLAB_TOK = 'ef'.repeat(16)
+    saveCredentials({ token: TOKEN, name: 'human', role: 'owner' })
+    window.location.hash = `#invite=${COLLAB_TOK}`
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const u = String(url)
+        const auth = (init?.headers as Record<string, string> | undefined)?.Authorization ?? ''
+        if (u.endsWith('/api/whoami')) {
+          if (auth.includes(COLLAB_TOK)) {
+            return new Response(
+              JSON.stringify({
+                role: 'invite',
+                name: 'partner',
+                access: 'collaborator',
+                capabilities: { visitor_isolated: true, collaborator_todos: true },
+              }),
+              { status: 200 },
+            )
+          }
+          return new Response(
+            JSON.stringify({ role: 'owner', name: 'human', access: 'owner' }),
+            { status: 200 },
+          )
+        }
+        if (u.endsWith('/api/chambers')) {
+          return new Response(JSON.stringify([{ id: 'cham-a', name: 'alpha' }]), { status: 200 })
+        }
+        return new Response(JSON.stringify([]), { status: 200 })
+      }),
+    )
+
+    render(<App />)
+    // Active owner session stays intact while confirmation sheet asks to switch.
+    const dialog = await screen.findByRole('dialog', { name: 'Switch session?' })
+    expect(dialog).toHaveTextContent('human (Owner)')
+    expect(dialog).toHaveTextContent('partner (Collaborator)')
+    expect(useAppStore.getState().creds?.token).toBe(TOKEN)
+
+    // Canceling keeps current Owner session.
+    await userEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(screen.queryByRole('dialog', { name: 'Switch session?' })).toBeNull()
+    expect(useAppStore.getState().creds?.token).toBe(TOKEN)
+
+    // Pasting an invalid invite hash shows a banner WITHOUT signing out the owner.
+    act(() => {
+      window.location.hash = '#invite=short'
+      window.dispatchEvent(new HashChangeEvent('hashchange'))
+    })
+    expect(await screen.findByText(/this invite link is not valid/i)).toBeInTheDocument()
+    expect(useAppStore.getState().creds?.token).toBe(TOKEN)
+
+    // Pasting a valid different invite hash prompts again; confirming switches cleanly.
+    act(() => {
+      window.location.hash = `#invite=${COLLAB_TOK}`
+      window.dispatchEvent(new HashChangeEvent('hashchange'))
+    })
+    await screen.findByRole('dialog', { name: 'Switch session?' })
+    await userEvent.click(screen.getByRole('button', { name: 'Switch session' }))
+    await waitFor(() => expect(useAppStore.getState().creds?.token).toBe(COLLAB_TOK))
+    expect(useAppStore.getState().hubRole).toBe('invite')
+    expect(useAppStore.getState().hubAccess).toBe('collaborator')
+  })
 })
 
 describe('the app shell', () => {

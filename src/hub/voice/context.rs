@@ -110,7 +110,8 @@ const PRIVATE_CHAMBER_TOP_LEVEL: &[&str] = &[
 /// and `.knowledge/`) that Collaborators may read via HTTP `/file`, but
 /// Discuss-only Visitors must never read, search, or list through attached
 /// `project_dirs` when a `project_dir` overlaps the chamber directory.
-const VISITOR_EXCLUDED_CHAMBER_TOP_LEVEL: &[&str] = &["attachments", "articles", ".knowledge"];
+const VISITOR_EXCLUDED_CHAMBER_TOP_LEVEL: &[&str] =
+    &["attachments", "articles", "reports", ".knowledge"];
 
 #[derive(Debug, Clone, Copy)]
 struct ChamberFileGuard<'a> {
@@ -227,6 +228,53 @@ impl ProjectContext {
             block_private_docs,
             block_chamber_artifacts,
         })
+    }
+
+    /// Strict guard used when exposing chamber workspace files (`attachments/`,
+    /// `reports/`, `articles/`, etc.) to Owner/Collaborator voice sessions.
+    /// Always excludes internal runtime files (`AGENTS.md`, `plan.md`,
+    /// `NOTES.md`, `agent.log`, `messages/`, `calls/`, `.cryo/`, `cryohub.db*`).
+    fn chamber_workspace_guard(&self) -> ChamberFileGuard<'_> {
+        ChamberFileGuard {
+            chamber_root: self.canonical_chamber_dir.as_path(),
+            block_private_docs: true,
+            block_chamber_artifacts: !self.include_chamber_artifacts,
+        }
+    }
+
+    fn chamber_workspace_available(&self) -> bool {
+        self.include_chamber_artifacts
+            && self.canonical_chamber_dir.is_dir()
+            && !is_inside_hub_config_dir(&self.canonical_chamber_dir)
+    }
+
+    fn chamber_already_in_roots(&self) -> bool {
+        self.roots
+            .iter()
+            .any(|pr| pr.root == self.canonical_chamber_dir)
+    }
+
+    /// List non-private files inside `<chamber>/` (e.g. `attachments/`,
+    /// `reports/`, `articles/`) for Owner/Collaborator voice sessions.
+    fn list_chamber_workspace_entries(
+        &self,
+        start_dir: &Path,
+        max_depth: usize,
+        limit: usize,
+        files_only: bool,
+    ) -> Vec<String> {
+        if !self.chamber_workspace_available() {
+            return Vec::new();
+        }
+        let guard = self.chamber_workspace_guard();
+        walk_chamber_entries(
+            &self.canonical_chamber_dir,
+            start_dir,
+            max_depth,
+            limit,
+            guard,
+            files_only,
+        )
     }
 
     /// Cryohub v2 variant of [`Self::build_hot_brief`] reading live chamber
@@ -367,7 +415,7 @@ impl ProjectContext {
         }
 
         if include_room_history {
-            if let Ok(msgs) = db.list_messages(chamber_id, Some(12)) {
+            if let Ok(msgs) = db.list_messages(chamber_id, Some(16)) {
                 let mut recent_lines = Vec::new();
                 for m in msgs.iter().rev() {
                     if !include_private_chamber_docs
@@ -379,17 +427,32 @@ impl ProjectContext {
                         "- [{}] {}: {}",
                         m.created_at,
                         m.from_name,
-                        truncate_chars(m.body.trim(), 300)
+                        truncate_chars(m.body.trim(), 600)
                     ));
-                    if recent_lines.len() >= 8 {
+                    if recent_lines.len() >= 10 {
                         break;
                     }
                 }
                 recent_lines.reverse();
                 if !recent_lines.is_empty() {
                     out.push_str("## Recent Room Timeline\n");
-                    out.push_str(&truncate_chars(&recent_lines.join("\n"), 2_500));
+                    out.push_str(&truncate_chars(&recent_lines.join("\n"), 3_600));
                     out.push_str("\n\n");
+                }
+            }
+
+            if self.chamber_workspace_available() {
+                let files =
+                    self.list_chamber_workspace_entries(&self.canonical_chamber_dir, 3, 25, true);
+                if !files.is_empty() {
+                    out.push_str("## Chamber Workspace & Chat Files\n");
+                    out.push_str(
+                        "Uploaded chat attachments and agent-generated files in this chamber (readable via `read_project_file`):\n",
+                    );
+                    for entry in files {
+                        out.push_str(&format!("- chamber/{entry}\n"));
+                    }
+                    out.push('\n');
                 }
             }
         }
@@ -504,11 +567,25 @@ impl ProjectContext {
         }
 
         if include_room_history {
-            let recent = self.format_recent_room(8, 2_500);
+            let recent = self.format_recent_room(10, 3_600);
             if !recent.is_empty() {
                 out.push_str("## Recent Room Timeline\n");
                 out.push_str(&recent);
                 out.push_str("\n\n");
+            }
+            if self.chamber_workspace_available() {
+                let files =
+                    self.list_chamber_workspace_entries(&self.canonical_chamber_dir, 3, 25, true);
+                if !files.is_empty() {
+                    out.push_str("## Chamber Workspace & Chat Files\n");
+                    out.push_str(
+                        "Uploaded chat attachments and agent-generated files in this chamber (readable via `read_project_file`):\n",
+                    );
+                    for entry in files {
+                        out.push_str(&format!("- chamber/{entry}\n"));
+                    }
+                    out.push('\n');
+                }
             }
         }
 
@@ -604,54 +681,92 @@ impl ProjectContext {
         words
     }
 
-    /// Tier 2 tool: list files under an attached project directory.
+    /// Tier 2 tool: list files under an attached project directory (and, for
+    /// Owner/Collaborator sessions, non-private chamber workspace files such as
+    /// `attachments/` and `reports/`).
     pub fn list_files(&self, subdir: Option<&str>, max_depth: usize) -> Result<String> {
-        if self.roots.is_empty() {
+        let has_chamber = self.chamber_workspace_available();
+        if self.roots.is_empty() && !has_chamber {
             return Ok("No project directories are attached to this room.".to_string());
         }
         let depth = max_depth.clamp(1, 5);
         let mut lines = Vec::new();
 
         if let Some(sub) = subdir.map(str::trim).filter(|s| !s.is_empty() && *s != ".") {
-            let (pr, target) = self.resolve_dir(sub)?;
-            let target_rel = target
-                .strip_prefix(&pr.root)
-                .unwrap_or(Path::new(""))
-                .display()
-                .to_string();
-            for rel in walk_tree_entries(
-                &pr.root,
-                &target,
-                depth,
-                MAX_LIST_ENTRIES,
-                self.chamber_file_guard(),
-            ) {
-                let inside = if target_rel.is_empty() {
-                    rel
-                } else {
-                    format!("{target_rel}/{rel}")
-                };
-                let display = if self.roots.len() > 1 {
-                    format!("{}/{inside}", pr.label)
-                } else {
-                    inside
-                };
-                lines.push(display);
-            }
-        } else {
-            let per_root = (MAX_LIST_ENTRIES / self.roots.len()).max(20);
-            for pr in &self.roots {
+            if let Ok((pr, target)) = self.resolve_dir(sub) {
+                let target_rel = target
+                    .strip_prefix(&pr.root)
+                    .unwrap_or(Path::new(""))
+                    .display()
+                    .to_string();
                 for rel in walk_tree_entries(
                     &pr.root,
-                    &pr.root,
+                    &target,
                     depth,
-                    per_root,
+                    MAX_LIST_ENTRIES,
                     self.chamber_file_guard(),
                 ) {
-                    if self.roots.len() > 1 {
-                        lines.push(format!("{}/{rel}", pr.label));
+                    let inside = if target_rel.is_empty() {
+                        rel
                     } else {
-                        lines.push(rel);
+                        format!("{target_rel}/{rel}")
+                    };
+                    let display = if self.roots.len() > 1 {
+                        format!("{}/{inside}", pr.label)
+                    } else {
+                        inside
+                    };
+                    lines.push(display);
+                }
+            } else if has_chamber {
+                let target = self.resolve_chamber_dir(sub)?;
+                let target_rel = target
+                    .strip_prefix(&self.canonical_chamber_dir)
+                    .unwrap_or(Path::new(""))
+                    .display()
+                    .to_string();
+                for rel in
+                    self.list_chamber_workspace_entries(&target, depth, MAX_LIST_ENTRIES, false)
+                {
+                    let inside = if target_rel.is_empty() {
+                        rel
+                    } else {
+                        format!("{target_rel}/{rel}")
+                    };
+                    lines.push(format!("chamber/{inside}"));
+                }
+            } else {
+                self.resolve_dir(sub)?;
+            }
+        } else {
+            if !self.roots.is_empty() {
+                let per_root = (MAX_LIST_ENTRIES / self.roots.len()).max(20);
+                for pr in &self.roots {
+                    for rel in walk_tree_entries(
+                        &pr.root,
+                        &pr.root,
+                        depth,
+                        per_root,
+                        self.chamber_file_guard(),
+                    ) {
+                        if self.roots.len() > 1 {
+                            lines.push(format!("{}/{rel}", pr.label));
+                        } else {
+                            lines.push(rel);
+                        }
+                    }
+                }
+            }
+            if has_chamber && !self.chamber_already_in_roots() {
+                let remaining = MAX_LIST_ENTRIES.saturating_sub(lines.len()).min(40);
+                if remaining > 0 {
+                    for rel in self.list_chamber_workspace_entries(
+                        &self.canonical_chamber_dir,
+                        depth,
+                        remaining,
+                        false,
+                    ) {
+                        lines.push(format!("chamber/{rel}"));
                     }
                 }
             }
@@ -664,13 +779,16 @@ impl ProjectContext {
         }
     }
 
-    /// Tier 2 tool: fast case-insensitive substring search across project dirs.
+    /// Tier 2 tool: fast case-insensitive substring search across project dirs
+    /// (and, for Owner/Collaborator sessions, non-private chamber workspace
+    /// text files such as `attachments/` and `reports/`).
     pub fn search_files(&self, query: &str, path_filter: Option<&str>) -> Result<Vec<SearchHit>> {
         let needle = query.trim();
         if needle.is_empty() {
             bail!("search query is empty");
         }
-        if self.roots.is_empty() {
+        let has_chamber = self.chamber_workspace_available();
+        if self.roots.is_empty() && !has_chamber {
             return Ok(Vec::new());
         }
         let needle_lower = needle.to_ascii_lowercase();
@@ -700,44 +818,43 @@ impl ProjectContext {
                 else {
                     continue;
                 };
-                if let Some(ref flt) = filter_lower {
-                    if !display_path.to_ascii_lowercase().contains(flt) {
-                        continue;
-                    }
+                search_single_file(
+                    &display_path,
+                    &resolved,
+                    &needle_lower,
+                    filter_lower.as_deref(),
+                    &mut hits,
+                );
+            }
+        }
+        if has_chamber && !self.chamber_already_in_roots() && hits.len() < MAX_SEARCH_HITS {
+            let guard = self.chamber_workspace_guard();
+            for rel_str in
+                self.list_chamber_workspace_entries(&self.canonical_chamber_dir, 5, 200, true)
+            {
+                if hits.len() >= MAX_SEARCH_HITS {
+                    break;
                 }
-                let Ok(meta) = std::fs::metadata(&resolved) else {
+                let Ok(Some((display_path, resolved))) = check_contained_chamber_file(
+                    &self.canonical_chamber_dir,
+                    Path::new(&rel_str),
+                    guard,
+                ) else {
                     continue;
                 };
-                if meta.len() > MAX_SEARCH_FILE_BYTES {
-                    continue;
-                }
-                let Ok(bytes) = std::fs::read(&resolved) else {
-                    continue;
-                };
-                if is_probably_binary(&bytes) {
-                    continue;
-                }
-                let Ok(text) = std::str::from_utf8(&bytes) else {
-                    continue;
-                };
-                for (idx, line) in text.lines().enumerate() {
-                    if line.to_ascii_lowercase().contains(&needle_lower) {
-                        hits.push(SearchHit {
-                            display_path: display_path.clone(),
-                            line_number: idx + 1,
-                            line_text: truncate_chars(line.trim(), 200),
-                        });
-                        if hits.len() >= MAX_SEARCH_HITS {
-                            return Ok(hits);
-                        }
-                    }
-                }
+                search_single_file(
+                    &display_path,
+                    &resolved,
+                    &needle_lower,
+                    filter_lower.as_deref(),
+                    &mut hits,
+                );
             }
         }
         Ok(hits)
     }
 
-    /// Tier 2 tool: read a bounded slice of a project file safely.
+    /// Tier 2 tool: read a bounded slice of a project or chamber file safely.
     pub fn read_file(
         &self,
         req_path: &str,
@@ -750,6 +867,37 @@ impl ProjectContext {
         if !meta.is_file() {
             bail!("{display_path} is not a regular file");
         }
+        let ext_lower = resolved
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if ext_lower == "pdf" {
+            if let Some(pdf_text) = extract_pdf_text(&resolved) {
+                return Ok(slice_text_lines(
+                    display_path,
+                    &pdf_text,
+                    start_line,
+                    end_line,
+                ));
+            }
+            if let Some(alt) = self.find_readable_source_for_pdf(&resolved) {
+                bail!(
+                    "{display_path} is a PDF file (pdftotext is not available on this host); a readable source file is available at '{alt}' — call read_project_file on '{alt}' instead."
+                );
+            }
+            bail!(
+                "{display_path} is a PDF binary and pdftotext is not installed on this host to extract its text directly"
+            );
+        }
+        if matches!(
+            ext_lower.as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "heic"
+        ) {
+            bail!(
+                "{display_path} is an image file (the live voice assistant cannot inspect image pixels directly)"
+            );
+        }
         if meta.len() > 2 * 1024 * 1024 {
             bail!("{display_path} is larger than 2 MiB; search for specific lines instead");
         }
@@ -759,55 +907,7 @@ impl ProjectContext {
         }
         let text = String::from_utf8(bytes)
             .with_context(|| format!("{display_path} is not valid UTF-8"))?;
-        let lines: Vec<&str> = text.lines().collect();
-        let total_lines = lines.len();
-        if total_lines == 0 {
-            return Ok(FileSlice {
-                display_path,
-                start_line: 1,
-                end_line: 0,
-                total_lines: 0,
-                content: String::new(),
-                truncated: false,
-            });
-        }
-
-        let start = start_line.unwrap_or(1).max(1).min(total_lines);
-        let requested_end = end_line
-            .unwrap_or(start + MAX_READ_LINES - 1)
-            .max(start)
-            .min(total_lines);
-        let capped_end = requested_end.min(start + MAX_READ_LINES - 1);
-
-        let mut content = String::new();
-        let mut actual_end = start.saturating_sub(1);
-        let mut truncated = capped_end < total_lines;
-        let mut total_chars = 0usize;
-        for (offset, line) in lines[(start - 1)..capped_end].iter().enumerate() {
-            let line_no = start + offset;
-            let formatted = format!("{line_no:>4} | {line}\n");
-            let line_chars = formatted.chars().count();
-            if total_chars + line_chars > MAX_READ_CHARS {
-                if content.is_empty() {
-                    content = truncate_chars(&formatted, MAX_READ_CHARS);
-                    actual_end = line_no;
-                }
-                truncated = true;
-                break;
-            }
-            content.push_str(&formatted);
-            total_chars += line_chars;
-            actual_end = line_no;
-        }
-
-        Ok(FileSlice {
-            display_path,
-            start_line: start,
-            end_line: actual_end,
-            total_lines,
-            content,
-            truncated,
-        })
+        Ok(slice_text_lines(display_path, &text, start_line, end_line))
     }
 
     /// Read chamber-level context (`plan`, `notes`, `todos`, or `recent_messages`).
@@ -934,7 +1034,7 @@ impl ProjectContext {
             } else {
                 ""
             };
-            let snippet = truncate_chars(m.body.trim(), 400);
+            let snippet = truncate_chars(m.body.trim(), 600);
             out.push_str(&format!(
                 "- [{}] {}{}: {}\n",
                 m.timestamp, m.from, tag, snippet
@@ -962,14 +1062,130 @@ impl ProjectContext {
         bail!("directory not found or not accessible: {req_dir}")
     }
 
+    fn resolve_chamber_dir(&self, req_dir: &str) -> Result<PathBuf> {
+        if !self.chamber_workspace_available() {
+            bail!("directory not found or not accessible: {req_dir}");
+        }
+        let cleaned = sanitize_relative_path(req_dir)?;
+        let guard = self.chamber_workspace_guard();
+        if cleaned == Path::new("chamber") {
+            return Ok(self.canonical_chamber_dir.clone());
+        }
+        let rel = strip_root_label(&cleaned, "chamber").unwrap_or(cleaned);
+        if is_secret_path(&rel) {
+            bail!("access denied: directory is blocked by secret-file policy");
+        }
+        let candidate = self.canonical_chamber_dir.join(&rel);
+        let resolved = candidate
+            .canonicalize()
+            .with_context(|| format!("directory not found or not accessible: {req_dir}"))?;
+        if !resolved.starts_with(&self.canonical_chamber_dir)
+            || !resolved.is_dir()
+            || is_blocked_chamber_path(&resolved, Some(guard))
+            || is_inside_hub_config_dir(&resolved)
+        {
+            bail!("directory not found or not accessible: {req_dir}");
+        }
+        let canonical_rel = resolved
+            .strip_prefix(&self.canonical_chamber_dir)
+            .unwrap_or(&rel);
+        if is_secret_path(canonical_rel) {
+            bail!("access denied: directory is blocked by secret-file policy");
+        }
+        Ok(resolved)
+    }
+
+    fn find_readable_source_for_pdf(&self, pdf_path: &Path) -> Option<String> {
+        let stem = pdf_path.file_stem()?.to_str()?;
+        let exts = ["typ", "md", "tex", "txt"];
+        let mut search_dirs: Vec<PathBuf> = Vec::new();
+        if let Some(parent) = pdf_path.parent() {
+            search_dirs.push(parent.to_path_buf());
+        }
+        if self.chamber_workspace_available() {
+            search_dirs.push(self.canonical_chamber_dir.join("reports"));
+            search_dirs.push(self.canonical_chamber_dir.join("articles"));
+            search_dirs.push(self.canonical_chamber_dir.clone());
+        }
+        for dir in search_dirs {
+            for ext in exts {
+                let candidate = dir.join(format!("{stem}.{ext}"));
+                let Ok(resolved) = candidate.canonicalize() else {
+                    continue;
+                };
+                if !resolved.is_file() {
+                    continue;
+                }
+                if self.chamber_workspace_available()
+                    && resolved.starts_with(&self.canonical_chamber_dir)
+                {
+                    if let Ok(rel) = resolved.strip_prefix(&self.canonical_chamber_dir) {
+                        if let Ok(Some((disp, _))) = check_contained_chamber_file(
+                            &self.canonical_chamber_dir,
+                            rel,
+                            self.chamber_workspace_guard(),
+                        ) {
+                            return Some(disp);
+                        }
+                    }
+                }
+                for pr in &self.roots {
+                    if let Ok(rel) = resolved.strip_prefix(&pr.root) {
+                        if let Ok(Some((disp, _))) = check_contained_file(
+                            pr,
+                            rel,
+                            self.roots.len() > 1,
+                            self.chamber_file_guard(),
+                        ) {
+                            return Some(disp);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn resolve_readable_file(&self, req_path: &str) -> Result<(String, PathBuf)> {
-        if self.roots.is_empty() {
+        let has_chamber = self.chamber_workspace_available();
+        if self.roots.is_empty() && !has_chamber {
             bail!("no project directories are attached to this room");
         }
+
+        // Recognize chat attachment / chamber file links like
+        // `/api/chambers/<id>/files/<name>` or `/api/chambers/<id>/file?path=<rel>`
+        // (Owner & Collaborator only; Discuss Visitors never pass `has_chamber`).
+        if has_chamber {
+            if let Some(chat_rel) = parse_chamber_chat_file_url(req_path) {
+                let guard = self.chamber_workspace_guard();
+                if let Some(found) =
+                    check_contained_chamber_file(&self.canonical_chamber_dir, &chat_rel, guard)?
+                {
+                    return Ok(found);
+                }
+                bail!("chat file not found in chamber: {req_path}");
+            }
+        }
+
         let cleaned = sanitize_relative_path(req_path)?;
         if is_secret_path(&cleaned) {
             bail!("access denied: {req_path} is blocked by secret-file policy");
         }
+
+        // Explicit `chamber/<rel>` prefix resolves inside `<chamber>/` for
+        // Owner/Collaborator sessions (excluding internal runtime docs & secrets).
+        if has_chamber {
+            if let Some(chamber_rel) = strip_root_label(&cleaned, "chamber") {
+                let guard = self.chamber_workspace_guard();
+                if let Some(found) =
+                    check_contained_chamber_file(&self.canonical_chamber_dir, &chamber_rel, guard)?
+                {
+                    return Ok(found);
+                }
+                bail!("file not found in chamber workspace: {req_path}");
+            }
+        }
+
         let guard = self.chamber_file_guard();
 
         // First try explicit `<label>/...` prefix when multiple roots exist.
@@ -990,8 +1206,309 @@ impl ProjectContext {
             }
         }
 
+        // Finally, for Owner/Collaborator sessions, fall back to non-private
+        // chamber workspace files (e.g. `attachments/...`, `reports/...`).
+        if has_chamber {
+            let ws_guard = self.chamber_workspace_guard();
+            if let Some(found) =
+                check_contained_chamber_file(&self.canonical_chamber_dir, &cleaned, ws_guard)?
+            {
+                return Ok(found);
+            }
+        }
+
         bail!("file not found or outside project directories: {req_path}")
     }
+}
+
+fn search_single_file(
+    display_path: &str,
+    resolved: &Path,
+    needle_lower: &str,
+    filter_lower: Option<&str>,
+    hits: &mut Vec<SearchHit>,
+) {
+    if let Some(flt) = filter_lower {
+        if !display_path.to_ascii_lowercase().contains(flt) {
+            return;
+        }
+    }
+    let Ok(meta) = std::fs::metadata(resolved) else {
+        return;
+    };
+    if meta.len() > MAX_SEARCH_FILE_BYTES {
+        return;
+    }
+    let Ok(bytes) = std::fs::read(resolved) else {
+        return;
+    };
+    if is_probably_binary(&bytes) {
+        return;
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return;
+    };
+    for (idx, line) in text.lines().enumerate() {
+        if line.to_ascii_lowercase().contains(needle_lower) {
+            hits.push(SearchHit {
+                display_path: display_path.to_string(),
+                line_number: idx + 1,
+                line_text: truncate_chars(line.trim(), 200),
+            });
+            if hits.len() >= MAX_SEARCH_HITS {
+                return;
+            }
+        }
+    }
+}
+
+fn slice_text_lines(
+    display_path: String,
+    text: &str,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> FileSlice {
+    let lines: Vec<&str> = text.lines().collect();
+    let total_lines = lines.len();
+    if total_lines == 0 {
+        return FileSlice {
+            display_path,
+            start_line: 1,
+            end_line: 0,
+            total_lines: 0,
+            content: String::new(),
+            truncated: false,
+        };
+    }
+
+    let start = start_line.unwrap_or(1).max(1).min(total_lines);
+    let requested_end = end_line
+        .unwrap_or(start + MAX_READ_LINES - 1)
+        .max(start)
+        .min(total_lines);
+    let capped_end = requested_end.min(start + MAX_READ_LINES - 1);
+
+    let mut content = String::new();
+    let mut actual_end = start.saturating_sub(1);
+    let mut truncated = capped_end < total_lines;
+    let mut total_chars = 0usize;
+    for (offset, line) in lines[(start - 1)..capped_end].iter().enumerate() {
+        let line_no = start + offset;
+        let formatted = format!("{line_no:>4} | {line}\n");
+        let line_chars = formatted.chars().count();
+        if total_chars + line_chars > MAX_READ_CHARS {
+            if content.is_empty() {
+                content = truncate_chars(&formatted, MAX_READ_CHARS);
+                actual_end = line_no;
+            }
+            truncated = true;
+            break;
+        }
+        content.push_str(&formatted);
+        total_chars += line_chars;
+        actual_end = line_no;
+    }
+
+    FileSlice {
+        display_path,
+        start_line: start,
+        end_line: actual_end,
+        total_lines,
+        content,
+        truncated,
+    }
+}
+
+/// Best-effort PDF text extraction via `pdftotext` when installed on the host.
+fn extract_pdf_text(path: &Path) -> Option<String> {
+    let out = Command::new("pdftotext")
+        .arg("-layout")
+        .arg(path)
+        .arg("-")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// Parse a hub chat attachment or chamber-file link such as:
+/// - `/api/chambers/<id>/files/<filename>` → `attachments/<filename>`
+/// - `/api/chambers/<id>/file?path=<rel>` → `<rel>`
+fn parse_chamber_chat_file_url(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    let idx = trimmed.find("/api/chambers/")?;
+    let path_and_query = &trimmed[idx..];
+    let rest = path_and_query.strip_prefix("/api/chambers/")?;
+    let (_chamber_seg, after_id) = rest.split_once('/')?;
+    let after_id = after_id.split('#').next().unwrap_or(after_id);
+    if let Some(file_part) = after_id.strip_prefix("files/") {
+        let name_encoded = file_part.split('?').next().unwrap_or(file_part);
+        let decoded = percent_decode_path(name_encoded)?;
+        if decoded.is_empty()
+            || decoded.contains('/')
+            || decoded.contains('\\')
+            || decoded == "."
+            || decoded == ".."
+        {
+            return None;
+        }
+        return Some(PathBuf::from("attachments").join(decoded));
+    }
+    if let Some(query) = after_id.strip_prefix("file?") {
+        for pair in query.split('&') {
+            if let Some(val) = pair.strip_prefix("path=") {
+                let decoded = percent_decode_path(val)?;
+                return sanitize_relative_path(&decoded).ok();
+            }
+        }
+    }
+    None
+}
+
+fn percent_decode_path(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            let b = ((hi << 4) | lo) as u8;
+            if b == 0 {
+                return None;
+            }
+            out.push(b);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn check_contained_chamber_file(
+    chamber_root: &Path,
+    rel: &Path,
+    guard: ChamberFileGuard<'_>,
+) -> Result<Option<(String, PathBuf)>> {
+    if rel.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    if is_secret_path(rel) {
+        bail!("access denied: file is blocked by secret-file policy");
+    }
+    let candidate = chamber_root.join(rel);
+    let Ok(resolved) = candidate.canonicalize() else {
+        return Ok(None);
+    };
+    if !resolved.starts_with(chamber_root) {
+        bail!("access denied: path escapes chamber directory");
+    }
+    if is_blocked_chamber_path(&resolved, Some(guard)) {
+        bail!("access denied: chamber document is not accessible at this permission level");
+    }
+    if is_inside_hub_config_dir(&resolved) {
+        bail!("access denied: file is inside host hub configuration directory");
+    }
+    let canonical_rel = resolved.strip_prefix(chamber_root).unwrap_or(rel);
+    if is_secret_path(canonical_rel) {
+        bail!("access denied: file is blocked by secret-file policy");
+    }
+    if !resolved.is_file() {
+        return Ok(None);
+    }
+    Ok(Some((
+        format!("chamber/{}", canonical_rel.display()),
+        resolved,
+    )))
+}
+
+fn walk_chamber_entries(
+    chamber_root: &Path,
+    start_dir: &Path,
+    max_depth: usize,
+    limit: usize,
+    guard: ChamberFileGuard<'_>,
+    files_only: bool,
+) -> Vec<String> {
+    let mut builder = WalkBuilder::new(start_dir);
+    builder
+        .hidden(true)
+        .require_git(false)
+        .git_ignore(false)
+        .git_global(false)
+        .git_exclude(false)
+        .parents(false)
+        .max_depth(Some(max_depth))
+        .sort_by_file_path(|a, b| a.cmp(b))
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if BLOCKED_DIRS.contains(&name.as_str()) {
+                return false;
+            }
+            if entry.file_type().is_some_and(|ft| ft.is_dir())
+                && SKIP_WALK_DIRS.contains(&name.as_str())
+            {
+                return false;
+            }
+            true
+        });
+
+    let mut out = Vec::new();
+    for entry in builder.build().flatten() {
+        if entry.depth() == 0 {
+            continue;
+        }
+        if out.len() >= limit {
+            break;
+        }
+        let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+        if files_only && is_dir {
+            continue;
+        }
+        let Ok(rel_from_start) = entry.path().strip_prefix(start_dir) else {
+            continue;
+        };
+        let Ok(rel_from_chamber) = entry.path().strip_prefix(chamber_root) else {
+            continue;
+        };
+        if is_secret_path(rel_from_chamber) {
+            continue;
+        }
+        let Ok(resolved) = entry.path().canonicalize() else {
+            continue;
+        };
+        if !resolved.starts_with(chamber_root)
+            || is_blocked_chamber_path(&resolved, Some(guard))
+            || is_inside_hub_config_dir(&resolved)
+        {
+            continue;
+        }
+        let canonical_rel = resolved
+            .strip_prefix(chamber_root)
+            .unwrap_or(rel_from_chamber);
+        if is_secret_path(canonical_rel) {
+            continue;
+        }
+        let mut s = rel_from_start.display().to_string();
+        if is_dir {
+            s.push('/');
+        }
+        out.push(s);
+    }
+    out
 }
 
 fn is_blocked_chamber_path(resolved: &Path, guard: Option<ChamberFileGuard<'_>>) -> bool {
@@ -1649,5 +2166,122 @@ mod tests {
         let guest_brief = ctx.build_hot_brief(false, true);
         assert!(!guest_brief.contains("Git Snapshot"));
         assert!(!guest_brief.contains("secret chamber commit"));
+    }
+
+    #[test]
+    fn chamber_workspace_and_chat_files_accessible_to_owner_and_collab_but_blocked_for_visitor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let chamber = tmp.path().join("fugu-chamber");
+        let repo = tmp.path().join("fugu-repo");
+        std::fs::create_dir_all(chamber.join("attachments")).unwrap();
+        std::fs::create_dir_all(chamber.join("reports")).unwrap();
+        std::fs::create_dir_all(chamber.join("messages/outbox")).unwrap();
+        std::fs::create_dir_all(chamber.join(".cryo")).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+
+        std::fs::write(
+            chamber.join("attachments/spec.md"),
+            "# Uploaded Spec\nAlpha coupling constant = 0.007297.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            chamber.join("attachments/progress-report.pdf"),
+            b"%PDF-1.4\n\0binary",
+        )
+        .unwrap();
+        std::fs::write(
+            chamber.join("reports/progress-report.typ"),
+            "= Progress Report\nKey result: PR #62 merged.\n",
+        )
+        .unwrap();
+        std::fs::write(chamber.join("AGENTS.md"), "SECRET STANDING INSTRUCTIONS").unwrap();
+        std::fs::write(chamber.join(".env"), "SECRET_API_KEY=12345").unwrap();
+        std::fs::write(chamber.join("messages/outbox/1.md"), "RAW MAILBOX FILE").unwrap();
+        std::fs::write(repo.join("lib.rs"), "pub fn run() {}\n").unwrap();
+
+        // Owner & Collaborator can list, search, and read chat attachments & reports,
+        // including via `/api/chambers/.../files/...` links copied from chat.
+        for is_owner in [true, false] {
+            let ctx = ProjectContext::with_project_dirs(
+                chamber.clone(),
+                "fugu".into(),
+                vec![repo.clone()],
+            )
+            .with_access(is_owner, true);
+
+            let brief = ctx.build_hot_brief(is_owner, true);
+            assert!(
+                brief.contains("## Chamber Workspace & Chat Files"),
+                "{brief}"
+            );
+            assert!(brief.contains("chamber/attachments/spec.md"), "{brief}");
+            assert!(
+                brief.contains("chamber/reports/progress-report.typ"),
+                "{brief}"
+            );
+            assert!(!brief.contains(".env"), "{brief}");
+
+            let by_url = ctx
+                .read_file("/api/chambers/fugu/files/spec.md", None, None)
+                .unwrap();
+            assert!(by_url.content.contains("Alpha coupling constant"));
+
+            let by_file_query = ctx
+                .read_file(
+                    "/api/chambers/fugu/file?path=reports%2Fprogress-report.typ",
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert!(by_file_query.content.contains("PR #62 merged"));
+
+            let by_rel = ctx.read_file("attachments/spec.md", None, None).unwrap();
+            assert!(by_rel.content.contains("Uploaded Spec"));
+
+            let listed = ctx.list_files(Some("chamber"), 3).unwrap();
+            assert!(listed.contains("chamber/attachments/spec.md"), "{listed}");
+            assert!(!listed.contains("AGENTS.md"), "{listed}");
+            assert!(!listed.contains(".env"), "{listed}");
+
+            let hits = ctx.search_files("PR #62 merged", None).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].display_path, "chamber/reports/progress-report.typ");
+
+            // Private runtime files & secrets remain blocked in chamber workspace reads.
+            assert!(ctx.read_file("chamber/AGENTS.md", None, None).is_err());
+            assert!(ctx.read_file("chamber/.env", None, None).is_err());
+            assert!(ctx
+                .read_file("chamber/messages/outbox/1.md", None, None)
+                .is_err());
+
+            // PDF read either extracts text (if pdftotext is installed) or hints the .typ source.
+            if let Err(err) = ctx.read_file("attachments/progress-report.pdf", None, None) {
+                assert!(
+                    err.to_string()
+                        .contains("chamber/reports/progress-report.typ"),
+                    "unexpected pdf error: {err}"
+                );
+            }
+        }
+
+        // Discuss Visitor is completely isolated from chamber workspace & chat files.
+        let visitor = ProjectContext::with_project_dirs(chamber, "fugu".into(), vec![repo])
+            .with_access(false, false);
+        let v_brief = visitor.build_hot_brief(false, false);
+        assert!(!v_brief.contains("## Chamber Workspace & Chat Files"));
+        assert!(!v_brief.contains("spec.md"));
+        assert!(visitor
+            .read_file("attachments/spec.md", None, None)
+            .is_err());
+        assert!(visitor
+            .read_file("/api/chambers/fugu/files/spec.md", None, None)
+            .is_err());
+        assert!(visitor
+            .read_file("chamber/reports/progress-report.typ", None, None)
+            .is_err());
+        assert!(visitor
+            .search_files("PR #62 merged", None)
+            .unwrap()
+            .is_empty());
     }
 }

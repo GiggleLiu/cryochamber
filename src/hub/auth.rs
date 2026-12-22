@@ -1210,10 +1210,15 @@ pub fn classify(method: &Method, path: &str) -> Access {
         ("GET", ["api", "chambers"]) => Access::AnyToken,
         ("GET", ["api", "events"]) => Access::AnyToken,
         ("GET", ["api", "whoami"]) => Access::AnyToken,
-        // Discuss-tier guests (Visitors) get voice calls and private feedback
-        // submission only — never internal dev chat messages or attachments.
+        // Discuss-tier guests (Visitors) get voice calls, their own private
+        // call history, and private feedback submission only — never internal
+        // dev chat messages or attachments.
         ("POST", ["api", "chambers", id, "feedback"]) => Access::ChamberDiscuss((*id).to_string()),
         ("POST", ["api", "chambers", id, "voice", "ticket"]) => {
+            Access::ChamberDiscuss((*id).to_string())
+        }
+        ("GET", ["api", "chambers", id, "my-calls"]) => Access::ChamberDiscuss((*id).to_string()),
+        ("GET", ["api", "chambers", id, "my-calls", _call_id, "transcript"]) => {
             Access::ChamberDiscuss((*id).to_string())
         }
         // Browser WebSockets cannot send `Authorization: Bearer` headers, so

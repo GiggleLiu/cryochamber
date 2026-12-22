@@ -27,6 +27,16 @@ fn classification_matches_spec_matrix() {
             ChamberDiscuss("x1".into()),
         ),
         (
+            Method::GET,
+            "/api/chambers/x1/my-calls",
+            ChamberDiscuss("x1".into()),
+        ),
+        (
+            Method::GET,
+            "/api/chambers/x1/my-calls/call-1/transcript",
+            ChamberDiscuss("x1".into()),
+        ),
+        (
             Method::POST,
             "/api/chambers/x1/voice/ticket",
             ChamberDiscuss("x1".into()),

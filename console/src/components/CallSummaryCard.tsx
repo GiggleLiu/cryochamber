@@ -86,14 +86,56 @@ function formatCallReferenceStamp(message: ChamberMessage): string {
   return `${yyyy}-${mo}-${dd} ${hh}:${mm}`
 }
 
+function extractAgentCallTopic(subject?: string): string | null {
+  if (!subject) return null
+  const match = /^Agent call:\s*(.+?)(?:\s*\([^)]*\))?$/i.exec(subject.trim())
+  const topic = match?.[1]?.trim()
+  return topic ? topic : null
+}
+
+function isSameCaller(caller: string, selfName?: string): boolean {
+  if (!selfName) return false
+  return caller.trim().toLowerCase() === selfName.trim().toLowerCase()
+}
+
+export function callDisplayTitle(
+  message: ChamberMessage,
+  locale: Locale,
+  selfName?: string,
+): string {
+  const topic = extractAgentCallTopic(message.subject)
+  if (topic) return topic
+  const caller = message.callMeta?.caller ?? message.sender
+  if (isSameCaller(caller, selfName)) {
+    return tr('callCard.voiceCall', undefined, locale)
+  }
+  return tr('callCard.voiceCallWith', { caller }, locale)
+}
+
 /** Build an editable Chat starter referencing a recorded call without auto-sending,
  * including the call date & start timestamp so different days never collide,
  * and only claiming TODOs were already logged when confirmed. */
-export function buildCallFollowUpDraft(message: ChamberMessage, locale: Locale): string {
+export function buildCallFollowUpDraft(
+  message: ChamberMessage,
+  locale: Locale,
+  selfName?: string,
+): string {
   const caller = message.callMeta?.caller ?? message.sender
   const time = formatCallReferenceStamp(message)
   const { loggedTodoCount } = extractCallSummaryHighlights(message.body, message.callMeta)
+  const topic = extractAgentCallTopic(message.subject)
+  const selfCall = !topic && isSameCaller(caller, selfName)
 
+  if (topic) {
+    return loggedTodoCount > 0
+      ? tr('callCard.followUpDraftTopicWithTodos', { topic, time, count: loggedTodoCount }, locale)
+      : tr('callCard.followUpDraftTopic', { topic, time }, locale)
+  }
+  if (selfCall) {
+    return loggedTodoCount > 0
+      ? tr('callCard.followUpDraftSelfWithTodos', { time, count: loggedTodoCount }, locale)
+      : tr('callCard.followUpDraftSelf', { time }, locale)
+  }
   if (loggedTodoCount > 0) {
     return tr(
       'callCard.followUpDraftWithTodos',
@@ -106,6 +148,7 @@ export function buildCallFollowUpDraft(message: ChamberMessage, locale: Locale):
 
 export const CallSummaryCard = memo(function CallSummaryCard({
   message,
+  selfName,
   compact = false,
   fetchBlob,
   hubChamberId,
@@ -113,6 +156,9 @@ export const CallSummaryCard = memo(function CallSummaryCard({
   onFollowUp,
 }: {
   message: ChamberMessage
+  /** Current user's display name (`selfName`) so calls with self render as
+   * "Voice call" instead of "Voice call with human". */
+  selfName?: string
   /** When true (in Chat timeline), collapses by default into a sleek 1-line pill
    * that expands inline on tap. Workspace → Calls renders expanded (`false`). */
   compact?: boolean
@@ -121,12 +167,12 @@ export const CallSummaryCard = memo(function CallSummaryCard({
   onOpenTranscript: (caller: string, relPath: string) => void
   onFollowUp?: (message: ChamberMessage) => void
 }) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const [expanded, setExpanded] = useState(!compact)
   const toggleBtnRef = useRef<HTMLButtonElement>(null)
   const pendingFocusRef = useRef(false)
-  const caller = message.callMeta?.caller ?? message.sender
   const duration = message.callMeta ? formatCallDuration(message.callMeta.duration_secs) : null
+  const displayTitle = callDisplayTitle(message, locale, selfName)
   const { todoCount, delegatedCount } = useMemo(
     () => extractCallSummaryHighlights(message.body, message.callMeta),
     [message.body, message.callMeta],
@@ -157,13 +203,13 @@ export const CallSummaryCard = memo(function CallSummaryCard({
           type="button"
           className="call-pill"
           aria-expanded="false"
-          aria-label={t('callCard.expandPillAria', { caller })}
+          aria-label={t('callCard.expandPillAria', { title: displayTitle })}
           onClick={() => toggleExpanded(true)}
         >
           <span className="call-pill-icon" aria-hidden="true">
             <Phone size={14} />
           </span>
-          <span className="call-pill-title">{t('callCard.voiceCallWith', { caller })}</span>
+          <span className="call-pill-title">{displayTitle}</span>
           {badges.length > 0 && <span className="call-pill-meta">{badges.join(' · ')}</span>}
           <ChevronDown size={15} className="call-pill-chevron" />
         </button>
@@ -178,7 +224,7 @@ export const CallSummaryCard = memo(function CallSummaryCard({
           <Phone size={15} />
         </span>
         <div className="call-summary-meta">
-          <strong>{t('callCard.voiceCallWith', { caller })}</strong>
+          <strong>{displayTitle}</strong>
           {duration && <span className="call-summary-duration">{duration}</span>}
           {!compact && <span className="call-summary-time">{title}</span>}
         </div>

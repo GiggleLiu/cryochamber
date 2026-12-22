@@ -30,9 +30,9 @@ import { TranscriptSheet, type TranscriptState } from '../components/TranscriptS
 import {
   AlertCircle,
   ArrowDown,
+  ChevronDown,
   ChevronLeft,
   Dots,
-  Layers,
   Message,
   Phone,
   UserPlus,
@@ -41,7 +41,7 @@ import { StatusDot } from '../components/StatusDot'
 import { exactTimestamp, initial, messageSeconds, separatorLabel, tileColor } from '../lib/format'
 import { retryOutboxItem } from '../lib/outbox'
 import { InviteSheet, inviteScopeFor } from './InviteSheet'
-import { CollaboratorWorkspaceSheet, ControlsSheet } from './ControlsSheet'
+import { ChamberSettingsSheet, ChamberStatusSheet } from './ControlsSheet'
 import { renderUiMessage, useI18n, type UiMessage } from '../lib/i18n'
 
 /** Messages this far apart start a new time-stamped block. */
@@ -70,7 +70,7 @@ export function isRichMessage(content: string): boolean {
   return (
     /^\s{0,3}(```|~~~)/m.test(content) ||
     /^\s{0,3}\|/m.test(content) ||
-    /^\s{0,3}\$\$/m.test(content)
+    /^\s{0,3}(?:\$\$|\\\[|\\begin\{)/m.test(content)
   )
 }
 
@@ -80,6 +80,8 @@ const ChatMessageRow = memo(function ChatMessageRow({
   message,
   isSelf,
   grouped,
+  hasNextGrouped,
+  showTime,
   canCopy,
   isCopied,
   fetchBlob,
@@ -89,6 +91,8 @@ const ChatMessageRow = memo(function ChatMessageRow({
   message: ChamberMessage
   isSelf: boolean
   grouped: boolean
+  hasNextGrouped: boolean
+  showTime: boolean
   canCopy: boolean
   isCopied: boolean
   fetchBlob?: (url: string) => Promise<Blob>
@@ -101,36 +105,82 @@ const ChatMessageRow = memo(function ChatMessageRow({
   const bg = useMemo(() => tileColor(message.sender), [message.sender])
   const avatarText = useMemo(() => initial(message.sender), [message.sender])
 
+  const shortTime = useMemo(() => {
+    const match = /\b(\d{2}:\d{2})$/.exec(title)
+    return match ? match[1] : ''
+  }, [title])
+
+  if (!isSelf) {
+    return (
+      <div
+        id={`thread-${message.id}`}
+        className={
+          'msg-row msg-other' +
+          (grouped ? ' msg-grouped' : '') +
+          (hasNextGrouped ? ' msg-has-next' : '') +
+          (rich ? ' msg-rich' : '')
+        }
+      >
+        <div className={`msg-header${grouped ? ' is-grouped' : ''}`}>
+          <div
+            className={`avatar${grouped ? ' avatar-hidden' : ''}`}
+            style={{ background: bg }}
+            aria-hidden="true"
+          >
+            {avatarText}
+          </div>
+          {!grouped && <div className="sender-label">{message.sender}</div>}
+          {!grouped && showTime && shortTime && (
+            <time className="msg-time" dateTime={title}>
+              {shortTime}
+            </time>
+          )}
+        </div>
+        <div className="msg-col">
+          <div className="bubble" title={title}>
+            <MessageBody source={message.body} fetchBlob={fetchBlob} chamberId={hubChamberId} />
+          </div>
+          {canCopy && (
+            <div className="msg-actions">
+              <button
+                type="button"
+                className={`bubble-copy${isCopied ? ' is-copied' : ''}`}
+                onClick={() => onCopy(message.id, message.body)}
+              >
+                {isCopied ? t('common.copied') : t('common.copy')}
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    )
+  }
+
   return (
     <div
       id={`thread-${message.id}`}
       className={
-        `msg-row ${isSelf ? 'msg-self' : 'msg-other'}` +
+        'msg-row msg-self' +
         (grouped ? ' msg-grouped' : '') +
+        (hasNextGrouped ? ' msg-has-next' : '') +
         (rich ? ' msg-rich' : '')
       }
     >
-      <div
-        className={`avatar${grouped ? ' avatar-hidden' : ''}`}
-        style={{ background: bg }}
-        aria-hidden="true"
-      >
-        {avatarText}
-      </div>
       <div className="msg-col">
-        {!isSelf && !grouped && <div className="sender-label">{message.sender}</div>}
         <div className="bubble" title={title}>
-          {canCopy && (
+          <MessageBody source={message.body} fetchBlob={fetchBlob} chamberId={hubChamberId} />
+        </div>
+        {canCopy && (
+          <div className="msg-actions">
             <button
               type="button"
-              className="bubble-copy"
+              className={`bubble-copy${isCopied ? ' is-copied' : ''}`}
               onClick={() => onCopy(message.id, message.body)}
             >
               {isCopied ? t('common.copied') : t('common.copy')}
             </button>
-          )}
-          <MessageBody source={message.body} fetchBlob={fetchBlob} chamberId={hubChamberId} />
-        </div>
+          </div>
+        )}
       </div>
     </div>
   )
@@ -140,14 +190,22 @@ const ChatMessageRow = memo(function ChatMessageRow({
 function SkeletonThread() {
   return (
     <div className="skeleton-thread" aria-hidden="true">
-      {(['w-1', 'w-3'] as const).map((w, i) => (
-        <div className="skeleton-msg" key={i}>
+      <div className="skeleton-msg skeleton-msg-other">
+        <div className="skeleton-head">
           <div className="skeleton skeleton-avatar" />
-          <div className={`skeleton skeleton-bubble ${w}`} />
+          <div className="skeleton skeleton-name" />
         </div>
-      ))}
+        <div className="skeleton skeleton-bubble w-3" />
+      </div>
       <div className="skeleton-msg skeleton-msg-self">
         <div className="skeleton skeleton-bubble w-2" />
+      </div>
+      <div className="skeleton-msg skeleton-msg-other">
+        <div className="skeleton-head">
+          <div className="skeleton skeleton-avatar" />
+          <div className="skeleton skeleton-name" />
+        </div>
+        <div className="skeleton skeleton-bubble w-1" />
       </div>
     </div>
   )
@@ -181,7 +239,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
     null,
   )
   const draftInsertSeqRef = useRef(0)
-  const [sheet, setSheet] = useState<'invite' | 'controls' | 'workspace' | null>(null)
+  const [sheet, setSheet] = useState<'invite' | 'status' | 'settings' | null>(null)
   const [transcriptSheet, setTranscriptSheet] = useState<TranscriptState | null>(null)
 
   const fetchBlob = useMemo(
@@ -439,48 +497,60 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
     setTranscriptSheet(null)
   }
 
-  const openTranscript = useCallback(
-    async (caller: string, relPath: string) => {
+  const openTranscriptUrl = useCallback(
+    async (caller: string, url: string) => {
       const activeClient = clientRef.current
       if (!activeClient) return
       const reqId = ++transcriptReqRef.current
-      setTranscriptSheet({ caller, body: null, error: null })
-      const url = `/api/chambers/${encodeURIComponent(hubChamberId)}/file?path=${encodeURIComponent(relPath)}`
+      const isSelfCaller =
+        Boolean(selfName) &&
+        caller.trim().toLowerCase() === selfName.trim().toLowerCase()
+      setTranscriptSheet({ caller, isSelf: isSelfCaller, body: null, error: null })
       try {
         const text = activeClient.fetchTextFor
           ? await activeClient.fetchTextFor(chamberId, url)
           : await (await activeClient.fetchBlobFor(chamberId, url)).text()
         if (transcriptReqRef.current !== reqId || activeChamber.current !== chamberId) return
-        setTranscriptSheet({ caller, body: text, error: null })
+        setTranscriptSheet({ caller, isSelf: isSelfCaller, body: text, error: null })
       } catch (err) {
         if (transcriptReqRef.current !== reqId || activeChamber.current !== chamberId) return
         if (isUnauthorized(err)) return
         setTranscriptSheet({
           caller,
+          isSelf: isSelfCaller,
           body: null,
           error: { key: 'conv.loadTranscriptError' },
         })
       }
     },
-    [chamberId, hubChamberId],
+    [chamberId, selfName],
   )
 
   const handleOpenTranscript = useCallback(
     (caller: string, relPath: string) => {
-      void openTranscript(caller, relPath)
+      const url = `/api/chambers/${encodeURIComponent(hubChamberId)}/file?path=${encodeURIComponent(relPath)}`
+      void openTranscriptUrl(caller, url)
     },
-    [openTranscript],
+    [hubChamberId, openTranscriptUrl],
+  )
+
+  const handleOpenVisitorTranscript = useCallback(
+    (caller: string, callId: string) => {
+      const url = `/api/chambers/${encodeURIComponent(hubChamberId)}/my-calls/${encodeURIComponent(callId)}/transcript`
+      void openTranscriptUrl(caller, url)
+    },
+    [hubChamberId, openTranscriptUrl],
   )
 
   const handleFollowUpCall = useCallback(
     (message: ChamberMessage) => {
       if (!canAct) return
-      const text = buildCallFollowUpDraft(message, locale)
+      const text = buildCallFollowUpDraft(message, locale, selfName)
       setSheet(null)
       setComposerOpen(true)
       setPendingDraftInsert({ id: ++draftInsertSeqRef.current, text })
     },
-    [canAct, locale],
+    [canAct, locale, selfName],
   )
 
   const handleCallBack = useCallback(
@@ -785,6 +855,31 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
       }
     : undefined
 
+  const openFeedbackCount = isOwner ? (chamber.openFeedbackCount ?? 0) : 0
+  const topbarSubtext = !canAct
+    ? activeCallHere
+      ? t('conv.voiceInProgress')
+      : !voiceCallable
+        ? t('conv.voiceOffline')
+        : t('conv.voiceReady')
+    : activeCallHere
+      ? t('conv.voiceInProgress')
+      : voiceEnabled && !voiceCallable
+        ? t('conv.voiceOffline')
+        : chamber.archived
+          ? t('controls.state.Archived')
+          : chamber.running === false
+            ? t('controls.state.Stopped')
+            : chamber.agentRunning
+              ? voiceEnabled
+                ? t('conv.voiceAgentWorking')
+                : t('controls.state.Working')
+              : voiceEnabled
+                ? t('conv.voiceReady')
+                : chamber.nextWakeDisplay
+                  ? `${t('controls.state.Asleep')} · ${chamber.nextWakeDisplay}`
+                  : t('controls.state.Asleep')
+
   return (
     <div className="conversation">
       <header className="topbar">
@@ -795,23 +890,43 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
         >
           <ChevronLeft />
         </button>
-        <div className="topbar-title-group">
-          <h1>
-            <StatusDot running={chamber.running} agentRunning={chamber.agentRunning} />
-            <span className="topbar-title-text">{chamber.name}</span>
-          </h1>
-          {voiceEnabled && (
-            <span className="topbar-sub">
-              {activeCallHere
-                ? t('conv.voiceInProgress')
-                : !voiceCallable
-                  ? t('conv.voiceOffline')
-                  : chamber.agentRunning
-                    ? t('conv.voiceAgentWorking')
-                    : t('conv.voiceReady')}
+        <h1 className="topbar-title-group">
+          {canAct ? (
+            <button
+              type="button"
+              className="topbar-status-btn"
+              aria-label={
+                openFeedbackCount > 0
+                  ? t('conv.statusAriaWithFeedback', {
+                      name: chamber.name,
+                      count: openFeedbackCount,
+                    })
+                  : t('conv.statusAria', { name: chamber.name })
+              }
+              onClick={() => setSheet('status')}
+            >
+              <span className="topbar-title-row">
+                <StatusDot running={chamber.running} agentRunning={chamber.agentRunning} />
+                <span className="topbar-title-text">{chamber.name}</span>
+                <ChevronDown size={14} className="topbar-status-chevron" />
+                {openFeedbackCount > 0 && (
+                  <span className="topbar-feedback-badge" aria-hidden="true">
+                    {openFeedbackCount > 9 ? '9+' : openFeedbackCount}
+                  </span>
+                )}
+              </span>
+              <span className="topbar-sub">{topbarSubtext}</span>
+            </button>
+          ) : (
+            <span className="topbar-status-static">
+              <span className="topbar-title-row">
+                <StatusDot running={chamber.running} agentRunning={chamber.agentRunning} />
+                <span className="topbar-title-text">{chamber.name}</span>
+              </span>
+              {voiceEnabled && <span className="topbar-sub">{topbarSubtext}</span>}
             </span>
           )}
-        </div>
+        </h1>
         <div className="topbar-actions">
           {isOwner && (
             <>
@@ -819,31 +934,13 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
                 <UserPlus />
               </button>
               <button
-                className="icon-btn icon-btn-with-badge"
-                aria-label={
-                  (chamber.openFeedbackCount ?? 0) > 0
-                    ? t('conv.controlsWithFeedback', { count: chamber.openFeedbackCount! })
-                    : t('conv.controls')
-                }
-                onClick={() => setSheet('controls')}
+                className="icon-btn"
+                aria-label={t('conv.settings')}
+                onClick={() => setSheet('settings')}
               >
                 <Dots />
-                {(chamber.openFeedbackCount ?? 0) > 0 && (
-                  <span className="icon-btn-badge" aria-hidden="true">
-                    {chamber.openFeedbackCount! > 9 ? '9+' : chamber.openFeedbackCount}
-                  </span>
-                )}
               </button>
             </>
-          )}
-          {!isOwner && canAct && (
-            <button
-              className="icon-btn"
-              aria-label={t('conv.workspace')}
-              onClick={() => setSheet('workspace')}
-            >
-              <Layers />
-            </button>
           )}
         </div>
       </header>
@@ -856,11 +953,15 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
         ) : isVisitor ? (
           <VisitorRoom
             chamberId={chamberId}
+            hubChamberId={hubChamberId}
             chamberName={chamber.name}
+            selfName={selfName}
             voiceEnabled={voiceEnabled}
             voiceCallable={voiceCallable}
             activeCallHere={activeCallHere}
+            fetchBlob={fetchBlob}
             onTalk={handlePrimaryTalk}
+            onOpenTranscript={handleOpenVisitorTranscript}
           />
         ) : (
           <>
@@ -912,6 +1013,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
 
               {visibleMessages.map((m, i) => {
                 const prev = visibleMessages[i - 1]
+                const next = visibleMessages[i + 1]
                 const seconds = messageSeconds(m)
                 const gap = !prev || seconds - messageSeconds(prev) >= GAP_SECONDS
                 const isCallSummary = m.kind === 'call_summary'
@@ -927,6 +1029,16 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
                   prev.kind !== 'call_request' &&
                   !isSystemNoticeMessage(prev) &&
                   prev.sender === m.sender
+                const nextIsCard =
+                  !next ||
+                  next.kind === 'call_summary' ||
+                  next.kind === 'call_request' ||
+                  isSystemNoticeMessage(next)
+                const hasNextGrouped =
+                  !isCard &&
+                  !nextIsCard &&
+                  messageSeconds(next) - seconds < GAP_SECONDS &&
+                  next.sender === m.sender
                 return (
                   <Fragment key={m.id}>
                     {gap && (
@@ -937,6 +1049,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
                     {isCallSummary ? (
                       <CallSummaryCard
                         message={m}
+                        selfName={selfName}
                         compact
                         fetchBlob={fetchBlob}
                         hubChamberId={hubChamberId}
@@ -967,6 +1080,8 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
                         message={m}
                         isSelf={isSelf}
                         grouped={grouped}
+                        hasNextGrouped={hasNextGrouped}
+                        showTime={!gap}
                         canCopy={canCopy}
                         isCopied={copiedMessageId === m.id}
                         fetchBlob={fetchBlob}
@@ -1017,18 +1132,11 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
 
       {canAct && (
         <>
-          {(!voiceEnabled || composerOpen) &&
-            (chamber.running === false ? (
-              <p className="asleep-note is-stopped" role="status">
-                {t('conv.chamberStopped')}
-              </p>
-            ) : !chamber.agentRunning ? (
-              <p className="asleep-note" role="status">
-                {`${t('conv.agentAsleep')}${
-                  chamber.nextWakeDisplay ? ` · ${chamber.nextWakeDisplay}` : ''
-                }`}
-              </p>
-            ) : null)}
+          {(!voiceEnabled || composerOpen) && chamber.running === false && (
+            <p className="asleep-note is-stopped" role="status">
+              {t('conv.chamberStopped')}
+            </p>
+          )}
           <Composer
             chamberId={chamberId}
             voiceDock={voiceDock}
@@ -1057,11 +1165,10 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
         />
       )}
 
-      {sheet === 'controls' && (
-        <ControlsSheet
-          chamberId={chamberId}
-          chamberName={chamber.name}
-          archived={chamber.archived}
+      {sheet === 'status' && canAct && (
+        <ChamberStatusSheet
+          chamber={chamber}
+          isOwner={isOwner}
           hubChamberId={hubChamberId}
           fetchBlob={fetchBlob}
           canCallBack={voiceCallable && isOwner}
@@ -1080,19 +1187,11 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
         />
       )}
 
-      {sheet === 'workspace' && !isOwner && canAct && (
-        <CollaboratorWorkspaceSheet
-          chamber={chamber}
-          hubChamberId={hubChamberId}
-          fetchBlob={fetchBlob}
-          historyLoading={!loaded && !loadError}
-          historyError={loadError ? renderUiMessage(loadError, locale) : null}
-          onRetryHistory={retryHistoryLoad}
-          hasEarlier={nextPage !== null && fetchedCurrentEpoch}
-          loadingEarlier={loadingEarlier}
-          onLoadEarlier={() => void fetchEarlierPage()}
-          onOpenTranscript={handleOpenTranscript}
-          onFollowUp={handleFollowUpCall}
+      {sheet === 'settings' && isOwner && (
+        <ChamberSettingsSheet
+          chamberId={chamberId}
+          chamberName={chamber.name}
+          archived={chamber.archived}
           onClose={() => setSheet(null)}
         />
       )}

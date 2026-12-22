@@ -41,6 +41,9 @@
   transition: background-color var(--dur-1) var(--ease);
 }
 .stream-card:active { background: var(--surface-press); }
+@media (hover: hover) {
+  .stream-card:hover { background: var(--surface-2); }
+}
 
 .stream-tile {
   grid-row: 1 / 4;
@@ -71,8 +74,12 @@
   box-shadow: inset 0 0 0 2px var(--line-strong);
 }
 .status-dot.is-awake { background: var(--brand); }
-/* Started chamber whose agent is between wakes; gray stays "not running". */
-.status-dot.is-running { background: var(--warn); }
+/* Started chamber whose agent is parked/ready between wakes: calm hollow ring
+   instead of warning amber; gray stays "stopped". */
+.status-dot.is-running {
+  background: transparent;
+  box-shadow: inset 0 0 0 2px var(--brand);
+}
 
 /* Name and open-question badge share the row's first text line: a flex line,
    so the badge follows the name instead of overdrawing it and the name alone
@@ -126,7 +133,7 @@
   line-height: 20px;
   text-align: center;
   color: var(--on-brand);
-  background: var(--danger);
+  background: var(--danger-btn);
   border-radius: var(--r-full);
 }
 .stream-card:not(:has(.stream-meta)) .unread-badge {
@@ -388,13 +395,25 @@
   --skeleton-a: var(--skeleton-canvas-a);
   --skeleton-b: var(--skeleton-canvas-b);
 }
-.skeleton-msg { display: flex; align-items: flex-start; gap: var(--sp-2); }
-.skeleton-msg-self { justify-content: flex-end; }
-.skeleton-avatar { flex: none; width: 34px; height: 34px; border-radius: var(--r-md); }
-.skeleton-bubble { height: 46px; border-radius: var(--r-lg); }
-.skeleton-bubble.w-1 { width: 58%; }
-.skeleton-bubble.w-2 { width: 44%; height: 36px; }
-.skeleton-bubble.w-3 { width: 72%; height: 74px; }
+.skeleton-msg { display: flex; flex-direction: column; gap: 6px; }
+.skeleton-msg-other { align-items: flex-start; }
+.skeleton-msg-self { align-items: flex-end; }
+.skeleton-head { display: flex; align-items: center; gap: 8px; }
+.skeleton-avatar { flex: none; width: 24px; height: 24px; border-radius: var(--r-full); }
+.skeleton-name { width: 64px; height: 12px; border-radius: var(--r-full); }
+.skeleton-bubble { height: 44px; border-radius: var(--r-lg); }
+.skeleton-bubble.w-1 { width: 68%; }
+.skeleton-bubble.w-2 { width: 42%; height: 38px; }
+.skeleton-bubble.w-3 { width: 88%; height: 74px; }
+
+@media (min-width: 801px) {
+  .stream-list {
+    margin-top: var(--sp-3);
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    overflow: hidden;
+  }
+}
 
 
 .stream-wake {

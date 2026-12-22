@@ -189,8 +189,9 @@ export const en = {
 
   // ConversationView
   'conv.invite': 'Invite',
-  'conv.controls': 'Chamber controls',
-  'conv.controlsWithFeedback': 'Chamber controls ({count} open feedback)',
+  'conv.settings': 'Chamber settings',
+  'conv.statusAria': '{name} status & todos',
+  'conv.statusAriaWithFeedback': '{name} status & todos ({count} open feedback)',
   'conv.voiceInProgress': 'Live call in progress',
   'conv.voiceOffline': 'Offline — voice unavailable',
   'conv.voiceAgentWorking': 'Agent working · Voice ready',
@@ -217,7 +218,6 @@ export const en = {
   'conv.latest': 'Latest',
   'conv.chamberStopped':
     'Chamber is not running — messages will wait in its inbox until it is started',
-  'conv.agentAsleep': 'Agent is asleep — messages will be read at the next wake',
   'conv.returnToCall': 'Return to call',
   'conv.answer': 'Answer',
   'conv.callBack': 'Call back',
@@ -229,11 +229,14 @@ export const en = {
   'conv.transcriptError': 'Could not load the transcript.',
   'conv.expandSystemNotice': 'Expand system notice',
   'conv.collapseSystemNotice': 'Collapse system notice',
-  'conv.workspace': 'Workspace',
   'visitor.roomSubtitle': 'Talk live with the project assistant or send private feedback to the owner.',
   'visitor.roomSubtitleNoVoice': 'Leave private feedback for the project owner below.',
   'visitor.feedbackHeading': 'Private feedback',
   'visitor.feedbackHint': 'Visible only to the room owner — does not wake the coding agent.',
+  'visitor.callsHeading': 'Your calls',
+  'visitor.callsHint': 'Only visible to you — never shared with the room.',
+  'visitor.callsEmpty': 'Your voice call summaries will appear here after you finish a call.',
+  'visitor.callsLoadError': 'Could not load your call history.',
   'visitor.sentHistoryLabel': 'Feedback sent in this session',
   'visitor.feedbackLabel': 'Leave feedback for the owner',
   'visitor.feedbackPlaceholder': 'Leave feedback for the owner…',
@@ -278,10 +281,8 @@ export const en = {
   'call.handedOffChip': 'Handed off to chamber agent · {note}',
   'call.visitorPrivateNotice':
     'Private call — not saved to the room. Share feedback anytime for the owner.',
-  'call.noSummaryNotice':
-    'Summary off — no transcript or summary will be saved unless re-enabled before hang-up (delegated tasks and TODOs still run).',
-  'call.recordingToggleFailed':
-    "Couldn't update summary setting — this hub may not support toggling it.",
+  'call.visitorPrivateHistoryNotice':
+    'Private call — saved only to your own call history (not shared with the room).',
   'call.timeLimitNotice': 'Call reached the session time limit. Summary saved to the room.',
   'call.timeLimitPrivate': 'Call reached the session time limit.',
   'call.disconnectedWithReason': 'Call disconnected ({reason}). Summary saved to the room.',
@@ -317,10 +318,6 @@ export const en = {
   'call.note': 'Note',
   'call.interruptAria': 'Interrupt agent',
   'call.interrupt': 'Interrupt',
-  'call.summary': 'Summary',
-  'call.noSummary': 'No summary',
-  'call.disableSummaryAria': 'Skip saving call summary',
-  'call.enableSummaryAria': 'Save call summary',
   'call.cardsAria': 'Toggle visual cards',
   'call.cards': 'Cards',
   'call.cardsUnread': 'Cards ({count})',
@@ -382,10 +379,11 @@ export const en = {
   'incoming.answer': 'Answer',
 
   // Call cards & transcript & preview
+  'callCard.voiceCall': 'Voice call',
   'callCard.voiceCallWith': 'Voice call with {caller}',
   'callCard.callWith': 'Call with {caller}',
   'callCard.transcript': 'Transcript',
-  'callCard.expandPillAria': 'Expand summary for voice call with {caller}',
+  'callCard.expandPillAria': 'Expand summary for {title}',
   'callCard.collapsePillAria': 'Collapse call summary',
   'callCard.pillTodos': '{count} TODOs',
   'callCard.pillDelegated': '{count} delegated',
@@ -393,6 +391,12 @@ export const en = {
   'callCard.followUpDraft': 'Re: Call with {caller} ({time}) — ',
   'callCard.followUpDraftWithTodos':
     'Re: Call with {caller} ({time}; {count} TODOs already logged) — ',
+  'callCard.followUpDraftSelf': 'Re: Voice call ({time}) — ',
+  'callCard.followUpDraftSelfWithTodos':
+    'Re: Voice call ({time}; {count} TODOs already logged) — ',
+  'callCard.followUpDraftTopic': 'Re: {topic} ({time}) — ',
+  'callCard.followUpDraftTopicWithTodos':
+    'Re: {topic} ({time}; {count} TODOs already logged) — ',
   'calls.empty': 'No recorded calls yet.',
   'calls.noneInLoaded': 'No recorded calls in the messages loaded so far.',
   'calls.loadEarlier': 'Load earlier calls',
@@ -452,7 +456,8 @@ export const en = {
   'invite.errRemove': 'Could not remove {name}. Check your connection and try again.',
 
   // ControlsSheet & tabs
-  'controls.label': 'Chamber controls',
+  'controls.statusSheetLabel': 'status',
+  'controls.settingsLabel': 'Chamber settings',
   'controls.state': 'State',
   'controls.state.Working': 'Working',
   'controls.state.Asleep': 'Asleep',
@@ -471,12 +476,7 @@ export const en = {
   'controls.confirmStop':
     'Stop {name} while the agent is working? The active session will be interrupted.',
   'controls.stopNamed': 'Stop {name}',
-  'controls.detail': 'Detail',
-  'controls.workspace': 'Workspace',
-  'controls.workspaceSub': 'Todos · Calls · Feedback',
   'controls.settings': 'Settings',
-  'controls.instructions': 'Instructions (AGENTS.md)',
-  'controls.instructionsV1': 'Instructions (plan.md)',
   'controls.diagnostics': 'Diagnostics (agent.log)',
   'controls.diagnosticsV1': 'Diagnostics',
   'controls.dangerZone': 'Danger zone',
@@ -525,22 +525,7 @@ export const en = {
   'controls.fallback.unarchive': 'unarchived',
   'controls.fallback.delete': 'deleted',
 
-  // Controls tabs: Plan, Log, Todos, Settings
-  'plan.edit': 'Edit instructions',
-  'plan.markdown': 'markdown',
-  'plan.empty': 'No AGENTS.md in this chamber.',
-  'plan.emptyV1': 'No plan.md in this chamber.',
-  'plan.editorLabel': 'Instructions markdown',
-  'plan.save': 'Save instructions',
-  'plan.saving': 'Saving…',
-  'plan.appliesNextWake': 'Applies on the next wake',
-  'plan.confirmDiscard': 'Discard unsaved changes to AGENTS.md?',
-  'plan.confirmDiscardV1': 'Discard unsaved changes to plan.md?',
-  'plan.uneditableFallback':
-    'This instructions file cannot be edited safely in the browser; edit it directly on disk.',
-  'plan.keepEditing': 'Keep editing',
-  'plan.discard': 'Discard',
-  'plan.saveError': 'Could not save instructions.',
+  // Controls tabs: Log, Todos, Settings
   'log.session': 'Session #{session}',
   'log.showLess': 'Show less',
   'log.showMore': 'Show more',
@@ -582,7 +567,16 @@ export const en = {
   'chamberSettings.projectFoldersHintAfter': 'on the host.',
   'chamberSettings.parseError': '(could not parse cryo.toml — open it on disk)',
   'chamberSettings.configDetails': 'Config details',
-  'chamberSettings.maintainer': 'Instructions & diagnostics',
+  'chamberSettings.diagnostics': 'Diagnostics',
+
+  // Session switch prompt
+  'switchSession.title': 'Switch session?',
+  'switchSession.body':
+    'You opened a link for a different access level on this hub. Switch from your current session?',
+  'switchSession.current': 'Current',
+  'switchSession.incoming': 'New link',
+  'switchSession.endsActiveCall': 'Switching sessions will end your active voice call.',
+  'switchSession.confirm': 'Switch session',
 
   // SettingsSheet
   'settings.title': 'Settings',
@@ -869,8 +863,9 @@ export const zh: Record<MessageKey, string> = {
 
   // ConversationView
   'conv.invite': '邀请',
-  'conv.controls': '休眠舱控制',
-  'conv.controlsWithFeedback': '休眠舱控制（{count} 条待处理反馈）',
+  'conv.settings': '休眠舱设置',
+  'conv.statusAria': '{name} 状态与待办',
+  'conv.statusAriaWithFeedback': '{name} 状态与待办（{count} 条待处理反馈）',
   'conv.voiceInProgress': '正在实时语音通话',
   'conv.voiceOffline': '离线——语音不可用',
   'conv.voiceAgentWorking': '智能体工作中 · 语音就绪',
@@ -894,7 +889,6 @@ export const zh: Record<MessageKey, string> = {
   'conv.newMessages': '有新消息',
   'conv.latest': '回到底部',
   'conv.chamberStopped': '休眠舱未运行——消息将暂存在收件箱，启动后处理',
-  'conv.agentAsleep': '智能体休眠中——消息将在下次唤醒时读取',
   'conv.returnToCall': '回到通话',
   'conv.answer': '接听',
   'conv.callBack': '回拨',
@@ -906,11 +900,14 @@ export const zh: Record<MessageKey, string> = {
   'conv.transcriptError': '无法加载通话逐字稿。',
   'conv.expandSystemNotice': '展开系统提示',
   'conv.collapseSystemNotice': '收起系统提示',
-  'conv.workspace': '工作区',
   'visitor.roomSubtitle': '直接与项目语音助手交流，或给所有者留下私密反馈。',
   'visitor.roomSubtitleNoVoice': '在下方给项目所有者留下私密反馈。',
   'visitor.feedbackHeading': '私密反馈',
   'visitor.feedbackHint': '仅房间所有者可见，不会唤醒后台编码智能体。',
+  'visitor.callsHeading': '我的通话记录',
+  'visitor.callsHint': '仅你本人可见，不会公开到房间流。',
+  'visitor.callsEmpty': '结束语音通话后，你的通话摘要会显示在这里。',
+  'visitor.callsLoadError': '无法加载你的通话记录。',
   'visitor.sentHistoryLabel': '本次已发送的反馈',
   'visitor.feedbackLabel': '向房间所有者提交反馈',
   'visitor.feedbackPlaceholder': '向房间所有者提交反馈…',
@@ -954,9 +951,7 @@ export const zh: Record<MessageKey, string> = {
   'call.handedOff': '已转交后台智能体',
   'call.handedOffChip': '已转交后台智能体 · {note}',
   'call.visitorPrivateNotice': '私密通话——不会保存到房间记录。如需向所有者留言，请随时口述反馈。',
-  'call.noSummaryNotice':
-    '已关闭摘要——挂断前未重新开启将不保存逐字稿与摘要（已派发的任务与待办仍会执行）。',
-  'call.recordingToggleFailed': '无法切换摘要设置——当前 Hub 可能不支持此开关。',
+  'call.visitorPrivateHistoryNotice': '私密通话——仅保存在你本人的通话记录中（不会公开到房间）。',
   'call.timeLimitNotice': '已达单次通话时长上限，摘要已保存到房间。',
   'call.timeLimitPrivate': '已达单次通话时长上限。',
   'call.disconnectedWithReason': '通话已断开（{reason}），摘要已保存到房间。',
@@ -992,10 +987,6 @@ export const zh: Record<MessageKey, string> = {
   'call.note': '便笺',
   'call.interruptAria': '打断助手',
   'call.interrupt': '打断',
-  'call.summary': '保存摘要',
-  'call.noSummary': '不保存摘要',
-  'call.disableSummaryAria': '本次通话不保存摘要',
-  'call.enableSummaryAria': '保存本次通话摘要',
   'call.cardsAria': '切换视觉卡片',
   'call.cards': '卡片',
   'call.cardsUnread': '卡片 ({count})',
@@ -1054,16 +1045,21 @@ export const zh: Record<MessageKey, string> = {
   'incoming.answer': '接听',
 
   // Call cards & transcript & preview
+  'callCard.voiceCall': '语音通话',
   'callCard.voiceCallWith': '与 {caller} 的语音通话',
   'callCard.callWith': '与 {caller} 的通话',
   'callCard.transcript': '逐字稿',
-  'callCard.expandPillAria': '展开与 {caller} 的通话摘要',
+  'callCard.expandPillAria': '展开 {title} 摘要',
   'callCard.collapsePillAria': '收起通话摘要',
   'callCard.pillTodos': '{count} 项待办',
   'callCard.pillDelegated': '{count} 项派发',
   'callCard.followUpInChat': '在对话中跟进',
   'callCard.followUpDraft': '关于与 {caller} 的通话（{time}）—— ',
   'callCard.followUpDraftWithTodos': '关于与 {caller} 的通话（{time}，已登记 {count} 项待办）—— ',
+  'callCard.followUpDraftSelf': '关于语音通话（{time}）—— ',
+  'callCard.followUpDraftSelfWithTodos': '关于语音通话（{time}，已登记 {count} 项待办）—— ',
+  'callCard.followUpDraftTopic': '关于「{topic}」（{time}）—— ',
+  'callCard.followUpDraftTopicWithTodos': '关于「{topic}」（{time}，已登记 {count} 项待办）—— ',
   'calls.empty': '暂无通话记录。',
   'calls.noneInLoaded': '当前已加载的消息中暂无通话记录。',
   'calls.loadEarlier': '加载更早通话',
@@ -1121,7 +1117,8 @@ export const zh: Record<MessageKey, string> = {
   'invite.errRemove': '无法移除 {name}，请检查网络后重试。',
 
   // ControlsSheet & tabs
-  'controls.label': '休眠舱控制',
+  'controls.statusSheetLabel': '状态',
+  'controls.settingsLabel': '休眠舱设置',
   'controls.state': '状态',
   'controls.state.Working': '工作中',
   'controls.state.Asleep': '休眠中',
@@ -1139,12 +1136,7 @@ export const zh: Record<MessageKey, string> = {
   'controls.unarchive': '取消归档',
   'controls.confirmStop': '智能体正在工作中，确定停止 {name}？当前会话将被中断。',
   'controls.stopNamed': '停止 {name}',
-  'controls.detail': '详情',
-  'controls.workspace': '工作区',
-  'controls.workspaceSub': '待办 · 通话 · 反馈',
   'controls.settings': '设置',
-  'controls.instructions': '指令 (AGENTS.md)',
-  'controls.instructionsV1': '指令 (plan.md)',
   'controls.diagnostics': '诊断日志 (agent.log)',
   'controls.diagnosticsV1': '诊断日志',
   'controls.dangerZone': '危险操作',
@@ -1192,21 +1184,7 @@ export const zh: Record<MessageKey, string> = {
   'controls.fallback.unarchive': '已取消归档',
   'controls.fallback.delete': '已删除',
 
-  // Controls tabs: Plan, Log, Todos, Settings
-  'plan.edit': '编辑指令',
-  'plan.markdown': 'Markdown',
-  'plan.empty': '该休眠舱中没有 AGENTS.md。',
-  'plan.emptyV1': '该休眠舱中没有 plan.md。',
-  'plan.editorLabel': '指令 Markdown',
-  'plan.save': '保存指令',
-  'plan.saving': '保存中…',
-  'plan.appliesNextWake': '下次唤醒生效',
-  'plan.confirmDiscard': '放弃对 AGENTS.md 的未保存修改？',
-  'plan.confirmDiscardV1': '放弃对 plan.md 的未保存修改？',
-  'plan.uneditableFallback': '该指令文件无法在浏览器中安全编辑，请直接在磁盘上修改。',
-  'plan.keepEditing': '继续编辑',
-  'plan.discard': '放弃修改',
-  'plan.saveError': '无法保存指令。',
+  // Controls tabs: Log, Todos, Settings
   'log.session': '第 {session} 次会话',
   'log.showLess': '收起',
   'log.showMore': '展开全部',
@@ -1246,7 +1224,15 @@ export const zh: Record<MessageKey, string> = {
   'chamberSettings.projectFoldersHintAfter': '中配置。',
   'chamberSettings.parseError': '（无法解析 cryo.toml——请在磁盘上查看）',
   'chamberSettings.configDetails': '配置详情',
-  'chamberSettings.maintainer': '指令与诊断日志',
+  'chamberSettings.diagnostics': '诊断日志',
+
+  // Session switch prompt
+  'switchSession.title': '切换会话？',
+  'switchSession.body': '你打开了一个对应不同权限的链接，是否切换当前登录会话？',
+  'switchSession.current': '当前会话',
+  'switchSession.incoming': '新链接',
+  'switchSession.endsActiveCall': '切换会话将结束当前进行中的语音通话。',
+  'switchSession.confirm': '切换会话',
 
   // SettingsSheet
   'settings.title': '设置',

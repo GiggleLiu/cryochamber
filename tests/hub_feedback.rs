@@ -501,14 +501,12 @@ async fn visitor_voice_tool_exposes_submit_feedback_enforces_roles_and_revalidat
         .collect();
     assert!(visitor_tools.contains(&"submit_feedback".to_string()));
     assert!(!visitor_tools.contains(&"add_todo".to_string()));
-    assert!(!visitor_tools.contains(&"delegate_to_agent".to_string()));
 
     let owner_tools: Vec<String> = tool_definitions(true, true)
         .into_iter()
         .map(|t| t.name)
         .collect();
     assert!(owner_tools.contains(&"add_todo".to_string()));
-    assert!(owner_tools.contains(&"delegate_to_agent".to_string()));
     assert!(!owner_tools.contains(&"submit_feedback".to_string()));
 
     let call_id = "visitor-call-feedback-001".to_string();
@@ -525,7 +523,6 @@ async fn visitor_voice_tool_exposes_submit_feedback_enforces_roles_and_revalidat
                 auth_role: Some(auth_role),
                 auth_ctx: Some(f.ctx.clone()),
                 bearer: Some(bearer),
-                delegated_log: Arc::new(Mutex::new(Vec::new())),
                 created_todos_log: Arc::new(Mutex::new(Vec::new())),
                 mutation_tracker: Arc::new(VoiceMutationTracker::new()),
                 project: Arc::new(ProjectContext::load(alpha_dir.clone(), "alpha".into())),

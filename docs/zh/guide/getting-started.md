@@ -91,7 +91,7 @@ Cryochamber 由**两类协同智能体**分工配合：
 1. 点击项目列表顶部栏的 **+**。
 2. 输入休眠舱 **Name**（必填；如果粘贴了可选的 **Git repo** 远程地址，支持 `https://`、`http://`、`ssh://` 或 `git@host:owner/repo`，系统会自动克隆仓库并据此填充名称）。
 3. 选择 **Agent** 运行器（默认跟随宿主机设置），点击 **Create and start**。
-4. 打开 **⋯ 休眠舱控制 → 设置 → 指令 (AGENTS.md) → 编辑指令**，用纯 Markdown 写下任务目标：
+4. 直接在对话中描述休眠舱的任务目标（或在 `<chamber>/AGENTS.md` 中写入常驻指令，例如创建时传入 `cryohub ch create --instructions`，或直接在对话里让后台智能体更新 `AGENTS.md`）：
 
 ```markdown
 # 算例与实验巡检助手

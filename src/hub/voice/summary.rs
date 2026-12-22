@@ -58,7 +58,6 @@ pub struct CallRecord {
     pub turns: Vec<TranscriptTurn>,
     pub cited_files: Vec<String>,
     pub cited_urls: Vec<(String, String)>,
-    pub delegated_tasks: Vec<String>,
     /// New TODOs explicitly scheduled during this voice discussion.
     pub created_todos: Vec<CreatedTodo>,
     /// Optional agent-initiated outbound call request ID / subject when this
@@ -69,7 +68,7 @@ pub struct CallRecord {
 
 impl CallRecord {
     pub fn has_meaningful_content(&self) -> bool {
-        !self.turns.is_empty() || !self.delegated_tasks.is_empty() || !self.created_todos.is_empty()
+        !self.turns.is_empty() || !self.created_todos.is_empty()
     }
 }
 
@@ -132,10 +131,6 @@ pub async fn finalize_call_v2(
             "created_todos_count".into(),
             rec_for_blocking.created_todos.len().to_string(),
         );
-        metadata.insert(
-            "delegated_tasks_count".into(),
-            rec_for_blocking.delegated_tasks.len().to_string(),
-        );
         metadata.insert("transcript".into(), transcript_rel.clone());
         if let Some(ref req_id) = rec_for_blocking.call_request_id {
             metadata.insert("call_request_id".into(), req_id.clone());
@@ -189,6 +184,72 @@ pub async fn finalize_call_v2(
         }
     }
     Ok(inserted.map(|(id, _)| id))
+}
+
+/// Cryohub v2 post-call finalization for Discuss-only Visitors: saves the call
+/// summary and full Markdown transcript strictly in SQLite `visitor_calls`
+/// bound to `(chamber_id, token_id)`. Never touches `messages`, `<chamber>/calls/`,
+/// or SSE broadcasts, so Discuss visitor calls stay 100% private to that visitor.
+pub async fn finalize_visitor_call_v2(
+    v2: std::sync::Arc<crate::hub::v2::V2Runtime>,
+    token_id: String,
+    record: CallRecord,
+    summarizer: Option<SummarizerConfig>,
+) -> Result<Option<String>> {
+    if !record.has_meaningful_content() {
+        return Ok(None);
+    }
+    let Ok(expected_gen) = record.chamber_generation.parse::<u64>() else {
+        return Ok(None);
+    };
+    let rec_for_blocking = record.clone();
+    let db = std::sync::Arc::clone(&v2.db);
+    let saved = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+        let Some(chamber) = db.get_chamber(&rec_for_blocking.chamber_id)? else {
+            return Ok(None);
+        };
+        if chamber.generation != expected_gen {
+            return Ok(None);
+        }
+        let raw_summary = match summarizer {
+            Some(cfg) => match summarize_via_llm(&cfg, &rec_for_blocking) {
+                Ok(text) if !text.trim().is_empty() => text,
+                Ok(_) => fallback_summary(&rec_for_blocking),
+                Err(err) => {
+                    eprintln!("Visitor voice call summarizer fell back after error: {err:#}");
+                    fallback_summary(&rec_for_blocking)
+                }
+            },
+            None => fallback_summary(&rec_for_blocking),
+        };
+        let summary_body = bound_summary_body(neutralize_local_markdown_links(&raw_summary));
+        let transcript = render_transcript_markdown(&rec_for_blocking);
+        let started_at = rec_for_blocking
+            .started_at
+            .format("%Y-%m-%dT%H:%M:%S")
+            .to_string();
+        match db.insert_visitor_call_if_generation(
+            &rec_for_blocking.chamber_id,
+            &token_id,
+            &rec_for_blocking.call_id,
+            &rec_for_blocking.caller,
+            &started_at,
+            rec_for_blocking.duration_secs,
+            &summary_body,
+            &transcript,
+            expected_gen,
+        ) {
+            Ok((row, _)) => Ok(Some(row.id)),
+            Err(
+                crate::db::DbError::Conflict(_)
+                | crate::db::DbError::NotFound(_)
+                | crate::db::DbError::Unauthorized(_),
+            ) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    })
+    .await??;
+    Ok(saved)
 }
 
 fn write_transcript_v2(chamber_dir: &std::path::Path, record: &CallRecord) -> Result<String> {
@@ -436,10 +497,6 @@ pub async fn finalize_call(
             metadata.insert(
                 "created_todos_count".into(),
                 rec_for_blocking.created_todos.len().to_string(),
-            );
-            metadata.insert(
-                "delegated_tasks_count".into(),
-                rec_for_blocking.delegated_tasks.len().to_string(),
             );
             metadata.insert("transcript".into(), transcript_rel);
             if let Some(ref req_id) = rec_for_blocking.call_request_id {
@@ -733,14 +790,6 @@ fn render_transcript_markdown(record: &CallRecord) -> String {
         doc.push('\n');
     }
 
-    if !record.delegated_tasks.is_empty() {
-        doc.push_str("## Tasks Delegated to Chamber Agent\n");
-        for t in &record.delegated_tasks {
-            doc.push_str(&format!("- {t}\n"));
-        }
-        doc.push('\n');
-    }
-
     doc.push_str("## Transcript\n\n");
     for turn in &record.turns {
         doc.push_str(&format!(
@@ -887,25 +936,18 @@ fn summarize_via_llm(cfg: &SummarizerConfig, record: &CallRecord) -> Result<Stri
             .map(|t| format!("#{} ({}) {}", t.id, t.at, t.text))
             .collect();
         extras.push_str(&format!(
-            "\nNew TODOs scheduled during this discussion: {}",
+            "\nNew TODOs queued during this discussion: {}",
             items.join("; ")
-        ));
-    }
-    if !record.delegated_tasks.is_empty() {
-        extras.push_str(&format!(
-            "\nDelegated to chamber agent: {}",
-            record.delegated_tasks.join("; ")
         ));
     }
 
     let prompt = format!(
         "Summarize this technical voice call about project \"{}\" with caller \"{}\".\n\
          Match the primary language used in the conversation.\n\
-         Keep it concise and scannable in Markdown with at most 4 short sections:\n\
+         Keep it concise and scannable in Markdown with at most 3 short sections:\n\
          - **Topics & Takeaways** (2-5 crisp bullets with concrete technical details)\n\
-         - **New TODOs** (explicit checklist `- [ ] ...` of every new TODO scheduled or action item agreed during this discussion; omit only if none)\n\
-         - **References** (only if files or URLs were cited)\n\
-         - **Delegated to Chamber Agent** (only if tasks were delegated to the background agent)\n\n\
+         - **New TODOs** (explicit checklist `- [ ] ...` of every new TODO queued or action item agreed during this discussion; omit only if none)\n\
+         - **References** (only if files or URLs were cited)\n\n\
          Transcript:\n{transcript}{extras}",
         record.chamber_name, record.caller
     );
@@ -991,14 +1033,6 @@ pub fn fallback_summary(record: &CallRecord) -> String {
 
     if !record.created_todos.is_empty() {
         out.push_str(&format_created_todos_block(&record.created_todos));
-        out.push_str("\n\n");
-    }
-
-    if !record.delegated_tasks.is_empty() {
-        out.push_str("**Delegated to chamber agent:**\n");
-        for task in &record.delegated_tasks {
-            out.push_str(&format!("- {task}\n"));
-        }
     }
 
     neutralize_local_markdown_links(out.trim())

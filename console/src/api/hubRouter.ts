@@ -28,6 +28,7 @@ export interface ConsoleClient {
   declineCallRequest?(chamberKey: string, requestId: string): Promise<void>
   dismissCallRequest?(chamberKey: string, requestId: string): Promise<void>
   chamberTodos(chamberKey: string): Promise<TodoItem[]>
+  chamberMyCalls?(chamberKey: string): Promise<ChamberMessage[]>
   chamberFeedback?(chamberKey: string): Promise<FeedbackItem[]>
   submitFeedback?(chamberKey: string, text: string): Promise<FeedbackItem>
   promoteFeedback?(
@@ -173,6 +174,12 @@ export class HubRouter implements ConsoleClient {
   async chamberTodos(key: string): Promise<TodoItem[]> {
     const { client, chamberId } = this.resolve(key)
     return client.chamberTodos(chamberId)
+  }
+
+  async chamberMyCalls(key: string): Promise<ChamberMessage[]> {
+    const { client, chamberId, hubId } = this.resolve(key)
+    const calls = await client.chamberMyCalls(chamberId)
+    return calls.map((c) => ({ ...c, chamberId: chamberKey(hubId, chamberId) }))
   }
 
   async chamberFeedback(key: string): Promise<FeedbackItem[]> {

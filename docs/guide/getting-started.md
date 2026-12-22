@@ -91,7 +91,7 @@ If you skip voice setup, text chat, attachments, plans, TODOs, logs, and chamber
 1. Tap **+** in the top bar of the projects list.
 2. Enter a chamber **Name** (required — or paste an optional **Git repo** URL using `https://`, `http://`, `ssh://`, or `git@host:owner/repo` to clone a repository straight into the chamber and auto-fill the name).
 3. Choose the **Agent** runner (defaults to your host default) and tap **Create and start**.
-4. Open **⋯ Chamber controls → Settings → Instructions (AGENTS.md) → Edit instructions** and describe the mission in plain markdown:
+4. Describe the chamber's mission directly in Chat (or write standing instructions into `<chamber>/AGENTS.md` — for example via `cryohub ch create --instructions` or asking the worker agent to update `AGENTS.md`):
 
 ```markdown
 # Benchmark & paper watcher

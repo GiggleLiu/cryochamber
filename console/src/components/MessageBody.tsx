@@ -77,7 +77,7 @@ function setCachedHtml(key: string, value: string): void {
  * (code copy buttons, file cards, or authenticated image blob swaps). Skipping
  * `MutationObserver` on plain prose avoids keeping ~100 live observers active
  * in every open conversation. */
-const NEEDS_DECORATION_RE = /<(?:pre|a|img)\b/i
+const NEEDS_DECORATION_RE = /<(?:pre|table|a|img)\b/i
 
 /** What a markdown message shows for the moment before the renderer arrives:
  * its own source, escaped. Never parsed — this is untrusted text. */
@@ -183,14 +183,12 @@ export const MessageBody = memo(function MessageBody({
     const root = ref.current
     if (!root) return
     const decorate = () => {
-      // Copy affordance on every code block. The button goes in a positioned
-      // wrapper beside the <pre>, not inside it: <pre> scrolls sideways, and a
-      // button in that flow would either ride away with the scroll or sit on
-      // top of the code. Idempotent via a data flag, since the observer re-runs
-      // after each innerHTML replacement — including the one this makes.
+      // Unified code block card: header bar on top (language badge left, Copy
+      // button right) over a seamless scrollable <pre>. Idempotent via a data
+      // flag, since the observer re-runs after innerHTML replacements.
       for (const pre of Array.from(root.querySelectorAll('pre'))) {
         if (pre.dataset.copyWired === '1') {
-          const btn = pre.parentElement?.querySelector<HTMLButtonElement>('button.code-copy')
+          const btn = pre.closest('.code-block')?.querySelector<HTMLButtonElement>('button.code-copy')
           if (btn) {
             const label = btn.dataset.copied === '1' ? t('common.copied') : t('common.copy')
             if (btn.textContent !== label) btn.textContent = label
@@ -201,31 +199,50 @@ export const MessageBody = memo(function MessageBody({
         const wrap = document.createElement('div')
         wrap.className = 'code-block'
         pre.parentNode?.insertBefore(wrap, pre)
-        wrap.appendChild(pre)
+        const header = document.createElement('div')
+        header.className = 'code-header'
         const language = pre.querySelector('code')?.className.match(/(?:^|\s)language-([\w+-]+)/)?.[1]
-        if (language) {
-          const label = document.createElement('span')
-          label.className = 'code-language'
-          label.textContent = language.slice(0, 32)
-          wrap.prepend(label)
-        }
+        const label = document.createElement('span')
+        label.className = 'code-language'
+        label.textContent = language ? language.slice(0, 32).toLowerCase() : ''
+        header.appendChild(label)
         const btn = document.createElement('button')
         btn.className = 'code-copy'
         btn.type = 'button'
         btn.textContent = t('common.copy')
-        wrap.appendChild(btn)
+        header.appendChild(btn)
+        wrap.appendChild(header)
+        wrap.appendChild(pre)
       }
-      // File cards keep the original anchor as the authenticated download action.
+      // Wrap tables in a rounded horizontal scroller so wide comparison matrices
+      // scroll cleanly without collapsing native table column layout.
+      for (const table of Array.from(root.querySelectorAll('table'))) {
+        if (table.dataset.tableWrapped === '1' || table.parentElement?.classList.contains('table-wrap')) {
+          table.dataset.tableWrapped = '1'
+          continue
+        }
+        table.dataset.tableWrapped = '1'
+        const wrap = document.createElement('div')
+        wrap.className = 'table-wrap'
+        table.parentNode?.insertBefore(wrap, table)
+        wrap.appendChild(table)
+      }
+      // Compact inline file chip: clicking the filename downloads, optional
+      // size shows only when known, and previewable files get an inline Preview button.
       for (const link of Array.from(root.querySelectorAll<HTMLAnchorElement>('a'))) {
         const href = link.getAttribute('href') ?? ''
         if (!HUB_FILES_RE.test(href) || link.querySelector('img') || IMAGE_EXT_RE.test(href)) continue
         const name = link.textContent || filenameFromHref(href)
-        const bytes = /^attachment:(\d+)$/.exec(link.getAttribute('title') ?? '')?.[1]
-        const detailText = [name.split('.').pop()?.toUpperCase(), bytes ? fileSize(Number(bytes)) : '', t('messageBody.download')].filter(Boolean).join(' · ')
+        const bytes =
+          link.dataset.attachmentBytes ??
+          (/^attachment:(\d+)$/.exec(link.getAttribute('title') ?? '')?.[1] ?? '')
+        if (bytes) link.dataset.attachmentBytes = bytes
+        const downloadLabel = t('messageBody.download')
+        if (link.getAttribute('title') !== downloadLabel) {
+          link.setAttribute('title', downloadLabel)
+        }
         if (link.dataset.fileWired === '1') {
           const card = link.parentElement
-          const detail = card?.querySelector('small')
-          if (detail && detail.textContent !== detailText) detail.textContent = detailText
           const preview = card?.querySelector<HTMLButtonElement>('button[data-file-preview]')
           if (preview) {
             const pText = t('messageBody.preview')
@@ -241,13 +258,15 @@ export const MessageBody = memo(function MessageBody({
         link.parentNode?.insertBefore(wrap, link)
         wrap.appendChild(link)
         link.classList.add('attachment-name')
-        const detail = document.createElement('small')
-        detail.textContent = detailText
-        wrap.appendChild(detail)
+        if (bytes) {
+          const size = document.createElement('small')
+          size.textContent = fileSize(Number(bytes))
+          wrap.appendChild(size)
+        }
         if (fetchBlob && /\.(pdf|txt|md|csv|json|log|py|rs|ts|tsx|js|css|toml|yaml|yml)$/i.test(name)) {
           const preview = document.createElement('button')
           preview.type = 'button'
-          preview.className = 'message-action'
+          preview.className = 'attachment-preview-btn'
           preview.textContent = t('messageBody.preview')
           preview.setAttribute('aria-label', t('preview.label', { name }))
           preview.dataset.filePreview = href
@@ -441,7 +460,7 @@ export const MessageBody = memo(function MessageBody({
     const copyBtn = target.closest('button.code-copy')
     if (copyBtn && root?.contains(copyBtn)) {
       e.preventDefault()
-      const pre = copyBtn.parentElement?.querySelector('pre')
+      const pre = copyBtn.closest('.code-block')?.querySelector('pre')
       const code = pre?.querySelector('code') ?? pre
       void copyToClipboard(code?.textContent ?? '').then((ok) => {
         if (!ok) {

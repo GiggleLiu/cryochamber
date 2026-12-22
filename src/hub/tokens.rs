@@ -22,7 +22,7 @@ pub struct TokenFile {
 ///   voice calls (project context + web search). Cannot write inbox messages,
 ///   upload attachments, or ask the voice agent to trigger chamber actions.
 /// - `Collaborator` ("action link"): full room participation — voice calls
-///   with `delegate_to_agent`, plus text invoke and attachment uploads.
+///   with `add_todo` (immediate wake), plus text invoke and attachment uploads.
 ///
 /// Defaults to `Collaborator` so invites minted before this field existed keep
 /// their previous permissions.

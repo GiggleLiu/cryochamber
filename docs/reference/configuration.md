@@ -12,7 +12,7 @@ When creating a chamber via the Console's **+ New chamber** sheet (`agent`, opti
 
 | Field | Default | Description |
 | --- | --- | --- |
-| `agent` | host `default_agent` (`"pi"`) | Agent runner command on `PATH` (or custom command string). Set via Console **+ New chamber** or `cryohub ch create --agent`, and changeable anytime from **⋯ Chamber controls → Settings → Agent** (applies on next restart). |
+| `agent` | host `default_agent` (`"pi"`) | Agent runner command on `PATH` (or custom command string). Set via Console **+ New chamber** or `cryohub ch create --agent`, and changeable anytime from **⋯ Chamber settings → Agent** (applies on next restart). |
 | `max_session_duration` | `3600` | Maximum duration in seconds per session (`0` disables timeout; inherited from migrated v0.4 `cryo.toml`). Paused while a `hibernate --linger` reply window is parked. |
 | `project_dirs` | `[]` | Attached external codebases (`cryohub ch create --attach <dir>` or cloned repo). Visible to the chamber agent prompt and exposed strictly read-only (`.gitignore` + secret-file filtered) to the Voice Room assistant for both owners and invited guests (Git snapshots remain owner-only). |
 | `watch_dirs` | `[]` | Optional external directories (`cryohub ch create --watch <dir>`) monitored via OS filesystem notifications to wake the agent reactively. Internal messages and TODOs wake via in-process SQLite notifications without filesystem watchers. |

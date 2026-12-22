@@ -1,6 +1,6 @@
 import { useMemo } from 'react'
 import type { ChamberMessage } from '../../api/types'
-import { useAppStore } from '../../store/appStore'
+import { selfNameFor, useAppStore } from '../../store/appStore'
 import { useI18n } from '../../lib/i18n'
 import { CallSummaryCard } from '../../components/CallSummaryCard'
 import { CallRequestCard } from '../../components/CallRequestCard'
@@ -47,6 +47,7 @@ export function CallsTab({
 }) {
   const { t } = useI18n()
   const messages = useAppStore((s) => s.messagesByChamber[chamberId])
+  const selfName = useAppStore((s) => selfNameFor(s, chamberId))
 
   const callItems = useMemo(() => {
     const list = messages ?? []
@@ -118,6 +119,7 @@ export function CallsTab({
           <CallSummaryCard
             key={m.id}
             message={m}
+            selfName={selfName}
             compact={false}
             fetchBlob={fetchBlob}
             hubChamberId={hubChamberId}

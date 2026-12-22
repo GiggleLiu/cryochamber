@@ -12,10 +12,33 @@ test('renders tables and fenced code', () => {
   expect(renderMarkdown('```py\nx = 1\n```')).toContain('<pre>')
 })
 
-test('renders inline and display math via KaTeX', () => {
+test('renders inline and display math via KaTeX across $, $$, \\(...\\), \\[...\\], and environments', () => {
   expect(renderMarkdown('Euler: $e^{i\\pi}+1=0$')).toContain('katex')
-  const display = renderMarkdown('$$\\int_0^1 x\\,dx$$')
-  expect(display).toContain('katex-display')
+  expect(renderMarkdown('Dirac: \\(H|\\psi\\rangle = E|\\psi\\rangle\\)')).toContain('katex')
+  expect(renderMarkdown('$$\\int_0^1 x\\,dx$$')).toContain('katex-display')
+  expect(renderMarkdown('\\[\n\\alpha(\\omega) = \\sum_n \\frac{f_n}{\\omega_n^2 - \\omega^2}\n\\]')).toContain(
+    'katex-display',
+  )
+  expect(
+    renderMarkdown('\\begin{align*}\na &= b + c \\\\\nd &= e + f\n\\end{align*}'),
+  ).toContain('katex-display')
+  expect(renderMarkdown('Inline display $$x^2 + y^2 = r^2$$ works')).toContain('katex-display')
+  // Escaped dollar inside math does not prematurely terminate
+  expect(renderMarkdown('$\\text{\\$} + x$')).toContain('katex')
+})
+
+test('syntax-highlights fenced code blocks while safely escaping HTML', () => {
+  const rs = renderMarkdown('```rust\npub fn add(a: usize) -> usize { a + 1 }\n```')
+  expect(rs).toContain('class="tok-kw"')
+  expect(rs).toContain('class="tok-fn"')
+  expect(rs).toContain('class="tok-type"')
+  expect(rs).toContain('class="tok-num"')
+
+  const py = renderMarkdown('```python\n# comment\ndef run(x):\n    return "<div>"\n```')
+  expect(py).toContain('class="tok-cmt"')
+  expect(py).toContain('class="tok-str"')
+  expect(py).toContain('&lt;div&gt;')
+  expect(py).not.toContain('<div>')
 })
 
 test('dollar amounts are not eaten as math', () => {

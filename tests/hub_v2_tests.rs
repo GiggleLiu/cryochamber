@@ -1149,7 +1149,6 @@ async fn v2_outbound_call_http_ticket_release_voice_tools_and_guest_blocklist() 
         auth_role: Some(cryochamber::hub::tokens::Role::Owner),
         auth_ctx: Some(Arc::clone(&h.auth_ctx)),
         bearer: Some(h.owner_token.clone()),
-        delegated_log: Arc::new(Mutex::new(Vec::new())),
         created_todos_log: Arc::new(Mutex::new(Vec::new())),
         mutation_tracker: Arc::new(VoiceMutationTracker::new()),
         project: owner_project,
@@ -1177,13 +1176,20 @@ async fn v2_outbound_call_http_ticket_release_voice_tools_and_guest_blocklist() 
     .await;
     assert!(ctx_out.output.contains("SECRET_OWNER_INSTRUCTIONS"));
 
-    let del_out = execute_tool(
+    // Owner immediate `add_todo` (omitting `at` or passing `"now"`) queues immediately.
+    let now_out = execute_tool(
         &owner_ctx,
-        "delegate_to_agent",
-        &json!({ "summary": "Fix flaky test", "instruction": "Run cargo test" }).to_string(),
+        "add_todo",
+        &json!({ "text": "Fix flaky test and ring owner via cryo-agent call", "at": "now" })
+            .to_string(),
     )
     .await;
-    assert!(del_out.delegated.as_deref() == Some("Fix flaky test"));
+    assert!(
+        now_out.output.contains("TODO #2"),
+        "expected immediate TODO #2, got: {}",
+        now_out.output
+    );
+    assert_eq!(h.db.list_todos("alpha").unwrap().len(), 2);
 
     // Guest (Discuss Visitor) context + blocklist (including attachments/,
     // articles/, .knowledge/) + submit_feedback
@@ -1291,7 +1297,7 @@ async fn v2_outbound_call_http_ticket_release_voice_tools_and_guest_blocklist() 
         .req_json(Method::GET, "/api/chambers/alpha/todos", &collab_tok, None)
         .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(collab_todos.as_array().unwrap().len(), 1);
+    assert_eq!(collab_todos.as_array().unwrap().len(), 2);
     assert_eq!(collab_todos[0]["text"], "Check nightly run");
 
     let (st, _) = h
@@ -1310,7 +1316,6 @@ async fn v2_outbound_call_http_ticket_release_voice_tools_and_guest_blocklist() 
         auth_role: h.auth_ctx.resolve(&collab_tok),
         auth_ctx: Some(Arc::clone(&h.auth_ctx)),
         bearer: Some(collab_tok),
-        delegated_log: Arc::new(Mutex::new(Vec::new())),
         created_todos_log: Arc::new(Mutex::new(Vec::new())),
         mutation_tracker: Arc::new(VoiceMutationTracker::new()),
         project: collab_project,
@@ -1324,6 +1329,18 @@ async fn v2_outbound_call_http_ticket_release_voice_tools_and_guest_blocklist() 
     )
     .await;
     assert!(collab_todo_tool.output.contains("Check nightly run"));
+    // Collaborator can queue immediate work via `add_todo` (any future `at` is ignored).
+    let collab_add = execute_tool(
+        &collab_ctx,
+        "add_todo",
+        &json!({ "text": "Run benchmark suite", "at": "+5 days" }).to_string(),
+    )
+    .await;
+    assert!(
+        collab_add.output.contains("TODO #3"),
+        "expected collaborator immediate TODO #3, got: {}",
+        collab_add.output
+    );
     let collab_plan_tool = execute_tool(
         &collab_ctx,
         "read_chamber_context",
@@ -1343,7 +1360,6 @@ async fn v2_outbound_call_http_ticket_release_voice_tools_and_guest_blocklist() 
         auth_role: h.auth_ctx.resolve(&guest_tok),
         auth_ctx: Some(Arc::clone(&h.auth_ctx)),
         bearer: Some(guest_tok.clone()),
-        delegated_log: Arc::new(Mutex::new(Vec::new())),
         created_todos_log: Arc::new(Mutex::new(Vec::new())),
         mutation_tracker: Arc::new(VoiceMutationTracker::new()),
         project: guest_project,
@@ -1532,7 +1548,7 @@ async fn v2_push_sqlite_and_cryohub_ch_cli_end_to_end() {
 }
 
 #[tokio::test]
-async fn v2_voice_no_summary_toggle_and_visitor_privacy_lock() {
+async fn v2_voice_always_on_summary_and_private_visitor_call_history() {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message as WsMsg;
 
@@ -1547,7 +1563,7 @@ async fn v2_voice_no_summary_toggle_and_visitor_privacy_lock() {
         .await;
     assert_eq!(st, StatusCode::CREATED);
 
-    // Mint Collaborator + Visitor tokens scoped to alpha.
+    // Mint Collaborator + two distinct Discuss Visitors scoped to alpha.
     let (st, collab_res) = h
         .req_json(
             Method::POST,
@@ -1559,7 +1575,7 @@ async fn v2_voice_no_summary_toggle_and_visitor_privacy_lock() {
     assert_eq!(st, StatusCode::OK);
     let collab_tok = collab_res["token"].as_str().unwrap().to_string();
 
-    let (st, visitor_res) = h
+    let (st, visitor1_res) = h
         .req_json(
             Method::POST,
             "/api/tokens",
@@ -1568,9 +1584,19 @@ async fn v2_voice_no_summary_toggle_and_visitor_privacy_lock() {
         )
         .await;
     assert_eq!(st, StatusCode::OK);
-    let visitor_tok = visitor_res["token"].as_str().unwrap().to_string();
+    let visitor1_tok = visitor1_res["token"].as_str().unwrap().to_string();
 
-    // Serve router on ephemeral localhost TCP port so we can connect real WebSockets.
+    let (st, visitor2_res) = h
+        .req_json(
+            Method::POST,
+            "/api/tokens",
+            &h.owner_token,
+            Some(json!({ "name": "visitor2", "chambers": ["alpha"], "access": "visitor" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let visitor2_tok = visitor2_res["token"].as_str().unwrap().to_string();
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = h.router.clone();
@@ -1601,127 +1627,127 @@ async fn v2_voice_no_summary_toggle_and_visitor_privacy_lock() {
         }
     }
 
-    // 1. Collaborator defaults to summary ON, toggles "No summary" (`set_recording: false`) -> zero summary/transcript.
-    let (st, ticket) = h
+    // 1. Visitor 1 makes a private call -> saved ONLY to visitor_calls for visitor1_tok,
+    //    NEVER to shared `messages` or `<chamber>/calls/`, and invisible to visitor2.
+    let (st, v1_ticket) = h
         .req_json(
             Method::POST,
             "/api/chambers/alpha/voice/ticket",
-            &collab_tok,
-            None,
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK, "ticket={ticket}");
-    let ws_url = format!("ws://{addr}{}", ticket["ws_path"].as_str().unwrap());
-    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
-    let ready = read_until_type(&mut ws, "ready").await;
-    assert_eq!(ready["can_act"], true);
-    assert_eq!(ready["recorded"], true);
-
-    ws.send(WsMsg::Text(
-        json!({ "type": "note", "text": "Off-the-record brainstorming" })
-            .to_string()
-            .into(),
-    ))
-    .await
-    .unwrap();
-    ws.send(WsMsg::Text(
-        json!({ "type": "set_recording", "record": false, "req_id": 1 })
-            .to_string()
-            .into(),
-    ))
-    .await
-    .unwrap();
-    let rec_state = read_until_type(&mut ws, "recording_state").await;
-    assert_eq!(rec_state["record"], false);
-    assert_eq!(rec_state["req_id"], 1);
-
-    ws.send(WsMsg::Text(json!({ "type": "hangup" }).to_string().into()))
-        .await
-        .unwrap();
-    let summary = read_until_type(&mut ws, "summary_ready").await;
-    assert_eq!(summary["message_id"], "");
-
-    let ch = h.db.resolve_chamber("alpha").unwrap().unwrap();
-    assert!(
-        !ch.dir_path.join("calls").exists(),
-        "no transcript directory should be created for No summary call"
-    );
-    assert!(
-        h.db.list_messages("alpha", None).unwrap().is_empty(),
-        "no call_summary should be inserted for No summary call"
-    );
-
-    // 2. Visitor attempting to turn recording ON stays locked to false.
-    let (st, v_ticket) = h
-        .req_json(
-            Method::POST,
-            "/api/chambers/alpha/voice/ticket",
-            &visitor_tok,
+            &visitor1_tok,
             None,
         )
         .await;
     assert_eq!(st, StatusCode::OK);
-    let v_url = format!("ws://{addr}{}", v_ticket["ws_path"].as_str().unwrap());
-    let (mut v_ws, _) = tokio_tungstenite::connect_async(&v_url).await.unwrap();
-    let v_ready = read_until_type(&mut v_ws, "ready").await;
-    assert_eq!(v_ready["can_act"], false);
-    assert_eq!(v_ready["recorded"], false);
+    let v1_url = format!("ws://{addr}{}", v1_ticket["ws_path"].as_str().unwrap());
+    let (mut v1_ws, _) = tokio_tungstenite::connect_async(&v1_url).await.unwrap();
+    let v1_ready = read_until_type(&mut v1_ws, "ready").await;
+    assert_eq!(v1_ready["can_act"], false);
+    assert_eq!(v1_ready["recorded"], true);
+    assert_eq!(v1_ready["private_history"], true);
 
-    v_ws.send(WsMsg::Text(
-        json!({ "type": "note", "text": "Visitor private question" })
-            .to_string()
-            .into(),
-    ))
-    .await
-    .unwrap();
-    v_ws.send(WsMsg::Text(
-        json!({ "type": "set_recording", "record": true, "req_id": 7 })
-            .to_string()
-            .into(),
-    ))
-    .await
-    .unwrap();
-    let v_rec = read_until_type(&mut v_ws, "recording_state").await;
-    assert_eq!(v_rec["record"], false);
-    assert_eq!(v_rec["req_id"], 7);
-
-    v_ws.send(WsMsg::Text(json!({ "type": "hangup" }).to_string().into()))
-        .await
-        .unwrap();
-    let v_summary = read_until_type(&mut v_ws, "summary_ready").await;
-    assert_eq!(v_summary["message_id"], "");
-    assert!(h.db.list_messages("alpha", None).unwrap().is_empty());
-
-    // 3. Collaborator keeping default summary ON archives transcript + saves call_summary.
-    let (st, c2_ticket) = h
-        .req_json(
-            Method::POST,
-            "/api/chambers/alpha/voice/ticket",
-            &collab_tok,
-            None,
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK);
-    let c2_url = format!("ws://{addr}{}", c2_ticket["ws_path"].as_str().unwrap());
-    let (mut c2_ws, _) = tokio_tungstenite::connect_async(&c2_url).await.unwrap();
-    let _ = read_until_type(&mut c2_ws, "ready").await;
-
-    c2_ws
+    v1_ws
         .send(WsMsg::Text(
-            json!({ "type": "note", "text": "Default recorded note" })
+            json!({ "type": "note", "text": "Visitor 1 private architectural question" })
                 .to_string()
                 .into(),
         ))
         .await
         .unwrap();
-    c2_ws
+    v1_ws
         .send(WsMsg::Text(json!({ "type": "hangup" }).to_string().into()))
         .await
         .unwrap();
-    let c2_summary = read_until_type(&mut c2_ws, "summary_ready").await;
+    let v1_summary = read_until_type(&mut v1_ws, "summary_ready").await;
+    let v1_call_id = v1_summary["message_id"].as_str().unwrap().to_string();
     assert!(
-        !c2_summary["message_id"].as_str().unwrap().is_empty(),
-        "default collaborator call must save summary: {c2_summary}"
+        !v1_call_id.is_empty(),
+        "visitor call must save private history"
+    );
+
+    // Shared room messages & `<chamber>/calls/` remain untouched!
+    let ch = h.db.resolve_chamber("alpha").unwrap().unwrap();
+    assert!(!ch.dir_path.join("calls").exists());
+    assert!(h.db.list_messages("alpha", None).unwrap().is_empty());
+
+    // Visitor 1 sees their own call & transcript via `/my-calls`.
+    let (st, v1_calls) = h
+        .req_json(
+            Method::GET,
+            "/api/chambers/alpha/my-calls",
+            &visitor1_tok,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let calls_arr = v1_calls["calls"].as_array().unwrap();
+    assert_eq!(calls_arr.len(), 1);
+    assert_eq!(calls_arr[0]["call_id"], v1_call_id);
+    assert!(calls_arr[0]["body"]
+        .as_str()
+        .unwrap()
+        .contains("Visitor 1 private architectural question"));
+
+    let (st, v1_tx) = h
+        .req_bytes(
+            Method::GET,
+            &format!("/api/chambers/alpha/my-calls/{v1_call_id}/transcript"),
+            &visitor1_tok,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&v1_tx).contains("Visitor 1 private architectural question"));
+
+    // Visitor 2 gets an empty list and 404 on Visitor 1's transcript!
+    let (st, v2_calls) = h
+        .req_json(
+            Method::GET,
+            "/api/chambers/alpha/my-calls",
+            &visitor2_tok,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(v2_calls["calls"].as_array().unwrap().is_empty());
+    let (st, _) = h
+        .req_bytes(
+            Method::GET,
+            &format!("/api/chambers/alpha/my-calls/{v1_call_id}/transcript"),
+            &visitor2_tok,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 2. Collaborator call always saves shared summary + transcript (no toggle).
+    let (st, c_ticket) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/alpha/voice/ticket",
+            &collab_tok,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let c_url = format!("ws://{addr}{}", c_ticket["ws_path"].as_str().unwrap());
+    let (mut c_ws, _) = tokio_tungstenite::connect_async(&c_url).await.unwrap();
+    let c_ready = read_until_type(&mut c_ws, "ready").await;
+    assert_eq!(c_ready["can_act"], true);
+    assert_eq!(c_ready["recorded"], true);
+    assert_eq!(c_ready["private_history"], false);
+
+    c_ws.send(WsMsg::Text(
+        json!({ "type": "note", "text": "Always-on summary note" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    c_ws.send(WsMsg::Text(json!({ "type": "hangup" }).to_string().into()))
+        .await
+        .unwrap();
+    let c_summary = read_until_type(&mut c_ws, "summary_ready").await;
+    assert!(
+        !c_summary["message_id"].as_str().unwrap().is_empty(),
+        "collaborator call must save summary: {c_summary}"
     );
     let msgs = h.db.list_messages("alpha", None).unwrap();
     assert_eq!(msgs.len(), 1);
@@ -1737,14 +1763,28 @@ async fn v2_voice_no_summary_toggle_and_visitor_privacy_lock() {
             .map(String::as_str),
         Some("0")
     );
-    assert_eq!(
-        msgs[0]
-            .metadata
-            .get("delegated_tasks_count")
-            .map(String::as_str),
-        Some("0")
-    );
     assert!(ch.dir_path.join("calls").is_dir());
+
+    // 3. Resetting the chamber wipes `visitor_calls` too.
+    let (st, _) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/alpha/reset",
+            &h.owner_token,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, after_reset) = h
+        .req_json(
+            Method::GET,
+            "/api/chambers/alpha/my-calls",
+            &visitor1_tok,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(after_reset["calls"].as_array().unwrap().is_empty());
 
     server.abort();
     h.shutdown().await;

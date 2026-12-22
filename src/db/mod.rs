@@ -16,6 +16,7 @@ pub mod push;
 pub mod sessions;
 pub mod todos;
 pub mod tokens;
+pub mod visitor_calls;
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -29,10 +30,13 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Transaction, Trans
 use serde::de::DeserializeOwned;
 
 /// Numbered forward-only SQL migrations applied in order via `PRAGMA user_version`.
-const MIGRATIONS: &[(u32, &str)] = &[(1, include_str!("migrations/0001_init.sql"))];
+const MIGRATIONS: &[(u32, &str)] = &[
+    (1, include_str!("migrations/0001_init.sql")),
+    (2, include_str!("migrations/0002_visitor_calls.sql")),
+];
 
 /// Current schema version expected after opening [`Db`].
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Canonical local timestamp format (`%Y-%m-%dT%H:%M:%S`) shared across DB tables.
 pub const DB_TIMESTAMP_FMT: &str = "%Y-%m-%dT%H:%M:%S";

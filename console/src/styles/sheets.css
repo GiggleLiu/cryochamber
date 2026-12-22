@@ -203,10 +203,14 @@
   padding: var(--sp-1) var(--sp-3);
   font-size: var(--fs-md);
   font-weight: 500;
-  color: var(--brand-press);
+  color: var(--brand-ink);
   border-radius: var(--r-sm);
 }
 .row-action:active { background: var(--surface-press); }
+@media (hover: hover) {
+  button.row:hover:not(:disabled) { background: var(--surface-2); }
+  .row-action:hover:not(:disabled) { background: var(--surface-2); }
+}
 .row-action-danger { color: var(--danger); }
 
 .invite-row { gap: var(--sp-2); }
@@ -366,8 +370,8 @@
 
 /* The state's own word, coloured in place: it is a row value like any other,
    so it takes the value column's type and only the colour carries the state. */
-.state-working { color: var(--brand); }
-.state-asleep { color: var(--warn); }
+.state-working { color: var(--brand-ink); }
+.state-asleep { color: var(--ink-2); }
 .state-stopped { color: var(--ink-3); }
 .state-archived { color: var(--ink-3); }
 
@@ -488,7 +492,7 @@
   font-size: var(--fs-2xs);
   letter-spacing: 0.03em;
   line-height: var(--lh-tight);
-  color: var(--brand-press);
+  color: var(--brand-ink);
   text-transform: uppercase;
   background: var(--brand-tint);
   border-radius: var(--r-full);
@@ -642,7 +646,7 @@
   padding: 2px 10px;
   font-size: var(--fs-xs);
   font-weight: 600;
-  color: var(--brand-press);
+  color: var(--brand-ink);
   background: var(--brand-tint);
   border-radius: var(--r-full);
 }
@@ -682,3 +686,52 @@
 .settings-disclosure > summary.row { border-top: none; }
 .disclosure-list { list-style: none; margin: 0; padding: 0; }
 .disclosure-list li .row { border-top: 1px solid var(--line); }
+
+@media (pointer: coarse) {
+  .feedback-actions .row-action { min-height: 40px; }
+}
+
+@media (min-width: 801px) {
+  .group,
+  .last-session,
+  .digest-table {
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    overflow: hidden;
+  }
+}
+
+@media (min-width: 840px) {
+  .sheet {
+    inset: 0;
+    margin: auto;
+    width: min(640px, calc(100vw - 48px));
+    height: min(86vh, 760px);
+    max-width: 640px;
+    max-height: min(86vh, 760px);
+    border: 1px solid var(--line);
+    border-radius: var(--r-xl);
+    box-shadow: var(--shadow-2);
+    overflow: hidden;
+  }
+  .sheet::backdrop {
+    background: rgba(15, 17, 21, 0.42);
+    backdrop-filter: blur(2px);
+    -webkit-backdrop-filter: blur(2px);
+  }
+  .sheet-scroll {
+    padding-inline: var(--sp-5);
+  }
+  .sheet-scroll .group-label,
+  .sheet-scroll .todo-list,
+  .sheet-scroll .todo-history,
+  .sheet-scroll .feedback-list,
+  .sheet-scroll .switch-session-sheet,
+  .sheet-scroll .file-preview-body,
+  .sheet-scroll .transcript-sheet-body {
+    padding-inline: 0;
+  }
+  .sheet-scroll .log-pre {
+    margin-inline: 0;
+  }
+}

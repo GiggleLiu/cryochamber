@@ -34,7 +34,7 @@ import { ConversationView } from '../views/ConversationView'
 import { CallOverlay } from '../views/CallOverlay'
 import { REJECTED_TOKEN_ERROR } from '../views/AddHubView'
 import { OPEN_MODE_MESSAGE } from '../views/InviteSheet'
-import { ControlsSheet } from '../views/ControlsSheet'
+import { ChamberStatusSheet } from '../views/ControlsSheet'
 import { MessageBody } from '../components/MessageBody'
 
 function extractPlaceholders(s: string): string[] {
@@ -293,7 +293,7 @@ describe('UI language switching', () => {
     }
   })
 
-  test('ControlsSheet localizes hub lifecycle feedback and error verbs in zh and updates live', async () => {
+  test('ChamberStatusSheet localizes hub lifecycle feedback and error verbs in zh and updates live', async () => {
     resetAppStore()
     const client = new HubClient({ token: 't' })
     vi.spyOn(client, 'chamberStatus').mockResolvedValue({
@@ -317,6 +317,7 @@ describe('UI language switching', () => {
       log_tail: '',
       managed_by_hub: true,
     })
+    vi.spyOn(client, 'chamberTodos').mockResolvedValue([])
     const lifecycleSpy = vi
       .spyOn(client, 'lifecycle')
       .mockResolvedValueOnce({ ok: true, message: 'Started' })
@@ -329,7 +330,22 @@ describe('UI language switching', () => {
     })
 
     applyLanguage('zh')
-    render(<ControlsSheet chamberId="cham-a" chamberName="alpha" archived={false} onClose={() => {}} />)
+    render(
+      <ChamberStatusSheet
+        chamber={{
+          id: 'cham-a',
+          name: 'alpha',
+          running: false,
+          agentRunning: false,
+          nextWakeDisplay: null,
+          completed: false,
+          archived: false,
+          hasOpenQuestion: false,
+        }}
+        isOwner
+        onClose={() => {}}
+      />,
+    )
 
     await userEvent.click(await screen.findByRole('button', { name: '启动' }))
     expect(await screen.findByRole('status')).toHaveTextContent('已启动')
@@ -410,7 +426,7 @@ describe('UI language switching', () => {
     applyLanguage('en')
     render(<ConversationView chamberId="cham-a" />)
 
-    await userEvent.click(screen.getByRole('button', { name: /Expand summary for voice call with Friend/i }))
+    await userEvent.click(screen.getByRole('button', { name: /Expand summary for Voice call with Friend/i }))
     await userEvent.click(screen.getByRole('button', { name: 'Transcript' }))
     expect(screen.getByRole('heading', { name: 'Call with Friend' })).toBeInTheDocument()
 
@@ -588,7 +604,8 @@ describe('UI language switching', () => {
     await waitFor(() => {
       expect(container.querySelector('button.code-copy')?.textContent).toBe('Copy')
       expect(container.querySelector('button[data-file-preview]')?.textContent).toBe('Preview')
-      expect(container.querySelector('.attachment-card small')?.textContent).toContain('Download')
+      expect(container.querySelector('.attachment-card a')?.getAttribute('title')).toBe('Download')
+      expect(container.querySelector('.attachment-card small')?.textContent).toBe('42 B')
     })
 
     act(() => {
@@ -598,7 +615,7 @@ describe('UI language switching', () => {
     await waitFor(() => {
       expect(container.querySelector('button.code-copy')?.textContent).toBe('复制')
       expect(container.querySelector('button[data-file-preview]')?.textContent).toBe('预览')
-      expect(container.querySelector('.attachment-card small')?.textContent).toContain('下载')
+      expect(container.querySelector('.attachment-card a')?.getAttribute('title')).toBe('下载')
     })
   })
 

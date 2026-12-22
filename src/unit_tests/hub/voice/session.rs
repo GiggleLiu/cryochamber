@@ -14,7 +14,6 @@ fn sample_record() -> CallRecord {
         turns: Vec::new(),
         cited_files: Vec::new(),
         cited_urls: Vec::new(),
-        delegated_tasks: Vec::new(),
         created_todos: Vec::new(),
         call_request_id: None,
         call_request_subject: None,
@@ -27,11 +26,12 @@ fn voice_instructions_and_greeting_differentiate_owner_and_guest() {
     assert!(owner_inst.contains("add_todo"));
     assert!(owner_inst.contains("cryo-agent call"));
     assert!(owner_inst.contains("Front Desk vs Background Engineer"));
+    assert!(owner_inst.contains("NEVER say you queued"));
     assert!(owner_inst.contains("never search a bare short project name like \"fugu\""));
 
     let collab_inst = build_voice_instructions("fugu", "alice", false, true, "BRIEF", None);
-    assert!(collab_inst.contains("delegate_to_agent"));
-    assert!(!collab_inst.contains("add_todo"));
+    assert!(collab_inst.contains("add_todo"));
+    assert!(collab_inst.contains("NEVER say you queued"));
     assert!(!collab_inst.contains("cryo-agent call"));
     assert!(collab_inst.contains("never search a bare short project name like \"fugu\""));
 

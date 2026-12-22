@@ -895,6 +895,30 @@ pub async fn post_dismiss_call_request(
     }
 }
 
+pub(crate) async fn get_my_calls(
+    State(app): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    bearer: Option<Extension<BearerToken>>,
+) -> Response {
+    match app.v2() {
+        Some(v2) => crate::hub::v2::routes::get_my_calls(app, v2, id, bearer).await,
+        None => (StatusCode::OK, Json(json!({ "calls": [] }))).into_response(),
+    }
+}
+
+pub(crate) async fn get_my_call_transcript(
+    State(app): State<Arc<AppState>>,
+    AxumPath((id, call_id)): AxumPath<(String, String)>,
+    bearer: Option<Extension<BearerToken>>,
+) -> Response {
+    match app.v2() {
+        Some(v2) => {
+            crate::hub::v2::routes::get_my_call_transcript(app, v2, id, call_id, bearer).await
+        }
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 fn mint_error_response(err: MintTicketError) -> Response {
     match err {
         MintTicketError::TooManyActiveSessions => (

@@ -1630,6 +1630,100 @@ async fn release_v2_ticket(
     }
 }
 
+/// `GET /api/chambers/{id}/my-calls` — private call history scoped strictly to
+/// the caller's own verified bearer token (`token_id`).
+pub async fn get_my_calls(
+    app: Arc<AppState>,
+    v2: Arc<V2Runtime>,
+    id: String,
+    bearer: Option<Extension<BearerToken>>,
+) -> Response {
+    let chamber = match resolve_v2_chamber(&v2, &id).await {
+        Ok(c) => c,
+        Err(status) => return status.into_response(),
+    };
+    let token_id = match (app.auth_ctx(), bearer) {
+        (Some(ctx), Some(Extension(BearerToken(raw)))) => match ctx.resolve_verified(&raw) {
+            Some(v) => v.token_id,
+            None => return StatusCode::UNAUTHORIZED.into_response(),
+        },
+        _ => return (StatusCode::OK, Json(json!({ "calls": [] }))).into_response(),
+    };
+    let cid = chamber.id;
+    match v2
+        .db
+        .run_blocking(move |db| db.list_visitor_calls(&cid, &token_id, 50))
+        .await
+    {
+        Ok(rows) => {
+            let calls: Vec<Value> = rows
+                .into_iter()
+                .map(|r| {
+                    json!({
+                        "call_id": r.id,
+                        "caller": r.caller_name,
+                        "started_at": r.started_at,
+                        "duration_secs": r.duration_secs,
+                        "body": r.summary_body,
+                        "created_at": r.created_at,
+                    })
+                })
+                .collect();
+            (
+                StatusCode::OK,
+                [
+                    (header::CACHE_CONTROL, "private, no-cache"),
+                    (header::VARY, "Authorization"),
+                ],
+                Json(json!({ "calls": calls })),
+            )
+                .into_response()
+        }
+        Err(err) => map_db_err(err).into_response(),
+    }
+}
+
+/// `GET /api/chambers/{id}/my-calls/{call_id}/transcript` — verbatim Markdown
+/// transcript strictly scoped to `(chamber_id, token_id, call_id)`.
+pub async fn get_my_call_transcript(
+    app: Arc<AppState>,
+    v2: Arc<V2Runtime>,
+    id: String,
+    call_id: String,
+    bearer: Option<Extension<BearerToken>>,
+) -> Response {
+    let chamber = match resolve_v2_chamber(&v2, &id).await {
+        Ok(c) => c,
+        Err(status) => return status.into_response(),
+    };
+    let token_id = match (app.auth_ctx(), bearer) {
+        (Some(ctx), Some(Extension(BearerToken(raw)))) => match ctx.resolve_verified(&raw) {
+            Some(v) => v.token_id,
+            None => return StatusCode::UNAUTHORIZED.into_response(),
+        },
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let cid = chamber.id;
+    match v2
+        .db
+        .run_blocking(move |db| db.get_visitor_call_transcript(&cid, &token_id, &call_id))
+        .await
+    {
+        Ok(Some(body)) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/markdown; charset=utf-8"),
+                (header::CACHE_CONTROL, "private, no-cache"),
+                (header::VARY, "Authorization"),
+            ],
+            body,
+        )
+            .into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(err) => map_db_err(err).into_response(),
+    }
+}
+
 fn mint_err_response(err: MintTicketError) -> Response {
     match err {
         MintTicketError::TooManyActiveSessions => (

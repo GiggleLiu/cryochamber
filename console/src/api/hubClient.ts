@@ -752,6 +752,47 @@ export class HubClient {
     return this.request<FeedbackItem[]>(`/api/chambers/${encodeURIComponent(chamberId)}/feedback`)
   }
 
+  /** Private call history scoped strictly to the caller's own invite token
+   * (used by Discuss-only Visitors inside VisitorRoom). Returns `[]` on 404
+   * when talking to an older hub that does not expose `/my-calls`. */
+  async chamberMyCalls(chamberId: string): Promise<ChamberMessage[]> {
+    try {
+      const body = await this.request<{
+        calls?: Array<{
+          call_id: string
+          caller: string
+          started_at: string
+          duration_secs: number
+          body: string
+          created_at?: string
+        }>
+      }>(`/api/chambers/${encodeURIComponent(chamberId)}/my-calls`)
+      const list = Array.isArray(body?.calls) ? body.calls : []
+      return list.map((c) => ({
+        id: c.call_id,
+        chamberId,
+        direction: 'outbox' as const,
+        sender: 'voice',
+        subject: '',
+        body: c.body,
+        timestamp: c.created_at || c.started_at,
+        session: null,
+        isQuestion: false,
+        kind: 'call_summary',
+        callMeta: {
+          call_id: c.call_id,
+          caller: c.caller,
+          duration_secs: Number.isFinite(c.duration_secs) ? Math.max(0, Math.floor(c.duration_secs)) : 0,
+          started_at: c.started_at,
+          transcript: c.call_id,
+        },
+      }))
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) return []
+      throw e
+    }
+  }
+
   /** Submit text feedback for a chamber (allowed for Visitor, Collaborator,
    * and Owner; never writes to inbox or wakes the coding agent). */
   async submitFeedback(chamberId: string, text: string): Promise<FeedbackItem> {

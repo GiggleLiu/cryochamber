@@ -3,10 +3,15 @@ import { useAppStore } from './store/appStore'
 import { loadCredentials, saveCredentials } from './store/auth'
 import { purgeLegacyStorage } from './store/cache'
 import { useEventLoop } from './hooks/useEventLoop'
-import { INVALID_INVITE_REASON, MALFORMED_INVITE_REASON, signInWithHubToken } from './lib/hubSignIn'
+import {
+  applyHubWhoami,
+  INVALID_INVITE_REASON,
+  MALFORMED_INVITE_REASON,
+  signInWithHubToken,
+} from './lib/hubSignIn'
 import { downloadUpload, filenameFromHref, HUB_FILES_RE } from './lib/download'
-import { isUnauthorized } from './api/types'
-import { HubClient } from './api/hubClient'
+import { isUnauthorized, type AccessLevel } from './api/types'
+import { HubClient, type WhoAmI } from './api/hubClient'
 import { isAndroidTauri, isTauri, supportsNativeBgRing } from './lib/env'
 import { appRuntime, bootApp, parseInviteLink } from './lib/appBoot'
 import {
@@ -67,6 +72,7 @@ export default function App() {
   const connection = useAppStore((s) => s.connection)
   const settingsOpen = useAppStore((s) => s.settingsOpen)
   const hubRole = useAppStore((s) => s.hubRole)
+  const hubAccess = useAppStore((s) => s.hubAccess)
   const hubAccessPending = useAppStore((s) => s.hubAccessPending)
   const chambers = useAppStore((s) => s.chambers)
   const chambersLoaded = useAppStore((s) => s.chambersLoaded)
@@ -77,12 +83,22 @@ export default function App() {
   const callNotice = useAppStore((s) => s.callNotice)
   const setCallNotice = useAppStore((s) => s.setCallNotice)
   const incomingCall = useAppStore((s) => s.incomingCall)
-  const [inviteToken] = useState<string | typeof MALFORMED_INVITE | null>(takeInviteToken)
+  const [inviteEvent, setInviteEvent] = useState<{
+    id: number
+    value: string | typeof MALFORMED_INVITE
+  } | null>(() => {
+    const initial = takeInviteToken()
+    return initial ? { id: 1, value: initial } : null
+  })
+  const inviteSeqRef = useRef(1)
+  const switchProbeSeqRef = useRef(0)
+  const [pendingSwitch, setPendingSwitch] = useState<{ token: string; who: WhoAmI } | null>(null)
   const [downloadNote, setDownloadNote] = useState<UiMessage | null>(null)
   const [openedLink, setOpenedLink] = useState<string | null>(null)
   const [routeRevision, setRouteRevision] = useState(0)
   const explicitConversationRoute = useRef(viewFromHash()?.name === 'conversation')
   const chamberCount = chambers.length
+  const inviteToken = inviteEvent?.value ?? null
 
   // The app boots from its own remembered hubs, all of them at once. The three
   // effects that follow are browser mode's single-hub session — a stored
@@ -132,20 +148,47 @@ export default function App() {
     }
   }, [])
 
-  // Opening an invite link is the whole onboarding flow: no form, no account —
-  // the token in the fragment is exchanged for a session on the spot. Stored
-  // credentials win, so an existing session is never silently replaced.
+  // Opening an invite link is the whole onboarding flow: when signed out, the
+  // token in the fragment is exchanged for a session on the spot. When ALREADY
+  // signed in with a different token (fresh tab or pasted `#invite=` hash),
+  // probe the incoming token without touching the active session and ask the
+  // user before switching so an existing session is never silently overwritten.
   useEffect(() => {
-    if (isTauri()) return
-    if (!inviteToken || useAppStore.getState().creds) return
-    if (inviteToken === MALFORMED_INVITE) {
-      useAppStore.getState().logout(MALFORMED_INVITE_REASON)
+    if (isTauri() || !inviteEvent) return
+    const currentCreds = useAppStore.getState().creds
+    if (!currentCreds) {
+      if (inviteEvent.value === MALFORMED_INVITE) {
+        useAppStore.getState().logout(MALFORMED_INVITE_REASON)
+        return
+      }
+      void signInWithHubToken(inviteEvent.value).catch(() =>
+        useAppStore.getState().logout(INVALID_INVITE_REASON),
+      )
       return
     }
-    void signInWithHubToken(inviteToken).catch(() =>
-      useAppStore.getState().logout(INVALID_INVITE_REASON),
-    )
-  }, [inviteToken])
+    if (inviteEvent.value === MALFORMED_INVITE) {
+      setDownloadNote({ key: 'notice.malformedInvite' })
+      return
+    }
+    if (inviteEvent.value === currentCreds.token) {
+      return
+    }
+    const probeSeq = ++switchProbeSeqRef.current
+    const incomingToken = inviteEvent.value
+    // Probe with a bare HubClient (no `onAuthFailure` hook) so a revoked
+    // incoming link never signs out the active session.
+    void new HubClient({ token: incomingToken })
+      .whoami()
+      .then((who) => {
+        if (switchProbeSeqRef.current !== probeSeq) return
+        if (useAppStore.getState().creds?.token === incomingToken) return
+        setPendingSwitch({ token: incomingToken, who })
+      })
+      .catch(() => {
+        if (switchProbeSeqRef.current !== probeSeq) return
+        setDownloadNote({ key: 'notice.invalidInvite' })
+      })
+  }, [inviteEvent])
 
   // Stored credentials carry a role and a name, but both are the hub's answer
   // and both can be stale, so every boot re-asks — this call is also the
@@ -213,12 +256,22 @@ export default function App() {
   }, [client, connection, hubAccessPending])
 
   useEffect(() => {
-    const changed = () => setRouteRevision((n) => n + 1)
-    window.addEventListener('hashchange', changed)
-    window.addEventListener('popstate', changed)
+    const onHash = () => {
+      if (!isTauri()) {
+        const incoming = takeInviteToken()
+        if (incoming) {
+          setInviteEvent({ id: ++inviteSeqRef.current, value: incoming })
+          return
+        }
+      }
+      setRouteRevision((n) => n + 1)
+    }
+    const onPop = () => setRouteRevision((n) => n + 1)
+    window.addEventListener('hashchange', onHash)
+    window.addEventListener('popstate', onPop)
     return () => {
-      window.removeEventListener('hashchange', changed)
-      window.removeEventListener('popstate', changed)
+      window.removeEventListener('hashchange', onHash)
+      window.removeEventListener('popstate', onPop)
     }
   }, [])
 
@@ -621,6 +674,22 @@ export default function App() {
   const showReconnecting =
     connection === 'offline' || (connection === 'connecting' && chambersLoaded)
 
+  const roleLabelFor = (access: AccessLevel | null | undefined, role: 'owner' | 'invite') => {
+    if (access === 'owner' || role === 'owner') return t('role.owner')
+    if (access === 'visitor') return t('role.discuss')
+    return t('role.collaborator')
+  }
+
+  function confirmSessionSwitch() {
+    if (!pendingSwitch) return
+    const { token, who } = pendingSwitch
+    setPendingSwitch(null)
+    landed.current = false
+    explicitConversationRoute.current = false
+    useAppStore.getState().logout()
+    applyHubWhoami(token, who)
+  }
+
   return (
     <div className={`app${activeCallChamberId && callMinimized ? ' has-mini-call' : ''}`}>
       <div className="banner-stack">
@@ -687,6 +756,52 @@ export default function App() {
               compact
               onAdded={() => setOpenedLink(null)}
             />
+          </Sheet>
+        )}
+        {pendingSwitch && creds && (
+          <Sheet
+            title={t('switchSession.title')}
+            label={t('switchSession.title')}
+            onClose={() => setPendingSwitch(null)}
+          >
+            <div className="switch-session-sheet">
+              <p className="switch-session-lead">{t('switchSession.body')}</p>
+              <div className="group">
+                <div className="row">
+                  {t('switchSession.current')}
+                  <span className="row-value">
+                    {creds.name} ({roleLabelFor(hubAccess, creds.role)})
+                  </span>
+                </div>
+                <div className="row">
+                  {t('switchSession.incoming')}
+                  <span className="row-value">
+                    {pendingSwitch.who.name ?? 'human'} (
+                    {roleLabelFor(
+                      pendingSwitch.who.access ??
+                        (pendingSwitch.who.role === 'owner' ? 'owner' : 'collaborator'),
+                      pendingSwitch.who.role,
+                    )}
+                    )
+                  </span>
+                </div>
+              </div>
+              {activeCallChamberId && (
+                <p className="group-hint">{t('switchSession.endsActiveCall')}</p>
+              )}
+              <div className="pin-actions">
+                <button type="button" className="btn-primary" onClick={confirmSessionSwitch}>
+                  {t('switchSession.confirm')}
+                </button>
+                <button
+                  type="button"
+                  className="btn-quiet"
+                  onClick={() => setPendingSwitch(null)}
+                >
+                  {t('common.cancel')}
+                </button>
+              </div>
+            </div>
           </Sheet>
         )}
       </ErrorBoundary>

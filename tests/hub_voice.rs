@@ -94,7 +94,7 @@ impl VoiceProviderFactory for MockVoiceFactory {
                                         })
                                         .await;
                                     // Wait for first caller audio chunk, then fire transcript + three tool calls
-                                    // (valid project read, denied delegate_to_agent, denied owner-only chamber notes)
+                                    // (valid project read, denied add_todo, denied owner-only chamber notes)
                                     let _ = event_tx
                                         .send(ProviderEvent::ToolCalls(vec![
                                             ProviderToolCall {
@@ -104,10 +104,9 @@ impl VoiceProviderFactory for MockVoiceFactory {
                                             },
                                             ProviderToolCall {
                                                 call_id: "c_deny".into(),
-                                                name: "delegate_to_agent".into(),
-                                                arguments:
-                                                    r#"{"summary":"sneaky","instruction":"rm -rf"}"#
-                                                        .into(),
+                                                name: "add_todo".into(),
+                                                arguments: r#"{"text":"sneaky rm -rf","at":"now"}"#
+                                                    .into(),
                                             },
                                             ProviderToolCall {
                                                 call_id: "c_notes".into(),
@@ -173,8 +172,8 @@ impl VoiceProviderFactory for MockVoiceFactory {
                         let _ = event_tx
                             .send(ProviderEvent::ToolCalls(vec![ProviderToolCall {
                                 call_id: "c_del".into(),
-                                name: "delegate_to_agent".into(),
-                                arguments: r#"{"summary":"Run tests","instruction":"Run cargo test and report."}"#.into(),
+                                name: "add_todo".into(),
+                                arguments: r#"{"text":"Run cargo test and report."}"#.into(),
                             }]))
                             .await;
                         while let Some(cmd) = cmd_rx.recv().await {
@@ -431,7 +430,6 @@ fn fallback_summary_neutralizes_local_markdown_links_but_keeps_https() {
         }],
         cited_files: vec![],
         cited_urls: vec![("Rust".into(), "https://rust-lang.org".into())],
-        delegated_tasks: vec![],
         created_todos: vec![],
         call_request_id: None,
         call_request_subject: None,
@@ -483,7 +481,7 @@ fn doubao_session_create_omits_volc_websearch_without_fusion_key() {
         "Cryochamber"
     );
     assert!(payload["extension"].get("dialog").is_none());
-    // Visitor tool list excludes delegate_to_agent and read_chamber_context
+    // Visitor tool list excludes add_todo and read_chamber_context
     let names: Vec<&str> = payload["session"]["tools"]
         .as_array()
         .unwrap()
@@ -492,23 +490,22 @@ fn doubao_session_create_omits_volc_websearch_without_fusion_key() {
         .collect();
     assert!(names.contains(&"read_project_file"));
     assert!(names.contains(&"web_search"));
-    assert!(!names.contains(&"delegate_to_agent"));
+    assert!(!names.contains(&"add_todo"));
     assert!(!names.contains(&"read_chamber_context"));
 
-    // Owner tools include front-desk `add_todo` and `delegate_to_agent`
-    // advertising `cryo-agent call`; collaborator tools exclude `add_todo` and
-    // outbound-call instructions; `web_search` warns against bare names.
+    // Owner tools expose unified `add_todo` advertising `cryo-agent call` and
+    // optional `at` (defaulting to "now"); collaborator tools expose `add_todo`
+    // without `at` or `cryo-agent call`; `web_search` warns against bare names.
     let owner_tools = cryochamber::hub::voice::tools::tool_definitions(true, true);
     let owner_todo = owner_tools.iter().find(|t| t.name == "add_todo").unwrap();
     assert!(owner_todo.description.contains("cryo-agent call"));
-    let owner_delegate = owner_tools
-        .iter()
-        .find(|t| t.name == "delegate_to_agent")
-        .unwrap();
-    assert!(owner_delegate.description.contains("cryo-agent call"));
+    assert!(owner_todo.parameters["properties"].get("at").is_some());
+    assert!(!owner_tools.iter().any(|t| t.name == "delegate_to_agent"));
 
     let collab_tools = cryochamber::hub::voice::tools::tool_definitions(false, true);
-    assert!(!collab_tools.iter().any(|t| t.name == "add_todo"));
+    let collab_todo = collab_tools.iter().find(|t| t.name == "add_todo").unwrap();
+    assert!(collab_todo.parameters["properties"].get("at").is_none());
+    assert!(!collab_todo.description.contains("cryo-agent call"));
     let collab_ctx_tool = collab_tools
         .iter()
         .find(|t| t.name == "read_chamber_context")
@@ -519,11 +516,7 @@ fn doubao_session_create_omits_volc_websearch_without_fusion_key() {
     assert!(collab_ctx_enum.iter().any(|v| v == "todos"));
     assert!(collab_ctx_enum.iter().any(|v| v == "recent_messages"));
     assert!(!collab_ctx_enum.iter().any(|v| v == "plan"));
-    let collab_delegate = collab_tools
-        .iter()
-        .find(|t| t.name == "delegate_to_agent")
-        .unwrap();
-    assert!(!collab_delegate.description.contains("cryo-agent call"));
+    assert!(!collab_tools.iter().any(|t| t.name == "delegate_to_agent"));
 
     let web_tool = owner_tools.iter().find(|t| t.name == "web_search").unwrap();
     assert!(web_tool.description.contains("bare short project name"));
@@ -894,14 +887,11 @@ async fn visitor_voice_call_reads_repo_refuses_delegation_and_stays_private() {
         "private visitor call must send terminal summary_ready with empty message_id"
     );
 
-    // Verify provider saw NO delegate_to_agent tool, NO owner-only plan/notes in
-    // instructions, and server refused both delegation and owner-only notes read.
+    // Verify provider saw NO add_todo tool, NO owner-only plan/notes in
+    // instructions, and server refused both add_todo and owner-only notes read.
     {
         let params = recorded.params.lock().unwrap();
-        assert!(!params[0]
-            .tools
-            .iter()
-            .any(|t| t.name == "delegate_to_agent"));
+        assert!(!params[0].tools.iter().any(|t| t.name == "add_todo"));
         assert!(!params[0].instructions.contains("Build a voice room."));
         assert!(!params[0]
             .instructions
@@ -1040,15 +1030,10 @@ async fn collaborator_voice_call_delegates_to_inbox_and_receives_live_outbox_rep
     assert!(saw_delegated_card, "expected delegated card");
     assert!(saw_live_update_card, "expected live outbox callback card");
 
-    // Verify inbox message was written for the chamber daemon
-    let inbox = cryochamber::message::read_inbox(&chamber_dir).unwrap();
-    assert_eq!(inbox.len(), 1);
-    assert_eq!(inbox[0].1.from, "Bob");
-    assert_eq!(inbox[0].1.subject, "Run tests");
-    assert_eq!(
-        inbox[0].1.metadata.get("origin").map(String::as_str),
-        Some("voice_call")
-    );
+    // Verify immediate TODO was written for the chamber daemon
+    let todos = cryochamber::chamber_status::todos(&chamber_dir);
+    assert_eq!(todos.len(), 1);
+    assert_eq!(todos[0].text, "Run cargo test and report.");
 
     // Verify the live outbox reply was also injected into the active voice provider
     let injected = recorded.injected_contexts.lock().unwrap();
@@ -1242,12 +1227,8 @@ async fn collaborator_voice_delegation_respects_shared_write_limiter() {
     .await;
     assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
 
-    let before_count = cryochamber::message::read_inbox(&chamber_dir)
-        .unwrap()
-        .len();
-
-    // Now start a voice call as Carol; the mock tries `delegate_to_agent`, which
-    // must hit the same rate limiter and refuse without adding an inbox file.
+    // Now start a voice call as Carol; the mock tries `add_todo`, which
+    // must hit the same rate limiter and refuse without adding a TODO.
     let (st, ticket_json) = http_req(
         &router,
         "POST",
@@ -1280,14 +1261,11 @@ async fn collaborator_voice_delegation_respects_shared_write_limiter() {
         outputs
             .get("c_del")
             .is_some_and(|out| out.contains("Rate limit reached")),
-        "expected delegate_to_agent to be rate limited, got: {outputs:?}"
+        "expected add_todo to be rate limited, got: {outputs:?}"
     );
-    let after_count = cryochamber::message::read_inbox(&chamber_dir)
-        .unwrap()
-        .len();
-    assert_eq!(
-        before_count, after_count,
-        "rate-limited delegation must not write to inbox"
+    assert!(
+        cryochamber::chamber_status::todos(&chamber_dir).is_empty(),
+        "rate-limited add_todo must not write a TODO"
     );
 }
 
@@ -1385,7 +1363,6 @@ async fn chamber_reset_prevents_stale_voice_summary_publication() {
         }],
         cited_files: vec![],
         cited_urls: vec![],
-        delegated_tasks: vec![],
         created_todos: vec![],
         call_request_id: None,
         call_request_subject: None,
@@ -1890,11 +1867,10 @@ async fn owner_add_todo_tool_persists_todo_and_lists_new_todos_after_call() {
         caller_name: "Alice".into(),
         call_id: "call-guest".into(),
         is_owner: false,
-        can_act: true,
+        can_act: false,
         auth_role: None,
         auth_ctx: None,
         bearer: None,
-        delegated_log: Arc::new(Mutex::new(Vec::new())),
         created_todos_log: Arc::new(Mutex::new(Vec::new())),
         mutation_tracker: Default::default(),
         project: project.clone(),
@@ -1923,7 +1899,6 @@ async fn owner_add_todo_tool_persists_todo_and_lists_new_todos_after_call() {
         auth_role: None,
         auth_ctx: None,
         bearer: None,
-        delegated_log: Arc::new(Mutex::new(Vec::new())),
         created_todos_log: Arc::clone(&created_log),
         mutation_tracker: Default::default(),
         project: project.clone(),
@@ -1987,7 +1962,6 @@ async fn owner_add_todo_tool_persists_todo_and_lists_new_todos_after_call() {
         }],
         cited_files: vec![],
         cited_urls: vec![],
-        delegated_tasks: vec![],
         created_todos: created_log.lock().unwrap().clone(),
         call_request_id: None,
         call_request_subject: None,
@@ -2010,7 +1984,6 @@ async fn owner_add_todo_tool_persists_todo_and_lists_new_todos_after_call() {
         .contains("Ring owner via cryo-agent call to review PR #37"));
     let meta = cryochamber::chamber_status::call_summary_meta(&outbox[0].1).unwrap();
     assert_eq!(meta.created_todos_count, Some(1));
-    assert_eq!(meta.delegated_tasks_count, Some(0));
     assert!(meta.started_at.is_some());
 
     let transcript_rel = outbox[0].1.metadata.get("transcript").unwrap();
@@ -2051,7 +2024,6 @@ async fn round64_p2_9_late_voice_summary_never_recreates_deleted_or_leaks_into_r
         }],
         cited_files: vec![],
         cited_urls: vec![],
-        delegated_tasks: vec![],
         created_todos: vec![],
         call_request_id: None,
         call_request_subject: None,
@@ -2205,7 +2177,6 @@ async fn round65_p2_4_p2_5_p2_6_voice_guards_tools_and_cryo_clean_generation_iso
             auth_role: None,
             auth_ctx: None,
             bearer: None,
-            delegated_log: Arc::new(Mutex::new(Vec::new())),
             created_todos_log: Arc::new(Mutex::new(Vec::new())),
             mutation_tracker: Default::default(),
             project,
@@ -2213,24 +2184,8 @@ async fn round65_p2_4_p2_5_p2_6_voice_guards_tools_and_cryo_clean_generation_iso
             app,
         };
 
-        // Case A: Deleted chamber -> both tools refuse and NEVER recreate `ch`.
+        // Case A: Deleted chamber -> add_todo refuses and NEVER recreates `ch`.
         std::fs::remove_dir_all(&ch).unwrap();
-        let del_out = execute_tool(
-            &ctx,
-            "delegate_to_agent",
-            r#"{"summary":"Run test","instruction":"Run cargo test"}"#,
-        )
-        .await;
-        assert!(
-            del_out.output.contains("deleted") || del_out.output.contains("replaced"),
-            "R65-P2-5: delegate_to_agent must refuse deleted chamber: {}",
-            del_out.output
-        );
-        assert!(
-            !ch.exists(),
-            "R65-P2-5: delegate_to_agent MUST NOT recreate deleted chamber"
-        );
-
         let todo_out = execute_tool(
             &ctx,
             "add_todo",
@@ -2248,20 +2203,9 @@ async fn round65_p2_4_p2_5_p2_6_voice_guards_tools_and_cryo_clean_generation_iso
         );
 
         // Case B: Fresh same-name replacement chamber (empty generation `""`) ->
-        // both tools refuse and leave replacement inbox & todo.json completely empty!
+        // add_todo refuses and leaves replacement todo.json completely empty!
         std::fs::create_dir_all(ch.join("messages/inbox")).unwrap();
         std::fs::write(ch.join("cryo.toml"), "agent = \"/bin/sh -c true\"\n").unwrap();
-        let del_rep = execute_tool(
-            &ctx,
-            "delegate_to_agent",
-            r#"{"summary":"Run test","instruction":"Run cargo test"}"#,
-        )
-        .await;
-        assert!(
-            del_rep.output.contains("deleted") || del_rep.output.contains("replaced"),
-            "R65-P2-5: delegate_to_agent must refuse same-name replacement: {}",
-            del_rep.output
-        );
         let todo_rep = execute_tool(
             &ctx,
             "add_todo",
@@ -2319,7 +2263,6 @@ async fn round65_p2_4_p2_5_p2_6_voice_guards_tools_and_cryo_clean_generation_iso
             }],
             cited_files: vec![],
             cited_urls: vec![],
-            delegated_tasks: vec![],
             created_todos: vec![],
             call_request_id: None,
             call_request_subject: None,
@@ -2426,7 +2369,6 @@ async fn round66_voice_todo_instance_binding_and_skipped_call_outcome() {
             auth_role: None,
             auth_ctx: None,
             bearer: None,
-            delegated_log: Arc::new(Mutex::new(Vec::new())),
             created_todos_log: Arc::new(Mutex::new(Vec::new())),
             mutation_tracker: Default::default(),
             project,
@@ -2522,7 +2464,6 @@ async fn round66_voice_todo_instance_binding_and_skipped_call_outcome() {
             auth_role: None,
             auth_ctx: None,
             bearer: None,
-            delegated_log: Arc::new(Mutex::new(Vec::new())),
             created_todos_log: Arc::new(Mutex::new(Vec::new())),
             mutation_tracker: Default::default(),
             project: Arc::new(ProjectContext::load(ch2.clone(), "beta".into())),
@@ -2810,7 +2751,6 @@ async fn round68_voice_ticket_first_reset_dir_swap_and_corrupt_generation() {
         auth_role: None,
         auth_ctx: None,
         bearer: None,
-        delegated_log: Arc::new(Mutex::new(Vec::new())),
         created_todos_log: Arc::new(Mutex::new(Vec::new())),
         mutation_tracker: Default::default(),
         project: Arc::new(ProjectContext::load(ch_corrupt.clone(), "corrupt".into())),
@@ -2827,19 +2767,6 @@ async fn round68_voice_ticket_first_reset_dir_swap_and_corrupt_generation() {
         todo_out.output.contains("Failed to add TODO"),
         "R68-P2-15: corrupt generation must fail add_todo: {}",
         todo_out.output
-    );
-    let del_out = execute_tool(
-        &ctx_c,
-        "delegate_to_agent",
-        r#"{"summary":"s","instruction":"do work"}"#,
-    )
-    .await;
-    assert!(
-        del_out
-            .output
-            .contains("Error inspecting chamber generation"),
-        "R68-P2-15: corrupt generation must fail delegate_to_agent: {}",
-        del_out.output
     );
     assert!(cryochamber::chamber_status::todos(&ch_corrupt).is_empty());
     let fin_err = finish_call_request_checked_with_pin_outcome(
@@ -3364,11 +3291,11 @@ fn round78_p2_12_and_p2_13_voice_delegate_nonblocking_and_cancelled_todo_account
         let app = Arc::new(AppState::local_only(ws.clone()));
         app.refresh();
 
-        // 1. R78-P2-12: `delegate_to_agent` must NOT block the single-threaded
+        // 1. R78-P2-12: `add_todo` must NOT block the single-threaded
         //    Tokio runtime while `.reset.lock` is held.
         {
             let lock = cryochamber::lifecycle::chamber_reset_lock(&ch).unwrap();
-            let delegated_log = Arc::new(Mutex::new(Vec::new()));
+            let created_todos_log = Arc::new(Mutex::new(Vec::new()));
             let tracker = Arc::new(VoiceMutationTracker::default());
             let ctx = ToolExecCtx {
                 chamber_id: ch_id.clone(),
@@ -3381,24 +3308,23 @@ fn round78_p2_12_and_p2_13_voice_delegate_nonblocking_and_cancelled_todo_account
                 auth_role: None,
                 auth_ctx: None,
                 bearer: None,
-                delegated_log: delegated_log.clone(),
-                created_todos_log: Arc::new(Mutex::new(Vec::new())),
+                created_todos_log: created_todos_log.clone(),
                 mutation_tracker: tracker.clone(),
                 project: Arc::new(ProjectContext::load(ch.clone(), "alpha".into())),
                 search: SearchConfig::default(),
                 app: app.clone(),
             };
 
-            let delegate_task = tokio::spawn(async move {
+            let todo_task = tokio::spawn(async move {
                 execute_tool(
                     &ctx,
-                    "delegate_to_agent",
-                    r#"{"summary":"Run benchmark","instruction":"Measure throughput"}"#,
+                    "add_todo",
+                    r#"{"text":"Run benchmark now","at":"now"}"#,
                 )
                 .await
             });
 
-            // Yield so `delegate_to_agent` enters its blocking lock wait, then
+            // Yield so `add_todo` enters its blocking lock wait, then
             // prove a sibling async task runs promptly on the SAME single-thread runtime.
             tokio::task::yield_now().await;
             let sibling_ran = tokio::time::timeout(
@@ -3406,28 +3332,27 @@ fn round78_p2_12_and_p2_13_voice_delegate_nonblocking_and_cancelled_todo_account
                 tokio::spawn(async { 42usize }),
             )
             .await
-            .expect("R78-P2-12: delegate_to_agent blocked the single-threaded Tokio runtime!")
+            .expect("R78-P2-12: add_todo blocked the single-threaded Tokio runtime!")
             .unwrap();
             assert_eq!(sibling_ran, 42);
             assert!(
-                !delegate_task.is_finished(),
-                "delegate worker should still be waiting on .reset.lock"
+                !todo_task.is_finished(),
+                "todo worker should still be waiting on .reset.lock"
             );
 
             drop(lock);
-            let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), delegate_task)
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), todo_task)
                 .await
-                .expect("delegate_to_agent should complete promptly once lock releases")
+                .expect("add_todo should complete promptly once lock releases")
                 .unwrap();
             assert!(
-                outcome.output.contains("Task queued in chamber inbox"),
-                "unexpected delegate output: {}",
+                outcome.output.contains("Added TODO #1"),
+                "unexpected add_todo output: {}",
                 outcome.output
             );
-            assert_eq!(
-                delegated_log.lock().unwrap().as_slice(),
-                &["Run benchmark".to_string()]
-            );
+            assert_eq!(created_todos_log.lock().unwrap().len(), 1);
+            // Clean up todo.json before subtests 2 and 3 below.
+            let _ = std::fs::remove_file(ch.join("todo.json"));
         }
 
         // 2. R78-P2-13 (cancelled before commit): aborting `add_todo` and
@@ -3448,7 +3373,6 @@ fn round78_p2_12_and_p2_13_voice_delegate_nonblocking_and_cancelled_todo_account
                 auth_role: None,
                 auth_ctx: None,
                 bearer: None,
-                delegated_log: Arc::new(Mutex::new(Vec::new())),
                 created_todos_log: created_todos_log.clone(),
                 mutation_tracker: tracker.clone(),
                 project: Arc::new(ProjectContext::load(ch.clone(), "alpha".into())),
@@ -3497,7 +3421,6 @@ fn round78_p2_12_and_p2_13_voice_delegate_nonblocking_and_cancelled_todo_account
                 auth_role: None,
                 auth_ctx: None,
                 bearer: None,
-                delegated_log: Arc::new(Mutex::new(Vec::new())),
                 created_todos_log: created_todos_log.clone(),
                 mutation_tracker: tracker.clone(),
                 project: Arc::new(ProjectContext::load(ch.clone(), "alpha".into())),
@@ -3575,7 +3498,6 @@ fn round79_p2_10_and_p2_11_cancelled_drain_while_lock_held_and_ambiguous_todo_ip
                 auth_role: None,
                 auth_ctx: None,
                 bearer: None,
-                delegated_log: Arc::new(Mutex::new(Vec::new())),
                 created_todos_log: Arc::new(Mutex::new(Vec::new())),
                 mutation_tracker: tracker.clone(),
                 project: Arc::new(ProjectContext::load(ch.clone(), "alpha".into())),
@@ -3593,7 +3515,6 @@ fn round79_p2_10_and_p2_11_cancelled_drain_while_lock_held_and_ambiguous_todo_ip
                 auth_role: None,
                 auth_ctx: None,
                 bearer: None,
-                delegated_log: Arc::new(Mutex::new(Vec::new())),
                 created_todos_log: Arc::new(Mutex::new(Vec::new())),
                 mutation_tracker: tracker.clone(),
                 project: Arc::new(ProjectContext::load(ch.clone(), "alpha".into())),
@@ -3612,8 +3533,8 @@ fn round79_p2_10_and_p2_11_cancelled_drain_while_lock_held_and_ambiguous_todo_ip
             let t2 = tokio::spawn(async move {
                 execute_tool(
                     &ctx2,
-                    "delegate_to_agent",
-                    r#"{"summary":"Abort delegate","instruction":"Must abort under held lock"}"#,
+                    "add_todo",
+                    r#"{"text":"Abort immediate todo","at":"now"}"#,
                 )
                 .await
             });
@@ -3685,7 +3606,6 @@ fn round79_p2_10_and_p2_11_cancelled_drain_while_lock_held_and_ambiguous_todo_ip
                 auth_role: None,
                 auth_ctx: None,
                 bearer: None,
-                delegated_log: Arc::new(Mutex::new(Vec::new())),
                 created_todos_log: created_todos_log.clone(),
                 mutation_tracker: tracker.clone(),
                 project: Arc::new(ProjectContext::load(ch.clone(), "alpha".into())),
@@ -3822,7 +3742,6 @@ fn round79_p2_10_and_p2_11_cancelled_drain_while_lock_held_and_ambiguous_todo_ip
                 auth_role: None,
                 auth_ctx: None,
                 bearer: None,
-                delegated_log: Arc::new(Mutex::new(Vec::new())),
                 created_todos_log: created_todos_log.clone(),
                 mutation_tracker: tracker.clone(),
                 project: Arc::new(ProjectContext::load(canon2.clone(), "beta".into())),
@@ -3927,7 +3846,6 @@ fn round79_p2_10_and_p2_11_cancelled_drain_while_lock_held_and_ambiguous_todo_ip
                 auth_role: None,
                 auth_ctx: None,
                 bearer: None,
-                delegated_log: Arc::new(Mutex::new(Vec::new())),
                 created_todos_log: created_todos_log.clone(),
                 mutation_tracker: tracker.clone(),
                 project: Arc::new(ProjectContext::load(canon3.clone(), "gamma".into())),
@@ -4030,7 +3948,6 @@ fn round79_p2_10_and_p2_11_cancelled_drain_while_lock_held_and_ambiguous_todo_ip
                 auth_role: None,
                 auth_ctx: None,
                 bearer: None,
-                delegated_log: Arc::new(Mutex::new(Vec::new())),
                 created_todos_log,
                 mutation_tracker: tracker.clone(),
                 project: Arc::new(ProjectContext::load(canon4.clone(), "delta".into())),
@@ -4213,7 +4130,6 @@ async fn round81_p2_2_operator_ticket_pre_body_reset_and_summary_pending_reset_b
         }],
         cited_files: vec![],
         cited_urls: vec![],
-        delegated_tasks: vec![],
         created_todos: vec![],
         call_request_id: None,
         call_request_subject: None,
@@ -4271,7 +4187,6 @@ async fn round81_p2_2_operator_ticket_pre_body_reset_and_summary_pending_reset_b
         }],
         cited_files: vec![],
         cited_urls: vec![],
-        delegated_tasks: vec![],
         created_todos: vec![],
         call_request_id: None,
         call_request_subject: None,
@@ -4338,7 +4253,6 @@ async fn round81_p2_3_cancelled_voice_mutation_exits_promptly_with_pending_reset
         auth_role: None,
         auth_ctx: None,
         bearer: None,
-        delegated_log: Arc::new(Mutex::new(Vec::new())),
         created_todos_log: Arc::new(Mutex::new(Vec::new())),
         mutation_tracker: tracker.clone(),
         project: Arc::new(ProjectContext::load(ch.clone(), "cancel-reset".into())),
@@ -4346,13 +4260,13 @@ async fn round81_p2_3_cancelled_voice_mutation_exits_promptly_with_pending_reset
         app: app.clone(),
     };
 
-    let ctx_del = mk_ctx();
+    let ctx_now = mk_ctx();
     let ctx_todo = mk_ctx();
     let t_del = tokio::spawn(async move {
         execute_tool(
-            &ctx_del,
-            "delegate_to_agent",
-            r#"{"summary":"Cancel me","instruction":"Should abort promptly"}"#,
+            &ctx_now,
+            "add_todo",
+            r#"{"text":"Cancel immediate","at":"now"}"#,
         )
         .await
     });

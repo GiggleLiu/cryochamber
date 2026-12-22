@@ -562,6 +562,7 @@ impl Db {
                     "Cannot reset chamber while v1 migration is incomplete".into(),
                 ));
             }
+            tx.execute("DELETE FROM visitor_calls WHERE chamber_id = ?1", [id])?;
             tx.execute("DELETE FROM call_requests WHERE chamber_id = ?1", [id])?;
             tx.execute("DELETE FROM feedback WHERE chamber_id = ?1", [id])?;
             tx.execute("DELETE FROM todos WHERE chamber_id = ?1", [id])?;

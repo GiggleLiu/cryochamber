@@ -15,22 +15,39 @@
   color-scheme: light;
 
   /* Color ---------------------------------------------------------------- */
-  --brand: #07c160;          /* WeChat action green */
+  --brand: #07c160;          /* Cryochamber accent green */
   --brand-press: #06a552;
+  --brand-ink: #04783a;      /* WCAG AA (>=5.4:1 on white, 4.9:1 on --brand-tint) */
   --brand-btn: #04823f;      /* WCAG AA (>=4.9:1) white-ink primary button green */
   --brand-btn-press: #036c34;
   --brand-tint: #e7f8ee;
-  --bubble-self: #95ec69;
-  --bubble-self-press: #86dc5c;
-  --bubble-self-ink: #16171a;  /* own-message text; the green is too light for --ink in dark */
-  --bubble-self-link: #0b3d20; /* >=9:1 link contrast inside green self bubbles */
-  --bubble-self-code-bg: rgba(0, 0, 0, 0.09);
+  --bubble-self: #e7f7ee;
+  --bubble-self-border: #c5e6d2;
+  --bubble-self-press: #d4eedf;
+  --bubble-self-ink: #112419;  /* calm high-contrast emerald tint for user turns */
+  --bubble-self-link: #0b4a26; /* >=8.5:1 link contrast inside self bubbles */
+  --bubble-self-code-bg: rgba(7, 90, 44, 0.09);
 
-  --canvas: #ededed;         /* conversation ground */
+  --canvas: #ffffff;         /* clean open reading canvas for un-boxed AI prose */
   --surface: #ffffff;
-  --surface-2: #f5f5f6;      /* app ground behind grouped lists */
-  --surface-press: #ebebec;
-  --code-bg: #f4f5f6;
+  --surface-2: #f4f5f7;      /* app ground behind grouped lists & sheets */
+  --surface-press: #ebebee;
+  --code-bg: #f6f8fa;
+  --code-header-bg: #f6f8fa;
+  --code-border: #e1e5eb;
+  --math-bg: transparent;
+  --math-border: transparent;
+  /* Syntax highlight palette (GitHub Light inspired, WCAG AA on --code-bg) */
+  --tok-kw: #b62324;
+  --tok-str: #0a5836;
+  --tok-num: #0550ae;
+  --tok-cmt: #68727d;
+  --tok-fn: #6639ba;
+  --tok-type: #953800;
+  --tok-attr: #116329;
+  --tok-add: #116329;
+  --tok-del: #b62324;
+  --tok-meta: #0550ae;
   --skeleton-a: #e8e9ea;     /* placeholder shimmer, on white surfaces */
   --skeleton-b: #f1f2f3;
   --skeleton-canvas-a: #e0e1e2;
@@ -47,15 +64,17 @@
 
   --link: #576b95;           /* WeChat link blue */
   --danger: #d92d20;
+  --danger-btn: #d92d20;     /* WCAG AA (>=5.1:1 with #ffffff ink) */
   --danger-tint: #fdecea;
   --warn: #9a5b00;
   --warn-tint: #fdf3e3;
   --info-tint: #eef1f7;
-  --bar-bg: rgba(245, 245, 246, 0.92);  /* translucent top bar over --surface-2 */
+  --bar-bg: rgba(255, 255, 255, 0.92);
 
   /* Type ----------------------------------------------------------------- */
   --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
-    "Helvetica Neue", Arial, sans-serif;
+    "Helvetica Neue", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI",
+    "Noto Sans CJK SC", "Source Han Sans SC", Arial, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
     "Liberation Mono", monospace;
 
@@ -138,20 +157,37 @@
 
   --brand: #08cf66;
   --brand-press: #06b358;
+  --brand-ink: #3ee089;      /* WCAG AA on dark surfaces & --brand-tint */
   --brand-btn: #1ed170;
   --brand-btn-press: #15b85f;
   --brand-tint: #10301f;
-  --bubble-self: #3eb575;       /* WeChat green, darkened for a dark canvas */
-  --bubble-self-press: #369c66;
-  --bubble-self-ink: #0b1f14;   /* the green stays light, so its text goes dark */
-  --bubble-self-link: #052312;  /* >=7.5:1 link contrast on --bubble-self */
-  --bubble-self-code-bg: rgba(0, 0, 0, 0.16);
+  --bubble-self: #173a28;       /* calm dark emerald user bubble */
+  --bubble-self-border: #255a3f;
+  --bubble-self-press: #1e4a33;
+  --bubble-self-ink: #edf8f1;
+  --bubble-self-link: #8ce5b1;
+  --bubble-self-code-bg: rgba(255, 255, 255, 0.11);
 
-  --canvas: #0f0f10;
-  --surface: #1b1b1d;
-  --surface-2: #151517;
-  --surface-press: #26262a;
-  --code-bg: #232327;
+  --canvas: #121316;
+  --surface: #1a1b1f;
+  --surface-2: #151619;
+  --surface-press: #25272c;
+  --code-bg: #181b21;
+  --code-header-bg: #181b21;
+  --code-border: #2b2f38;
+  --math-bg: transparent;
+  --math-border: transparent;
+  /* Syntax highlight palette (GitHub Dark / One Dark inspired) */
+  --tok-kw: #ff7b72;
+  --tok-str: #a5d6ff;
+  --tok-num: #79c0ff;
+  --tok-cmt: #8b949e;
+  --tok-fn: #d2a8ff;
+  --tok-type: #ffa657;
+  --tok-attr: #7ee787;
+  --tok-add: #7ee787;
+  --tok-del: #ff7b72;
+  --tok-meta: #79c0ff;
   --skeleton-a: #232327;
   --skeleton-b: #2c2c31;
   --skeleton-canvas-a: #1e1e22;
@@ -168,6 +204,7 @@
 
   --link: #7f9ee0;
   --danger: #ff6b60;
+  --danger-btn: #d92d20;
   --danger-tint: #3a1c1a;
   --warn: #e0a34a;
   --warn-tint: #322512;
@@ -188,20 +225,37 @@
 
   --brand: #08cf66;
   --brand-press: #06b358;
+  --brand-ink: #3ee089;      /* WCAG AA on dark surfaces & --brand-tint */
   --brand-btn: #1ed170;
   --brand-btn-press: #15b85f;
   --brand-tint: #10301f;
-  --bubble-self: #3eb575;       /* WeChat green, darkened for a dark canvas */
-  --bubble-self-press: #369c66;
-  --bubble-self-ink: #0b1f14;   /* the green stays light, so its text goes dark */
-  --bubble-self-link: #052312;  /* >=7.5:1 link contrast on --bubble-self */
-  --bubble-self-code-bg: rgba(0, 0, 0, 0.16);
+  --bubble-self: #173a28;       /* calm dark emerald user bubble */
+  --bubble-self-border: #255a3f;
+  --bubble-self-press: #1e4a33;
+  --bubble-self-ink: #edf8f1;
+  --bubble-self-link: #8ce5b1;
+  --bubble-self-code-bg: rgba(255, 255, 255, 0.11);
 
-  --canvas: #0f0f10;
-  --surface: #1b1b1d;
-  --surface-2: #151517;
-  --surface-press: #26262a;
-  --code-bg: #232327;
+  --canvas: #121316;
+  --surface: #1a1b1f;
+  --surface-2: #151619;
+  --surface-press: #25272c;
+  --code-bg: #181b21;
+  --code-header-bg: #181b21;
+  --code-border: #2b2f38;
+  --math-bg: transparent;
+  --math-border: transparent;
+  /* Syntax highlight palette (GitHub Dark / One Dark inspired) */
+  --tok-kw: #ff7b72;
+  --tok-str: #a5d6ff;
+  --tok-num: #79c0ff;
+  --tok-cmt: #8b949e;
+  --tok-fn: #d2a8ff;
+  --tok-type: #ffa657;
+  --tok-attr: #7ee787;
+  --tok-add: #7ee787;
+  --tok-del: #ff7b72;
+  --tok-meta: #79c0ff;
   --skeleton-a: #232327;
   --skeleton-b: #2c2c31;
   --skeleton-canvas-a: #1e1e22;
@@ -218,6 +272,7 @@
 
   --link: #7f9ee0;
   --danger: #ff6b60;
+  --danger-btn: #d92d20;
   --danger-tint: #3a1c1a;
   --warn: #e0a34a;
   --warn-tint: #322512;

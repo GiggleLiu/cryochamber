@@ -47,10 +47,6 @@ export interface VoiceCard {
   source?: string | null
 }
 
-export type RecordingChangeResult =
-  | { ok: true; recorded: boolean }
-  | { ok: false; reason: 'send_failed' | 'timeout' | 'cancelled' }
-
 export interface VoiceCallbacks {
   onPhase(phase: VoicePhase, detail?: string): void
   /** Reports whether audible downlink speech playback is currently active
@@ -62,6 +58,7 @@ export interface VoiceCallbacks {
     callId: string
     canAct: boolean
     recorded: boolean
+    privateHistory?: boolean
     maxSecs: number | null
     provider: string
   }): void
@@ -77,7 +74,6 @@ export interface VoiceCallbacks {
   onLevel(source: 'mic' | 'agent', level: number): void
   onWarning(message: string): void
   onError(message: string): void
-  onRecordingChange?(recorded: boolean): void
   onSummaryReady(messageId: string, reason?: string): void
   onClosed(): void
 }
@@ -519,12 +515,6 @@ export class VoiceSession {
   private playbackActive = false
   private audioStreamOpen = false
   private lastEmittedPlaying = false
-  private recordingReqSeq = 0
-  private pendingRecordingReq: {
-    id: number
-    timer: ReturnType<typeof setTimeout>
-    resolve: (res: RecordingChangeResult) => void
-  } | null = null
 
   constructor(
     private readonly cb: VoiceCallbacks,
@@ -822,6 +812,7 @@ export class VoiceSession {
           callId: String(msg.call_id ?? ''),
           canAct: msg.can_act === true,
           recorded: msg.recorded !== false,
+          privateHistory: msg.private_history === true,
           maxSecs: typeof msg.max_secs === 'number' ? msg.max_secs : null,
           provider: String(msg.provider ?? ''),
         })
@@ -902,27 +893,6 @@ export class VoiceSession {
       case 'warning':
         if (typeof msg.message === 'string') this.cb.onWarning(msg.message)
         break
-      case 'recording_state':
-        if (typeof msg.record === 'boolean') {
-          const reqId = typeof msg.req_id === 'number' ? msg.req_id : null
-          // Ignore stale acknowledgments from superseded toggle requests.
-          if (reqId !== null && reqId < this.recordingReqSeq) {
-            break
-          }
-          if (
-            this.pendingRecordingReq &&
-            (reqId === null || reqId === this.pendingRecordingReq.id)
-          ) {
-            const pending = this.pendingRecordingReq
-            this.pendingRecordingReq = null
-            clearTimeout(pending.timer)
-            this.cb.onRecordingChange?.(msg.record)
-            pending.resolve({ ok: true, recorded: msg.record })
-          } else {
-            this.cb.onRecordingChange?.(msg.record)
-          }
-        }
-        break
       case 'error':
         if (typeof msg.message === 'string') this.cb.onError(msg.message)
         break
@@ -947,48 +917,6 @@ export class VoiceSession {
     if (!this.ending) {
       this.transport?.sendText(JSON.stringify({ type: muted ? 'mute' : 'unmute' }))
     }
-  }
-
-  async setRecording(record: boolean, timeoutMs = 4_000): Promise<RecordingChangeResult> {
-    if (this.disposed || this.ending || !this.transport) {
-      return { ok: false, reason: 'send_failed' }
-    }
-    this.cancelPendingRecording('cancelled')
-    const reqId = ++this.recordingReqSeq
-    const payload = JSON.stringify({ type: 'set_recording', record, req_id: reqId })
-
-    let resolvePending!: (res: RecordingChangeResult) => void
-    const waitAck = new Promise<RecordingChangeResult>((resolve) => {
-      resolvePending = resolve
-    })
-    const timer = setTimeout(() => {
-      if (this.pendingRecordingReq?.id === reqId) {
-        this.pendingRecordingReq = null
-        resolvePending({ ok: false, reason: 'timeout' })
-      }
-    }, timeoutMs)
-    this.pendingRecordingReq = { id: reqId, timer, resolve: resolvePending }
-
-    const sent = this.transport.sendTextChecked
-      ? await this.transport.sendTextChecked(payload)
-      : (this.transport.sendText(payload), true)
-    if (!sent) {
-      if (this.pendingRecordingReq?.id === reqId) {
-        this.pendingRecordingReq = null
-        clearTimeout(timer)
-        resolvePending({ ok: false, reason: 'send_failed' })
-      }
-      return { ok: false, reason: 'send_failed' }
-    }
-    return waitAck
-  }
-
-  private cancelPendingRecording(reason: 'cancelled' | 'send_failed' | 'timeout'): void {
-    const pending = this.pendingRecordingReq
-    if (!pending) return
-    this.pendingRecordingReq = null
-    clearTimeout(pending.timer)
-    pending.resolve({ ok: false, reason })
   }
 
   interrupt(): void {
@@ -1035,7 +963,6 @@ export class VoiceSession {
     }
     if (this.ending) return
     this.ending = true
-    this.cancelPendingRecording('cancelled')
     this.sessionReady = false
     this.captureGen += 1
     this.playbackActive = false
@@ -1063,7 +990,6 @@ export class VoiceSession {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
-    this.cancelPendingRecording('cancelled')
     this.connectAbort?.abort()
     this.connectAbort = null
     this.clearHangupTimer()

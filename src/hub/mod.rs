@@ -143,6 +143,14 @@ pub fn build_router_with_config(
             get(crate::hub::routes::voice::get_voice_ws),
         )
         .route(
+            "/api/chambers/{id}/my-calls",
+            get(crate::hub::routes::voice::get_my_calls),
+        )
+        .route(
+            "/api/chambers/{id}/my-calls/{call_id}/transcript",
+            get(crate::hub::routes::voice::get_my_call_transcript),
+        )
+        .route(
             "/api/calls/ringing",
             get(crate::hub::routes::voice::get_ringing_calls),
         )
