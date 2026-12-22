@@ -235,6 +235,12 @@ pub struct CallSummaryMeta {
     pub transcript: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_todos_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegated_tasks_count: Option<u32>,
 }
 
 /// Extract structured call summary metadata from a mailbox message's frontmatter.
@@ -254,11 +260,23 @@ pub fn call_summary_meta(msg: &Message) -> Option<CallSummaryMeta> {
         .unwrap_or(0);
     let transcript = msg.metadata.get("transcript").cloned();
     let call_id = msg.metadata.get("call_id").cloned();
+    let started_at = msg.metadata.get("started_at").cloned();
+    let created_todos_count = msg
+        .metadata
+        .get("created_todos_count")
+        .and_then(|v| v.parse::<u32>().ok());
+    let delegated_tasks_count = msg
+        .metadata
+        .get("delegated_tasks_count")
+        .and_then(|v| v.parse::<u32>().ok());
     Some(CallSummaryMeta {
         caller,
         duration_secs,
         transcript,
         call_id,
+        started_at,
+        created_todos_count,
+        delegated_tasks_count,
     })
 }
 

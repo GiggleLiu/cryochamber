@@ -75,8 +75,10 @@ async fn resolve_v2_chamber(
 
 /// `GET /api/chambers`
 pub async fn get_chambers(v2: Arc<V2Runtime>, role: Option<Extension<Role>>) -> Json<Value> {
-    let is_guest_scope = match role {
-        Some(Extension(Role::Invite { chambers, .. })) => Some(chambers),
+    let guest_scope = match role {
+        Some(Extension(Role::Invite {
+            chambers, access, ..
+        })) => Some((chambers, access.can_act())),
         _ => None,
     };
     let now = Local::now().naive_local();
@@ -87,7 +89,7 @@ pub async fn get_chambers(v2: Arc<V2Runtime>, role: Option<Extension<Role>>) -> 
             let mut items = Vec::with_capacity(summaries.len());
             for summary in summaries {
                 let info = &summary.chamber;
-                if let Some(ref allowed) = is_guest_scope {
+                if let Some((ref allowed, _)) = guest_scope {
                     let covered = crate::hub::auth::scope_covers(allowed, &info.id)
                         || info
                             .legacy_id
@@ -104,7 +106,8 @@ pub async fn get_chambers(v2: Arc<V2Runtime>, role: Option<Extension<Role>>) -> 
                 } else {
                     (None, false)
                 };
-                let is_guest = is_guest_scope.is_some();
+                let is_guest = guest_scope.is_some();
+                let is_visitor = guest_scope.as_ref().is_some_and(|(_, can_act)| !can_act);
                 let has_missed_call = !is_guest && summary.has_missed_call;
                 let latest_missed_call = if has_missed_call {
                     db.latest_unhandled_missed_call(&info.id, now)?
@@ -122,11 +125,11 @@ pub async fn get_chambers(v2: Arc<V2Runtime>, role: Option<Extension<Role>>) -> 
                     "next_wake": if running { summary.next_due_at } else { None },
                     "next_wake_display": next_wake_display,
                     "wake_imminent": wake_imminent,
-                    "has_open_question": summary.has_open_question,
+                    "has_open_question": if is_visitor { false } else { summary.has_open_question },
                     "has_missed_call": has_missed_call,
                     "open_feedback_count": if is_guest { 0 } else { summary.open_feedback_count },
                     "task": Value::Null,
-                    "last_message_preview": summary.last_message_preview,
+                    "last_message_preview": if is_visitor { None } else { summary.last_message_preview },
                     "completed": info.completed,
                     "archived": archived,
                 });

@@ -55,10 +55,12 @@ export interface VoiceDockProps {
 export function Composer({
   chamberId,
   voiceDock,
+  pendingInsert,
   onUserActivity,
 }: {
   chamberId: string
   voiceDock?: VoiceDockProps
+  pendingInsert?: { id: number; text: string } | null
   onUserActivity?: () => void
 }) {
   const creds = useAppStore(s => s.creds)
@@ -70,6 +72,7 @@ export function Composer({
       chamberId={chamberId}
       storageKey={key}
       voiceDock={voiceDock}
+      pendingInsert={pendingInsert}
       onUserActivity={onUserActivity}
     />
   )
@@ -79,11 +82,13 @@ function DraftComposer({
   chamberId,
   storageKey,
   voiceDock,
+  pendingInsert,
   onUserActivity,
 }: {
   chamberId: string
   storageKey: string
   voiceDock?: VoiceDockProps
+  pendingInsert?: { id: number; text: string } | null
   onUserActivity?: () => void
 }) {
   const { locale, t } = useI18n()
@@ -110,8 +115,28 @@ function DraftComposer({
   textRef.current = text
   const draftDirtyRef = useRef(false)
   const draftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const lastInsertIdRef = useRef<number>(0)
   const pending = files.some(f => f.state !== 'ready')
   const voiceActive = Boolean(voiceDock?.active)
+
+  useEffect(() => {
+    if (!pendingInsert || pendingInsert.id === lastInsertIdRef.current) return
+    lastInsertIdRef.current = pendingInsert.id
+    draftDirtyRef.current = true
+    setText((prev) => {
+      const trimmedPrev = prev.trimEnd()
+      return trimmedPrev ? `${trimmedPrev}\n\n${pendingInsert.text}` : pendingInsert.text
+    })
+    focusNext.current = 'textarea'
+    if (!voiceActive) {
+      queueMicrotask(() => {
+        const el = ta.current
+        if (!el) return
+        el.focus()
+        el.setSelectionRange(el.value.length, el.value.length)
+      })
+    }
+  }, [pendingInsert, voiceActive])
 
   useEffect(() => {
     alive.current = true

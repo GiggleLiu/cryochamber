@@ -67,6 +67,7 @@ export default function App() {
   const connection = useAppStore((s) => s.connection)
   const settingsOpen = useAppStore((s) => s.settingsOpen)
   const hubRole = useAppStore((s) => s.hubRole)
+  const hubAccessPending = useAppStore((s) => s.hubAccessPending)
   const chambers = useAppStore((s) => s.chambers)
   const chambersLoaded = useAppStore((s) => s.chambersLoaded)
   const accessNotice = useAppStore((s) => s.accessNotice)
@@ -156,13 +157,17 @@ export default function App() {
     // refresh: each hub answers its own whoami through `setHubIdentity`, which
     // `bootApp` owns.
     if (isTauri() || !(client instanceof HubClient)) return
-    client
+    let cancelled = false
+    const reqClient = client
+    reqClient
       .whoami()
       .then((who) => {
+        if (cancelled || useAppStore.getState().client !== reqClient) return
         const s = useAppStore.getState()
         const access = who.access ?? (who.role === 'owner' ? 'owner' : 'collaborator')
         s.setHubRole(who.role)
         s.setHubAccess(access)
+        s.setHubCapabilities(who.capabilities ?? {})
         s.setVoiceEnabled(who.voice_enabled === true)
         s.setHubVersion(who.hub_version ?? null)
         if (!s.creds) return
@@ -174,10 +179,38 @@ export default function App() {
         useAppStore.setState({ creds: next, selfName: next.name })
       })
       .catch(() => {})
+    return () => {
+      cancelled = true
+    }
     // Keyed on the client, not the credentials: a corrected name writes creds
     // back without replacing the client, and re-asking whoami for our own edit
     // would be a second round-trip that can only agree with the first.
   }, [client])
+
+  // If a restored invite booted briefly offline and missed the initial whoami,
+  // re-verify once SSE reaches `live` so the chamber leaves the pending gate.
+  useEffect(() => {
+    if (isTauri() || !(client instanceof HubClient)) return
+    if (!hubAccessPending || connection !== 'live') return
+    let cancelled = false
+    const reqClient = client
+    reqClient
+      .whoami()
+      .then((who) => {
+        if (cancelled || useAppStore.getState().client !== reqClient) return
+        const s = useAppStore.getState()
+        const access = who.access ?? (who.role === 'owner' ? 'owner' : 'collaborator')
+        s.setHubRole(who.role)
+        s.setHubAccess(access)
+        s.setHubCapabilities(who.capabilities ?? {})
+        s.setVoiceEnabled(who.voice_enabled === true)
+        s.setHubVersion(who.hub_version ?? null)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [client, connection, hubAccessPending])
 
   useEffect(() => {
     const changed = () => setRouteRevision((n) => n + 1)

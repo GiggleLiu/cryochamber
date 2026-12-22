@@ -6,6 +6,7 @@ import type {
   CallSummaryMeta,
   Chamber,
   ChamberMessage,
+  HubCapabilities,
   IncomingCall,
   InviteAccess,
   MissedCallSummary,
@@ -33,6 +34,10 @@ export function toChamber(raw: Record<string, unknown>): Chamber {
     name: String(raw.name ?? raw.id ?? ''),
     running,
     agentRunning: typeof raw.agent_running === 'boolean' ? raw.agent_running : undefined,
+    session:
+      typeof raw.session === 'number' && Number.isFinite(raw.session)
+        ? Math.floor(raw.session)
+        : null,
     nextWakeDisplay:
       running === true && typeof raw.next_wake_display === 'string'
         ? raw.next_wake_display
@@ -60,6 +65,13 @@ function parseCallMeta(raw: unknown): CallSummaryMeta | undefined {
     duration_secs: typeof m.duration_secs === 'number' ? m.duration_secs : 0,
     ...(typeof m.transcript === 'string' ? { transcript: m.transcript } : {}),
     ...(typeof m.call_id === 'string' ? { call_id: m.call_id } : {}),
+    ...(typeof m.started_at === 'string' ? { started_at: m.started_at } : {}),
+    ...(typeof m.created_todos_count === 'number' && Number.isFinite(m.created_todos_count)
+      ? { created_todos_count: Math.max(0, Math.floor(m.created_todos_count)) }
+      : {}),
+    ...(typeof m.delegated_tasks_count === 'number' && Number.isFinite(m.delegated_tasks_count)
+      ? { delegated_tasks_count: Math.max(0, Math.floor(m.delegated_tasks_count)) }
+      : {}),
   }
 }
 
@@ -341,6 +353,7 @@ export interface WhoAmI {
   chambers?: string[]
   hub_version?: string
   voice_enabled?: boolean
+  capabilities?: HubCapabilities
 }
 
 /**
@@ -864,8 +877,12 @@ export class HubClient {
     name: string,
     chambers: string[],
     access: InviteAccess = 'collaborator',
-  ): Promise<{ token: string; access?: InviteAccess }> {
-    const body = await this.request<{ token?: string; access?: InviteAccess }>('/api/tokens', {
+  ): Promise<{ token: string; access?: InviteAccess; visitorIsolated?: boolean }> {
+    const body = await this.request<{
+      token?: string
+      access?: InviteAccess
+      visitor_isolated?: boolean
+    }>('/api/tokens', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name, chambers, access }),
@@ -875,7 +892,13 @@ export class HubClient {
     if (typeof body.token !== 'string' || body.token === '') {
       throw new ApiError(200, 'The hub did not return an invite token')
     }
-    return { token: body.token, access: body.access }
+    return {
+      token: body.token,
+      access: body.access,
+      ...(typeof body.visitor_isolated === 'boolean'
+        ? { visitorIsolated: body.visitor_isolated }
+        : {}),
+    }
   }
 
   async revokeInvite(name: string): Promise<void> {

@@ -104,6 +104,7 @@ export async function bootApp(rt: AppRuntime): Promise<void> {
         store.setHubIdentity(hub.id, {
           role: who.role,
           access: who.access ?? (who.role === 'owner' ? 'owner' : 'collaborator'),
+          capabilities: who.capabilities ?? {},
           voiceEnabled: who.voice_enabled === true,
           name: who.name,
           version: who.hub_version ?? null,

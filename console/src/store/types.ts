@@ -5,6 +5,7 @@ import type {
   Chamber,
   ChamberMessage,
   Credentials,
+  HubCapabilities,
   IncomingCall,
 } from '../api/types'
 import type { HubAccount, HubsBackend } from './hubs'
@@ -20,6 +21,7 @@ export const APP_SHOW_COMPLETED_KEY = 'agent-console.app.show-archived'
 export const LIVENESS_FIELDS = [
   'running',
   'agentRunning',
+  'session',
   'nextWakeDisplay',
   'completed',
   'archived',
@@ -80,6 +82,10 @@ export interface AppState {
    * the hub's version. Browser mode keeps using `hubRole`/`selfName`/`hubVersion`. */
   roleByHub: Record<string, HubRole>
   accessByHub: Record<string, AccessLevel>
+  /** Saved invite hubs in app mode whose exact access tier (`visitor` vs
+   * `collaborator`) has not yet been confirmed by `/api/whoami` this session. */
+  accessPendingHubs: string[]
+  capabilitiesByHub: Record<string, HubCapabilities>
   voiceEnabledByHub: Record<string, boolean>
   selfNameByHub: Record<string, string>
   versionByHub: Record<string, string | null>
@@ -140,6 +146,10 @@ export interface AppState {
   selfName: string
   hubRole: HubRole | null
   hubAccess: AccessLevel | null
+  /** True in browser mode after restoring a saved invite credential until
+   * `/api/whoami` confirms whether it is a `visitor` or `collaborator`. */
+  hubAccessPending: boolean
+  hubCapabilities: HubCapabilities | null
   voiceEnabled: boolean
   /** Chamber currently hosting an active live voice call overlay, if any. */
   activeCallChamberId: string | null
@@ -207,6 +217,7 @@ export interface AppState {
       access?: AccessLevel
       voiceEnabled?: boolean
       version?: string | null
+      capabilities?: HubCapabilities
     },
   ): Promise<void>
   /** Forget a hub: its chambers, conversations, watermarks, unsent messages
@@ -224,6 +235,7 @@ export interface AppState {
       voiceEnabled?: boolean
       name?: string
       version?: string | null
+      capabilities?: HubCapabilities
     },
   ): void
   /** Returns `false` when refused because another call is already active. */
@@ -277,6 +289,7 @@ export interface AppState {
   setConnection(c: Connection): void
   setHubRole(role: HubRole | null): void
   setHubAccess(access: AccessLevel | null): void
+  setHubCapabilities(caps: HubCapabilities | null): void
   setVoiceEnabled(enabled: boolean): void
   setHubVersion(v: string | null): void
   /** Queue a send and return its client id; the caller drives the request. */

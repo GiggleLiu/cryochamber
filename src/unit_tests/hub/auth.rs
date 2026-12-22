@@ -14,34 +14,44 @@ fn classification_matches_spec_matrix() {
         (
             Method::GET,
             "/api/chambers/x1/messages",
-            ChamberRead("x1".into()),
+            ChamberCollaborate("x1".into()),
+        ),
+        (
+            Method::GET,
+            "/api/chambers/x1/todos",
+            ChamberCollaborate("x1".into()),
+        ),
+        (
+            Method::POST,
+            "/api/chambers/x1/feedback",
+            ChamberDiscuss("x1".into()),
         ),
         (
             Method::POST,
             "/api/chambers/x1/voice/ticket",
-            ChamberRead("x1".into()),
+            ChamberDiscuss("x1".into()),
         ),
         (Method::GET, "/api/chambers/x1/voice", Public),
         (
             Method::POST,
             "/api/chambers/x1/send",
-            ChamberWrite("x1".into()),
+            ChamberCollaborate("x1".into()),
         ),
         (
             Method::POST,
             "/api/chambers/x1/uploads",
-            ChamberWrite("x1".into()),
+            ChamberCollaborate("x1".into()),
         ),
         (
             Method::GET,
             "/api/chambers/x1/files/a.pdf",
-            ChamberRead("x1".into()),
+            ChamberCollaborate("x1".into()),
         ),
-        // Chamber-local artifacts are guest-visible like attachments.
+        // Chamber-local artifacts require Collaborator/Owner like messages.
         (
             Method::GET,
             "/api/chambers/x1/file",
-            ChamberRead("x1".into()),
+            ChamberCollaborate("x1".into()),
         ),
         // owner-only by default
         (Method::POST, "/api/chambers/refresh", OwnerOnly),
@@ -57,7 +67,6 @@ fn classification_matches_spec_matrix() {
         (Method::POST, "/api/chambers/x1/delete", OwnerOnly),
         // Working state, not conversation: owner-only even in scope.
         (Method::GET, "/api/chambers/x1/status", OwnerOnly),
-        (Method::GET, "/api/chambers/x1/todos", OwnerOnly),
         (Method::POST, "/api/tokens", OwnerOnly),
         (Method::GET, "/api/anything-new", OwnerOnly),
     ];

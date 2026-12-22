@@ -632,7 +632,7 @@ async fn v2_atomic_feedback_promote_dismiss_and_guest_isolation() {
     assert_eq!(st, StatusCode::OK, "tok={tok_res}");
     let visitor_tok = tok_res["token"].as_str().unwrap().to_string();
 
-    // Visitor cannot probe beta (404) or send messages to alpha (403)
+    // Visitor cannot probe beta (404), read internal messages of alpha (403), or send messages (403)
     let (st, _) = h
         .req_json(
             Method::GET,
@@ -642,6 +642,15 @@ async fn v2_atomic_feedback_promote_dismiss_and_guest_isolation() {
         )
         .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = h
+        .req_json(
+            Method::GET,
+            "/api/chambers/alpha/messages",
+            &visitor_tok,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
     let (st, _) = h
         .req_json(
             Method::POST,
@@ -694,6 +703,11 @@ async fn v2_atomic_feedback_promote_dismiss_and_guest_isolation() {
     assert_eq!(guest_list.as_array().unwrap().len(), 1);
     assert_eq!(guest_list[0]["id"], "alpha");
     assert_eq!(guest_list[0]["open_feedback_count"], 0);
+    assert!(
+        guest_list[0]["last_message_preview"].is_null(),
+        "Discuss visitor must not see internal dev message previews: {}",
+        guest_list[0]
+    );
 
     // Visitor cannot read GET /feedback (owner-only)
     let (st, _) = h
@@ -793,11 +807,25 @@ async fn v2_sse_bridge_routes_events_and_filters_guest_private_cards() {
             Some(json!({
                 "name": "bob",
                 "chambers": ["alpha"],
+                "access": "collaborator"
+            })),
+        )
+        .await;
+    let collab_tok = tok["token"].as_str().unwrap().to_string();
+
+    let (_, vtok) = h
+        .req_json(
+            Method::POST,
+            "/api/tokens",
+            &h.owner_token,
+            Some(json!({
+                "name": "carol",
+                "chambers": ["alpha"],
                 "access": "visitor"
             })),
         )
         .await;
-    let guest_tok = tok["token"].as_str().unwrap().to_string();
+    let visitor_tok = vtok["token"].as_str().unwrap().to_string();
 
     // Subscribe directly to app.tx to verify HubEvent → SseEvent translation
     let mut sse_rx = h.app.tx.subscribe();
@@ -883,21 +911,89 @@ async fn v2_sse_bridge_routes_events_and_filters_guest_private_cards() {
         .iter()
         .any(|m| m["kind"] == "call_request"));
 
-    let (_, guest_msgs) = h
+    let (collab_st, collab_msgs) = h
         .req_json(
             Method::GET,
             "/api/chambers/alpha/messages",
-            &guest_tok,
+            &collab_tok,
             None,
         )
         .await;
+    assert_eq!(collab_st, StatusCode::OK);
     assert!(
-        !guest_msgs
+        !collab_msgs
             .as_array()
             .unwrap()
             .iter()
             .any(|m| m["kind"] == "call_request"),
-        "guest must never receive owner-only call_request cards"
+        "collaborator must never receive owner-only call_request cards"
+    );
+
+    // Discuss Visitor is blocked from reading dev messages altogether (403) and
+    // sees no dev preview on GET /api/chambers.
+    let (vis_st, _) = h
+        .req_json(
+            Method::GET,
+            "/api/chambers/alpha/messages",
+            &visitor_tok,
+            None,
+        )
+        .await;
+    assert_eq!(vis_st, StatusCode::FORBIDDEN);
+    let (_, vis_chambers) = h
+        .req_json(Method::GET, "/api/chambers", &visitor_tok, None)
+        .await;
+    assert!(vis_chambers[0]["last_message_preview"].is_null());
+
+    // Verify real HTTP SSE stream drops NewMessage for Discuss Visitor while
+    // still delivering StatusChange.
+    let sse_resp = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/events")
+                .header("authorization", format!("Bearer {visitor_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let _ = h.app.tx.send(cryochamber::hub::SseEvent::NewMessage {
+        chamber_id: "alpha".into(),
+        id: "m-secret".into(),
+        direction: "outbox".into(),
+        from: "owner".into(),
+        subject: String::new(),
+        body: "INTERNAL_DEV_SECRET_SSE".into(),
+        timestamp: "2026-12-22T00:00:00".into(),
+        is_question: false,
+        thread_id: None,
+        shared_from: None,
+        kind: None,
+        call_meta: None,
+        call_request: None,
+    });
+    let _ = h.app.tx.send(cryochamber::hub::SseEvent::StatusChange {
+        chamber_id: "alpha".into(),
+    });
+    use futures_util::StreamExt as _;
+    let mut sse_stream = sse_resp.into_body().into_data_stream();
+    let chunk = tokio::time::timeout(Duration::from_secs(3), sse_stream.next())
+        .await
+        .expect("visitor SSE should receive StatusChange")
+        .expect("sse chunk")
+        .expect("valid data chunk");
+    let text = String::from_utf8_lossy(&chunk).into_owned();
+    assert!(
+        text.contains("event: status"),
+        "expected status event for visitor, got: {text}"
+    );
+    assert!(
+        !text.contains("INTERNAL_DEV_SECRET_SSE"),
+        "visitor SSE stream must NEVER leak NewMessage bodies: {text}"
     );
 
     h.shutdown().await;
@@ -1039,7 +1135,7 @@ async fn v2_outbound_call_http_ticket_release_voice_tools_and_guest_blocklist() 
         )
         .with_owner_access(true),
     );
-    let hot_owner = owner_project.build_hot_brief_v2(&h.db, "alpha", true);
+    let hot_owner = owner_project.build_hot_brief_v2(&h.db, "alpha", true, true);
     assert!(hot_owner.contains("SECRET_OWNER_INSTRUCTIONS"));
 
     let owner_ctx = ToolExecCtx {
@@ -1089,20 +1185,152 @@ async fn v2_outbound_call_http_ticket_release_voice_tools_and_guest_blocklist() 
     .await;
     assert!(del_out.delegated.as_deref() == Some("Fix flaky test"));
 
-    // Guest context + blocklist + submit_feedback
+    // Guest (Discuss Visitor) context + blocklist (including attachments/,
+    // articles/, .knowledge/) + submit_feedback
+    std::fs::create_dir_all(ch.dir_path.join("attachments")).unwrap();
+    std::fs::create_dir_all(ch.dir_path.join("articles")).unwrap();
+    std::fs::create_dir_all(ch.dir_path.join(".knowledge")).unwrap();
+    std::fs::write(
+        ch.dir_path.join("attachments/secret_attach.txt"),
+        "PRIVATE_ATTACHMENT_TOKEN",
+    )
+    .unwrap();
+    std::fs::write(
+        ch.dir_path.join("articles/draft.md"),
+        "PRIVATE_ARTICLE_TOKEN",
+    )
+    .unwrap();
+    std::fs::write(
+        ch.dir_path.join(".knowledge/memo.md"),
+        "PRIVATE_KNOWLEDGE_TOKEN",
+    )
+    .unwrap();
     let guest_project = Arc::new(
         ProjectContext::with_project_dirs(
             ch.dir_path.clone(),
             ch.name.clone(),
             vec![ch.dir_path.clone(), h.cryo_home.clone()],
         )
-        .with_owner_access(false),
+        .with_access(false, false),
     );
-    let hot_guest = guest_project.build_hot_brief_v2(&h.db, "alpha", false);
+    let hot_guest = guest_project.build_hot_brief_v2(&h.db, "alpha", false, false);
     assert!(!hot_guest.contains("SECRET_OWNER_INSTRUCTIONS"));
+    assert!(!hot_guest.contains("## Recent Room Timeline"));
+    assert!(!hot_guest.contains("Check nightly run"));
+    assert!(!hot_guest.contains("secret_attach.txt"));
+    assert!(!hot_guest.contains("draft.md"));
+    assert!(!hot_guest.contains("memo.md"));
     assert!(guest_project.read_file("AGENTS.md", None, None).is_err());
     assert!(guest_project.read_file("agent.log", None, None).is_err());
     assert!(guest_project.read_file("cryohub.db", None, None).is_err());
+    assert!(guest_project
+        .read_file("attachments/secret_attach.txt", None, None)
+        .is_err());
+    assert!(guest_project
+        .read_file("articles/draft.md", None, None)
+        .is_err());
+    assert!(guest_project
+        .read_file(".knowledge/memo.md", None, None)
+        .is_err());
+    assert!(guest_project
+        .search_files("PRIVATE_ATTACHMENT_TOKEN", None)
+        .unwrap()
+        .is_empty());
+    assert!(guest_project
+        .search_files("PRIVATE_ARTICLE_TOKEN", None)
+        .unwrap()
+        .is_empty());
+    assert!(guest_project
+        .search_files("PRIVATE_KNOWLEDGE_TOKEN", None)
+        .unwrap()
+        .is_empty());
+    assert!(guest_project.list_files(Some("attachments"), 2).is_err());
+    assert!(guest_project.list_files(Some("articles"), 2).is_err());
+    assert!(guest_project.list_files(Some(".knowledge"), 2).is_err());
+    let guest_listing = guest_project.list_files(None, 3).unwrap();
+    assert!(!guest_listing.contains("secret_attach.txt"));
+    assert!(!guest_listing.contains("draft.md"));
+    assert!(!guest_listing.contains("memo.md"));
+
+    // Collaborator context sees worker status & open TODOs, can call
+    // read_chamber_context("todos") and GET /todos, while plan/notes remain denied.
+    let collab_project = Arc::new(
+        ProjectContext::with_project_dirs(
+            ch.dir_path.clone(),
+            ch.name.clone(),
+            vec![ch.dir_path.clone()],
+        )
+        .with_access(false, true),
+    );
+    let hot_collab = collab_project.build_hot_brief_v2(&h.db, "alpha", false, true);
+    assert!(!hot_collab.contains("SECRET_OWNER_INSTRUCTIONS"));
+    assert!(hot_collab.contains("## Worker Status & Open TODOs"));
+    assert!(hot_collab.contains("Check nightly run"));
+
+    let (st, collab_tok_res) = h
+        .req_json(
+            Method::POST,
+            "/api/tokens",
+            &h.owner_token,
+            Some(json!({ "name": "collab_ctx", "chambers": ["alpha"], "access": "collaborator" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(collab_tok_res["visitor_isolated"], true);
+    let collab_tok = collab_tok_res["token"].as_str().unwrap().to_string();
+
+    let (st, who_collab) = h
+        .req_json(Method::GET, "/api/whoami", &collab_tok, None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(who_collab["capabilities"]["visitor_isolated"], true);
+    assert_eq!(who_collab["capabilities"]["collaborator_todos"], true);
+
+    // Collaborator CAN read GET /todos; Visitor gets 403.
+    let (st, collab_todos) = h
+        .req_json(Method::GET, "/api/chambers/alpha/todos", &collab_tok, None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(collab_todos.as_array().unwrap().len(), 1);
+    assert_eq!(collab_todos[0]["text"], "Check nightly run");
+
+    let (st, _) = h
+        .req_json(Method::GET, "/api/chambers/alpha/todos", &guest_tok, None)
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let collab_ctx = ToolExecCtx {
+        chamber_id: "alpha".into(),
+        chamber_dir_pin: None,
+        chamber_generation: ch.generation.to_string(),
+        caller_name: "collab_ctx".into(),
+        call_id: "call-collab-1".into(),
+        is_owner: false,
+        can_act: true,
+        auth_role: h.auth_ctx.resolve(&collab_tok),
+        auth_ctx: Some(Arc::clone(&h.auth_ctx)),
+        bearer: Some(collab_tok),
+        delegated_log: Arc::new(Mutex::new(Vec::new())),
+        created_todos_log: Arc::new(Mutex::new(Vec::new())),
+        mutation_tracker: Arc::new(VoiceMutationTracker::new()),
+        project: collab_project,
+        search: SearchConfig::default(),
+        app: Arc::clone(&h.app),
+    };
+    let collab_todo_tool = execute_tool(
+        &collab_ctx,
+        "read_chamber_context",
+        &json!({ "kind": "todos" }).to_string(),
+    )
+    .await;
+    assert!(collab_todo_tool.output.contains("Check nightly run"));
+    let collab_plan_tool = execute_tool(
+        &collab_ctx,
+        "read_chamber_context",
+        &json!({ "kind": "plan" }).to_string(),
+    )
+    .await;
+    assert!(collab_plan_tool.output.contains("Permission denied"));
 
     let guest_ctx = ToolExecCtx {
         chamber_id: "alpha".into(),
@@ -1500,6 +1728,21 @@ async fn v2_voice_no_summary_toggle_and_visitor_privacy_lock() {
     assert_eq!(
         msgs[0].kind,
         cryochamber::db::messages::MessageKind::CallSummary
+    );
+    assert!(msgs[0].metadata.contains_key("started_at"));
+    assert_eq!(
+        msgs[0]
+            .metadata
+            .get("created_todos_count")
+            .map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(
+        msgs[0]
+            .metadata
+            .get("delegated_tasks_count")
+            .map(String::as_str),
+        Some("0")
     );
     assert!(ch.dir_path.join("calls").is_dir());
 

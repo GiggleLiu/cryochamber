@@ -3,7 +3,7 @@ import QRCode from 'qrcode'
 import { HubClient, type Invite } from '../api/hubClient'
 import { HubRouter, type ConsoleClient } from '../api/hubRouter'
 import { ApiError, isUnauthorized, type InviteAccess } from '../api/types'
-import { hubIdOf, useAppStore } from '../store/appStore'
+import { hubIdOf, useAppStore, useHubCapabilities } from '../store/appStore'
 import type { HubAccount } from '../store/hubs'
 import { splitChamberKey } from '../lib/hubKeys'
 import { relativeTimeLabel } from '../lib/format'
@@ -110,6 +110,12 @@ export function InviteSheet({
   const { locale, t } = useI18n()
   const mode = useAppStore((s) => s.mode)
   const chambers = useAppStore((s) => s.chambers)
+  const hubCapabilities = useHubCapabilities(chamberId)
+  // Older hubs already accepted `access: "visitor"` without isolating dev chat
+  // or files. Never advertise or mint an isolated Discuss link unless the hub
+  // explicitly confirms `visitor_isolated`.
+  const knownLegacyDiscussHub =
+    hubCapabilities !== null && hubCapabilities.visitor_isolated !== true
   // Every active invite, not just this chamber's: the name of one scoped
   // elsewhere is still a name this hub will refuse.
   const [active, setActive] = useState<Invite[] | null>(null)
@@ -181,21 +187,26 @@ export function InviteSheet({
   async function copyLink() {
     if (!hub || busy || listPending) return
     const mintedAccess = access
+    if (mintedAccess === 'visitor' && knownLegacyDiscussHub) {
+      setLink(null)
+      setError({ key: 'invite.olderHubDiscuss' })
+      return
+    }
     setBusy(true)
     setError(null)
     setCopied(false)
     setCopyFailed(false)
     try {
       const name = label.trim() || defaultInviteLabel(active ?? [])
-      const { token, access: grantedAccess } = await hub.createInvite(
-        name,
-        [scope.chamberId],
-        mintedAccess,
-      )
-      // Older hubs ignore the `access` field and mint a writable collaborator
-      // token without returning `access`. Never present an unconfirmed token
-      // as a read-only Discuss link — revoke it best-effort and say why.
-      if (mintedAccess === 'visitor' && grantedAccess !== 'visitor') {
+      const {
+        token,
+        access: grantedAccess,
+        visitorIsolated,
+      } = await hub.createInvite(name, [scope.chamberId], mintedAccess)
+      // Older hubs either ignore `access` or allow Visitors to read messages
+      // and files. Never present an unconfirmed token as an isolated Discuss
+      // link — revoke it best-effort and explain why.
+      if (mintedAccess === 'visitor' && (grantedAccess !== 'visitor' || visitorIsolated !== true)) {
         void hub.revokeInvite(name).catch(() => {})
         setLink(null)
         refresh()
@@ -306,7 +317,11 @@ export function InviteSheet({
         </div>
       </div>
       <p className="group-hint">
-        {access === 'visitor' ? t('invite.hintDiscuss') : t('invite.hintCollaborator')}
+        {access === 'visitor'
+          ? knownLegacyDiscussHub
+            ? t('invite.hintDiscussLegacy')
+            : t('invite.hintDiscuss')
+          : t('invite.hintCollaborator')}
       </p>
       <div className="sheet-action">
         <button className="btn-primary" onClick={copyLink} disabled={busy || listPending}>

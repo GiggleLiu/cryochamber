@@ -49,13 +49,15 @@ pub struct ToolOutcome {
 
 /// Build the function-calling tool list exposed to the voice model.
 ///
-/// - `read_chamber_context` only exposes `plan`, `notes`, and `todos` when
-///   `is_owner` is true; guest sessions can only query `recent_messages`.
+/// - `read_chamber_context` exposes `plan`, `notes`, `todos`, and
+///   `recent_messages` for owners, `todos` and `recent_messages` for
+///   Collaborators, and is omitted entirely for Discuss-only `Visitor`
+///   sessions so internal dev messages and TODOs never leak to casual guests.
 /// - `delegate_to_agent` is omitted entirely for `Visitor` sessions so the
 ///   model never offers actions a visitor link cannot perform.
 pub fn tool_definitions(is_owner: bool, can_act: bool) -> Vec<ToolDef> {
     let chamber_ctx_tool = if is_owner {
-        ToolDef {
+        Some(ToolDef {
             name: "read_chamber_context".into(),
             description:
                 "Read the room's plan, agent NOTES.md, TODO list, or recent room messages.".into(),
@@ -70,23 +72,27 @@ pub fn tool_definitions(is_owner: bool, can_act: bool) -> Vec<ToolDef> {
                 },
                 "required": ["kind"]
             }),
-        }
-    } else {
-        ToolDef {
+        })
+    } else if can_act {
+        Some(ToolDef {
             name: "read_chamber_context".into(),
-            description: "Read recent messages and shared call summaries from this room.".into(),
+            description:
+                "Read the chamber worker's TODO schedule or recent messages and shared call summaries from this room."
+                    .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "kind": {
                         "type": "string",
-                        "enum": ["recent_messages"],
-                        "description": "Which room history view to read"
+                        "enum": ["todos", "recent_messages"],
+                        "description": "Which room view to read"
                     }
                 },
                 "required": ["kind"]
             }),
-        }
+        })
+    } else {
+        None
     };
 
     let mut tools = vec![
@@ -120,14 +126,13 @@ pub fn tool_definitions(is_owner: bool, can_act: bool) -> Vec<ToolDef> {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Relative file path inside the project, e.g. 'src/daemon.rs' or 'Cargo.toml'" },
+                    "path": { "type": "string", "description": "Relative file path inside the project, e.g. 'src/lib.rs' or 'Cargo.toml'" },
                     "start_line": { "type": "integer", "description": "Optional 1-based start line" },
                     "end_line": { "type": "integer", "description": "Optional 1-based end line (max 200 lines per read)" }
                 },
                 "required": ["path"]
             }),
         },
-        chamber_ctx_tool,
         ToolDef {
             name: "web_search".into(),
             description: "Search the live web for external technical docs, papers, library versions, benchmarks, or news outside this repository. Prefer local project tools for questions about this project; if searching externally about this project, include its repository/domain rather than a bare short project name.".into(),
@@ -154,6 +159,10 @@ pub fn tool_definitions(is_owner: bool, can_act: bool) -> Vec<ToolDef> {
             }),
         },
     ];
+
+    if let Some(tool) = chamber_ctx_tool {
+        tools.push(tool);
+    }
 
     if is_owner && can_act {
         tools.push(ToolDef {
@@ -470,6 +479,12 @@ pub async fn execute_tool_with_ipc_timeout(
             }
         }
         "read_chamber_context" => {
+            if !ctx.can_act {
+                return ToolOutcome {
+                    output: "Permission denied: discuss-only visitors cannot read internal room messages or chamber context.".into(),
+                    ..Default::default()
+                };
+            }
             let default_kind = if ctx.is_owner {
                 "plan"
             } else {
@@ -481,9 +496,15 @@ pub async fn execute_tool_with_ipc_timeout(
                 .unwrap_or(default_kind)
                 .to_string();
             if let Some(v2) = ctx.app.v2() {
-                if !ctx.is_owner && kind != "recent_messages" {
+                let normalized_kind = kind.trim().to_ascii_lowercase();
+                if !ctx.is_owner
+                    && !matches!(
+                        normalized_kind.as_str(),
+                        "recent_messages" | "messages" | "history" | "todos" | "todo"
+                    )
+                {
                     return ToolOutcome {
-                        output: "Permission denied: guests can only read recent_messages.".into(),
+                        output: "Permission denied: collaborators can only read todos or recent_messages.".into(),
                         ..Default::default()
                     };
                 }
@@ -493,7 +514,7 @@ pub async fn execute_tool_with_ipc_timeout(
                 let res = v2
                     .db
                     .run_blocking(move |db| {
-                        let text = match kind.as_str() {
+                        let text = match normalized_kind.as_str() {
                             "plan" | "instructions" => {
                                 let body = crate::hub::v2::read_instructions_file(&chamber_dir);
                                 if body.trim().is_empty() {
@@ -511,7 +532,7 @@ pub async fn execute_tool_with_ipc_timeout(
                                     _ => "No NOTES.md file present in this chamber.".into(),
                                 }
                             }
-                            "todos" => {
+                            "todos" | "todo" => {
                                 let todos = db.list_todos(&cid)?;
                                 if todos.is_empty() {
                                     "No TODOs scheduled.".into()
@@ -519,7 +540,7 @@ pub async fn execute_tool_with_ipc_timeout(
                                     crate::db::todos::format_todos_for_prompt(&todos)
                                 }
                             }
-                            "recent_messages" => {
+                            "recent_messages" | "messages" | "history" => {
                                 let msgs = db.list_messages(&cid, Some(20))?;
                                 let lines: Vec<String> = msgs
                                     .into_iter()
@@ -561,10 +582,12 @@ pub async fn execute_tool_with_ipc_timeout(
             }
             let project = ctx.project.clone();
             let is_owner = ctx.is_owner;
-            let res =
-                tokio::task::spawn_blocking(move || project.read_chamber_doc(&kind, is_owner))
-                    .await
-                    .unwrap_or_else(|e| Err(anyhow::anyhow!("task failed: {e}")));
+            let can_act = ctx.can_act;
+            let res = tokio::task::spawn_blocking(move || {
+                project.read_chamber_doc(&kind, is_owner, can_act)
+            })
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("task failed: {e}")));
             match res {
                 Ok(text) => ToolOutcome {
                     output: text,

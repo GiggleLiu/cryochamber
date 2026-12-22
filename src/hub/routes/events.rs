@@ -40,7 +40,10 @@ enum StreamScope {
     /// Open (loopback) mode: no roles, nothing filtered.
     Unfiltered,
     /// A guest scope fixed at connect time (no live store available).
-    Frozen(Vec<String>),
+    Frozen {
+        chambers: Vec<String>,
+        can_act: bool,
+    },
     /// Public mode. Re-resolved per event.
     Live {
         /// The exact credential this stream was opened with — never the invite
@@ -64,15 +67,15 @@ impl StreamScope {
     /// data, until it happens to make another request.
     fn still_authorized(&self) -> bool {
         match self {
-            Self::Unfiltered | Self::Frozen(_) => true,
+            Self::Unfiltered | Self::Frozen { .. } => true,
             Self::Live { token, ctx } => ctx.resolve(token).is_some(),
         }
     }
 
     /// May this stream carry `event`? Resolves the credential once and applies
-    /// both rules: chamber scope (a guest sees only its chambers) and content
-    /// class (a guest never sees log lines — tool output can carry paths or
-    /// credentials that were never meant to leave the owner's screen).
+    /// chamber scope (a guest sees only its chambers) and content class
+    /// (guests never see logs/call-rings/call-requests; Discuss-only Visitors
+    /// also never receive dev `NewMessage` events).
     fn admits(&self, event: &SseEvent) -> bool {
         let chamber_id = match event {
             SseEvent::NewMessage { chamber_id, .. }
@@ -92,22 +95,29 @@ impl StreamScope {
                 ..
             } if k.as_ref() == "call_request"
         );
-        let guest_scope: Option<Vec<String>> = match self {
+        let guest_scope: Option<(Vec<String>, bool)> = match self {
             Self::Unfiltered => return true,
-            Self::Frozen(chambers) => Some(chambers.clone()),
+            Self::Frozen { chambers, can_act } => Some((chambers.clone(), *can_act)),
             Self::Live { token, ctx } => match ctx.resolve(token) {
                 // Revoked, or replaced: nothing at all reaches this stream,
                 // not even index events.
                 None => return false,
                 Some(Role::Owner) => None,
-                Some(Role::Invite { chambers, .. }) => Some(chambers),
+                Some(Role::Invite {
+                    chambers, access, ..
+                }) => Some((chambers, access.can_act())),
             },
         };
         match guest_scope {
             None => true,
-            Some(chambers) => {
-                !is_owner_only
-                    && chamber_id.is_none_or(|id| crate::hub::auth::scope_covers(&chambers, id))
+            Some((chambers, can_act)) => {
+                if is_owner_only {
+                    return false;
+                }
+                if !can_act && matches!(event, SseEvent::NewMessage { .. }) {
+                    return false;
+                }
+                chamber_id.is_none_or(|id| crate::hub::auth::scope_covers(&chambers, id))
             }
         }
     }
@@ -152,9 +162,16 @@ pub async fn get_events(
         (Some(_), Some(axum::Extension(ctx)), Some(axum::Extension(BearerToken(token)))) => {
             StreamScope::Live { token, ctx }
         }
-        (Some(axum::Extension(Role::Invite { chambers, .. })), _, _) => {
-            StreamScope::Frozen(chambers)
-        }
+        (
+            Some(axum::Extension(Role::Invite {
+                chambers, access, ..
+            })),
+            _,
+            _,
+        ) => StreamScope::Frozen {
+            chambers,
+            can_act: access.can_act(),
+        },
         // Owner without a store (unit tests), or open (local) mode: unfiltered.
         _ => StreamScope::Unfiltered,
     };

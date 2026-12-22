@@ -80,41 +80,56 @@ beforeEach(() => {
 })
 
 describe('Voice Room access tiers', () => {
-  test('a Discuss visitor sees the hero Call button and no text composer or asleep banner', async () => {
+  test('a Discuss visitor sees the dedicated Voice + Feedback room and never fetches internal dev messages', async () => {
+    const client = fakeClient({
+      submitFeedback: vi.fn(async () => ({ id: 'fb-1', author: 'Friend', text: 'Great demo!', created_at: '2026-12-22T00:00:00', status: 'open', source: 'text' })),
+    })
     useAppStore.setState({
       creds: visitorCreds,
       selfName: visitorCreds.name,
       hubRole: 'invite',
       hubAccess: 'visitor',
       voiceEnabled: true,
-      client: fakeClient(),
+      client,
       chambers: [makeChamber()],
     })
     render(<ConversationView chamberId="cham-a" />)
-    await screen.findByText(/Discussed the gateway architecture/)
 
-    expect(screen.queryByRole('textbox')).toBeNull()
+    // Never fetches internal dev chat messages and never shows dev chat composer / asleep banner.
+    expect(client.getMessages).not.toHaveBeenCalled()
+    expect(screen.queryByText(/Discussed the gateway architecture/)).toBeNull()
+    expect(screen.queryByLabelText('Message')).toBeNull()
     expect(screen.queryByText(/asleep/i)).toBeNull()
 
+    // Prominent Call button starts a voice call.
     const hero = screen.getByRole('button', { name: 'Call alpha' })
     await userEvent.click(hero)
     expect(useAppStore.getState().activeCallChamberId).toBe('cham-a')
+
+    // Submitting private feedback confirms and lists it in this session.
+    const fbInput = screen.getByLabelText('Leave feedback for the owner')
+    await userEvent.type(fbInput, 'Great demo!')
+    await userEvent.click(screen.getByRole('button', { name: 'Send feedback' }))
+    expect(client.submitFeedback).toHaveBeenCalledWith('cham-a', 'Great demo!')
+    expect(await screen.findByText('Feedback sent for the owner to review.')).toBeInTheDocument()
+    expect(screen.getByText('Great demo!')).toBeInTheDocument()
   })
 
   test('a Discuss visitor sees a read-only notice when voice is disabled on the hub', async () => {
+    const client = fakeClient()
     useAppStore.setState({
       creds: visitorCreds,
       selfName: visitorCreds.name,
       hubRole: 'invite',
       hubAccess: 'visitor',
       voiceEnabled: false,
-      client: fakeClient(),
+      client,
       chambers: [makeChamber()],
     })
     render(<ConversationView chamberId="cham-a" />)
-    await screen.findByText(/Discussed the gateway architecture/)
 
-    expect(screen.queryByRole('textbox')).toBeNull()
+    expect(client.getMessages).not.toHaveBeenCalled()
+    expect(screen.queryByLabelText('Message')).toBeNull()
     expect(screen.getByRole('status')).toHaveTextContent(/voice calls are not enabled/i)
   })
 
@@ -129,7 +144,7 @@ describe('Voice Room access tiers', () => {
       chambers: [makeChamber({ agentRunning: false })],
     })
     render(<ConversationView chamberId="cham-a" />)
-    await screen.findByText(/Discussed the gateway architecture/)
+    await screen.findByText('Voice call with Friend')
 
     // Voice-first default: ONE Call pill (concise "Call" text), Keyboard toggle on left, Attach file on right, NO topbar call button.
     const callBtn = screen.getByRole('button', { name: 'Call alpha' })
@@ -174,7 +189,7 @@ describe('Voice Room access tiers', () => {
       chambers: [makeChamber({ agentRunning: true })],
     })
     render(<ConversationView chamberId="cham-a" />)
-    await screen.findByText(/Discussed the gateway architecture/)
+    await screen.findByText('Voice call with Friend')
 
     // Starts in voice mode with Attach file available right in the dock.
     expect(screen.queryByRole('textbox')).toBeNull()
@@ -220,13 +235,13 @@ describe('Voice Room access tiers', () => {
       chambers: [makeChamber({ agentRunning: true })],
     })
     render(<ConversationView chamberId="cham-a" />)
-    await screen.findByText(/Discussed the gateway architecture/)
+    await screen.findByText('Voice call with Friend')
     expect(screen.getByRole('textbox')).toHaveValue('unfinished draft')
   })
 })
 
 describe('Call summary card and transcript drawer', () => {
-  test('renders call summary metadata and fetches the transcript sheet on tap', async () => {
+  test('renders compact 1-line call pill by default, expands on tap, and fetches transcript', async () => {
     const client = fakeClient()
     useAppStore.setState({
       creds: ownerCreds,
@@ -239,8 +254,17 @@ describe('Call summary card and transcript drawer', () => {
     })
     render(<ConversationView chamberId="cham-a" />)
 
-    expect(await screen.findByText('Voice call with Friend')).toBeInTheDocument()
-    expect(screen.getByText('2m 15s')).toBeInTheDocument()
+    // Collapsed 1-line pill by default: body is hidden until tapped.
+    const pill = await screen.findByRole('button', {
+      name: /Expand summary for voice call with Friend/i,
+    })
+    expect(pill).toHaveTextContent('Voice call with Friend')
+    expect(pill).toHaveTextContent('2m 15s')
+    expect(screen.queryByText(/Discussed the gateway architecture/)).toBeNull()
+
+    // Tapping the pill expands the full summary card inline.
+    await userEvent.click(pill)
+    expect(screen.getByText(/Discussed the gateway architecture/)).toBeInTheDocument()
 
     await userEvent.click(screen.getByRole('button', { name: 'Transcript' }))
     expect(await screen.findByRole('dialog', { name: 'Call transcript' })).toBeInTheDocument()
@@ -267,7 +291,9 @@ describe('Call summary card and transcript drawer', () => {
       chambers: [makeChamber({ agentRunning: true })],
     })
     render(<ConversationView chamberId="cham-a" />)
-    await screen.findByText('Voice call with Friend')
+    await userEvent.click(
+      await screen.findByRole('button', { name: /Expand summary for voice call with Friend/i }),
+    )
 
     await userEvent.click(screen.getByRole('button', { name: 'Transcript' }))
     expect(await screen.findByRole('dialog', { name: 'Call transcript' })).toBeInTheDocument()
@@ -1322,7 +1348,7 @@ describe('Agent-initiated calls UI', () => {
     })
 
     render(<ConversationView chamberId="cham-a" />)
-    await screen.findByText(/Discussed the gateway architecture/)
+    await screen.findByText('Voice call with Friend')
 
     // User begins typing before whoami flips voiceEnabled to true.
     const box = screen.getByRole('textbox')
@@ -1498,7 +1524,7 @@ describe('Agent-initiated calls UI', () => {
       chambers: [makeChamber({ agentRunning: false })],
     })
     render(<ConversationView chamberId="cham-a" />)
-    await screen.findByText(/Discussed the gateway architecture/)
+    await screen.findByText('Voice call with Friend')
     expect(screen.getByText('Offline — voice unavailable')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Call alpha' })).toBeDisabled()
   })
@@ -1970,5 +1996,368 @@ describe('Agent-initiated calls UI', () => {
       disposeSpy.mockRestore()
       interruptSpy.mockRestore()
     }
+  })
+
+  test('compact call pill highlights TODOs, preserves focus on toggle, and Follow up in Chat uses date+time without auto-sending', async () => {
+    const sendMessage = vi.fn(async () => {})
+    const summaryWithTodos = makeCallSummary({
+      timestamp: '2026-12-13T14:25:00',
+      body: '**Voice call with Friend** (2m 15s)\n\n**New TODOs:**\n- [ ] #1 (2026-12-14T10:00) Verify grid convergence\n- [ ] #2 (2026-12-14T11:00) Check memory profile\n\n**Delegated to chamber agent:**\n- Run convergence sweep\n',
+      callMeta: {
+        call_id: 'call-123',
+        caller: 'Friend',
+        duration_secs: 135,
+        started_at: '2026-12-13T14:20:00',
+        created_todos_count: 2,
+        delegated_tasks_count: 1,
+        transcript: 'calls/20261213_Friend_call-123.md',
+      },
+    })
+    const systemNotice: ChamberMessage = {
+      id: 'outbox/sys-1.md',
+      chamberId: 'cham-a',
+      direction: 'outbox',
+      sender: 'cryochamber',
+      subject: 'Session note',
+      body: 'Session #4 exited without sending a reply.\nRetrying automatically in 2 minutes.',
+      timestamp: '2026-12-13T14:25:00',
+      session: 4,
+      isQuestion: false,
+      kind: 'fallback',
+    }
+    const humanNamedCryochamber: ChamberMessage = {
+      id: 'inbox/human-cryo.md',
+      chamberId: 'cham-a',
+      direction: 'inbox',
+      sender: 'cryochamber',
+      subject: '',
+      body: 'Hello from a human with a quirky name',
+      timestamp: '2026-12-13T14:26:00',
+      session: null,
+      isQuestion: false,
+    }
+    const shortAttachmentNotice: ChamberMessage = {
+      id: 'outbox/sys-link.md',
+      chamberId: 'cham-a',
+      direction: 'outbox',
+      sender: 'cryochamber',
+      subject: '',
+      body: 'See [report.pdf](/api/chambers/cham-a/files/report.pdf)',
+      timestamp: '2026-12-13T14:27:00',
+      session: null,
+      isQuestion: false,
+      kind: 'notice',
+    }
+    const client = fakeClient({
+      sendMessage,
+      getMessages: vi.fn(async () => [
+        summaryWithTodos,
+        systemNotice,
+        humanNamedCryochamber,
+        shortAttachmentNotice,
+      ]),
+    })
+    useAppStore.setState({
+      creds: ownerCreds,
+      selfName: ownerCreds.name,
+      hubRole: 'owner',
+      hubAccess: 'owner',
+      voiceEnabled: true,
+      client,
+      chambers: [makeChamber({ agentRunning: true })],
+    })
+
+    render(<ConversationView chamberId="cham-a" />)
+
+    // Call pill shows duration + authoritative TODO + delegated counts while collapsed.
+    const pill = await screen.findByRole('button', {
+      name: /Expand summary for voice call with Friend/i,
+    })
+    expect(pill).toHaveTextContent('2m 15s · 2 TODOs · 1 delegated')
+
+    // Inbound message from a human named `cryochamber` stays a normal chat bubble.
+    expect(screen.getByText('Hello from a human with a quirky name').closest('.bubble')).not.toBeNull()
+
+    // System notice with a link remains expandable so attachments/links stay clickable.
+    const sysBtns = screen.getAllByRole('button', { name: 'Expand system notice' })
+    expect(sysBtns).toHaveLength(2)
+    expect(sysBtns[0]).toHaveTextContent('Session #4 exited without sending a reply.')
+    expect(screen.queryByText(/Retrying automatically in 2 minutes/)).toBeNull()
+    await userEvent.click(sysBtns[0])
+    expect(screen.getByText(/Retrying automatically in 2 minutes/)).toBeInTheDocument()
+
+    // Focus moves smoothly to the collapse button on expand, and back to the pill on collapse.
+    await userEvent.click(pill)
+    const collapseBtn = screen.getByRole('button', { name: 'Collapse call summary' })
+    expect(collapseBtn).toHaveFocus()
+    await userEvent.click(collapseBtn)
+    const repill = screen.getByRole('button', {
+      name: /Expand summary for voice call with Friend/i,
+    })
+    expect(repill).toHaveFocus()
+
+    // Expand again and click "Follow up in Chat" -> opens composer with date+time editable draft, NEVER auto-sends.
+    await userEvent.click(repill)
+    await userEvent.click(screen.getByRole('button', { name: 'Follow up in Chat' }))
+    const textbox = screen.getByRole('textbox')
+    expect(textbox).toHaveValue(
+      'Re: Call with Friend (2026-12-13 14:20; 2 TODOs already logged) — ',
+    )
+    expect(sendMessage).not.toHaveBeenCalled()
+  })
+
+  test('Workspace Calls tab lists calls newest-first, paginates directly past >100 cached messages, and shows retry on errors', async () => {
+    const filler: ChamberMessage[] = Array.from({ length: 105 }, (_, i) => ({
+      id: `outbox/f-${i}.md`,
+      chamberId: 'cham-a',
+      direction: 'outbox',
+      sender: 'agent',
+      subject: '',
+      body: `filler ${i}`,
+      timestamp: `2026-12-13T11:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}`,
+      session: null,
+      isQuestion: false,
+    }))
+    const callOlder = makeCallSummary({
+      id: 'outbox/call-old.md',
+      timestamp: '2026-12-13T10:00:00',
+      body: 'Older call summary text.',
+      callMeta: {
+        call_id: 'call-old',
+        caller: 'Alice',
+        duration_secs: 60,
+        started_at: '2026-12-13T09:59:00',
+      },
+    })
+    const callNewer = makeCallSummary({
+      id: 'outbox/call-new.md',
+      timestamp: '2026-12-13T16:45:00',
+      body: 'Newer call summary text.\n\n### New TODOs\n- Discuss next sprint informally\n',
+      callMeta: {
+        call_id: 'call-new',
+        caller: 'Bob',
+        duration_secs: 180,
+        started_at: '2026-12-13T16:42:00',
+      },
+    })
+    const getMessagePage = vi.fn(async (_id: string, before?: string) =>
+      before
+        ? { messages: [callOlder], next: null }
+        : { messages: [...filler, callNewer], next: 'cursor-older' },
+    )
+    const client = fakeClient({
+      getMessagePage,
+      chamberStatus: vi.fn(async () => ({
+        running: true,
+        agent_running: false,
+        session: 2,
+        agent: 'pi',
+        config_agent: 'pi',
+        log_tail: '',
+        daily_digests: [],
+        next_wake: null,
+        notes_html: '',
+        plan_html: '',
+        plan_content: '',
+        has_config: true,
+        settings_rows: [],
+        task: null,
+        session_summary: null,
+        completed: false,
+        completion_summary: null,
+        project_dirs: [],
+      })),
+      chamberTodos: vi.fn(async () => []),
+    })
+    useAppStore.setState({
+      creds: ownerCreds,
+      selfName: ownerCreds.name,
+      hubRole: 'owner',
+      hubAccess: 'owner',
+      voiceEnabled: true,
+      client,
+      chambers: [makeChamber()],
+    })
+
+    render(<ConversationView chamberId="cham-a" />)
+    await screen.findByText('Voice call with Bob')
+
+    await userEvent.click(screen.getByRole('button', { name: 'Chamber controls' }))
+    await userEvent.click(await screen.findByRole('button', { name: /Workspace/ }))
+    await userEvent.click(screen.getByRole('tab', { name: 'Calls' }))
+
+    const panel = screen.getByRole('tabpanel', { name: 'Calls' })
+    expect(within(panel).getAllByRole('article')).toHaveLength(1)
+
+    // Even with >100 cached messages (`firstVisible > 0`), "Load earlier calls"
+    // fetches `cursor-older` directly from the hub instead of doing nothing.
+    await userEvent.click(within(panel).getByRole('button', { name: 'Load earlier calls' }))
+    await waitFor(() => expect(getMessagePage).toHaveBeenCalledWith('cham-a', 'cursor-older'))
+    const cards = await within(panel).findAllByRole('article')
+    expect(cards).toHaveLength(2)
+    expect(cards[0]).toHaveTextContent('Newer call summary text.')
+    expect(cards[1]).toHaveTextContent('Older call summary text.')
+
+    // Unscheduled prose bullets without `#<id>` or `created_todos_count` must
+    // NOT falsely claim "TODOs already logged" in the follow-up draft.
+    await userEvent.click(within(cards[0]).getByRole('button', { name: 'Follow up in Chat' }))
+    expect(screen.queryByRole('tabpanel', { name: 'Calls' })).toBeNull()
+    expect(screen.getByRole('textbox')).toHaveValue('Re: Call with Bob (2026-12-13 16:42) — ')
+  })
+
+  test('saved Visitor invite startup race hides cached Chat, skips getMessagePage/getMessages, and discards stale cache on whoami', async () => {
+    const getMessages = vi.fn(async () => [])
+    const getMessagePage = vi.fn(async () => ({ messages: [], next: null }))
+    // Seed cached internal dev messages before `setCreds` restores the saved invite.
+    const staleMsg: ChamberMessage = {
+      id: 'outbox/secret.md',
+      chamberId: 'cham-a',
+      direction: 'outbox',
+      sender: 'agent',
+      subject: '',
+      body: 'SECRET INTERNAL DEV MESSAGE',
+      timestamp: '2026-12-13T12:00:00',
+      session: null,
+      isQuestion: false,
+    }
+    act(() => {
+      useAppStore.getState().setCreds(visitorCreds)
+      useAppStore.setState({
+        client: fakeClient({ getMessages, getMessagePage }),
+        voiceEnabled: true,
+        chambers: [makeChamber()],
+        messagesByChamber: { 'cham-a': [staleMsg] },
+      })
+    })
+
+    // While `whoami` has not resolved yet (`hubAccessPending === true`),
+    // cached messages must NOT render, and neither history API may fire.
+    render(<ConversationView chamberId="cham-a" />)
+    expect(useAppStore.getState().hubAccessPending).toBe(true)
+    expect(screen.queryByText('SECRET INTERNAL DEV MESSAGE')).toBeNull()
+    expect(screen.queryByLabelText('Message')).toBeNull()
+    expect(getMessages).not.toHaveBeenCalled()
+    expect(getMessagePage).not.toHaveBeenCalled()
+
+    // When `whoami` resolves as `visitor`, stale cached messages are purged,
+    // chamber is NOT pruned/revoked, and the VisitorRoom renders cleanly.
+    act(() => {
+      useAppStore.getState().setHubAccess('visitor')
+    })
+    expect(await screen.findByRole('button', { name: 'Call alpha' })).toBeInTheDocument()
+    expect(useAppStore.getState().messagesByChamber['cham-a']).toBeUndefined()
+    expect(useAppStore.getState().chambers).toHaveLength(1)
+    expect(getMessages).not.toHaveBeenCalled()
+    expect(getMessagePage).not.toHaveBeenCalled()
+  })
+
+  test('Collaborator Workspace shows live worker status, active & future TODOs, and Calls without owner controls', async () => {
+    const collabCreds: Credentials = { token: 'c', name: 'Partner', role: 'invite' }
+    const chamberTodos = vi.fn(async () => [
+      { id: 2, text: 'Run overnight sweep', done: false, claimed: false, at: '2026-12-23T02:00', created: '2026-12-22T00:00' },
+      { id: 3, text: 'Refactor solver loop', done: false, claimed: true, at: '2026-12-22T01:00', created: '2026-12-22T00:00' },
+      { id: 1, text: 'Bootstrap chamber', done: true, claimed: false, at: '2026-12-21T10:00', created: '2026-12-21T09:00' },
+    ])
+    const client = fakeClient({
+      chamberTodos,
+      getMessagePage: vi.fn(async () => ({ messages: [makeCallSummary()], next: null })),
+    })
+    useAppStore.setState({
+      creds: collabCreds,
+      selfName: collabCreds.name,
+      hubRole: 'invite',
+      hubAccess: 'collaborator',
+      hubCapabilities: { visitor_isolated: true, collaborator_todos: true },
+      voiceEnabled: true,
+      client,
+      chambers: [makeChamber({ running: true, agentRunning: true, session: 7, nextWakeDisplay: 'in 30 m' })],
+    })
+
+    render(<ConversationView chamberId="cham-a" />)
+    await screen.findByText('Voice call with Friend')
+
+    // Collaborator gets Workspace button, NEVER Invite or Chamber controls.
+    expect(screen.queryByRole('button', { name: 'Invite' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Chamber controls' })).toBeNull()
+    const wsBtn = screen.getByRole('button', { name: 'Workspace' })
+    await userEvent.click(wsBtn)
+
+    const dialog = await screen.findByRole('dialog', { name: 'alpha Workspace' })
+    expect(dialog).toHaveTextContent('Working')
+    expect(dialog).toHaveTextContent('#7')
+    expect(dialog).toHaveTextContent('in 30 m')
+
+    // Todos tab shows claimed in-progress task first, then future scheduled TODO, plus collapsible history.
+    expect(await within(dialog).findByText('Refactor solver loop')).toBeInTheDocument()
+    const items = within(dialog).getAllByRole('listitem')
+    expect(items[0]).toHaveTextContent('Refactor solver loop')
+    expect(items[0]).toHaveTextContent('in progress')
+    expect(items[1]).toHaveTextContent('Run overnight sweep')
+    expect(within(dialog).getByText('History (1)')).toBeInTheDocument()
+
+    // Collaborator has Todos and Calls tabs, never owner-only Feedback or Settings.
+    expect(within(dialog).queryByRole('tab', { name: 'Feedback' })).toBeNull()
+    await userEvent.click(within(dialog).getByRole('tab', { name: 'Calls' }))
+    expect(within(dialog).getByText('Voice call with Friend')).toBeInTheDocument()
+  })
+
+  test('CallsTab shows loading, error+retry, and partial-pagination state instead of falsely saying empty', async () => {
+    const getMessagePage = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('network blip'))
+      .mockResolvedValueOnce({ messages: [], next: 'cursor-1' })
+      .mockResolvedValueOnce({ messages: [], next: null })
+    const client = fakeClient({
+      getMessagePage,
+      chamberTodos: vi.fn(async () => []),
+    })
+    const collabCreds: Credentials = { token: 'c', name: 'Partner', role: 'invite' }
+    useAppStore.setState({
+      creds: collabCreds,
+      selfName: collabCreds.name,
+      hubRole: 'invite',
+      hubAccess: 'collaborator',
+      voiceEnabled: true,
+      client,
+      chambers: [makeChamber()],
+    })
+
+    render(<ConversationView chamberId="cham-a" />)
+    await screen.findByRole('alert')
+    await userEvent.click(screen.getByRole('button', { name: 'Workspace' }))
+    const dialog = await screen.findByRole('dialog', { name: 'alpha Workspace' })
+    await userEvent.click(within(dialog).getByRole('tab', { name: 'Calls' }))
+
+    // Error state shows inline Retry inside Calls tab (NOT "No recorded calls yet.").
+    expect(within(dialog).queryByText('No recorded calls yet.')).toBeNull()
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Try again' }))
+
+    // Partial pagination (next cursor still exists) says "none in loaded" + Load earlier calls.
+    expect(
+      await within(dialog).findByText('No recorded calls in the messages loaded so far.'),
+    ).toBeInTheDocument()
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Load earlier calls' }))
+
+    // Only once history is exhausted cleanly does it say "No recorded calls yet.".
+    expect(await within(dialog).findByText('No recorded calls yet.')).toBeInTheDocument()
+  })
+
+  test('ProjectsView shows clean Voice & feedback subtitle for Discuss visitor chambers', () => {
+    useAppStore.setState({
+      creds: visitorCreds,
+      selfName: visitorCreds.name,
+      hubRole: 'invite',
+      hubAccess: 'visitor',
+      voiceEnabled: true,
+      connection: 'live',
+      chambersLoaded: true,
+      chambers: [makeChamber()],
+      messagesByChamber: {
+        'cham-a': [makeCallSummary()],
+      },
+    })
+    render(<ProjectsView />)
+    expect(screen.getByText('Voice call & private feedback')).toBeInTheDocument()
+    expect(screen.queryByText(/Discussed the gateway architecture/)).toBeNull()
   })
 })

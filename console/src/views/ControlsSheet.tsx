@@ -6,10 +6,12 @@ import { ApiError, isUnauthorized } from '../api/types'
 import { Sheet } from '../components/Sheet'
 import { AlertCircle } from '../components/Icon'
 import { TodosTab } from './controls/TodosTab'
+import { CallsTab } from './controls/CallsTab'
 import { FeedbackTab } from './controls/FeedbackTab'
 import { PlanTab } from './controls/PlanTab'
 import { SettingsTab } from './controls/SettingsTab'
 import { LogTab } from './controls/LogTab'
+import type { Chamber, ChamberMessage } from '../api/types'
 import {
   renderUiMessage,
   t as tr,
@@ -19,7 +21,7 @@ import {
   type UiMessage,
 } from '../lib/i18n'
 
-const WORKSPACE_TABS = ['Todos', 'Feedback'] as const
+const WORKSPACE_TABS = ['Todos', 'Calls', 'Feedback'] as const
 export type WorkspaceTab = (typeof WORKSPACE_TABS)[number]
 export type ControlsSection = 'Workspace' | 'Settings'
 type SettingsSubView = 'Instructions' | 'Diagnostics' | null
@@ -83,11 +85,12 @@ const STATE_KEY: Record<'Working' | 'Asleep' | 'Stopped' | 'Archived', MessageKe
 
 const TAB_KEY: Record<WorkspaceTab, MessageKey> = {
   Todos: 'controls.tab.Todos',
+  Calls: 'controls.tab.Calls',
   Feedback: 'controls.tab.Feedback',
 }
 
 export function statePillLabel(
-  status: ChamberStatus,
+  status: Pick<ChamberStatus, 'running' | 'agent_running'>,
   archived: boolean,
 ): 'Working' | 'Asleep' | 'Stopped' | 'Archived' {
   // Archived is a state the operator chose explicitly, so it wins over whatever
@@ -96,6 +99,122 @@ export function statePillLabel(
   if (status.agent_running) return 'Working'
   if (status.running) return 'Asleep'
   return 'Stopped'
+}
+
+const COLLABORATOR_TABS = ['Todos', 'Calls'] as const
+type CollaboratorWorkspaceTab = (typeof COLLABORATOR_TABS)[number]
+
+/**
+ * Read-only Workspace sheet for Collaborators (`canAct && !isOwner`):
+ * surfaces live worker state (Working / Asleep / Stopped, session #, next wake)
+ * from the chamber index alongside the worker's TODO schedule (active `In progress`
+ * tasks + future scheduled TODOs + done history) and recorded Calls archive.
+ * Keeps owner-only lifecycle controls, `AGENTS.md`, `agent.log`, settings,
+ * invites, and private visitor feedback strictly out of reach.
+ */
+export function CollaboratorWorkspaceSheet({
+  chamber,
+  hubChamberId,
+  fetchBlob,
+  historyLoading = false,
+  historyError = null,
+  onRetryHistory,
+  hasEarlier = false,
+  loadingEarlier = false,
+  onLoadEarlier,
+  onOpenTranscript,
+  onFollowUp,
+  onClose,
+}: {
+  chamber: Chamber
+  hubChamberId?: string
+  fetchBlob?: (url: string) => Promise<Blob>
+  historyLoading?: boolean
+  historyError?: string | null
+  onRetryHistory?: () => void
+  hasEarlier?: boolean
+  loadingEarlier?: boolean
+  onLoadEarlier?: () => void
+  onOpenTranscript?: (caller: string, relPath: string) => void
+  onFollowUp?: (message: ChamberMessage) => void
+  onClose: () => void
+}) {
+  const { t } = useI18n()
+  const [tab, setTab] = useState<CollaboratorWorkspaceTab>('Todos')
+  const pill = statePillLabel(
+    { running: chamber.running === true, agent_running: chamber.agentRunning === true },
+    chamber.archived,
+  )
+
+  return (
+    <Sheet
+      title={t('controls.workspace')}
+      label={`${chamber.name} ${t('controls.workspace')}`}
+      onClose={onClose}
+    >
+      <p className="group-label">{t('controls.workerStatus')}</p>
+      <div className="group">
+        <div className="row">
+          {t('controls.state')}
+          <span className={`row-value state-${pill.toLowerCase()}`}>{t(STATE_KEY[pill])}</span>
+        </div>
+        {typeof chamber.session === 'number' && chamber.session > 0 && (
+          <div className="row">
+            {t('controls.session')}
+            <span className="row-value">#{chamber.session}</span>
+          </div>
+        )}
+        {chamber.running && chamber.nextWakeDisplay && (
+          <div className="row">
+            {t('controls.nextWake')}
+            <span className="row-value">{chamber.nextWakeDisplay}</span>
+          </div>
+        )}
+      </div>
+
+      <div className="workspace-tabs" role="tablist" aria-label={t('controls.workspaceSections')}>
+        {COLLABORATOR_TABS.map((item) => (
+          <button
+            key={item}
+            type="button"
+            role="tab"
+            aria-selected={tab === item}
+            className={`workspace-tab${tab === item ? ' is-active' : ''}`}
+            onClick={() => setTab(item)}
+          >
+            {t(TAB_KEY[item])}
+          </button>
+        ))}
+      </div>
+      <div role="tabpanel" aria-label={t(TAB_KEY[tab])}>
+        {tab === 'Todos' && <TodosTab chamberId={chamber.id} />}
+        {tab === 'Calls' && (
+          <CallsTab
+            chamberId={chamber.id}
+            hubChamberId={hubChamberId ?? chamber.id}
+            fetchBlob={fetchBlob}
+            canCallBack={false}
+            latestMissedCallId={null}
+            historyLoading={historyLoading}
+            historyError={historyError}
+            onRetryHistory={onRetryHistory}
+            hasEarlier={hasEarlier}
+            loadingEarlier={loadingEarlier}
+            onLoadEarlier={onLoadEarlier}
+            onOpenTranscript={onOpenTranscript}
+            onFollowUp={
+              onFollowUp
+                ? (m) => {
+                    onClose()
+                    onFollowUp(m)
+                  }
+                : undefined
+            }
+          />
+        )}
+      </div>
+    </Sheet>
+  )
 }
 
 /**
@@ -110,12 +229,40 @@ export function ControlsSheet({
   chamberId,
   chamberName,
   archived,
+  hubChamberId,
+  fetchBlob,
+  canCallBack = false,
+  latestMissedCallId = null,
+  historyLoading = false,
+  historyError = null,
+  onRetryHistory,
+  hasEarlier = false,
+  loadingEarlier = false,
+  onLoadEarlier,
+  onOpenTranscript,
+  onFollowUp,
+  onCallBack,
+  onDismissMissed,
   onClose,
 }: {
   chamberId: string
   chamberName: string
   /** From the chamber index; `GET /status` does not report it. */
   archived: boolean
+  hubChamberId?: string
+  fetchBlob?: (url: string) => Promise<Blob>
+  canCallBack?: boolean
+  latestMissedCallId?: string | null
+  historyLoading?: boolean
+  historyError?: string | null
+  onRetryHistory?: () => void
+  hasEarlier?: boolean
+  loadingEarlier?: boolean
+  onLoadEarlier?: () => void
+  onOpenTranscript?: (caller: string, relPath: string) => void
+  onFollowUp?: (message: ChamberMessage) => void
+  onCallBack?: (requestId: string, callback: boolean) => void
+  onDismissMissed?: (requestId: string) => void
   onClose: () => void
 }) {
   const { locale, t } = useI18n()
@@ -486,6 +633,41 @@ export function ControlsSheet({
               </div>
               <div role="tabpanel" aria-label={t(TAB_KEY[workspaceTab])}>
                 {workspaceTab === 'Todos' && <TodosTab chamberId={chamberId} />}
+                {workspaceTab === 'Calls' && (
+                  <CallsTab
+                    chamberId={chamberId}
+                    hubChamberId={hubChamberId ?? chamberId}
+                    fetchBlob={fetchBlob}
+                    canCallBack={canCallBack}
+                    latestMissedCallId={latestMissedCallId}
+                    historyLoading={historyLoading}
+                    historyError={historyError}
+                    onRetryHistory={onRetryHistory}
+                    hasEarlier={hasEarlier}
+                    loadingEarlier={loadingEarlier}
+                    onLoadEarlier={onLoadEarlier}
+                    onOpenTranscript={onOpenTranscript}
+                    onFollowUp={
+                      onFollowUp
+                        ? (m) => {
+                            closeDetailSheet()
+                            onClose()
+                            onFollowUp(m)
+                          }
+                        : undefined
+                    }
+                    onCallBack={
+                      onCallBack
+                        ? (requestId, callback) => {
+                            closeDetailSheet()
+                            onClose()
+                            onCallBack(requestId, callback)
+                          }
+                        : undefined
+                    }
+                    onDismissMissed={onDismissMissed}
+                  />
+                )}
                 {workspaceTab === 'Feedback' && <FeedbackTab chamberId={chamberId} />}
               </div>
             </>

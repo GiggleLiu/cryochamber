@@ -1182,19 +1182,22 @@ impl AuthCtx {
 pub enum Access {
     Public,
     AnyToken,
-    /// Read-only chamber access (messages, files, voice call ticket). Both
-    /// `Visitor` and `Collaborator` invites scoped to this chamber are allowed.
-    ChamberRead(String),
-    /// Chamber action access (`POST /send`, `POST /uploads`). Requires
-    /// `Owner` or a `Collaborator` invite scoped to this chamber; a `Visitor`
-    /// invite scoped to this chamber receives `403`.
-    ChamberWrite(String),
+    /// Discuss-tier chamber access (`POST /feedback`, `POST /voice/ticket`).
+    /// Allowed for `Owner`, `Collaborator`, and `Visitor` invites scoped to
+    /// this chamber.
+    ChamberDiscuss(String),
+    /// Collaborator-tier chamber access (`GET /messages`, `GET /files/{name}`,
+    /// `GET /file`, `POST /send`, `POST /uploads`). Requires `Owner` or a
+    /// `Collaborator` invite scoped to this chamber; a `Visitor` (Discuss-only)
+    /// invite scoped to this chamber receives `403` so internal dev messages
+    /// and attachments never leak to casual guests.
+    ChamberCollaborate(String),
     OwnerOnly,
 }
 
-/// Classify a request. Chamber-scoped routes are the exact chat surface an
-/// invite may use; every other `/api` route is owner-only BY DEFAULT so a
-/// future route added without thinking about auth fails closed.
+/// Classify a request. Chamber-scoped routes are the exact surface an invite
+/// may use; every other `/api` route is owner-only BY DEFAULT so a future route
+/// added without thinking about auth fails closed.
 pub fn classify(method: &Method, path: &str) -> Access {
     // Segment-exact prefix: `/api` and `/api/...` are guarded, but `/apiary`
     // and `/api-v2` are ordinary public paths (a substring match would guard
@@ -1207,27 +1210,30 @@ pub fn classify(method: &Method, path: &str) -> Access {
         ("GET", ["api", "chambers"]) => Access::AnyToken,
         ("GET", ["api", "events"]) => Access::AnyToken,
         ("GET", ["api", "whoami"]) => Access::AnyToken,
-        // A guest gets the conversation, its files, and voice calls — nothing
-        // else. `status` (log tail, plan, notes, settings, session summaries)
-        // and `todos` are the chamber's working state and stay with the owner;
-        // the console never asks for them on a guest's behalf.
-        ("GET", ["api", "chambers", id, "messages"]) => Access::ChamberRead((*id).to_string()),
-        ("POST", ["api", "chambers", id, "feedback"]) => Access::ChamberRead((*id).to_string()),
+        // Discuss-tier guests (Visitors) get voice calls and private feedback
+        // submission only — never internal dev chat messages or attachments.
+        ("POST", ["api", "chambers", id, "feedback"]) => Access::ChamberDiscuss((*id).to_string()),
         ("POST", ["api", "chambers", id, "voice", "ticket"]) => {
-            Access::ChamberRead((*id).to_string())
+            Access::ChamberDiscuss((*id).to_string())
         }
         // Browser WebSockets cannot send `Authorization: Bearer` headers, so
         // the upgrade route is authenticated inside its handler using a
         // 30-second single-use ticket minted by `POST .../voice/ticket` above.
         // Without a valid ticket for the exact chamber, the handler returns 401.
         ("GET", ["api", "chambers", _id, "voice"]) => Access::Public,
-        ("POST", ["api", "chambers", id, "send" | "uploads"]) => {
-            Access::ChamberWrite((*id).to_string())
+        // Shared dev stream (messages, TODOs, attachments, transcripts, send,
+        // uploads) requires Owner or Collaborator access.
+        ("GET", ["api", "chambers", id, "messages"]) => {
+            Access::ChamberCollaborate((*id).to_string())
         }
-        ("GET", ["api", "chambers", id, "files", _name]) => Access::ChamberRead((*id).to_string()),
-        // Chamber-local artifacts (articles/, .knowledge/, calls/) — the same
-        // guest surface as attachments: the conversation shows links to them.
-        ("GET", ["api", "chambers", id, "file"]) => Access::ChamberRead((*id).to_string()),
+        ("GET", ["api", "chambers", id, "todos"]) => Access::ChamberCollaborate((*id).to_string()),
+        ("POST", ["api", "chambers", id, "send" | "uploads"]) => {
+            Access::ChamberCollaborate((*id).to_string())
+        }
+        ("GET", ["api", "chambers", id, "files", _name]) => {
+            Access::ChamberCollaborate((*id).to_string())
+        }
+        ("GET", ["api", "chambers", id, "file"]) => Access::ChamberCollaborate((*id).to_string()),
         _ => Access::OwnerOnly,
     }
 }
@@ -1368,7 +1374,7 @@ async fn guard(ctx: &AuthCtx, mut req: Request, next: Next) -> Response {
     let allowed = match (&access, &role) {
         (_, Role::Owner) => true,
         (Access::AnyToken, _) => true,
-        (Access::ChamberRead(id), Role::Invite { chambers, .. }) => {
+        (Access::ChamberDiscuss(id), Role::Invite { chambers, .. }) => {
             if scope_matches_id(chambers, id) {
                 true
             } else {
@@ -1377,7 +1383,7 @@ async fn guard(ctx: &AuthCtx, mut req: Request, next: Next) -> Response {
             }
         }
         (
-            Access::ChamberWrite(id),
+            Access::ChamberCollaborate(id),
             Role::Invite {
                 chambers, access, ..
             },

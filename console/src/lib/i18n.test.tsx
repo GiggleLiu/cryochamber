@@ -410,6 +410,7 @@ describe('UI language switching', () => {
     applyLanguage('en')
     render(<ConversationView chamberId="cham-a" />)
 
+    await userEvent.click(screen.getByRole('button', { name: /Expand summary for voice call with Friend/i }))
     await userEvent.click(screen.getByRole('button', { name: 'Transcript' }))
     expect(screen.getByRole('heading', { name: 'Call with Friend' })).toBeInTheDocument()
 

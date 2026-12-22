@@ -358,10 +358,10 @@ pub async fn run_voice_session(
                 Some(dirs) => ProjectContext::with_project_dirs(path_for_ctx, name_for_ctx, dirs),
                 None => ProjectContext::load(path_for_ctx, name_for_ctx),
             }
-            .with_owner_access(is_owner);
+            .with_access(is_owner, can_act);
             let brief = match v2_for_ctx {
-                Some(ref v2) => project.build_hot_brief_v2(&v2.db, &cid_for_ctx, is_owner),
-                None => project.build_hot_brief(is_owner),
+                Some(ref v2) => project.build_hot_brief_v2(&v2.db, &cid_for_ctx, is_owner, can_act),
+                None => project.build_hot_brief(is_owner, can_act),
             };
             let hotwords = project.extract_hotwords(32);
             let outbound_brief = call_req_for_ctx
@@ -544,7 +544,10 @@ pub async fn run_voice_session(
         factory.name()
     );
 
-    let mut hub_events = app.tx.subscribe();
+    // Discuss-only Visitors (`!can_act`) never subscribe to internal hub
+    // room broadcasts so background agent replies can neither appear as cards
+    // nor be injected into the voice model's context.
+    let mut hub_events = can_act.then(|| app.tx.subscribe());
     let mut watchdog = tokio::time::interval(Duration::from_secs(REAUTH_POLL_SECS));
     watchdog.reset();
 
@@ -1015,7 +1018,14 @@ pub async fn run_voice_session(
             }
 
             // 3. Live outbox updates from the background Cryochamber agent
-            sse = hub_events.recv() => {
+            //    (Owner and Collaborator sessions only; Discuss Visitors never
+            //    receive internal room replies as cards or injected context).
+            sse = async {
+                match hub_events.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if can_act && hub_events.is_some() => {
                 if let Ok(SseEvent::NewMessage {
                     chamber_id: ev_chamber,
                     direction,
@@ -1027,7 +1037,8 @@ pub async fn run_voice_session(
                 }) = sse
                 {
                     let is_private_call_request = kind.as_deref() == Some("call_request");
-                    if ev_chamber == chamber_id
+                    if can_act
+                        && ev_chamber == chamber_id
                         && direction == "outbox"
                         && kind.as_deref() != Some("call_summary")
                         && (is_owner || !is_private_call_request)

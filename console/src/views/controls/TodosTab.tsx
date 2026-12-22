@@ -2,19 +2,21 @@ import { useCallback, useEffect, useState } from 'react'
 import type { TodoItem } from '../../api/hubClient'
 import { useAppStore } from '../../store/appStore'
 import { subscribeChamberEvents } from '../../store/chamberEvents'
-import { isUnauthorized } from '../../api/types'
+import { ApiError, isUnauthorized } from '../../api/types'
 import { AlertCircle } from '../../components/Icon'
 import { useI18n, type MessageKey } from '../../lib/i18n'
 
 /**
- * Pending first, ordered by when they are due (undated last, then by id);
- * done newest-first, which is the order the operator scans history in.
+ * Active (`claimed`) tasks first so what the worker is doing right now reads
+ * at the top, followed by upcoming scheduled TODOs ordered by `at` (undated
+ * last, then id); done newest-first for quick history scanning.
  */
 export function sortTodos(items: TodoItem[]): { pending: TodoItem[]; done: TodoItem[] } {
   const pending = items
     .filter((t) => !t.done)
     .slice()
     .sort((a, b) => {
+      if (a.claimed !== b.claimed) return a.claimed ? -1 : 1
       if (a.at && b.at) return a.at < b.at ? -1 : a.at > b.at ? 1 : 0
       if (a.at) return -1
       if (b.at) return 1
@@ -45,7 +47,9 @@ export function TodosTab({ chamberId }: { chamberId: string }) {
       setErrorKey(null)
     } catch (e) {
       if (isUnauthorized(e)) return
-      setErrorKey('todos.loadError')
+      setErrorKey(
+        e instanceof ApiError && e.status === 403 ? 'todos.olderHubForbidden' : 'todos.loadError',
+      )
     }
   }, [client, chamberId])
 

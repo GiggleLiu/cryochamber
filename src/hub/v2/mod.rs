@@ -141,11 +141,23 @@ pub fn message_record_to_wire(
             .unwrap_or(0);
         let transcript = msg.metadata.get("transcript").cloned();
         let call_id = msg.metadata.get("call_id").cloned();
+        let started_at = msg.metadata.get("started_at").cloned();
+        let created_todos_count = msg
+            .metadata
+            .get("created_todos_count")
+            .and_then(|v| v.parse::<u32>().ok());
+        let delegated_tasks_count = msg
+            .metadata
+            .get("delegated_tasks_count")
+            .and_then(|v| v.parse::<u32>().ok());
         Some(CallSummaryMeta {
             caller,
             duration_secs,
             transcript,
             call_id,
+            started_at,
+            created_todos_count,
+            delegated_tasks_count,
         })
     } else {
         None

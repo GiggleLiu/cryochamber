@@ -10,25 +10,23 @@ Invite links require bearer auth (`public = true`, the default) and a hub addres
 
 | Surface | Owner | Collaborator invite | Discuss invite |
 | --- | --- | --- | --- |
-| **Projects list** | All chambers (status dots, next wake, missed calls, Completed / Archived) | Invited chamber(s) only (with basic running dot & next wake) | Invited chamber(s) only (with basic running dot & next wake) |
-| **Room stream** | Read, send text, upload files, open attachments & `articles/` / `.knowledge/` artifacts | Read, send text, upload files, open attachments & `articles/` / `.knowledge/` artifacts | Read stream, shared call summaries, attachments & `articles/` / `.knowledge/` artifacts + lightweight text feedback input (never wakes coding agent) |
-| **Voice Room — room & code** | Full-duplex voice + recent messages + read-only `project_dirs` & cloned repo + web search | Full-duplex voice + recent messages + read-only `project_dirs` & cloned repo + web search | Full-duplex voice + recent messages + read-only `project_dirs` & cloned repo + web search |
-| **Voice Room — private & actions** | `AGENTS.md`, TODOs, live status, Git snapshot + `add_todo` + `delegate_to_agent` (defaults to room summary; tap **No summary** mid-call to keep off-the-record) | `delegate_to_agent` (no private chamber files or `add_todo`; defaults to room summary; tap **No summary** mid-call to keep off-the-record) | Always private/ephemeral call (not saved to room stream or transcripts); `submit_feedback` saves private notes for the owner |
+| **Projects list** | All chambers (status dots, next wake, missed calls, Completed / Archived) | Invited chamber(s) only (with basic running dot & next wake) | Invited chamber(s) only (basic running dot; no internal dev message previews) |
+| **Room view** | Dev Chat (with compact collapsible call pills & muted system notices), attachments, `articles/` / `.knowledge/` | Shared Dev Chat (with compact collapsible call pills, `"Follow up in Chat"`, attachments & artifacts) | Dedicated **Voice + Feedback** guest room (prominent Call button + private feedback box; internal dev messages & attachments are hidden and blocked with `403`) |
+| **Voice Room — context & code** | Full-duplex voice + recent messages + live status & TODOs + read-only `project_dirs` & cloned repo + web search | Full-duplex voice + recent messages + worker status & open TODOs + read-only `project_dirs` & cloned repo + web search | Full-duplex voice + read-only `project_dirs` & cloned repo + web search (no internal dev chat history, TODOs, or chamber artifacts) |
+| **Voice Room — private & actions** | `AGENTS.md`, TODOs, live status, Git snapshot + `add_todo` + `delegate_to_agent` (defaults to room summary; tap **No summary** mid-call to keep off-the-record) | `delegate_to_agent` + read-only worker status/TODOs (no `AGENTS.md`, Git snapshot, or `add_todo`; defaults to room summary; tap **No summary** mid-call to keep off-the-record) | Always private/ephemeral call (not saved to room stream or transcripts); `submit_feedback` saves private notes for the owner |
 | **Agent-initiated calls** | Receives rings, answers, declines, calls back, dismisses | Hidden | Hidden |
-| **⋯ Chamber controls** | Start, Stop, Restart, Archive, Reset, Delete, Workspace (`Todos · Feedback`), Settings (Agent, Project folders, `AGENTS.md`, `agent.log`) | Hidden | Hidden |
+| **Workspace & controls** | **⋯ Chamber controls:** Start, Stop, Restart, Archive, Reset, Delete, Workspace (`Todos · Calls · Feedback`), Settings (Agent, Project folders, `AGENTS.md`, `agent.log`) | Header **Workspace** button (read-only): live Worker status (`Working` / `Asleep` / `Stopped`, session, next wake) + `Todos · Calls` | Hidden |
 | **Invite management** | Mint & revoke links, inspect people with access | Hidden | Hidden |
 | **+ button** | Opens **New chamber** sheet | Opens guidance sheet to connect or set up your own Cryohub | Opens guidance sheet to connect or set up your own Cryohub |
 
 ::: warning What invited guests can read
-Inviting someone to a chamber grants read-only access to:
-- Room messages, uploaded attachments, shared **Call Summaries** and archived call transcripts, and chamber artifacts under `articles/` and `.knowledge/`.
-- Basic chamber liveness (`running` / `agent_running`) and next-wake time shown in the Projects list.
-- Non-ignored source files inside attached `project_dirs` (including any Git repository cloned into the chamber) via Voice Room tools.
+- **Collaborator invites** can read and write room messages, view live worker status and scheduled **TODOs** (via the header **Workspace** sheet and Voice Room tools), read/upload attachments, view shared **Call Summaries** / transcripts, read chamber artifacts (`articles/`, `.knowledge/`), and read non-ignored source files in attached `project_dirs` via Voice Room tools.
+- **Discuss (Visitor) invites** see only the **Voice + Feedback** guest room and read-only non-ignored source files in attached `project_dirs` via Voice Room tools — internal dev messages, TODOs, attachments, `articles/`, `.knowledge/`, and transcripts are blocked server-side (`403` on HTTP reads; excluded from voice file tools), and `NewMessage` events are filtered out of their SSE stream and live voice sessions.
 
-The detailed status endpoint, `AGENTS.md`, TODOs, logs, and Git snapshots remain owner-only.
+The detailed status endpoint (`GET /status`), `AGENTS.md`, `agent.log`, lifecycle/settings actions, visitor feedback triage, and Git snapshots remain strictly owner-only.
 :::
 
-Permissions are enforced server-side with **default-deny routing**: owner-only endpoints (lifecycle, status, TODOs, feedback review/triage, tokens) return `403`, out-of-scope chambers return `404` so chamber existence is not leaked, voice WebSocket upgrades use a single-use ticket minted over the bearer-authenticated API, and guest SSE streams never carry log lines, outbound rings, or messages from other chambers.
+Permissions are enforced server-side with **default-deny routing**: owner-only endpoints (lifecycle, `GET /status`, feedback review/triage, tokens) return `403`, Discuss Visitor requests to internal dev routes (`/messages`, `/todos`, `/files/{name}`, `/file`, `/send`, `/uploads`) return `403`, out-of-scope chambers return `404` so chamber existence is not leaked, voice WebSocket upgrades use a single-use ticket minted over the bearer-authenticated API, and guest SSE streams filter out log lines, outbound rings, other chambers, and (for Discuss Visitors) all `NewMessage` events.
 
 ## Minting and revoking invites
 
@@ -36,7 +34,7 @@ Permissions are enforced server-side with **default-deny routing**: owner-only e
 
 1. Sign in as owner, open the chamber, and tap **Invite** in the header.
 2. Optionally enter a label (blank becomes `guest-1`, `guest-2`, …; names are unique per hub).
-3. Choose **Discuss** (read-only voice & stream) or **Collaborator** (voice, text chat, attachments, and `delegate_to_agent`), then tap **Copy invite link**.
+3. Choose **Discuss** (private Voice + Feedback room with no dev chat access) or **Collaborator** (voice, text chat, worker status & TODOs, attachments, and `delegate_to_agent`), then tap **Copy invite link**.
 4. Send the link. The secret is shown **once** — if lost, mint a new link.
    - Opening the link in a browser signs the guest directly into that chamber.
    - Pasting it into the native app's **Add hub → Admin or invite link** field imports the address and token in one step.

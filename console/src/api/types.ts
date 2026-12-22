@@ -1,11 +1,19 @@
 export type InviteAccess = 'visitor' | 'collaborator'
 export type AccessLevel = 'owner' | InviteAccess
 
+export interface HubCapabilities {
+  visitor_isolated?: boolean
+  collaborator_todos?: boolean
+}
+
 export interface CallSummaryMeta {
   caller: string
   duration_secs: number
   transcript?: string
   call_id?: string
+  started_at?: string
+  created_todos_count?: number
+  delegated_tasks_count?: number
 }
 
 export interface CallRequestMeta {
@@ -61,6 +69,8 @@ export interface Chamber {
   running?: boolean
   /** A session is executing right now; implies `running`. */
   agentRunning?: boolean
+  /** Current or latest session number, when reported by the hub. */
+  session?: number | null
   /** Display form of the next scheduled wake; null for a stopped chamber. */
   nextWakeDisplay: string | null
   completed: boolean

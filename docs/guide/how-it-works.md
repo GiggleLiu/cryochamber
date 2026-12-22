@@ -85,7 +85,10 @@ When Voice Rooms are enabled, each chamber separates **low-latency conversation*
 
 ## Workspace & controls
 
-Inside any chamber, **⋯ Chamber controls** (owner-only, badged when visitor feedback is waiting) gives you lifecycle actions (**Start**, **Stop**, **Restart**, **Archive**, **Reset**, **Delete**) plus two streamlined views:
+Inside any chamber, role-appropriate workspace tools keep schedule, calls, and controls organized:
 
-- **Workspace** — actionable two-tab page: **Todos** (pending, active, completed) and **Feedback** (visitor suggestions with atomic one-click promote to TODO or dismiss).
-- **Settings** — switch the chamber's **Agent** runner (takes effect on next restart), inspect linked **Project folders** (`project_dirs`), edit standing **Instructions (`AGENTS.md`)**, and view maintainer **Diagnostics (`agent.log`)**.
+- **Owner (`⋯ Chamber controls`):** badged when visitor feedback is waiting; provides lifecycle actions (**Start**, **Stop**, **Restart**, **Archive**, **Reset**, **Delete**) plus two streamlined views:
+  - **Workspace** — three-tab page: **Todos** (active in-progress tasks, future scheduled TODOs, and done history), **Calls** (recorded voice call summaries & call requests newest-first with full transcripts and **"Follow up in Chat"**), and **Feedback** (visitor suggestions with atomic one-click promote to TODO or dismiss).
+  - **Settings** — switch the chamber's **Agent** runner (takes effect on next restart), inspect linked **Project folders** (`project_dirs`), edit standing **Instructions (`AGENTS.md`)**, and view maintainer **Diagnostics (`agent.log`)**.
+- **Collaborator (header `Workspace` button):** read-only sheet displaying live **Worker status** (`Working` / `Asleep` / `Stopped`, session number, next wake) plus **Todos** and **Calls** tabs — without exposing owner-only lifecycle controls, `AGENTS.md`, `agent.log`, or private visitor feedback.
+- **Discuss (Visitor):** dedicated **Voice + Feedback** guest room with no internal dev chat or workspace controls.

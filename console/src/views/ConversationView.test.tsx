@@ -884,6 +884,7 @@ describe('app mode', () => {
                   name: 'guest-1',
                   token: INVITE_TOKEN,
                   access: body?.access ?? 'collaborator',
+                  visitor_isolated: true,
                 }
               : { invites: [] },
           ),
@@ -912,6 +913,11 @@ describe('app mode', () => {
         new MemoryHubsBackend(),
         (h) => new HubClient({ token: h.token, baseUrl: h.url, fetch: fetchFn }),
       )
+    useAppStore.getState().setHubIdentity(hubA.id, {
+      role: 'invite',
+      access: 'collaborator',
+      capabilities: { visitor_isolated: true, collaborator_todos: true },
+    })
     useAppStore.setState({ chambers: [chamber({ id: keyA, hubId: hubA.id })] })
     return calls
   }

@@ -76,7 +76,12 @@ async function mockHub(page: Page, opts: HubOptions = {}): Promise<HubMock> {
     opts.whoamiStatus
       ? r.fulfill({ status: opts.whoamiStatus, body: '' })
       : r.fulfill({
-          json: { role: opts.role ?? 'invite', name: 'Alice', hub_version: '0.4.0' },
+          json: {
+            role: opts.role ?? 'invite',
+            name: 'Alice',
+            hub_version: '0.4.0',
+            capabilities: { visitor_isolated: true, collaborator_todos: true },
+          },
         }),
   )
 
@@ -111,7 +116,12 @@ async function mockHub(page: Page, opts: HubOptions = {}): Promise<HubMock> {
       const payload = JSON.parse(r.request().postData() ?? 'null') as { access?: string } | null
       mock.created.push(payload)
       return r.fulfill({
-        json: { ok: true, token: 'ff'.repeat(16), access: payload?.access ?? 'collaborator' },
+        json: {
+          ok: true,
+          token: 'ff'.repeat(16),
+          access: payload?.access ?? 'collaborator',
+          visitor_isolated: true,
+        },
       })
     }
     return r.fulfill({ json: { invites: opts.invites ?? [] } })
@@ -310,10 +320,12 @@ test('an owner launches a chamber from Controls and sees it working', async ({ p
   // The pill moves because the refetched status says so, not because we clicked.
   await expect(page.getByText('Working')).toBeVisible()
 
-  // Workspace now focuses on Todos + Feedback; Instructions and Diagnostics live under Settings.
+  // Workspace now focuses on Todos + Calls + Feedback; Instructions and Diagnostics live under Settings.
   await page.getByRole('button', { name: /Workspace/ }).click()
   const workspace = page.locator('.sheet[role="dialog"]').last()
   await expect(workspace).toContainText('No todos in this chamber.')
+  await workspace.getByRole('tab', { name: 'Calls' }).click()
+  await expect(workspace).toContainText('No recorded calls yet.')
   await workspace.getByRole('tab', { name: 'Feedback' }).click()
   await expect(workspace).toContainText('No visitor feedback yet.')
   await workspace.getByRole('button', { name: 'Close' }).click()

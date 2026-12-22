@@ -106,6 +106,19 @@ const PRIVATE_CHAMBER_TOP_LEVEL: &[&str] = &[
     ".cryo-v1-backup",
 ];
 
+/// Additional chamber-local artifact trees (chat attachments, shared articles,
+/// and `.knowledge/`) that Collaborators may read via HTTP `/file`, but
+/// Discuss-only Visitors must never read, search, or list through attached
+/// `project_dirs` when a `project_dir` overlaps the chamber directory.
+const VISITOR_EXCLUDED_CHAMBER_TOP_LEVEL: &[&str] = &["attachments", "articles", ".knowledge"];
+
+#[derive(Debug, Clone, Copy)]
+struct ChamberFileGuard<'a> {
+    chamber_root: &'a Path,
+    block_private_docs: bool,
+    block_chamber_artifacts: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProjectContext {
     pub chamber_dir: PathBuf,
@@ -113,6 +126,7 @@ pub struct ProjectContext {
     pub chamber_name: String,
     pub roots: Vec<ProjectRoot>,
     pub include_private_chamber_docs: bool,
+    pub include_chamber_artifacts: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -185,31 +199,51 @@ impl ProjectContext {
             chamber_name,
             roots,
             include_private_chamber_docs: true,
+            include_chamber_artifacts: true,
         }
     }
 
     /// Restrict project-file tools according to caller role. Non-owners never
-    /// see owner-only chamber documents (`plan.md`, `NOTES.md`, `todo.json`,
-    /// etc.) even if an attached `project_dir` overlaps the chamber directory.
-    pub fn with_owner_access(mut self, is_owner: bool) -> Self {
+    /// see owner-only chamber documents (`AGENTS.md`, `plan.md`, `NOTES.md`,
+    /// `todo.json`, `calls/`, `messages/`, etc.), and Discuss-only Visitors
+    /// (`!can_act`) also never see chamber-local `attachments/`, `articles/`,
+    /// or `.knowledge/` even if an attached `project_dir` overlaps the chamber.
+    pub fn with_access(mut self, is_owner: bool, can_act: bool) -> Self {
         self.include_private_chamber_docs = is_owner;
+        self.include_chamber_artifacts = is_owner || can_act;
         self
     }
 
-    fn private_chamber_guard(&self) -> Option<&Path> {
-        (!self.include_private_chamber_docs).then_some(self.canonical_chamber_dir.as_path())
+    /// Convenience wrapper for owner vs collaborator file access.
+    pub fn with_owner_access(self, is_owner: bool) -> Self {
+        self.with_access(is_owner, true)
+    }
+
+    fn chamber_file_guard(&self) -> Option<ChamberFileGuard<'_>> {
+        let block_private_docs = !self.include_private_chamber_docs;
+        let block_chamber_artifacts = !self.include_chamber_artifacts;
+        (block_private_docs || block_chamber_artifacts).then_some(ChamberFileGuard {
+            chamber_root: self.canonical_chamber_dir.as_path(),
+            block_private_docs,
+            block_chamber_artifacts,
+        })
     }
 
     /// Cryohub v2 variant of [`Self::build_hot_brief`] reading live chamber
     /// status, pending TODOs, and recent room history directly from SQLite.
     ///
-    /// Guests (`include_private_chamber_docs == false`) NEVER receive
-    /// `AGENTS.md`, `TODOs`, `agent.log`, or private `call_request` cards.
+    /// Collaborators (`!include_private_chamber_docs && include_room_history`)
+    /// receive safe worker state (working/asleep/stopped, next wake, open
+    /// TODOs) plus recent room history — NEVER `AGENTS.md`, `agent.log`,
+    /// `agent_cmd`, Git snapshots, or private `call_request` cards.
+    /// Discuss-only Visitors (`include_room_history == false`) receive NONE of
+    /// the chamber status, TODOs, or internal dev room messages.
     pub fn build_hot_brief_v2(
         &self,
         db: &crate::db::Db,
         chamber_id: &str,
         include_private_chamber_docs: bool,
+        include_room_history: bool,
     ) -> String {
         let mut out = String::new();
         out.push_str(&format!("# Project Room: {}\n\n", self.chamber_name));
@@ -277,31 +311,86 @@ impl ProjectContext {
                 out.push_str(&truncate_chars(instructions.trim(), 3_000));
                 out.push_str("\n\n");
             }
+        } else if include_room_history {
+            if let Ok(Some(chamber)) = db.get_chamber(chamber_id) {
+                let latest = db.latest_session(chamber_id).ok().flatten();
+                let todos = db.list_todos(chamber_id).unwrap_or_default();
+                let running = chamber.status == crate::db::chambers::ChamberStatus::Running;
+                let agent_running = latest
+                    .as_ref()
+                    .is_some_and(|s| s.status == crate::db::sessions::SessionStatus::Running);
+                let state_label = if running && agent_running {
+                    "working"
+                } else if running {
+                    "asleep"
+                } else {
+                    "stopped"
+                };
+                let mut status_lines = vec![format!("- Worker state: {state_label}")];
+                if let Some(ref s) = latest {
+                    status_lines.push(format!("- Session: #{}", s.session_num));
+                }
+                let pending: Vec<_> = todos
+                    .iter()
+                    .filter(|t| {
+                        matches!(
+                            t.status,
+                            crate::db::todos::TodoStatus::Pending
+                                | crate::db::todos::TodoStatus::Claimed
+                        )
+                    })
+                    .take(8)
+                    .collect();
+                if pending.is_empty() {
+                    status_lines.push("- Open TODOs: none".into());
+                } else {
+                    status_lines.push("- Open TODOs:".into());
+                    for t in pending {
+                        let mark = if t.status == crate::db::todos::TodoStatus::Claimed {
+                            "~"
+                        } else {
+                            " "
+                        };
+                        status_lines.push(format!(
+                            "  - #{}: [{}] {} (at: {})",
+                            t.seq_id,
+                            mark,
+                            truncate_chars(&t.text, 120),
+                            t.due_at.as_deref().unwrap_or("unscheduled")
+                        ));
+                    }
+                }
+                out.push_str("## Worker Status & Open TODOs\n");
+                out.push_str(&status_lines.join("\n"));
+                out.push_str("\n\n");
+            }
         }
 
-        if let Ok(msgs) = db.list_messages(chamber_id, Some(12)) {
-            let mut recent_lines = Vec::new();
-            for m in msgs.iter().rev() {
-                if !include_private_chamber_docs
-                    && m.kind == crate::db::messages::MessageKind::CallRequest
-                {
-                    continue;
+        if include_room_history {
+            if let Ok(msgs) = db.list_messages(chamber_id, Some(12)) {
+                let mut recent_lines = Vec::new();
+                for m in msgs.iter().rev() {
+                    if !include_private_chamber_docs
+                        && m.kind == crate::db::messages::MessageKind::CallRequest
+                    {
+                        continue;
+                    }
+                    recent_lines.push(format!(
+                        "- [{}] {}: {}",
+                        m.created_at,
+                        m.from_name,
+                        truncate_chars(m.body.trim(), 300)
+                    ));
+                    if recent_lines.len() >= 8 {
+                        break;
+                    }
                 }
-                recent_lines.push(format!(
-                    "- [{}] {}: {}",
-                    m.created_at,
-                    m.from_name,
-                    truncate_chars(m.body.trim(), 300)
-                ));
-                if recent_lines.len() >= 8 {
-                    break;
+                recent_lines.reverse();
+                if !recent_lines.is_empty() {
+                    out.push_str("## Recent Room Timeline\n");
+                    out.push_str(&truncate_chars(&recent_lines.join("\n"), 2_500));
+                    out.push_str("\n\n");
                 }
-            }
-            recent_lines.reverse();
-            if !recent_lines.is_empty() {
-                out.push_str("## Recent Room Timeline\n");
-                out.push_str(&truncate_chars(&recent_lines.join("\n"), 2_500));
-                out.push_str("\n\n");
             }
         }
 
@@ -310,9 +399,13 @@ impl ProjectContext {
                 out.push_str(
                     "## Attached Project Codebases\nNone attached yet. You can still discuss the chamber instructions and room history, or search the web.\n",
                 );
-            } else {
+            } else if include_room_history {
                 out.push_str(
                     "## Attached Project Codebases\nNone attached yet. You can still discuss the recent room history or search the web.\n",
+                );
+            } else {
+                out.push_str(
+                    "## Attached Project Codebases\nNone attached yet. You can still answer general questions, search the web, or record feedback for the project owner.\n",
                 );
             }
         } else {
@@ -322,10 +415,10 @@ impl ProjectContext {
                 out.push_str(&format!("\n### Codebase: {}\n", pr.label));
                 let allow_git = include_private_chamber_docs
                     && !is_inside_hub_config_dir(&pr.root)
-                    && !self.private_chamber_guard().is_some_and(|chamber| {
-                        pr.root == chamber
-                            || chamber.starts_with(&pr.root)
-                            || pr.root.starts_with(chamber)
+                    && !self.chamber_file_guard().is_some_and(|g| {
+                        pr.root == g.chamber_root
+                            || g.chamber_root.starts_with(&pr.root)
+                            || pr.root.starts_with(g.chamber_root)
                     });
                 if allow_git {
                     if let Some(git_summary) = read_git_snapshot(&pr.root) {
@@ -333,12 +426,9 @@ impl ProjectContext {
                     }
                 }
                 for doc in ["README.md", "CLAUDE.md", "AGENTS.md"] {
-                    if let Ok(Some((_, resolved))) = check_contained_file(
-                        pr,
-                        Path::new(doc),
-                        false,
-                        self.private_chamber_guard(),
-                    ) {
+                    if let Ok(Some((_, resolved))) =
+                        check_contained_file(pr, Path::new(doc), false, self.chamber_file_guard())
+                    {
                         if let Some(txt) = read_trimmed_file(&resolved, per_root_doc / 2) {
                             out.push_str(&format!("#### {doc}\n{txt}\n\n"));
                         }
@@ -349,7 +439,7 @@ impl ProjectContext {
                     &pr.root,
                     3,
                     MAX_TREE_ENTRIES / self.roots.len(),
-                    self.private_chamber_guard(),
+                    self.chamber_file_guard(),
                 );
                 if !tree.is_empty() {
                     out.push_str("#### File Map\n");
@@ -369,7 +459,13 @@ impl ProjectContext {
     ///
     /// `include_private_chamber_docs` must only be `true` for owner sessions;
     /// guest invites never receive `plan.md` or `NOTES.md`.
-    pub fn build_hot_brief(&self, include_private_chamber_docs: bool) -> String {
+    /// `include_room_history` is `true` for Owner and Collaborator sessions and
+    /// `false` for Discuss-only Visitors so internal dev messages never leak.
+    pub fn build_hot_brief(
+        &self,
+        include_private_chamber_docs: bool,
+        include_room_history: bool,
+    ) -> String {
         let mut out = String::new();
         out.push_str(&format!("# Project Room: {}\n\n", self.chamber_name));
 
@@ -398,13 +494,22 @@ impl ProjectContext {
                 out.push_str(&notes);
                 out.push_str("\n\n");
             }
+        } else if include_room_history {
+            let live_status = self.format_live_chamber_status();
+            if !live_status.is_empty() {
+                out.push_str("## Worker Status & Open TODOs\n");
+                out.push_str(&live_status);
+                out.push_str("\n\n");
+            }
         }
 
-        let recent = self.format_recent_room(8, 2_500);
-        if !recent.is_empty() {
-            out.push_str("## Recent Room Timeline\n");
-            out.push_str(&recent);
-            out.push_str("\n\n");
+        if include_room_history {
+            let recent = self.format_recent_room(8, 2_500);
+            if !recent.is_empty() {
+                out.push_str("## Recent Room Timeline\n");
+                out.push_str(&recent);
+                out.push_str("\n\n");
+            }
         }
 
         if self.roots.is_empty() {
@@ -412,9 +517,13 @@ impl ProjectContext {
                 out.push_str(
                     "## Attached Project Codebases\nNone attached yet. You can still discuss the chamber plan, notes, and room history, or search the web.\n",
                 );
-            } else {
+            } else if include_room_history {
                 out.push_str(
                     "## Attached Project Codebases\nNone attached yet. You can still discuss the recent room history or search the web.\n",
+                );
+            } else {
+                out.push_str(
+                    "## Attached Project Codebases\nNone attached yet. You can still answer general questions, search the web, or record feedback for the project owner.\n",
                 );
             }
         } else {
@@ -424,10 +533,10 @@ impl ProjectContext {
                 out.push_str(&format!("\n### Codebase: {}\n", pr.label));
                 let allow_git = include_private_chamber_docs
                     && !is_inside_hub_config_dir(&pr.root)
-                    && !self.private_chamber_guard().is_some_and(|chamber| {
-                        pr.root == chamber
-                            || chamber.starts_with(&pr.root)
-                            || pr.root.starts_with(chamber)
+                    && !self.chamber_file_guard().is_some_and(|g| {
+                        pr.root == g.chamber_root
+                            || g.chamber_root.starts_with(&pr.root)
+                            || pr.root.starts_with(g.chamber_root)
                     });
                 if allow_git {
                     if let Some(git_summary) = read_git_snapshot(&pr.root) {
@@ -435,12 +544,9 @@ impl ProjectContext {
                     }
                 }
                 for doc in ["README.md", "CLAUDE.md", "AGENTS.md"] {
-                    if let Ok(Some((_, resolved))) = check_contained_file(
-                        pr,
-                        Path::new(doc),
-                        false,
-                        self.private_chamber_guard(),
-                    ) {
+                    if let Ok(Some((_, resolved))) =
+                        check_contained_file(pr, Path::new(doc), false, self.chamber_file_guard())
+                    {
                         if let Some(text) = read_trimmed_file(&resolved, per_root_doc / 2) {
                             out.push_str(&format!("#### {doc}\n{text}\n\n"));
                         }
@@ -451,7 +557,7 @@ impl ProjectContext {
                     &pr.root,
                     3,
                     MAX_TREE_ENTRIES / self.roots.len(),
-                    self.private_chamber_guard(),
+                    self.chamber_file_guard(),
                 );
                 if !tree.is_empty() {
                     out.push_str("#### File Map\n");
@@ -484,8 +590,7 @@ impl ProjectContext {
         push(&self.chamber_name);
         for pr in &self.roots {
             push(&pr.label);
-            for entry in walk_tree_entries(&pr.root, &pr.root, 2, 40, self.private_chamber_guard())
-            {
+            for entry in walk_tree_entries(&pr.root, &pr.root, 2, 40, self.chamber_file_guard()) {
                 if let Some(name) = Path::new(&entry).file_name().and_then(|s| s.to_str()) {
                     push(name);
                     if let Some(stem) = Path::new(name).file_stem().and_then(|s| s.to_str()) {
@@ -519,7 +624,7 @@ impl ProjectContext {
                 &target,
                 depth,
                 MAX_LIST_ENTRIES,
-                self.private_chamber_guard(),
+                self.chamber_file_guard(),
             ) {
                 let inside = if target_rel.is_empty() {
                     rel
@@ -541,7 +646,7 @@ impl ProjectContext {
                     &pr.root,
                     depth,
                     per_root,
-                    self.private_chamber_guard(),
+                    self.chamber_file_guard(),
                 ) {
                     if self.roots.len() > 1 {
                         lines.push(format!("{}/{rel}", pr.label));
@@ -590,12 +695,9 @@ impl ProjectContext {
                 };
                 // Always validate canonical containment, secret policy,
                 // private-chamber policy, and .gitignore before reading.
-                let Ok(Some((display_path, resolved))) = check_contained_file(
-                    pr,
-                    rel,
-                    self.roots.len() > 1,
-                    self.private_chamber_guard(),
-                ) else {
+                let Ok(Some((display_path, resolved))) =
+                    check_contained_file(pr, rel, self.roots.len() > 1, self.chamber_file_guard())
+                else {
                     continue;
                 };
                 if let Some(ref flt) = filter_lower {
@@ -710,13 +812,18 @@ impl ProjectContext {
 
     /// Read chamber-level context (`plan`, `notes`, `todos`, or `recent_messages`).
     ///
-    /// Non-owner sessions may only read `recent_messages`; `plan`, `notes`, and
-    /// `todos` are owner-only working state.
+    /// Owners may read all four; Collaborators (`!is_owner && can_act`) may
+    /// read `todos` and `recent_messages`; Discuss-only Visitors (`!can_act`)
+    /// are denied all chamber context.
     pub fn read_chamber_doc(
         &self,
         kind: &str,
         include_private_chamber_docs: bool,
+        can_act: bool,
     ) -> Result<String> {
+        if !include_private_chamber_docs && !can_act {
+            bail!("permission denied: discuss-only visitors cannot read internal chamber context");
+        }
         let normalized = kind.trim().to_ascii_lowercase();
         match normalized.as_str() {
             "plan" | "plan.md" => {
@@ -734,9 +841,6 @@ impl ProjectContext {
                     .unwrap_or_else(|| "(NOTES.md is empty)".to_string()))
             }
             "todos" | "todo" => {
-                if !include_private_chamber_docs {
-                    bail!("permission denied: chamber todos are owner-only");
-                }
                 let items = crate::chamber_status::todos(&self.chamber_dir);
                 if items.is_empty() {
                     return Ok("No TODOs recorded.".to_string());
@@ -841,17 +945,17 @@ impl ProjectContext {
 
     fn resolve_dir(&self, req_dir: &str) -> Result<(&ProjectRoot, PathBuf)> {
         let cleaned = sanitize_relative_path(req_dir)?;
-        let private_guard = self.private_chamber_guard();
+        let guard = self.chamber_file_guard();
         for pr in &self.roots {
             if cleaned == Path::new(&pr.label) {
                 return Ok((pr, pr.root.clone()));
             }
             if let Some(stripped) = strip_root_label(&cleaned, &pr.label) {
-                if let Some(resolved) = check_contained_dir(pr, &stripped, private_guard) {
+                if let Some(resolved) = check_contained_dir(pr, &stripped, guard) {
                     return Ok((pr, resolved));
                 }
             }
-            if let Some(resolved) = check_contained_dir(pr, &cleaned, private_guard) {
+            if let Some(resolved) = check_contained_dir(pr, &cleaned, guard) {
                 return Ok((pr, resolved));
             }
         }
@@ -866,13 +970,13 @@ impl ProjectContext {
         if is_secret_path(&cleaned) {
             bail!("access denied: {req_path} is blocked by secret-file policy");
         }
-        let private_guard = self.private_chamber_guard();
+        let guard = self.chamber_file_guard();
 
         // First try explicit `<label>/...` prefix when multiple roots exist.
         for pr in &self.roots {
             if let Some(stripped) = strip_root_label(&cleaned, &pr.label) {
                 if let Some(found) =
-                    check_contained_file(pr, &stripped, self.roots.len() > 1, private_guard)?
+                    check_contained_file(pr, &stripped, self.roots.len() > 1, guard)?
                 {
                     return Ok(found);
                 }
@@ -881,9 +985,7 @@ impl ProjectContext {
 
         // Next try directly inside each root.
         for pr in &self.roots {
-            if let Some(found) =
-                check_contained_file(pr, &cleaned, self.roots.len() > 1, private_guard)?
-            {
+            if let Some(found) = check_contained_file(pr, &cleaned, self.roots.len() > 1, guard)? {
                 return Ok(found);
             }
         }
@@ -892,23 +994,31 @@ impl ProjectContext {
     }
 }
 
-fn is_private_chamber_path(resolved: &Path, private_chamber_root: Option<&Path>) -> bool {
-    let Some(chamber_root) = private_chamber_root else {
+fn is_blocked_chamber_path(resolved: &Path, guard: Option<ChamberFileGuard<'_>>) -> bool {
+    let Some(guard) = guard else {
         return false;
     };
-    let Ok(rel) = resolved.strip_prefix(chamber_root) else {
+    let Ok(rel) = resolved.strip_prefix(guard.chamber_root) else {
         return false;
     };
     let Some(first) = rel.components().next().and_then(|c| c.as_os_str().to_str()) else {
         return false;
     };
-    PRIVATE_CHAMBER_TOP_LEVEL.contains(&first.to_ascii_lowercase().as_str())
+    let lower = first.to_ascii_lowercase();
+    if guard.block_private_docs && PRIVATE_CHAMBER_TOP_LEVEL.contains(&lower.as_str()) {
+        return true;
+    }
+    if guard.block_chamber_artifacts && VISITOR_EXCLUDED_CHAMBER_TOP_LEVEL.contains(&lower.as_str())
+    {
+        return true;
+    }
+    false
 }
 
 fn check_contained_dir(
     pr: &ProjectRoot,
     rel: &Path,
-    private_chamber_root: Option<&Path>,
+    guard: Option<ChamberFileGuard<'_>>,
 ) -> Option<PathBuf> {
     if is_secret_path(rel) {
         return None;
@@ -918,9 +1028,7 @@ fn check_contained_dir(
     if !resolved.starts_with(&pr.root) || !resolved.is_dir() {
         return None;
     }
-    if is_private_chamber_path(&resolved, private_chamber_root)
-        || is_inside_hub_config_dir(&resolved)
-    {
+    if is_blocked_chamber_path(&resolved, guard) || is_inside_hub_config_dir(&resolved) {
         return None;
     }
     let canonical_rel = resolved.strip_prefix(&pr.root).unwrap_or(rel);
@@ -937,7 +1045,7 @@ fn check_contained_file(
     pr: &ProjectRoot,
     rel: &Path,
     prefix_label: bool,
-    private_chamber_root: Option<&Path>,
+    guard: Option<ChamberFileGuard<'_>>,
 ) -> Result<Option<(String, PathBuf)>> {
     if rel.as_os_str().is_empty() {
         return Ok(None);
@@ -952,8 +1060,8 @@ fn check_contained_file(
     if !resolved.starts_with(&pr.root) {
         bail!("access denied: path escapes project directory");
     }
-    if is_private_chamber_path(&resolved, private_chamber_root) {
-        bail!("access denied: chamber document is owner-only");
+    if is_blocked_chamber_path(&resolved, guard) {
+        bail!("access denied: chamber document is not accessible at this permission level");
     }
     if is_inside_hub_config_dir(&resolved) {
         bail!("access denied: file is inside host hub configuration directory");
@@ -1220,7 +1328,7 @@ fn walk_tree_entries(
     start_dir: &Path,
     max_depth: usize,
     limit: usize,
-    private_chamber_root: Option<&Path>,
+    guard: Option<ChamberFileGuard<'_>>,
 ) -> Vec<String> {
     let mut out = Vec::new();
     for entry in make_walker(start_dir, Some(max_depth)).flatten() {
@@ -1238,7 +1346,7 @@ fn walk_tree_entries(
         }
         if let Ok(resolved) = entry.path().canonicalize() {
             if !resolved.starts_with(boundary_root)
-                || is_private_chamber_path(&resolved, private_chamber_root)
+                || is_blocked_chamber_path(&resolved, guard)
                 || is_inside_hub_config_dir(&resolved)
             {
                 continue;
@@ -1516,7 +1624,7 @@ mod tests {
         git(&repo, &["checkout", "work/fugu-next"]);
 
         let ctx = ProjectContext::with_project_dirs(chamber, "fugu".into(), vec![repo]);
-        let brief = ctx.build_hot_brief(true);
+        let brief = ctx.build_hot_brief(true, true);
         assert!(brief.contains("#### Git Snapshot"), "brief: {brief}");
         assert!(brief.contains("https://github.com/GiggleLiu/fugu.git"));
         assert!(!brief.contains("secret-token"));
@@ -1538,7 +1646,7 @@ mod tests {
 
         let ctx = ProjectContext::with_project_dirs(chamber.clone(), "fugu".into(), vec![chamber])
             .with_owner_access(false);
-        let guest_brief = ctx.build_hot_brief(false);
+        let guest_brief = ctx.build_hot_brief(false, true);
         assert!(!guest_brief.contains("Git Snapshot"));
         assert!(!guest_brief.contains("secret chamber commit"));
     }
