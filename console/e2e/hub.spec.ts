@@ -307,36 +307,32 @@ test('an owner mints a chamber-scoped invite link from the conversation header',
   expect(page.url()).not.toContain('ff'.repeat(16))
 })
 
-test('an owner launches a chamber from Controls and sees it working', async ({ page }) => {
+test('an owner manages status/todos from top status and flat settings from ⋯', async ({ page }) => {
   const hub = await mockHub(page, { role: 'owner' })
   await page.goto(`/#invite=${OWNER_TOKEN}`)
   await page.getByRole('button', { name: /autoresearch/ }).click()
-  await page.getByRole('button', { name: 'Chamber controls' }).click()
 
-  await expect(page.getByText('Stopped')).toBeVisible()
-  await page.getByRole('button', { name: 'Start' }).click()
+  // Tapping top status opens the unified Status + Todos/Calls/Feedback sheet directly.
+  await page.getByRole('button', { name: /autoresearch status/i }).click()
+  const statusSheet = page.locator('.sheet[role="dialog"]').last()
+  await expect(statusSheet).toContainText('Stopped')
+  await expect(statusSheet).toContainText('No todos in this chamber.')
+  await statusSheet.getByRole('button', { name: 'Start' }).click()
 
   await expect.poll(() => hub.actions).toEqual(['cham-a/start'])
   // The pill moves because the refetched status says so, not because we clicked.
-  await expect(page.getByText('Working')).toBeVisible()
+  await expect(statusSheet).toContainText('Working')
 
-  // Workspace now focuses on Todos + Calls + Feedback; Instructions and Diagnostics live under Settings.
-  await page.getByRole('button', { name: /Workspace/ }).click()
-  const workspace = page.locator('.sheet[role="dialog"]').last()
-  await expect(workspace).toContainText('No todos in this chamber.')
-  await workspace.getByRole('tab', { name: 'Calls' }).click()
-  await expect(workspace).toContainText('No recorded calls yet.')
-  await workspace.getByRole('tab', { name: 'Feedback' }).click()
-  await expect(workspace).toContainText('No visitor feedback yet.')
-  await workspace.getByRole('button', { name: 'Close' }).click()
+  await statusSheet.getByRole('tab', { name: 'Calls' }).click()
+  await expect(statusSheet).toContainText('No recorded calls yet.')
+  await statusSheet.getByRole('tab', { name: 'Feedback' }).click()
+  await expect(statusSheet).toContainText('No visitor feedback yet.')
+  await statusSheet.getByRole('button', { name: 'Close' }).click()
 
-  await page.getByRole('button', { name: /^Settings/ }).click()
+  // ⋯ opens flat top-level Chamber Settings directly (no nested Settings submenu, no AGENTS.md editor).
+  await page.getByRole('button', { name: 'Chamber settings' }).click()
   const settings = page.locator('.sheet[role="dialog"]').last()
-  await settings.getByRole('button', { name: /Instructions \(AGENTS\.md\)/ }).click()
-  const instructions = page.locator('.sheet[role="dialog"]').last()
-  await expect(instructions).toContainText('the plan')
-  await instructions.getByRole('button', { name: 'Close' }).click()
-
+  await expect(settings.getByRole('combobox', { name: 'Agent' })).toHaveValue('opencode')
   await settings.getByRole('button', { name: /Diagnostics \(agent\.log\)/ }).click()
   // The session number heads the log now, above the raw tail.
   await expect(page.getByText('Session #7')).toBeVisible()
@@ -364,10 +360,10 @@ test('an invited user sees no owner controls anywhere', async ({ page }) => {
   await mockHub(page, { role: 'invite' })
   await page.goto(`/#invite=${TOKEN}`)
 
-  // The invite lands in its one conversation. Header: chat only.
+  // The invite lands in its one conversation. Header: no owner actions.
   await expect(page.getByRole('heading', { name: /autoresearch/ })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Invite' })).toHaveCount(0)
-  await expect(page.getByRole('button', { name: 'Chamber controls' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Chamber settings' })).toHaveCount(0)
 
   // Projects list, one step back: '+' opens read-only guidance explaining how
   // to connect as Owner (with no chamber-creation controls), and Settings

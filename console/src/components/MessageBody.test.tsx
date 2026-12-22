@@ -124,6 +124,8 @@ describe('inline style filtering', () => {
       'position:relative;',
       'width:100%;padding:0 0.2em;',
       'transform:scale(-1);',
+      'border-style:solid;border-width:0.04em;',
+      'border-right-style:solid;color:#cc0000;',
     ]) {
       const out = sanitizeHtml(`<span style="${style}">x</span>`)
       expect(out, style).toContain(`style="${style.endsWith(';') ? style : style + ';'}"`)
@@ -744,5 +746,24 @@ describe('markdown chunk loading', () => {
     } finally {
       observeSpy.mockRestore()
     }
+  })
+
+  test('code blocks get a unified header with language + Copy and tables get a scroll wrapper', async () => {
+    const { container } = await renderBody(
+      {
+        source:
+          '```python\ndef energy(n: int):\n    return -13.6 / (n ** 2)\n```\n\n| State | Energy |\n| --- | --- |\n| 1s | -13.6 eV |',
+      },
+      '.code-header',
+    )
+    const header = container.querySelector('.code-block > .code-header')!
+    expect(header).not.toBeNull()
+    expect(header.querySelector('.code-language')?.textContent).toBe('python')
+    expect(header.querySelector('button.code-copy')?.textContent).toBe('Copy')
+    // Syntax highlight classes survive DOMPurify sanitization
+    expect(container.querySelector('.code-block pre code .tok-kw')).not.toBeNull()
+    expect(container.querySelector('.code-block pre code .tok-fn')).not.toBeNull()
+    // Table is wrapped cleanly in `.table-wrap`
+    expect(container.querySelector('.table-wrap > table')).not.toBeNull()
   })
 })

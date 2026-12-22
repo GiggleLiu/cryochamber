@@ -28,8 +28,6 @@ import {
   AlertCircle,
   ChevronDown,
   Close,
-  FileText,
-  FileTextOff,
   Layers,
   Message,
   Mic,
@@ -88,7 +86,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   const [maxSecs, setMaxSecs] = useState<number | null>(null)
   const [canAct, setCanAct] = useState(false)
   const [recorded, setRecorded] = useState(true)
-  const [recordingPending, setRecordingPending] = useState(false)
+  const [privateHistory, setPrivateHistory] = useState(false)
   const [audioPlaying, setAudioPlaying] = useState(false)
   const [showCaptions, setShowCaptions] = useState(true)
   const [captions, setCaptions] = useState<VoiceCaption[]>([])
@@ -114,6 +112,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   const sessionRef = useRef<VoiceSession | null>(null)
   const userHungUpRef = useRef(false)
   const hasErrorRef = useRef(false)
+  const privateHistoryRef = useRef(false)
   const cardsOpenRef = useRef(cardsOpen)
   cardsOpenRef.current = cardsOpen
   const stateRef = useRef({ noteOpen, cardsOpen, phase, error, notice, confirmEnd })
@@ -215,9 +214,10 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
     }
     userHungUpRef.current = false
     hasErrorRef.current = false
+    privateHistoryRef.current = false
     setMuted(false)
     setRecorded(true)
-    setRecordingPending(false)
+    setPrivateHistory(false)
     setPhase('connecting')
     setDetail({ key: 'call.preparingMic' })
     setStartedAtMs(null)
@@ -243,7 +243,8 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
         if (cancelled) return
         setCanAct(info.canAct)
         setRecorded(info.recorded)
-        setRecordingPending(false)
+        privateHistoryRef.current = info.privateHistory === true
+        setPrivateHistory(info.privateHistory === true)
         setMaxSecs(info.maxSecs)
         callStartedAt = Date.now()
         setStartedAtMs(callStartedAt)
@@ -281,19 +282,12 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
       onWarning: (msg) => {
         if (!cancelled) setWarning({ raw: msg })
       },
-      onRecordingChange: (next) => {
-        if (cancelled) return
-        setRecorded(next)
-        setWarning((prev) =>
-          prev && 'key' in prev && prev.key === 'call.recordingToggleFailed' ? null : prev,
-        )
-      },
       onError: (msg) => {
         if (cancelled) return
         hasErrorRef.current = true
         setError({ raw: msg })
       },
-      onSummaryReady: (messageId, reason) => {
+      onSummaryReady: (messageId, reason, summaryPrivate) => {
         if (cancelled) return
         freezeElapsed()
         session.dispose()
@@ -303,8 +297,15 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
         }
         setPhase('ended')
         const savedSummary = messageId !== ''
+        const isPrivate = summaryPrivate === true || privateHistoryRef.current
         if (isDurationLimitReason(reason) && !hasErrorRef.current) {
-          setNotice({ key: savedSummary ? 'call.timeLimitNotice' : 'call.timeLimitPrivate' })
+          setNotice({
+            key: savedSummary
+              ? isPrivate
+                ? 'call.timeLimitSavedPrivate'
+                : 'call.timeLimitNotice'
+              : 'call.timeLimitPrivate',
+          })
           return
         }
         // Unexpected server/provider disconnect: keep the overlay up with the
@@ -315,13 +316,17 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
             reason && reason !== 'client hangup'
               ? {
                   key: savedSummary
-                    ? 'call.disconnectedWithReason'
+                    ? isPrivate
+                      ? 'call.disconnectedSavedPrivateWithReason'
+                      : 'call.disconnectedWithReason'
                     : 'call.disconnectedPrivateWithReason',
                   vars: { reason },
                 }
               : {
                   key: savedSummary
-                    ? 'call.disconnectedUnexpected'
+                    ? isPrivate
+                      ? 'call.disconnectedSavedPrivateUnexpected'
+                      : 'call.disconnectedUnexpected'
                     : 'call.disconnectedPrivateUnexpected',
                 },
           )
@@ -413,28 +418,6 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
     const next = !muted
     setMuted(next)
     sessionRef.current?.setMuted(next)
-  }
-
-  async function toggleRecording() {
-    if (
-      !canAct ||
-      recordingPending ||
-      phase === 'connecting' ||
-      phase === 'ending' ||
-      phase === 'ended'
-    ) {
-      return
-    }
-    const next = !recorded
-    setRecordingPending(true)
-    try {
-      const res = await sessionRef.current?.setRecording(next)
-      if (!res || (!res.ok && res.reason !== 'cancelled')) {
-        setWarning({ key: 'call.recordingToggleFailed' })
-      }
-    } finally {
-      setRecordingPending(false)
-    }
   }
 
   function toggleCards() {
@@ -673,11 +656,15 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
           {statusText}
         </p>
 
-        {!recorded && startedAtMs !== null && phase !== 'ended' && !renderedError && !renderedNotice && (
-          <p className="call-private-note" role="status">
-            {canAct ? t('call.noSummaryNotice') : t('call.visitorPrivateNotice')}
-          </p>
-        )}
+        {(privateHistory || !recorded) &&
+          startedAtMs !== null &&
+          phase !== 'ended' &&
+          !renderedError &&
+          !renderedNotice && (
+            <p className="call-private-note" role="status">
+              {privateHistory ? t('call.visitorPrivateHistoryNotice') : t('call.visitorPrivateNotice')}
+            </p>
+          )}
 
         {renderedHandoffNote && (
           <div className="call-handoff-chip" role="status">
@@ -805,24 +792,6 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
         >
           <Message size={20} />
           <span>{t('call.note')}</span>
-        </button>
-
-        <button
-          type="button"
-          className={`call-ctrl-btn${!recorded ? ' is-active' : ''}`}
-          aria-label={recorded ? t('call.disableSummaryAria') : t('call.enableSummaryAria')}
-          aria-pressed={!recorded}
-          onClick={() => void toggleRecording()}
-          disabled={
-            !canAct ||
-            recordingPending ||
-            phase === 'connecting' ||
-            phase === 'ending' ||
-            phase === 'ended'
-          }
-        >
-          {recorded ? <FileText size={20} /> : <FileTextOff size={20} />}
-          <span>{recorded ? t('call.summary') : t('call.noSummary')}</span>
         </button>
 
         <button

@@ -3,9 +3,9 @@
 //!   `read_project_file`, `read_chamber_context`)
 //! - Web search (`web_search`) — pluggable Tavily / Brave / zero-key DuckDuckGo
 //! - Visual Companion cards (`show_card`)
-//! - Chamber agent delegation (`delegate_to_agent`, Collaborator/Owner only)
+//! - Unified chamber TODO scheduling & immediate worker wake (`add_todo`, Owner/Collaborator)
+//! - Private visitor feedback (`submit_feedback`, Discuss Visitor only)
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -44,7 +44,6 @@ pub struct ToolOutcome {
     pub cards: Vec<VisualCard>,
     pub cited_files: Vec<String>,
     pub cited_urls: Vec<(String, String)>,
-    pub delegated: Option<String>,
 }
 
 /// Build the function-calling tool list exposed to the voice model.
@@ -53,8 +52,10 @@ pub struct ToolOutcome {
 ///   `recent_messages` for owners, `todos` and `recent_messages` for
 ///   Collaborators, and is omitted entirely for Discuss-only `Visitor`
 ///   sessions so internal dev messages and TODOs never leak to casual guests.
-/// - `delegate_to_agent` is omitted entirely for `Visitor` sessions so the
-///   model never offers actions a visitor link cannot perform.
+/// - `add_todo` is the single action tool for Owners (immediate `"now"` or
+///   scheduled future `at`, plus `cryo-agent call` callbacks) and
+///   Collaborators (immediate `"now"` only, results posted in room Chat).
+///   Discuss `Visitor` sessions receive `submit_feedback` instead.
 pub fn tool_definitions(is_owner: bool, can_act: bool) -> Vec<ToolDef> {
     let chamber_ctx_tool = if is_owner {
         Some(ToolDef {
@@ -95,38 +96,46 @@ pub fn tool_definitions(is_owner: bool, can_act: bool) -> Vec<ToolDef> {
         None
     };
 
+    let files_scope_hint = if can_act {
+        "attached project codebase(s) and this chamber's shared chat attachments/reports (`chamber/...`, `attachments/...`, `reports/...`)"
+    } else {
+        "attached project codebase(s)"
+    };
     let mut tools = vec![
         ToolDef {
             name: "list_project_files".into(),
-            description: "List files and subdirectories in the attached project codebase(s)."
-                .into(),
+            description: format!("List files and subdirectories in the {files_scope_hint}."),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "dir": { "type": "string", "description": "Optional relative subdirectory path" },
+                    "dir": { "type": "string", "description": "Optional relative subdirectory path (e.g. 'src', 'chamber', 'attachments', 'reports')" },
                     "max_depth": { "type": "integer", "description": "Traversal depth (1-5, default 2)" }
                 }
             }),
         },
         ToolDef {
             name: "search_project".into(),
-            description: "Search for a symbol, keyword, or error string across the attached project files.".into(),
+            description: format!("Search for a symbol, keyword, or text string across the {files_scope_hint}."),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Case-insensitive search text" },
-                    "path_filter": { "type": "string", "description": "Optional substring filter on file paths (e.g. 'src/hub')" }
+                    "path_filter": { "type": "string", "description": "Optional substring filter on file paths (e.g. 'src/hub' or 'chamber/reports')" }
                 },
                 "required": ["query"]
             }),
         },
         ToolDef {
             name: "read_project_file".into(),
-            description: "Read a specific file (or line range) from the attached project codebase to answer technical questions accurately.".into(),
+            description: if can_act {
+                "Read a specific file (or line range) from the attached project codebase(s) OR from this chamber's chat attachments and generated reports (accepts relative paths like 'src/lib.rs', 'chamber/reports/report.typ', 'attachments/spec.md', or chat links like '/api/chambers/.../files/...').".into()
+            } else {
+                "Read a specific file (or line range) from the attached project codebase to answer technical questions accurately.".into()
+            },
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Relative file path inside the project, e.g. 'src/lib.rs' or 'Cargo.toml'" },
+                    "path": { "type": "string", "description": "Relative file path (e.g. 'src/lib.rs', 'Cargo.toml', 'attachments/spec.md', 'chamber/reports/report.typ') or chat file URL" },
                     "start_line": { "type": "integer", "description": "Optional 1-based start line" },
                     "end_line": { "type": "integer", "description": "Optional 1-based end line (max 200 lines per read)" }
                 },
@@ -167,40 +176,35 @@ pub fn tool_definitions(is_owner: bool, can_act: bool) -> Vec<ToolDef> {
     if is_owner && can_act {
         tools.push(ToolDef {
             name: "add_todo".into(),
-            description: "Record a scheduled TODO directly in this chamber's TODO list without immediately waking the full coding agent. Use this front-desk tool for reminders, scheduled follow-ups, or timed phone callbacks (include `cryo-agent call` in `text` when the owner wants a phone callback at that time).".into(),
+            description: "Queue work for the background Cryochamber engineer by adding a TODO to this chamber. Omit `at` or pass `\"now\"` to wake the running chamber immediately for deep work (reports, PDFs, coding, debugging, tests, analysis) — include in `text` to ring the owner via `cryo-agent call` when done (and post a summary in chat). Pass a future `at` time (`+1 minutes`, `+30 minutes`, `+2 hours`, or local ISO8601) for scheduled reminders or timed callbacks.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "text": {
                         "type": "string",
-                        "description": "Concrete actionable TODO description"
+                        "description": "Concrete actionable instruction for the chamber agent (include `cryo-agent call` when the owner should be called back upon completion or at the scheduled time)"
                     },
                     "at": {
                         "type": "string",
-                        "description": "Scheduled wake time: relative offset like '+1 minutes', '+30 minutes', '+2 hours', '+1 days', or local ISO8601 like '2026-12-14T15:00'"
+                        "description": "When to wake the chamber agent: 'now' (default when omitted — wakes the background engineer immediately), a relative offset like '+1 minutes', '+30 minutes', '+2 hours', '+1 days', or local ISO8601 like '2026-12-14T15:00'"
                     }
                 },
-                "required": ["text", "at"]
+                "required": ["text"]
             }),
         });
-    }
-
-    if can_act {
-        let delegate_desc = if is_owner {
-            "Escalate an immediate coding, debugging, test-running, or investigation task to the background Cryochamber engineer. The chamber agent wakes asynchronously, works on the task, posts its result into this room, and can proactively ring the owner via `cryo-agent call` when needed."
-        } else {
-            "Hand off a concrete coding, debugging, test-running, or scheduling task to the background Cryochamber agent. The task runs asynchronously and posts its result into this room."
-        };
+    } else if can_act {
         tools.push(ToolDef {
-            name: "delegate_to_agent".into(),
-            description: delegate_desc.into(),
+            name: "add_todo".into(),
+            description: "Queue an immediate task for the background Cryochamber agent by adding a TODO due now. The chamber agent wakes asynchronously, works on the task, and posts its result into this room's chat.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "summary": { "type": "string", "description": "Short 1-line title for the delegated task" },
-                    "instruction": { "type": "string", "description": "Detailed actionable instruction for the chamber agent" }
+                    "text": {
+                        "type": "string",
+                        "description": "Concrete actionable instruction for the background chamber agent"
+                    }
                 },
-                "required": ["summary", "instruction"]
+                "required": ["text"]
             }),
         });
     } else {
@@ -244,12 +248,11 @@ pub fn tool_status_label(name: &str, args_json: &str) -> String {
         "show_card" => "Preparing visual card…".into(),
         "add_todo" => "Adding TODO…".into(),
         "submit_feedback" => "Recording feedback…".into(),
-        "delegate_to_agent" => "Handing task to chamber agent…".into(),
         other => format!("Running {other}…"),
     }
 }
 
-/// Tracks mutating blocking workers (`add_todo`, `delegate_to_agent`)
+/// Tracks mutating blocking workers (`add_todo`, `submit_feedback`)
 /// independently of their enclosing async tool tasks so session teardown can
 /// cancel unstarted commits, drain workers already in their commit phase, and
 /// capture every committed mutation in the call record (Round 78 P2-12, P2-13).
@@ -297,12 +300,12 @@ impl VoiceMutationTracker {
 pub struct ToolExecCtx {
     pub chamber_id: String,
     /// Open chamber directory pin captured when the voice call started so
-    /// active voice tools (`delegate_to_chamber`, `add_todo`) never recreate a
+    /// active voice tools (`add_todo`, `submit_feedback`) never recreate a
     /// deleted chamber or write into a recreated same-name replacement
     /// (Round 65 P2-5).
     pub chamber_dir_pin: Option<crate::lifecycle::ChamberDirPin>,
     /// Chamber reset generation observed when the call started. Verified under
-    /// `chamber_reset_lock` before delegating into the chamber inbox.
+    /// `chamber_reset_lock` before committing voice mutations.
     pub chamber_generation: String,
     pub caller_name: String,
     pub call_id: String,
@@ -311,17 +314,14 @@ pub struct ToolExecCtx {
     /// Authenticated role for rate limiting (`None` in loopback open mode).
     pub auth_role: Option<Role>,
     /// Live auth store + bearer token for re-authorizing mutating tools right
-    /// before writing so a revoked credential cannot delegate work.
+    /// before writing so a revoked credential cannot queue work.
     pub auth_ctx: Option<Arc<crate::hub::auth::AuthCtx>>,
     pub bearer: Option<String>,
-    /// Records delegated task summaries immediately upon inbox write so a
-    /// hang-up during a parallel tool batch never loses delegated work.
-    pub delegated_log: Arc<Mutex<Vec<String>>>,
-    /// Records newly scheduled TODOs immediately upon persistence so the
+    /// Records newly created TODOs immediately upon persistence so the
     /// post-call summary and transcript always list them explicitly.
     pub created_todos_log: Arc<Mutex<Vec<CreatedTodo>>>,
     /// Tracks mutating blocking tool workers across async task cancellation so
-    /// teardown never drops a committed TODO or delegation (Round 78 P2-12/13).
+    /// teardown never drops a committed TODO or feedback item (Round 78 P2-12/13).
     pub mutation_tracker: Arc<VoiceMutationTracker>,
     pub project: Arc<ProjectContext>,
     pub search: SearchConfig,
@@ -542,26 +542,33 @@ pub async fn execute_tool_with_ipc_timeout(
                             }
                             "recent_messages" | "messages" | "history" => {
                                 let msgs = db.list_messages(&cid, Some(20))?;
-                                let lines: Vec<String> = msgs
-                                    .into_iter()
-                                    .filter(|m| {
-                                        is_owner
-                                            || m.kind
-                                                != crate::db::messages::MessageKind::CallRequest
-                                    })
-                                    .map(|m| {
-                                        format!(
-                                            "[{}] {}: {}",
-                                            m.created_at,
-                                            m.from_name,
-                                            truncate_chars(m.body.trim(), 400)
-                                        )
-                                    })
-                                    .collect();
-                                if lines.is_empty() {
+                                let mut selected = Vec::new();
+                                let mut total_chars = 0usize;
+                                const BUDGET: usize = 10_000;
+                                for m in msgs.into_iter().rev() {
+                                    if !is_owner
+                                        && m.kind == crate::db::messages::MessageKind::CallRequest
+                                    {
+                                        continue;
+                                    }
+                                    let entry = format!(
+                                        "[{}] {}: {}",
+                                        m.created_at,
+                                        m.from_name,
+                                        truncate_chars(m.body.trim(), 2_000)
+                                    );
+                                    let len = entry.chars().count() + 1;
+                                    if !selected.is_empty() && total_chars + len > BUDGET {
+                                        break;
+                                    }
+                                    total_chars += len;
+                                    selected.push(entry);
+                                }
+                                selected.reverse();
+                                if selected.is_empty() {
                                     "No recent messages in this room.".into()
                                 } else {
-                                    truncate_chars(&lines.join("\n"), 8_000)
+                                    selected.join("\n")
                                 }
                             }
                             other => format!("Unknown chamber context kind '{other}'."),
@@ -696,21 +703,28 @@ pub async fn execute_tool_with_ipc_timeout(
             }
         }
         "add_todo" => {
-            if !(ctx.is_owner && ctx.can_act) {
+            if !ctx.can_act {
                 return ToolOutcome {
-                    output: "Permission denied: only the room owner can add chamber TODOs.".into(),
+                    output: "Permission denied: this invite link is discuss-only and cannot add chamber TODOs.".into(),
                     ..Default::default()
                 };
             }
             if let (Some(ref auth_ctx), Some(ref bearer)) = (&ctx.auth_ctx, &ctx.bearer) {
-                match auth_ctx.resolve(bearer) {
-                    Some(Role::Owner) => {}
-                    _ => {
-                        return ToolOutcome {
-                            output: "Permission denied: access token was revoked.".into(),
-                            ..Default::default()
-                        };
+                let authorized = match auth_ctx.resolve(bearer) {
+                    Some(Role::Owner) => true,
+                    Some(Role::Invite {
+                        chambers, access, ..
+                    }) if !ctx.is_owner => {
+                        access.can_act()
+                            && crate::hub::auth::scope_covers(&chambers, &ctx.chamber_id)
                     }
+                    _ => false,
+                };
+                if !authorized {
+                    return ToolOutcome {
+                        output: "Permission denied: access token was revoked.".into(),
+                        ..Default::default()
+                    };
                 }
             }
             let raw_text = args
@@ -724,22 +738,34 @@ pub async fn execute_tool_with_ipc_timeout(
                     ..Default::default()
                 };
             }
-            let text = truncate_chars(raw_text, 500);
-            let raw_at = args.get("at").and_then(Value::as_str).unwrap_or("").trim();
-            if raw_at.is_empty() {
+            const MAX_TODO_CHARS: usize = 4_000;
+            if raw_text.chars().count() > MAX_TODO_CHARS {
                 return ToolOutcome {
-                    output: "Error: `at` time is required (e.g. '+1 minutes', '+2 hours', or '2026-12-14T15:00').".into(),
+                    output: format!(
+                        "Error: TODO text exceeds {MAX_TODO_CHARS}-character limit; summarize concisely while preserving requirements and retry add_todo."
+                    ),
                     ..Default::default()
                 };
             }
+            let text = raw_text.to_string();
             let now = chrono::Local::now().naive_local();
-            let normalized_at = match crate::todo::normalize_wake_input(raw_at, now) {
-                Ok(ts) => ts,
-                Err(err) => {
-                    return ToolOutcome {
-                        output: format!("Invalid `at` time: {err}"),
-                        ..Default::default()
-                    };
+            let (normalized_at, is_immediate) = if !ctx.is_owner {
+                // Collaborators always queue immediate work (`now`) without arbitrary future scheduling.
+                (now.format("%Y-%m-%dT%H:%M").to_string(), true)
+            } else {
+                let raw_at = args.get("at").and_then(Value::as_str).unwrap_or("").trim();
+                if raw_at.is_empty() || raw_at.eq_ignore_ascii_case("now") {
+                    (now.format("%Y-%m-%dT%H:%M").to_string(), true)
+                } else {
+                    match crate::todo::normalize_wake_input(raw_at, now) {
+                        Ok(ts) => (ts, false),
+                        Err(err) => {
+                            return ToolOutcome {
+                                output: format!("Invalid `at` time: {err}"),
+                                ..Default::default()
+                            };
+                        }
+                    }
                 }
             };
             if ctx
@@ -825,20 +851,33 @@ pub async fn execute_tool_with_ipc_timeout(
                     .unwrap_or_else(|_| Err("Voice call ended before TODO was saved.".into()))
                 {
                     Ok((id, effective_at, running)) => {
+                        let short_id = &ctx.call_id[..ctx.call_id.len().min(8)];
+                        eprintln!(
+                            "[voice:{short_id}] tool=add_todo chamber={} seq=#{id} at={effective_at} immediate={is_immediate} running={running}",
+                            ctx.chamber_id
+                        );
                         let card = VisualCard {
                             id: uuid::Uuid::new_v4().to_string(),
                             kind: "delegated".into(),
-                            title: format!("TODO #{id} ({effective_at})"),
+                            title: if is_immediate {
+                                format!("TODO #{id} (now)")
+                            } else {
+                                format!("TODO #{id} ({effective_at})")
+                            },
                             body: text,
                             source: None,
                         };
-                        let detail = if running {
+                        let detail = if running && is_immediate {
+                            format!(
+                                "Added TODO #{id} (due now at {effective_at}) and woke the running chamber agent immediately."
+                            )
+                        } else if running {
                             format!(
                                 "Added TODO #{id} scheduled for {effective_at}. The running chamber updated its wake schedule automatically."
                             )
                         } else {
                             format!(
-                                "Added TODO #{id} scheduled for {effective_at}. Note: the chamber is currently stopped, so it will run once started."
+                                "Added TODO #{id} ({effective_at}). Note: the chamber is currently stopped, so it will run once started."
                             )
                         };
                         ToolOutcome {
@@ -900,20 +939,33 @@ pub async fn execute_tool_with_ipc_timeout(
 
             match add_res {
                 Ok((id, via_daemon)) => {
+                    let short_id = &ctx.call_id[..ctx.call_id.len().min(8)];
+                    eprintln!(
+                        "[voice:{short_id}] tool=add_todo chamber={} seq=#{id} at={normalized_at} immediate={is_immediate} running={via_daemon}",
+                        ctx.chamber_id
+                    );
                     let card = VisualCard {
                         id: uuid::Uuid::new_v4().to_string(),
                         kind: "delegated".into(),
-                        title: format!("TODO #{id} ({normalized_at})"),
+                        title: if is_immediate {
+                            format!("TODO #{id} (now)")
+                        } else {
+                            format!("TODO #{id} ({normalized_at})")
+                        },
                         body: text.clone(),
                         source: None,
                     };
-                    let detail = if via_daemon {
+                    let detail = if via_daemon && is_immediate {
+                        format!(
+                            "Added TODO #{id} (due now at {normalized_at}) and woke the running chamber agent immediately."
+                        )
+                    } else if via_daemon {
                         format!(
                             "Added TODO #{id} scheduled for {normalized_at}. The running chamber daemon updated its wake schedule automatically."
                         )
                     } else {
                         format!(
-                            "Added TODO #{id} scheduled for {normalized_at}. Note: the chamber daemon is currently stopped, so it will run once the chamber is started."
+                            "Added TODO #{id} ({normalized_at}). Note: the chamber daemon is currently stopped, so it will run once the chamber is started."
                         )
                     };
                     ToolOutcome {
@@ -931,7 +983,7 @@ pub async fn execute_tool_with_ipc_timeout(
         "submit_feedback" => {
             // Hard server-side role gate matching `tool_definitions` and the
             // documented Discuss-only contract: Owners and Collaborators use
-            // `add_todo` / `delegate_to_agent`, never `submit_feedback`.
+            // `add_todo`, never `submit_feedback`.
             if ctx.can_act {
                 return ToolOutcome {
                     output: "Permission denied: submit_feedback is only available on discuss-only visitor links.".into(),
@@ -1115,220 +1167,6 @@ pub async fn execute_tool_with_ipc_timeout(
                 }
                 Err(err) => ToolOutcome {
                     output: format!("Failed to record feedback: {err}"),
-                    ..Default::default()
-                },
-            }
-        }
-        "delegate_to_agent" => {
-            // Hard server-side permission gate — never trust the model alone,
-            // and re-check live token revocation before committing inbox work.
-            if !ctx.can_act {
-                return ToolOutcome {
-                    output: "Permission denied: this invite link is discuss-only and cannot trigger chamber agent actions.".into(),
-                    ..Default::default()
-                };
-            }
-            if let (Some(ref auth_ctx), Some(ref bearer)) = (&ctx.auth_ctx, &ctx.bearer) {
-                match auth_ctx.resolve(bearer) {
-                    Some(live_role) if live_role.can_act() => {}
-                    _ => {
-                        return ToolOutcome {
-                            output: "Permission denied: access token was revoked.".into(),
-                            ..Default::default()
-                        };
-                    }
-                }
-            }
-            let summary = args
-                .get("summary")
-                .and_then(Value::as_str)
-                .unwrap_or("Voice call task")
-                .trim()
-                .to_string();
-            let instruction = args
-                .get("instruction")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if instruction.is_empty() {
-                return ToolOutcome {
-                    output: "Error: instruction is empty".into(),
-                    ..Default::default()
-                };
-            }
-            if ctx
-                .app
-                .write_limiter
-                .refuse(ctx.auth_role.as_ref())
-                .is_some()
-            {
-                return ToolOutcome {
-                    output: "Rate limit reached: too many messages or delegated tasks were sent recently. Wait a moment before delegating another task.".into(),
-                    ..Default::default()
-                };
-            }
-            if let Some(v2) = ctx.app.v2() {
-                let Ok(expected_gen) = ctx.chamber_generation.parse::<u64>() else {
-                    return ToolOutcome {
-                        output: "Failed to delegate task: invalid chamber generation.".into(),
-                        ..Default::default()
-                    };
-                };
-                let cid = ctx.chamber_id.clone();
-                let caller = ctx.caller_name.clone();
-                let body = format!(
-                    "[Voice call {} — {}]\n\n{}",
-                    ctx.call_id, summary, instruction
-                );
-                let summary_for_worker = summary.clone();
-                let delegated_log = Arc::clone(&ctx.delegated_log);
-                let tracker = Arc::clone(&ctx.mutation_tracker);
-                let v2_worker = Arc::clone(&v2);
-                let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-                let worker = tokio::spawn(async move {
-                    if tracker.is_cancelled() {
-                        let _ = done_tx
-                            .send(Err("Voice call ended before task could be queued.".into()));
-                        return;
-                    }
-                    let cid_db = cid.clone();
-                    let res = v2_worker
-                        .db
-                        .run_blocking(move |db| {
-                            let mut msg =
-                                crate::db::messages::NewMessage::inbound(&cid_db, &caller, &body);
-                            msg.subject = summary_for_worker.clone();
-                            db.insert_message_if_generation(&msg, expected_gen)
-                        })
-                        .await;
-                    match res {
-                        Ok(saved) => {
-                            delegated_log
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .push(saved.subject);
-                            v2_worker.supervisor.events().emit(
-                                crate::supervisor::HubEvent::MessageAdded {
-                                    chamber_id: cid.clone(),
-                                    message_id: saved.id,
-                                    direction: crate::db::messages::MessageDirection::In,
-                                },
-                            );
-                            v2_worker.supervisor.wake_chamber(&cid).await;
-                            let _ = done_tx.send(Ok(()));
-                        }
-                        Err(err) => {
-                            let _ = done_tx.send(Err(format!("Failed to delegate task: {err}")));
-                        }
-                    }
-                });
-                ctx.mutation_tracker.track(worker);
-                return match done_rx
-                    .await
-                    .unwrap_or_else(|_| Err("Voice call ended before task could be queued.".into()))
-                {
-                    Ok(()) => {
-                        let card = VisualCard {
-                            id: uuid::Uuid::new_v4().to_string(),
-                            kind: "delegated".into(),
-                            title: format!("Delegated: {summary}"),
-                            body: instruction,
-                            source: None,
-                        };
-                        ToolOutcome {
-                            output: format!(
-                                "Task \"{summary}\" handed to the chamber agent. It will run asynchronously and post its reply in this room."
-                            ),
-                            cards: vec![card],
-                            delegated: Some(summary),
-                            ..Default::default()
-                        }
-                    }
-                    Err(msg) => ToolOutcome {
-                        output: msg,
-                        ..Default::default()
-                    },
-                };
-            }
-
-            // Offload blocking lock acquisition, validation, pinned mailbox
-            // publication, and delegated_log accounting to a tracked blocking
-            // worker so Tokio async workers never stall on `.reset.lock` and
-            // session teardown drains any committed delegation cleanly
-            // (Round 78 P2-12, P2-13).
-            let chamber_dir = ctx.project.chamber_dir.clone();
-            let dir_pin = ctx.chamber_dir_pin.clone();
-            let expected_gen = ctx.chamber_generation.clone();
-            let caller_name = ctx.caller_name.clone();
-            let call_id = ctx.call_id.clone();
-            let chamber_id = ctx.chamber_id.clone();
-            let summary_clone = summary.clone();
-            let instruction_clone = instruction.clone();
-            let delegated_log = Arc::clone(&ctx.delegated_log);
-            let app_tx = ctx.app.tx.clone();
-            let tracker = Arc::clone(&ctx.mutation_tracker);
-            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-            let worker = tokio::task::spawn_blocking(move || {
-                let res = delegate_to_chamber_blocking(
-                    &chamber_dir,
-                    dir_pin.as_ref(),
-                    &expected_gen,
-                    &caller_name,
-                    &call_id,
-                    &summary_clone,
-                    &instruction_clone,
-                    || tracker.is_cancelled(),
-                );
-                if let Ok((written, msg)) = &res {
-                    delegated_log
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .push(summary_clone);
-                    let id = crate::chamber_status::message_id_for_path("inbox", written);
-                    let _ = app_tx.send(SseEvent::NewMessage {
-                        id,
-                        chamber_id,
-                        direction: "inbox".into(),
-                        from: msg.from.clone(),
-                        subject: msg.subject.clone(),
-                        body: msg.body.clone(),
-                        timestamp: msg.timestamp.format("%Y-%m-%dT%H:%M:%S").to_string(),
-                        is_question: false,
-                        thread_id: None,
-                        shared_from: None,
-                        kind: None,
-                        call_meta: None,
-                        call_request: None,
-                    });
-                }
-                let _ = done_tx.send(res.map(|_| ()));
-            });
-            ctx.mutation_tracker.track(worker);
-            let delegate_res = done_rx
-                .await
-                .unwrap_or_else(|_| Err("Voice call ended before task could be queued.".into()));
-
-            match delegate_res {
-                Ok(()) => {
-                    let card = VisualCard {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        kind: "delegated".into(),
-                        title: format!("Queued for agent: {summary}"),
-                        body: instruction.clone(),
-                        source: None,
-                    };
-                    ToolOutcome {
-                        output: format!(
-                            "Task queued in chamber inbox (subject: \"{summary}\"). The chamber daemon will run it asynchronously and post the result back into this room."
-                        ),
-                        cards: vec![card],
-                        delegated: Some(summary),
-                        ..Default::default()
-                    }
-                }
-                Err(msg) => ToolOutcome {
-                    output: msg,
                     ..Default::default()
                 },
             }
@@ -1622,22 +1460,6 @@ enum TodoReceiptLookup {
     InspectionFailed(anyhow::Error),
 }
 
-/// Scan `messages/inbox/` and `messages/inbox/archive/` through `MessageStore`
-/// anchored to `dir_pin` for a voice delegation carrying `voice_op_id` so
-/// post-publish sync errors never drop an already-visible delegation from
-/// `delegated_log` (Round 79 P2-11, Round 80 P3-1).
-fn find_delegated_message_by_op_id_in_pin(
-    dir_pin: &crate::lifecycle::ChamberDirPin,
-    op_id: &str,
-) -> anyhow::Result<Option<std::path::PathBuf>> {
-    crate::channel::MessageStore::find_inbox_receipt_in_pin(
-        dir_pin,
-        crate::persistence::MAX_CONFIG_FILE_BYTES,
-        Some(|box_pin: &crate::lifecycle::ChamberDirPin| box_pin.sync_dir()),
-        |msg| msg.metadata.get("voice_op_id").map(String::as_str) == Some(op_id),
-    )
-}
-
 /// Complete any pending interrupted reset before acquiring `.reset.lock` for a
 /// voice tool mutation, respecting session cancellation and the bounded timeout.
 fn complete_interrupted_reset_for_voice_mutation(
@@ -1808,69 +1630,6 @@ fn record_voice_feedback_blocking(
     )?;
     active_pin.verify("after recording voice feedback")?;
     Ok(item)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn delegate_to_chamber_blocking(
-    chamber_dir: &std::path::Path,
-    dir_pin: Option<&crate::lifecycle::ChamberDirPin>,
-    expected_generation: &str,
-    caller_name: &str,
-    call_id: &str,
-    summary: &str,
-    instruction: &str,
-    is_cancelled: impl Fn() -> bool,
-) -> Result<(std::path::PathBuf, crate::message::Message), String> {
-    if is_cancelled() {
-        return Err("Voice call ended before task could be queued.".into());
-    }
-    complete_interrupted_reset_for_voice_mutation(
-        chamber_dir,
-        dir_pin,
-        "before delegating voice task",
-        "delegate task",
-        &is_cancelled,
-    )
-    .map_err(|err| format!("{err}"))?;
-    let (_reset_lock, pinned) = acquire_voice_chamber_reset_lock(
-        chamber_dir,
-        dir_pin,
-        expected_generation,
-        "under reset lock delegating voice task",
-        "delegate task",
-        &is_cancelled,
-    )
-    .map_err(|err| format!("Failed to lock chamber for task delegation: {err}"))?;
-    let op_id = uuid::Uuid::new_v4().simple().to_string();
-    let mut metadata = BTreeMap::new();
-    metadata.insert("origin".into(), "voice_call".into());
-    metadata.insert("call_id".into(), call_id.to_string());
-    metadata.insert("voice_op_id".into(), op_id.clone());
-    let msg = crate::message::Message {
-        from: caller_name.to_string(),
-        subject: summary.to_string(),
-        body: instruction.to_string(),
-        timestamp: chrono::Local::now().naive_local(),
-        metadata,
-        is_question: false,
-    };
-    if is_cancelled() {
-        return Err("Voice call ended before task could be queued.".into());
-    }
-    // Write strictly through `MessageStore` anchored to the retained directory
-    // FD; on post-publish sync errors reconcile by `voice_op_id` through
-    // `MessageStore::find_inbox_receipt_in_pin` so a committed delegation is
-    // never omitted from `delegated_log` (Round 68 P2-16, Round 79 P2-11,
-    // Round 80 P3-1).
-    match crate::channel::MessageStore::write_inbox_in_pin(&pinned, &msg) {
-        Ok(written) => Ok((written, msg)),
-        Err(err) => {
-            if let Ok(Some(found)) = find_delegated_message_by_op_id_in_pin(&pinned, &op_id) {
-                return Ok((found, msg));
-            }
-            Err(format!("Failed to queue task for chamber agent: {err}"))
-        }
-    }
 }
 
 fn add_chamber_todo(

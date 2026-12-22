@@ -5,6 +5,7 @@ import { Sheet } from './Sheet'
 
 export interface TranscriptState {
   caller?: string
+  isSelf?: boolean
   title?: string
   body: string | null
   error: UiMessage | null
@@ -22,8 +23,9 @@ export function TranscriptSheet({
   onClose: () => void
 }) {
   const { locale, t } = useI18n()
-  const title =
-    transcript.caller !== undefined
+  const title = transcript.isSelf
+    ? t('callCard.voiceCall')
+    : transcript.caller !== undefined
       ? t('callCard.callWith', { caller: transcript.caller })
       : (transcript.title ?? t('transcript.label'))
   const errorText = renderUiMessage(transcript.error, locale)

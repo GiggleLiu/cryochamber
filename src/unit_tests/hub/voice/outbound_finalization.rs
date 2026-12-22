@@ -1264,7 +1264,6 @@ async fn round83_p2_5_deferred_voice_summary_retries_contended_config_and_is_ide
         }],
         cited_files: vec![],
         cited_urls: vec![],
-        delegated_tasks: vec![],
         created_todos: vec![],
         call_request_id: None,
         call_request_subject: None,
@@ -1483,7 +1482,6 @@ async fn round84_p2_5_p2_6_p2_7_summary_pin_error_outbox_receipt_and_reuse_sync(
             }],
             cited_files: vec![],
             cited_urls: vec![],
-            delegated_tasks: vec![],
             created_todos: vec![],
             call_request_id: None,
             call_request_subject: None,
@@ -2167,7 +2165,6 @@ async fn round85_p2_9_p2_10_p2_11_p2_13_p2_14_receipts_cas_archive_and_push_supp
             }],
             cited_files: vec![],
             cited_urls: vec![],
-            delegated_tasks: vec![],
             created_todos: vec![],
             call_request_id: None,
             call_request_subject: None,
@@ -2189,9 +2186,13 @@ async fn round85_p2_9_p2_10_p2_11_p2_13_p2_14_receipts_cas_archive_and_push_supp
         let app = Arc::new(AppState::local_only(ws.path().to_path_buf()));
 
         let mut rec = make_record(&canon, &pin, &gen, "call-r85-p2-9-oversized-full-id");
-        // > 1.2 MiB of delegated tasks would previously exceed 1 MiB summary receipt limit.
-        rec.delegated_tasks = (0..120)
-            .map(|i| format!("task-{i}: {}", "x".repeat(11_000)))
+        // > 1.2 MiB of created TODOs would previously exceed 1 MiB summary receipt limit.
+        rec.created_todos = (0..120)
+            .map(|i| crate::hub::voice::summary::CreatedTodo {
+                id: i + 1,
+                at: "2026-06-01T12:00".into(),
+                text: format!("task-{i}: {}", "x".repeat(11_000)),
+            })
             .collect();
         // > 4.2 MiB transcript with CJK characters spanning the 8 KiB prefix boundary.
         rec.turns = vec![crate::hub::voice::summary::TranscriptTurn {

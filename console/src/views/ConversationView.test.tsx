@@ -195,27 +195,30 @@ describe('WeChat-style chat bubbles', () => {
     expect(labels[0].textContent).toBe('Agent')
   })
 
-  test('avatar shows the sender\'s first character uppercased', async () => {
+  test('avatar shows non-self senders\' first character uppercased and omits redundant self avatar', async () => {
     const client = fakeClient({
       getMessages: vi.fn(async () => [
         makeMsg(1, { sender: 'ada lovelace' }),
         makeMsg(2, { sender: 'me@b.c' }),
-        makeMsg(3, { sender: 'Another' }),
+        makeMsg(3, { sender: 'ada lovelace' }),
+        makeMsg(4, { sender: 'bob' }),
       ]),
     })
     useAppStore.setState({ client })
     const { container } = render(<ConversationView chamberId="cham-a" />)
     await screen.findByText('msg-1')
     const avatars = container.querySelectorAll('.avatar')
+    // Non-self senders keep avatars so collaborators & agents stay distinguishable;
+    // own right-aligned messages omit the redundant self avatar.
     expect(avatars).toHaveLength(3)
     expect(avatars[0].textContent).toBe('A')
-    // The hub's sender string is the whole identity now: 'me@b.c' initials 'M'.
-    expect(avatars[1].textContent).toBe('M')
-    // deterministic per-sender colour: msg-1 and msg-3 share the sender 'Agent'
-    expect((avatars[2] as HTMLElement).style.backgroundColor).toBe(
+    expect(avatars[1].textContent).toBe('A')
+    expect(avatars[2].textContent).toBe('B')
+    // deterministic per-sender colour: msg-1 and msg-3 share sender 'ada lovelace'
+    expect((avatars[1] as HTMLElement).style.backgroundColor).toBe(
       (avatars[0] as HTMLElement).style.backgroundColor,
     )
-    expect((avatars[1] as HTMLElement).style.backgroundColor).toMatch(/^rgb\(/)
+    expect((avatars[2] as HTMLElement).style.backgroundColor).toMatch(/^rgb\(/)
   })
 
   test('renders a time pill before the first message and before gaps of 300s+', async () => {
@@ -405,8 +408,8 @@ describe('message grouping and layout', () => {
     expect(rows[2].className).not.toContain('msg-grouped')
     expect(container.querySelectorAll('.sender-label')).toHaveLength(1)
     expect(container.querySelectorAll('.avatar-hidden')).toHaveLength(1)
-    // Every row still carries an avatar element, hidden or not.
-    expect(container.querySelectorAll('.avatar')).toHaveLength(3)
+    // Non-self rows carry an avatar element (hidden on grouped follow-ups); self omits it.
+    expect(container.querySelectorAll('.avatar')).toHaveLength(2)
   })
 
   test('a time gap starts a new turn even for the same sender', async () => {
@@ -618,26 +621,17 @@ test('the visible cut starts a group and keeps grouping correct across revealed 
   expect(container.querySelectorAll('.time-pill')).toHaveLength(1)
 })
 
-describe('the asleep banner', () => {
+describe('the stopped-chamber banner', () => {
   function setChamber(extra: Partial<Chamber>) {
     useAppStore.setState({ client: fakeClient(), chambers: [chamber(extra)] })
   }
 
-  test('a sleeping agent in a running chamber says so, composer stays usable', async () => {
-    setChamber({ running: true, agentRunning: false })
-    render(<ConversationView chamberId="cham-a" />)
-    const note = await screen.findByRole('status')
-    expect(note).toHaveTextContent('Agent is asleep — messages will be read at the next wake')
-    expect(note).not.toHaveTextContent('·')
-    expect(screen.getByRole('textbox')).toBeEnabled()
-  })
-
-  test('a scheduled wake is named', async () => {
+  test('a sleeping agent in a running chamber shows no delay banner since messages wake it immediately', async () => {
     setChamber({ running: true, agentRunning: false, nextWakeDisplay: 'in 2 h' })
     render(<ConversationView chamberId="cham-a" />)
-    expect(await screen.findByRole('status')).toHaveTextContent(
-      'Agent is asleep — messages will be read at the next wake · in 2 h',
-    )
+    await screen.findByText('msg-1')
+    expect(screen.queryByRole('status')).toBeNull()
+    expect(screen.getByRole('textbox')).toBeEnabled()
   })
 
   test('a stopped chamber says so — and never shows a (stale) next wake', async () => {
@@ -680,11 +674,9 @@ describe('liveness in the header', () => {
     render(<ConversationView chamberId="cham-a" />)
     const dot = await screen.findByLabelText(label)
     expect(dot).toHaveClass(cls)
-    // Beside the name, in the same heading — the glance that replaces opening
-    // the controls sheet to read a status.
+    // Beside the name, inside the heading — the glance that opens status & todos.
     const heading = screen.getByRole('heading', { name: /alpha/ })
     expect(heading).toContainElement(dot)
-    expect(heading.firstElementChild).toBe(dot)
   })
 
   test('a stopped chamber is dotted too, in its own state', async () => {
@@ -818,7 +810,7 @@ describe('owner header actions', () => {
     expect(screen.queryByRole('button', { name: 'Invite' })).toBeNull()
   })
 
-  test('an owner gets a Controls button that opens the controls sheet', async () => {
+  test('an owner gets a Settings button that opens the chamber settings sheet', async () => {
     // What the sheet reads is covered in ControlsSheet.test.tsx; this fake
     // answers its status call with nothing worth reading, so only the button
     // mounting the sheet is under test here.
@@ -828,15 +820,15 @@ describe('owner header actions', () => {
     })
     render(<ConversationView chamberId="cham-a" />)
     await screen.findByText('msg-1')
-    await userEvent.click(screen.getByRole('button', { name: 'Chamber controls' }))
-    expect(await screen.findByRole('dialog', { name: 'Chamber controls' })).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Chamber settings' }))
+    expect(await screen.findByRole('dialog', { name: 'Chamber settings' })).toBeInTheDocument()
   })
 
-  test('a guest is never shown the Controls button', async () => {
+  test('a guest is never shown the Settings button', async () => {
     useAppStore.setState({ client: fakeClient(), hubRole: 'invite' })
     render(<ConversationView chamberId="cham-a" />)
     await screen.findByText('msg-1')
-    expect(screen.queryByRole('button', { name: 'Chamber controls' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Chamber settings' })).toBeNull()
   })
 })
 

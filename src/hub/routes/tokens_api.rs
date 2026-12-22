@@ -45,6 +45,7 @@ pub async fn get_whoami(
     let capabilities = json!({
         "visitor_isolated": true,
         "collaborator_todos": true,
+        "visitor_call_history": app.v2().is_some(),
     });
     match role {
         Some(Extension(Role::Invite {

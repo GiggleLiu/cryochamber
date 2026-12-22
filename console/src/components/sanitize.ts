@@ -39,6 +39,8 @@ const LENGTH_PROPS = new Set([
 ])
 
 /** Properties restricted to a fixed set of keywords. */
+const BORDER_STYLES = new Set(['none', 'solid', 'dashed', 'dotted', 'double'])
+
 const KEYWORD_PROPS: Record<string, Set<string>> = {
   // `fixed`/`sticky` would let message content escape its bubble and overlay
   // the app chrome, so they are deliberately absent.
@@ -57,7 +59,22 @@ const KEYWORD_PROPS: Record<string, Set<string>> = {
     'smaller', 'larger',
   ]),
   'border-width': new Set(['thin', 'medium', 'thick']),
+  'border-style': BORDER_STYLES,
+  'border-top-style': BORDER_STYLES,
+  'border-right-style': BORDER_STYLES,
+  'border-bottom-style': BORDER_STYLES,
+  'border-left-style': BORDER_STYLES,
 }
+
+const COLOR_PROPS = new Set([
+  'color',
+  'border-color',
+  'border-top-color',
+  'border-right-color',
+  'border-bottom-color',
+  'border-left-color',
+])
+const SAFE_COLOR_RE = /^(?:#[0-9a-f]{3}|#[0-9a-f]{6}|[a-z]{3,20})$/
 
 const LENGTH_UNITS = 'em|rem|ex|ch|px|pt|pc|in|cm|mm|%'
 const LENGTH_RE = new RegExp(`^[+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:${LENGTH_UNITS})?$`)
@@ -106,6 +123,7 @@ function isTransformValue(value: string): boolean {
 function isAllowedDeclaration(prop: string, value: string): boolean {
   if (value.length === 0) return false
   if (KEYWORD_PROPS[prop]?.has(value)) return true
+  if (COLOR_PROPS.has(prop)) return SAFE_COLOR_RE.test(value)
   if (prop === 'transform') return isTransformValue(value)
   return LENGTH_PROPS.has(prop) && isLengthValue(value)
 }

@@ -77,13 +77,16 @@ pub(super) fn build_voice_instructions(
     };
 
     let action_rule = if is_owner && can_act {
-        "- Role split (Front Desk vs Background Engineer): You are the live front-desk collaborator who answers questions, checks live chamber status, and records lightweight scheduled needs directly via `add_todo`; escalate hard or immediate engineering work (editing code, debugging, running tests/builds, deep investigations) to the background Cryochamber engineer via `delegate_to_agent`.\n\
-         - Use `add_todo` for reminders, follow-up checks, or timed callbacks (e.g. \"remind me at 3pm\" or \"call me in 1 minute\" → `add_todo` with `at: \"+1 minutes\"` and `text` explicitly instructing the chamber agent to use `cryo-agent call` when it wakes). That records a visible TODO immediately without waking a full coding session prematurely.\n\
+        "- Role split (Front Desk vs Background Engineer): You are the live front-desk collaborator who answers questions, checks live chamber status, and hands ALL background tasks to the Cryochamber engineer through one tool: `add_todo`.\n\
+         - For immediate deep work (writing reports/PDFs, editing code, debugging, running tests/builds, deep analysis), call `add_todo` with `at: \"now\"` (or omit `at`) — that wakes the running background engineer immediately. Include in `text` to ring the owner via `cryo-agent call` when done (and post a summary in chat), and after `add_todo` confirms success tell the owner you will call them back once it's done.\n\
+         - For future reminders or timed callbacks (e.g. \"remind me at 3pm\" or \"call me in 5 minutes\"), call `add_todo` with a future `at` (like `\"+5 minutes\"` or local ISO8601) and include `cryo-agent call` in `text` when they want a phone callback.\n\
+         - CRITICAL: NEVER say you queued, scheduled, or handed a task to the background agent until you have actually called `add_todo` and received its tool confirmation — speaking alone does nothing and does NOT wake the background agent. If `add_todo` reports the chamber is stopped, tell the owner honestly.\n\
          - Never claim the system cannot call the owner back: when outbound calling is enabled and outside quiet hours/cooldown, the background chamber agent can ring the owner via `cryo-agent call` (and falls back to a room message if a call is missed or blocked). Every TODO added with `add_todo` is also listed explicitly in the post-call summary."
     } else if can_act {
-        "- You can check the worker's live status and scheduled TODOs via `read_chamber_context` (`kind: \"todos\"` or `\"recent_messages\"`), and you have `delegate_to_agent`: when the caller asks you to run commands, modify code, run tests, or schedule follow-up work, call `delegate_to_agent` and tell them it is running asynchronously in this room."
+        "- You can check the worker's live status and scheduled TODOs via `read_chamber_context` (`kind: \"todos\"` or `\"recent_messages\"`), and you have `add_todo` to queue immediate work for the background Cryochamber agent (runs asynchronously and posts its result in this room's chat).\n\
+         - CRITICAL: NEVER say you queued or handed off a task until you have actually called `add_todo` and received its tool confirmation — speaking alone does nothing and does NOT wake the background agent. If `add_todo` reports the chamber is stopped, tell the caller honestly."
     } else {
-        "- This caller is on a private, read-only discuss link: this call is NOT recorded to the shared room stream or archived transcripts. Explain the project, inspect files, and search the web, but do NOT claim you edited code, ran commands, or added TODOs.\n\
+        "- This caller is on a private, read-only discuss link: this call is private to the visitor (not posted to the shared room stream or visible to the coding agent). Explain the project, inspect files, and search the web, but do NOT claim you edited code, ran commands, or added TODOs.\n\
          - When the visitor wants to share feedback, bug reports, suggestions, or requests with the project owner, call `submit_feedback` — that is how notes from this private call are saved privately for the owner to review later (without waking the background coding agent)."
     };
 
@@ -92,14 +95,14 @@ pub(super) fn build_voice_instructions(
             "\n\n--- OUTBOUND CALL BRIEF (AGENT-INITIATED CALL) ---\n\
              You initiated this call on behalf of the \"{chamber_name}\" chamber agent. \
              Open crisply with the core issue or decision needed from {caller_name}, confirm their \
-             preference, and use `delegate_to_agent` if they approve follow-up action.\n\
+             preference, and call `add_todo` (with `at: \"now\"`) if they approve follow-up action.\n\
              {brief}"
         ),
         None => String::new(),
     };
 
     let local_tools_hint = if can_act {
-        "(`read_chamber_context`, `list_project_files`, `search_project`, `read_project_file`)"
+        "(`read_chamber_context`, `list_project_files`, `search_project`, `read_project_file` — which also reads chat attachments and chamber-generated files listed under Chamber Workspace & Chat Files or linked via `/api/chambers/.../files/...`)"
     } else {
         "(`list_project_files`, `search_project`, `read_project_file`)"
     };

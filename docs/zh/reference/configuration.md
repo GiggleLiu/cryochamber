@@ -12,7 +12,7 @@ Cryochamber 使用两个宿主机级 TOML 配置文件加一个 SQLite 数据库
 
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
-| `agent` | 宿主机 `default_agent`（`"pi"`） | `PATH` 上可执行的智能体运行器命令（支持自定义参数），可在控制台 **+ 新建休眠舱** 或 `cryohub ch create --agent` 中指定，也可随时在 **⋯ 休眠舱控制 → 设置 → 智能体** 修改（下次重启生效）。 |
+| `agent` | 宿主机 `default_agent`（`"pi"`） | `PATH` 上可执行的智能体运行器命令（支持自定义参数），可在控制台 **+ 新建休眠舱** 或 `cryohub ch create --agent` 中指定，也可随时在 **⋯ 休眠舱设置 → 智能体** 修改（下次重启生效）。 |
 | `max_session_duration` | `3600` | 单次会话最长运行秒数（`0` 不限；兼容迁移自旧版 `cryo.toml` 的值）。在 `hibernate --linger` 回复窗口停留期间暂停计时。 |
 | `project_dirs` | `[]` | 关联的外部代码目录（`cryohub ch create --attach <dir>` 或克隆的仓库）。会出现在后台智能体提示词中，并以严格只读模式（遵循 `.gitignore` 与敏感文件过滤）同时开放给所有者及受邀访客的语音助手（Git 快照仅所有者可见）。 |
 | `watch_dirs` | `[]` | 可选的外部监控目录（`cryohub ch create --watch <dir>`），出现文件变更时唤醒智能体。内部消息与待办均通过进程内 SQLite 通知即时唤醒，无需文件监听。 |

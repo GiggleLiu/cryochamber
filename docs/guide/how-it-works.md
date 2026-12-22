@@ -17,7 +17,7 @@ Cryochamber runs a single global `cryohub` process per user (`$CRYO_HOME`, defau
 - **`~/.cryo/cryohub.db`** — SQLite (WAL) database storing every chamber's config, sessions, messages, TODOs, visitor feedback, call requests, bearer tokens, and Web Push subscriptions in ACID transactions.
 - **`~/.cryo/hub.sock`** — single mode-`0600` Unix domain socket serving both session-authenticated worker IPC (`cryo-agent`) and same-UID local CLI commands (`cryohub ch`).
 - **`~/.cryo/chambers/<slug>/`** — lean per-chamber workspace holding only real files:
-  - **`AGENTS.md`** — optional standing instructions (injected straight into the wake prompt; editable from disk or **⋯ → Settings → Instructions (AGENTS.md)**).
+  - **`AGENTS.md`** — optional standing instructions (injected straight into the wake prompt; editable via Dev Chat or directly on disk).
   - **`attachments/`**, **`calls/`**, **`articles/`**, **`.knowledge/`**, and optional cloned **`repo/`**.
   - **`agent.log`** — raw worker stdout/stderr for maintainer diagnostics.
 
@@ -68,27 +68,28 @@ When Voice Rooms are enabled, each chamber separates **low-latency conversation*
          │                         • Strictly read-only access to attached codebase(s)
          │                         • Owner-only plan / NOTES.md / TODOs / Git snapshot
          │                         • Web search & visual cards (code, diffs, tables)
-         │                         • add_todo (owner) & delegate_to_agent
+         │                         • Unified `add_todo` (immediate `"now"` or scheduled `at`)
          │                         • Posts Call Summary + New TODOs on hang-up
          │                                       │
-         │                                 delegates work
+         │                                 queues TODOs
          │                                       ▼
          └── Text stream ──────▶ Chamber Agent (engineer)
                                    • Full coding / shell / build / cluster access
                                    • Works asynchronously across sessions
                                    • Reports results to the room stream
-                                   • Rings you via `cryo-agent call` when blocked
+                                   • Rings you via `cryo-agent call` when done or blocked
 ```
 
-- **Why split the roles?** A realtime voice model is fast and conversational, but should not run arbitrary shell commands mid-sentence. Giving it read-only visibility plus `add_todo` and `delegate_to_agent` lets you discuss results naturally while walking, queue concrete tasks, and let the full coding agent execute safely in the background.
-- **Shared memory (with one-tap opt-out):** Finished Owner and Collaborator voice calls default to writing a **Call Summary** (with newly created TODOs listed explicitly) back into the room stream, so both you and the chamber agent see the exact outcome on the next session. Tap **No summary** on the call screen anytime before hanging up to keep a call off the record. Discuss-only visitor calls are always private and unrecorded unless the visitor explicitly leaves feedback.
+- **Why split the roles?** A realtime voice model is fast and conversational, but should not run arbitrary shell commands mid-sentence. Giving it read-only visibility plus one unified `add_todo` tool (immediate `"now"` wake for deep work, or future `at` for reminders/callbacks) lets you discuss results naturally while walking, queue concrete tasks, and let the full coding agent execute safely in the background and ring you back via `cryo-agent call` when done.
+- **Shared memory (and private visitor history):** Finished Owner and Collaborator voice calls automatically write a **Call Summary** (with newly created TODOs listed explicitly) back into the room stream, so both you and the chamber agent see the exact outcome on the next session. Discuss-only visitor calls are saved strictly to that visitor's own private call history (never posted to the shared room stream or visible to others).
 
-## Workspace & controls
+## Top status & flat settings
 
-Inside any chamber, role-appropriate workspace tools keep schedule, calls, and controls organized:
+Inside any chamber, dynamic runtime state and static settings live cleanly in two places:
 
-- **Owner (`⋯ Chamber controls`):** badged when visitor feedback is waiting; provides lifecycle actions (**Start**, **Stop**, **Restart**, **Archive**, **Reset**, **Delete**) plus two streamlined views:
-  - **Workspace** — three-tab page: **Todos** (active in-progress tasks, future scheduled TODOs, and done history), **Calls** (recorded voice call summaries & call requests newest-first with full transcripts and **"Follow up in Chat"**), and **Feedback** (visitor suggestions with atomic one-click promote to TODO or dismiss).
-  - **Settings** — switch the chamber's **Agent** runner (takes effect on next restart), inspect linked **Project folders** (`project_dirs`), edit standing **Instructions (`AGENTS.md`)**, and view maintainer **Diagnostics (`agent.log`)**.
-- **Collaborator (header `Workspace` button):** read-only sheet displaying live **Worker status** (`Working` / `Asleep` / `Stopped`, session number, next wake) plus **Todos** and **Calls** tabs — without exposing owner-only lifecycle controls, `AGENTS.md`, `agent.log`, or private visitor feedback.
-- **Discuss (Visitor):** dedicated **Voice + Feedback** guest room with no internal dev chat or workspace controls.
+- **Top status header (Owner & Collaborator):** tap the chamber title/status in the header (badged for Owners when visitor feedback is waiting) to view live **State** (`Working` / `Asleep` / `Stopped` / `Archived`, session number, next wake), Owner-only lifecycle buttons (**Start**, **Stop**, **Restart**, **Archive**, **Unarchive**), and tabs directly below:
+  - **Todos** (active in-progress tasks, future scheduled TODOs, and done history),
+  - **Calls** (recorded voice call summaries & call requests newest-first with full transcripts and **"Follow up in Chat"**), and
+  - **Feedback** (Owner-only visitor suggestions with atomic one-click promote to TODO or dismiss).
+- **⋯ Chamber settings (Owner-only, flat top-level):** switch the chamber's **Agent** runner (takes effect on next restart), inspect linked **Project folders** (`project_dirs`), open maintainer **Diagnostics (`agent.log`)**, inspect **Config details**, or open **Danger zone** (**Reset**, **Delete**).
+- **Discuss (Visitor):** dedicated **Voice + Feedback + Your calls** guest room with no internal dev chat or workspace controls.

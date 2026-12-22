@@ -34,11 +34,13 @@ export function FilePreview({ href, name, fetchBlob, onClose }: {
     return () => { active = false; if (url) URL.revokeObjectURL(url) }
   }, [href, name, fetchBlob])
   return <Sheet title={name} label={t('preview.label', { name })} onClose={onClose}>
-    {errorKey && <p role="alert">{t(errorKey)}</p>}
-    {!file && !errorKey && <p role="status">{t('preview.loading')}</p>}
-    {file && <>
-      <button className="message-action" onClick={() => triggerBlobDownload(file.blob, name)}>{t('preview.download', { name })}</button>
-      {file.url ? <iframe className="file-preview-frame" title={name} src={file.url} /> : file.text !== undefined && <pre className="file-preview-text">{file.truncated ? file.text + t('preview.truncated') : file.text}</pre>}
-    </>}
+    <div className="file-preview-body">
+      {errorKey && <p role="alert">{t(errorKey)}</p>}
+      {!file && !errorKey && <p role="status">{t('preview.loading')}</p>}
+      {file && <>
+        <button className="message-action" onClick={() => triggerBlobDownload(file.blob, name)}>{t('preview.download', { name })}</button>
+        {file.url ? <iframe className="file-preview-frame" title={name} src={file.url} /> : file.text !== undefined && <pre className="file-preview-text">{file.truncated ? file.text + t('preview.truncated') : file.text}</pre>}
+      </>}
+    </div>
   </Sheet>
 }

@@ -156,13 +156,14 @@ describe('Voice Room access tiers', () => {
     expect(screen.queryByRole('textbox')).toBeNull()
     expect(screen.queryByText(/Agent is asleep/)).toBeNull()
 
-    // Switching to keyboard reveals the text composer, asleep note, Switch to voice, Attach file, and Send.
+    // Switching to keyboard reveals the text composer, Switch to voice, Attach file, and Send
+    // (with no misleading "asleep" delay banner on a running chamber).
     await userEvent.click(screen.getByRole('button', { name: 'Switch to keyboard' }))
     expect(screen.getByRole('textbox')).toBeInTheDocument()
     expect(document.activeElement).toBe(screen.getByRole('textbox'))
     expect(screen.getByRole('button', { name: 'Switch to voice' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Attach file' })).toBeInTheDocument()
-    expect(screen.getByText(/Agent is asleep/)).toBeInTheDocument()
+    expect(screen.queryByText(/Agent is asleep/)).toBeNull()
     expect(screen.queryByRole('button', { name: 'Call alpha' })).toBeNull()
 
     // Switching back to voice returns cleanly to the Call bar and restores focus to the mode toggle.
@@ -1873,13 +1874,11 @@ describe('Agent-initiated calls UI', () => {
     }
   })
 
-  test('owner and collaborator default to summary on and can toggle No summary mid-call (replacing Interrupt footer slot)', async () => {
-    let capturedSession: VoiceSession | null = null
+  test('call overlay keeps summary always on (no toggle button) and shows private-history notice for Discuss visitors', async () => {
     let capturedCallbacks: ConstructorParameters<typeof VoiceSession>[0] | null = null
     const startSpy = vi.spyOn(VoiceSession.prototype, 'start').mockImplementation(async function (
       this: VoiceSession,
     ) {
-      capturedSession = this
       capturedCallbacks = (this as unknown as { cb: ConstructorParameters<typeof VoiceSession>[0] }).cb
       return new Promise<void>(() => {})
     })
@@ -1891,9 +1890,9 @@ describe('Agent-initiated calls UI', () => {
         createVoiceTicket: vi.fn(async () => ({ ws_path: '/api/chambers/cham-a/voice?ticket=t' })),
       })
       useAppStore.setState({
-        creds: { token: 'c', name: 'Collab', role: 'invite' },
+        creds: visitorCreds,
         hubRole: 'invite',
-        hubAccess: 'collaborator',
+        hubAccess: 'visitor',
         voiceEnabled: true,
         client,
         chambers: [makeChamber()],
@@ -1901,94 +1900,34 @@ describe('Agent-initiated calls UI', () => {
       useAppStore.getState().startCall('cham-a')
       const { unmount } = render(<CallOverlay chamberId="cham-a" />)
 
-      const sendTextChecked = vi.fn(async () => true)
-      ;(
-        capturedSession as unknown as {
-          transport: {
-            sendText: (s: string) => void
-            sendTextChecked: (s: string) => Promise<boolean>
-            close: () => void
-          }
-        }
-      ).transport = {
-        sendText: vi.fn(),
-        sendTextChecked,
-        close: vi.fn(),
-      }
-      const emitServer = (msg: Record<string, unknown>) => {
-        act(() => {
-          ;(
-            capturedSession as unknown as { handleServerText: (m: string) => void }
-          ).handleServerText(JSON.stringify(msg))
-        })
-      }
-
       act(() => {
         capturedCallbacks?.onReady({
-          callId: 'c-collab',
-          canAct: true,
+          callId: 'c-priv-hist',
+          canAct: false,
           recorded: true,
-          maxSecs: 3600,
+          privateHistory: true,
+          maxSecs: 900,
           provider: 'mock',
         })
         capturedCallbacks?.onPhase('speaking')
       })
 
-      // Defaults to Summary on; clicking sends set_recording=false with req_id
-      // and MUST NOT show the privacy notice until the hub confirms.
-      const summaryBtn = screen.getByRole('button', { name: 'Skip saving call summary' })
-      expect(summaryBtn).toHaveTextContent('Summary')
-      expect(summaryBtn).toHaveAttribute('aria-pressed', 'false')
-
-      await userEvent.click(summaryBtn)
-      expect(sendTextChecked).toHaveBeenCalledWith(
-        JSON.stringify({ type: 'set_recording', record: false, req_id: 1 }),
-      )
-      expect(screen.queryByText(/Summary off/i)).not.toBeInTheDocument()
-      expect(summaryBtn).toBeDisabled()
-
-      // Server confirms -> button switches to No summary and notice appears.
-      emitServer({ type: 'recording_state', record: false, req_id: 1 })
-      await waitFor(() => {
-        expect(screen.getByRole('button', { name: 'Save call summary' })).toHaveTextContent(
-          'No summary',
-        )
-      })
+      expect(screen.queryByRole('button', { name: /Skip saving call summary/i })).toBeNull()
       expect(
-        screen.getByText(/Summary off — no transcript or summary will be saved unless re-enabled/i),
+        screen.getByText(/saved only to your own call history/i),
       ).toBeInTheDocument()
 
       // Tapping the center orb while speaking still triggers interrupt.
       await userEvent.click(screen.getByRole('button', { name: 'Interrupt agent' }))
       expect(interruptSpy).toHaveBeenCalledTimes(1)
 
-      // Tapping again turns Summary back on once confirmed; a stale older req_id ack is ignored.
-      await userEvent.click(screen.getByRole('button', { name: 'Save call summary' }))
-      expect(sendTextChecked).toHaveBeenCalledWith(
-        JSON.stringify({ type: 'set_recording', record: true, req_id: 2 }),
-      )
-      emitServer({ type: 'recording_state', record: false, req_id: 1 })
-      expect(screen.getByRole('button', { name: 'Save call summary' })).toBeDisabled()
-      emitServer({ type: 'recording_state', record: true, req_id: 2 })
-      await waitFor(() => {
-        expect(screen.getByRole('button', { name: 'Skip saving call summary' })).toHaveTextContent(
-          'Summary',
-        )
+      // Nonempty private visitor call ID on duration limit must say saved to
+      // private call history, NEVER "Summary saved to the room".
+      act(() => {
+        capturedCallbacks?.onSummaryReady('call-vis-99', 'duration limit reached', true)
       })
-      expect(screen.queryByText(/Summary off/i)).not.toBeInTheDocument()
-
-      // If sending fails, surface warning and NEVER falsely display Summary off.
-      sendTextChecked.mockResolvedValueOnce(false)
-      await userEvent.click(screen.getByRole('button', { name: 'Skip saving call summary' }))
-      await waitFor(() => {
-        expect(
-          screen.getByText(/Couldn't update summary setting/i),
-        ).toBeInTheDocument()
-      })
-      expect(screen.queryByText(/Summary off/i)).not.toBeInTheDocument()
-      expect(screen.getByRole('button', { name: 'Skip saving call summary' })).toHaveTextContent(
-        'Summary',
-      )
+      expect(screen.getByText(/Saved to your private call history/i)).toBeInTheDocument()
+      expect(screen.queryByText(/Summary saved to the room/i)).toBeNull()
       unmount()
     } finally {
       startSpy.mockRestore()
@@ -1996,6 +1935,122 @@ describe('Agent-initiated calls UI', () => {
       disposeSpy.mockRestore()
       interruptSpy.mockRestore()
     }
+  })
+
+  test('self-calls render as "Voice call" and agent-initiated calls show their subject topic', async () => {
+    const selfCall = makeCallSummary({
+      id: 'outbox/call-self.md',
+      timestamp: '2026-12-22T02:23:00',
+      subject: 'Voice call with Owner (1m 10s)',
+      body: 'Self call summary.',
+      callMeta: {
+        call_id: 'call-self',
+        caller: 'Owner',
+        duration_secs: 70,
+        started_at: '2026-12-22T02:21:50',
+      },
+    })
+    const agentCall = makeCallSummary({
+      id: 'outbox/call-agent.md',
+      timestamp: '2026-12-22T02:30:00',
+      subject: 'Agent call: 6Li D1 accuracy report (2m 5s)',
+      body: 'Agent callback summary.',
+      callMeta: {
+        call_id: 'call-agent',
+        caller: 'Owner',
+        duration_secs: 125,
+        started_at: '2026-12-22T02:27:55',
+      },
+    })
+    const client = fakeClient({
+      getMessages: vi.fn(async () => [selfCall, agentCall]),
+    })
+    useAppStore.setState({
+      creds: ownerCreds,
+      selfName: ownerCreds.name,
+      hubRole: 'owner',
+      hubAccess: 'owner',
+      voiceEnabled: true,
+      client,
+      chambers: [makeChamber({ agentRunning: true })],
+    })
+
+    render(<ConversationView chamberId="cham-a" />)
+    const selfPill = await screen.findByRole('button', { name: 'Expand summary for Voice call' })
+    expect(selfPill).toHaveTextContent('Voice call')
+    expect(selfPill).not.toHaveTextContent('Owner')
+
+    const topicPill = screen.getByRole('button', {
+      name: 'Expand summary for 6Li D1 accuracy report',
+    })
+    expect(topicPill).toHaveTextContent('6Li D1 accuracy report')
+
+    await userEvent.click(selfPill)
+    await userEvent.click(screen.getByRole('button', { name: 'Follow up in Chat' }))
+    expect(screen.getByRole('textbox')).toHaveValue('Re: Voice call (2026-12-22 02:21) — ')
+  })
+
+  test('Discuss visitor sees their own private call history in VisitorRoom and can open transcripts', async () => {
+    const visitorCall: ChamberMessage = makeCallSummary({
+      id: 'call-vis-1',
+      subject: '',
+      body: 'Discussed project design with the voice assistant.',
+      callMeta: {
+        call_id: 'call-vis-1',
+        caller: visitorCreds.name,
+        duration_secs: 95,
+        started_at: '2026-12-22T02:35:00',
+        transcript: 'call-vis-1',
+      },
+    })
+    const chamberMyCalls = vi.fn(async () => [visitorCall])
+    const fetchTextFor = vi.fn(async () => '# Transcript\n\n**Visitor**: Hello')
+    const client = fakeClient({ chamberMyCalls, fetchTextFor })
+    useAppStore.setState({
+      creds: visitorCreds,
+      selfName: visitorCreds.name,
+      hubRole: 'invite',
+      hubAccess: 'visitor',
+      hubCapabilities: { visitor_isolated: true, visitor_call_history: true },
+      voiceEnabled: true,
+      client,
+      chambers: [makeChamber()],
+    })
+
+    const { unmount } = render(<ConversationView chamberId="cham-a" />)
+    expect(await screen.findByRole('heading', { name: 'Your calls' })).toBeInTheDocument()
+    const pill = await screen.findByRole('button', { name: 'Expand summary for Voice call' })
+    expect(pill).toHaveTextContent('1m 35s')
+
+    await userEvent.click(pill)
+    expect(screen.getByText('Discussed project design with the voice assistant.')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Follow up in Chat' })).toBeNull()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Transcript' }))
+    await waitFor(() =>
+      expect(fetchTextFor).toHaveBeenCalledWith(
+        'cham-a',
+        '/api/chambers/cham-a/my-calls/call-vis-1/transcript',
+      ),
+    )
+    expect(await screen.findByText(/Hello/)).toBeInTheDocument()
+    unmount()
+
+    // Older hub without `visitor_call_history` hides "Your calls" and skips `/my-calls`.
+    const legacyMyCalls = vi.fn(async () => [])
+    useAppStore.setState({
+      creds: visitorCreds,
+      selfName: visitorCreds.name,
+      hubRole: 'invite',
+      hubAccess: 'visitor',
+      hubCapabilities: { visitor_isolated: true },
+      voiceEnabled: true,
+      client: fakeClient({ chamberMyCalls: legacyMyCalls }),
+      chambers: [makeChamber()],
+    })
+    render(<ConversationView chamberId="cham-a" />)
+    expect(screen.queryByRole('heading', { name: 'Your calls' })).toBeNull()
+    expect(legacyMyCalls).not.toHaveBeenCalled()
   })
 
   test('compact call pill highlights TODOs, preserves focus on toggle, and Follow up in Chat uses date+time without auto-sending', async () => {
@@ -2071,7 +2126,7 @@ describe('Agent-initiated calls UI', () => {
 
     // Call pill shows duration + authoritative TODO + delegated counts while collapsed.
     const pill = await screen.findByRole('button', {
-      name: /Expand summary for voice call with Friend/i,
+      name: /Expand summary for Voice call with Friend/i,
     })
     expect(pill).toHaveTextContent('2m 15s · 2 TODOs · 1 delegated')
 
@@ -2092,7 +2147,7 @@ describe('Agent-initiated calls UI', () => {
     expect(collapseBtn).toHaveFocus()
     await userEvent.click(collapseBtn)
     const repill = screen.getByRole('button', {
-      name: /Expand summary for voice call with Friend/i,
+      name: /Expand summary for Voice call with Friend/i,
     })
     expect(repill).toHaveFocus()
 
@@ -2182,9 +2237,8 @@ describe('Agent-initiated calls UI', () => {
     render(<ConversationView chamberId="cham-a" />)
     await screen.findByText('Voice call with Bob')
 
-    await userEvent.click(screen.getByRole('button', { name: 'Chamber controls' }))
-    await userEvent.click(await screen.findByRole('button', { name: /Workspace/ }))
-    await userEvent.click(screen.getByRole('tab', { name: 'Calls' }))
+    await userEvent.click(screen.getByRole('button', { name: /alpha status/i }))
+    await userEvent.click(await screen.findByRole('tab', { name: 'Calls' }))
 
     const panel = screen.getByRole('tabpanel', { name: 'Calls' })
     expect(within(panel).getAllByRole('article')).toHaveLength(1)
@@ -2276,13 +2330,14 @@ describe('Agent-initiated calls UI', () => {
     render(<ConversationView chamberId="cham-a" />)
     await screen.findByText('Voice call with Friend')
 
-    // Collaborator gets Workspace button, NEVER Invite or Chamber controls.
+    // Collaborator taps top status header, NEVER sees Invite, Settings, or a separate Workspace icon.
     expect(screen.queryByRole('button', { name: 'Invite' })).toBeNull()
-    expect(screen.queryByRole('button', { name: 'Chamber controls' })).toBeNull()
-    const wsBtn = screen.getByRole('button', { name: 'Workspace' })
-    await userEvent.click(wsBtn)
+    expect(screen.queryByRole('button', { name: 'Chamber settings' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Workspace' })).toBeNull()
+    const statusBtn = screen.getByRole('button', { name: /alpha status/i })
+    await userEvent.click(statusBtn)
 
-    const dialog = await screen.findByRole('dialog', { name: 'alpha Workspace' })
+    const dialog = await screen.findByRole('dialog', { name: 'alpha status' })
     expect(dialog).toHaveTextContent('Working')
     expect(dialog).toHaveTextContent('#7')
     expect(dialog).toHaveTextContent('in 30 m')
@@ -2324,8 +2379,8 @@ describe('Agent-initiated calls UI', () => {
 
     render(<ConversationView chamberId="cham-a" />)
     await screen.findByRole('alert')
-    await userEvent.click(screen.getByRole('button', { name: 'Workspace' }))
-    const dialog = await screen.findByRole('dialog', { name: 'alpha Workspace' })
+    await userEvent.click(screen.getByRole('button', { name: /alpha status/i }))
+    const dialog = await screen.findByRole('dialog', { name: 'alpha status' })
     await userEvent.click(within(dialog).getByRole('tab', { name: 'Calls' }))
 
     // Error state shows inline Retry inside Calls tab (NOT "No recorded calls yet.").

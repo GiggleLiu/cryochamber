@@ -337,6 +337,15 @@ pub async fn run_voice_session(
     let call_id = uuid::Uuid::new_v4().to_string();
     let is_owner = matches!(ticket.role, Role::Owner);
     let can_act = ticket.role.can_act();
+    let visitor_token_id: Option<String> = if !can_act && v2_runtime.is_some() {
+        match (&auth_ctx, &ticket.bearer) {
+            (Some(ref ctx), Some(ref bearer)) => ctx.resolve_verified(bearer).map(|v| v.token_id),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let has_private_history = !can_act && visitor_token_id.is_some();
     let max_secs = voice_cfg.max_call_secs_for_role(&ticket.role);
     let started_at = Local::now().naive_local();
     let start_instant = Instant::now();
@@ -492,7 +501,6 @@ pub async fn run_voice_session(
     let mut provider_events = provider_handle.event_rx;
     let provider_shutdown = provider_handle.shutdown;
 
-    let delegated_log = Arc::new(Mutex::new(Vec::new()));
     let created_todos_log = Arc::new(Mutex::new(Vec::new()));
     let mutation_tracker = Arc::new(VoiceMutationTracker::new());
     let tool_ctx = Arc::new(ToolExecCtx {
@@ -506,7 +514,6 @@ pub async fn run_voice_session(
         auth_role: ticket.auth_role.clone(),
         auth_ctx: auth_ctx.clone(),
         bearer: ticket.bearer.clone(),
-        delegated_log: Arc::clone(&delegated_log),
         created_todos_log: Arc::clone(&created_todos_log),
         mutation_tracker: Arc::clone(&mutation_tracker),
         project: project.clone(),
@@ -531,7 +538,6 @@ pub async fn run_voice_session(
         turns: Vec::new(),
         cited_files: Vec::new(),
         cited_urls: Vec::new(),
-        delegated_tasks: Vec::new(),
         created_todos: Vec::new(),
         call_request_id: ticket.call_request.as_ref().map(|r| r.id.clone()),
         call_request_subject: ticket.call_request.as_ref().map(|r| r.subject.clone()),
@@ -553,7 +559,7 @@ pub async fn run_voice_session(
 
     // Own tool batches in a JoinSet bounded by per-call + global semaphores so
     // teardown cancels and drains all pending tool work before snapshotting
-    // `delegated_log` and finalizing the call summary.
+    // `created_todos_log` and finalizing the call summary.
     let mut tool_tasks: JoinSet<(Vec<ProviderToolCall>, Vec<ToolOutcome>)> = JoinSet::new();
     let call_tool_sem = Arc::new(Semaphore::new(MAX_CALL_CONCURRENT_TOOLS));
     let global_tool_sem = app.voice.tool_semaphore();
@@ -571,7 +577,7 @@ pub async fn run_voice_session(
     let mut retained_transcript_chars = 0usize;
     let mut notes_sent = 0usize;
     let mut warned_cap = false;
-    let mut record_call = can_act;
+    let record_call = can_act;
     let mut client_alive = true;
     let mut uplink_odd_byte: Option<u8> = None;
     let mut downlink_odd_byte: Option<u8> = None;
@@ -624,41 +630,6 @@ pub async fn run_voice_session(
                                         ProviderCommand::CancelResponse,
                                     )
                                     .await;
-                                }
-                                "set_recording" => {
-                                    let req_id = val.get("req_id").and_then(Value::as_u64);
-                                    let ack = if can_act {
-                                        if let Some(enabled) =
-                                            val.get("record").and_then(Value::as_bool)
-                                        {
-                                            record_call = enabled;
-                                            let mut body = json!({
-                                                "type": "recording_state",
-                                                "record": record_call,
-                                            });
-                                            if let Some(id) = req_id {
-                                                body["req_id"] = json!(id);
-                                            }
-                                            Some(body)
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        let mut body = json!({
-                                            "type": "recording_state",
-                                            "record": false,
-                                        });
-                                        if let Some(id) = req_id {
-                                            body["req_id"] = json!(id);
-                                        }
-                                        Some(body)
-                                    };
-                                    if let Some(ack) = ack {
-                                        if !client_out.send_critical_json(&ack) {
-                                            client_alive = false;
-                                            break "client writer stalled";
-                                        }
-                                    }
                                 }
                                 "note" => {
                                     let raw_note = val
@@ -749,7 +720,8 @@ pub async fn run_voice_session(
                             "provider": factory.name(),
                             "access": ticket.role.access_label(),
                             "can_act": can_act,
-                            "recorded": can_act,
+                            "recorded": can_act || has_private_history,
+                            "private_history": has_private_history,
                             "max_secs": max_secs,
                             "audio_end_supported": true,
                         })) || !client_out
@@ -905,6 +877,13 @@ pub async fn run_voice_session(
                         }
                     }
                     ProviderEvent::ToolCalls(calls) => {
+                        // Log tool names only — never raw arguments — so private
+                        // visitor queries, cards, or feedback never land in daemon logs.
+                        let tool_names: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
+                        eprintln!(
+                            "[voice:{short_id}] room={chamber_name} tool_calls=[{}]",
+                            tool_names.join(", ")
+                        );
                         pending_user.flush_if_pending(
                             &mut record,
                             &mut retained_transcript_chars,
@@ -1116,16 +1095,15 @@ pub async fn run_voice_session(
 
     // Cancel unstarted blocking mutations, abort async tool wrappers, and drain
     // every blocking mutation worker that already entered its commit phase
-    // BEFORE snapshotting `delegated_log` / `created_todos_log` so no committed
-    // TODO or delegation can ever be omitted from the final call record
-    // (Round 78 P2-12, P2-13).
+    // BEFORE snapshotting `created_todos_log` so no committed TODO can ever be
+    // omitted from the final call record (Round 78 P2-12, P2-13).
     mutation_tracker.cancel();
     tool_tasks.abort_all();
     while tool_tasks.join_next().await.is_some() {}
     mutation_tracker.drain().await;
 
     // Flush any partial user or agent turn still buffered at disconnect and
-    // reconcile every delegated task that committed before teardown.
+    // reconcile every TODO that committed before teardown.
     pending_user.flush_if_pending(
         &mut record,
         &mut retained_transcript_chars,
@@ -1139,10 +1117,6 @@ pub async fn run_voice_session(
             &pending_agent_text,
         );
     }
-    record.delegated_tasks = delegated_log
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
     record.created_todos = created_todos_log
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -1172,10 +1146,7 @@ pub async fn run_voice_session(
     // Count the call as answered/completed when the operator spoke/acted OR
     // stayed on the line long enough to hear the opening briefing complete
     // (e.g., answering a reminder call and hanging up once delivered).
-    if !record.delegated_tasks.is_empty()
-        || !record.created_todos.is_empty()
-        || (greeting_delivered && briefing_elapsed_secs >= 5)
-    {
+    if !record.created_todos.is_empty() || (greeting_delivered && briefing_elapsed_secs >= 5) {
         if let Some(ref mut g) = outbound_guard {
             g.mark_operator_responded();
         }
@@ -1188,12 +1159,46 @@ pub async fn run_voice_session(
     }
 
     let summary_event = if !record_call {
-        // Off-the-record call (always for Discuss-only Visitors, or when an
-        // Owner / Collaborator toggled "No summary"): never archive verbatim
-        // transcripts under `calls/` or publish shared Call Summaries. Explicit
-        // visitor notes persist privately via `submit_feedback`.
-        client_alive
-            .then(|| json!({ "type": "summary_ready", "message_id": "", "reason": exit_reason }))
+        // Discuss-only Visitors: never touch shared room `messages` or
+        // `<chamber>/calls/`. On Cryohub v2 with a verified visitor token, save
+        // a private summary + transcript strictly to `visitor_calls` so the
+        // visitor can review their own call history later.
+        if let (Some(ref v2), Some(tok_id)) = (&v2_runtime, visitor_token_id) {
+            match crate::hub::voice::summary::finalize_visitor_call_v2(
+                Arc::clone(v2),
+                tok_id,
+                record,
+                voice_cfg.summarizer.clone(),
+            )
+            .await
+            {
+                Ok(Some(cid)) if client_alive => Some(json!({
+                    "type": "summary_ready",
+                    "message_id": cid,
+                    "private_history": true,
+                    "reason": exit_reason,
+                })),
+                Ok(_) if client_alive => Some(json!({
+                    "type": "summary_ready",
+                    "message_id": "",
+                    "private_history": true,
+                    "reason": exit_reason,
+                })),
+                Ok(_) => None,
+                Err(err) => {
+                    eprintln!(
+                        "[voice:{short_id}] failed to finalize private visitor call summary: {err:#}"
+                    );
+                    client_alive.then(|| {
+                        json!({ "type": "summary_ready", "message_id": "", "reason": exit_reason })
+                    })
+                }
+            }
+        } else {
+            client_alive.then(
+                || json!({ "type": "summary_ready", "message_id": "", "reason": exit_reason }),
+            )
+        }
     } else if skip_unanswered_outbound_summary {
         // The operator hung up before speaking on an outbound call; the chamber
         // agent is already woken to post a concise text summary — skip writing

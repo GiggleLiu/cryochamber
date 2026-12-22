@@ -41,60 +41,95 @@
   display: flex;
   align-items: flex-start;
   gap: var(--sp-2);
-  margin-bottom: var(--sp-3);
+  margin-bottom: var(--sp-5);
   contain: layout style;
 }
-.msg-row.msg-grouped { margin-top: calc(var(--sp-3) * -1 + 3px); }
-.msg-self { flex-direction: row-reverse; }
+.msg-row.msg-has-next { margin-bottom: 6px; }
+.msg-row.msg-grouped { margin-top: 0; }
+
+/* Doubao / ChatGPT / Claude document-first layout for Agent & Collaborator
+   turns: compact header row sits ABOVE open prose directly on --canvas so
+   math, code, and tables get 100% width with zero card-in-card static. */
+.msg-other {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+.msg-other.msg-grouped { gap: 0; }
+.msg-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-inline: 2px;
+}
+.msg-header.is-grouped {
+  height: 0;
+  overflow: hidden;
+  margin: 0;
+  padding: 0;
+}
+
+.msg-self {
+  justify-content: flex-end;
+}
 
 .avatar {
   display: grid;
   place-items: center;
   flex: none;
-  width: 32px;
-  height: 32px;
+  width: 24px;
+  height: 24px;
   border-radius: var(--r-full);
   font-family: var(--font-mono);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-2xs);
   font-weight: 600;
   color: var(--on-brand);
   user-select: none;
 }
 .avatar-hidden { visibility: hidden; }
 
-.msg-col { display: flex; flex-direction: column; flex: 1; min-width: 0; }
-.msg-other .msg-col { align-items: flex-start; }
+.msg-col { display: flex; flex-direction: column; flex: 1; min-width: 0; width: 100%; }
+.msg-other .msg-col { align-items: stretch; }
 .msg-self .msg-col { align-items: flex-end; }
 
 .sender-label {
-  margin: 0 2px 4px;
+  margin: 0;
   font-size: var(--fs-xs);
-  font-weight: 500;
+  font-weight: 600;
+  color: var(--ink-2);
+  letter-spacing: -0.005em;
+}
+.msg-time {
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
   color: var(--ink-3);
 }
 
 .bubble {
   position: relative;
-  max-width: 86%;
-  padding: 0.625rem var(--sp-4);
+  max-width: min(84%, 640px);
+  padding: 0.65rem var(--sp-4);
   font-size: var(--fs-md);
-  line-height: var(--lh-loose);
+  line-height: 1.68;
   border-radius: var(--r-lg);
   overflow-wrap: break-word;
 }
 .msg-other .bubble {
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-top-left-radius: var(--r-xs);
-  box-shadow: var(--shadow-1);
+  max-width: 100%;
+  width: 100%;
+  padding: 0.1rem 2px;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
 }
 .msg-self .bubble {
   color: var(--bubble-self-ink);
   background: var(--bubble-self);
-  border-top-right-radius: var(--r-xs);
-  box-shadow: var(--shadow-1);
+  border: 0;
+  border-radius: var(--r-lg);
+  box-shadow: none;
 }
-.msg-grouped .bubble { border-radius: var(--r-lg); }
 
 /* A message the server has not acknowledged yet: same bubble, faded, with a
    caption underneath saying where it stands. */
@@ -115,38 +150,70 @@
 }
 .send-failed:active { opacity: 0.6; }
 
-/* A message carrying block content (code, table, math, an image) is a report,
-   not a chat line: it gets the full column and its own quiet card. */
-/* Chat lines have faces; reports have bylines. A message carrying block
-   content gives up the avatar gutter so its code and tables get the width. */
-/* Wide-content rows (code, tables, display math) widen the bubble but keep
- * the avatar and alignment — identity never disappears. */
-.msg-rich .bubble {
+/* Wide-content rows (code, tables, display math): agent prose already fills
+   the column; user code/math widens gracefully without becoming an 800px slab. */
+.msg-other.msg-rich .bubble {
   max-width: 100%;
   width: 100%;
-  padding: var(--sp-3);
-  border-radius: var(--r-lg);
+}
+.msg-self.msg-rich .bubble {
+  width: fit-content;
+  max-width: min(92%, 680px);
+  padding: 0.75rem var(--sp-4);
+  border-radius: var(--r-md);
 }
 
+/* Quiet Doubao/ChatGPT-style action row underneath the bubble: on fine-pointer
+   desktops the action row serves as the inter-turn breathing room (so there is
+   zero double spacing) and collapses cleanly between grouped bubbles. */
+.msg-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+  padding-inline: 2px;
+}
+.msg-self .msg-actions { justify-content: flex-end; }
+
 @media (hover: hover) and (pointer: fine) {
-  .bubble { padding-right: calc(var(--sp-4) + var(--sp-10)); }
-  .msg-rich .bubble { padding-right: calc(var(--sp-4) + var(--sp-10)); }
+  .msg-row { margin-bottom: var(--sp-2); }
+  .msg-row.msg-has-next { margin-bottom: 6px; }
+  .msg-row.msg-has-next .msg-actions {
+    position: relative;
+    height: 0;
+    margin-top: 0;
+    overflow: visible;
+    justify-content: flex-end;
+    z-index: 2;
+  }
+  .msg-row.msg-has-next .bubble-copy {
+    transform: translateY(-22px);
+    background: var(--surface);
+    border-color: var(--line);
+  }
   .bubble-copy {
-    position: absolute;
-    top: var(--sp-2);
-    right: var(--sp-2);
     padding: 2px 8px;
     font-size: var(--fs-2xs);
     font-weight: 500;
     color: var(--ink-3);
-    background: var(--surface-2);
-    border: 1px solid var(--line);
+    background: transparent;
+    border: 1px solid transparent;
     border-radius: var(--r-full);
     opacity: 0;
-    transition: opacity var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+    transition: opacity var(--dur-1) var(--ease), color var(--dur-1) var(--ease),
+      background-color var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease);
   }
-  .bubble:hover .bubble-copy,
-  .bubble:focus-within .bubble-copy { opacity: 1; }
+  .msg-row:hover .bubble-copy,
+  .msg-row:focus-within .bubble-copy,
+  .bubble-copy.is-copied { opacity: 1; }
+  .bubble-copy:hover {
+    color: var(--ink);
+    background: var(--surface-2);
+    border-color: var(--line);
+  }
+  .bubble-copy.is-copied {
+    color: var(--brand-ink);
+  }
   .bubble-copy:active { color: var(--ink); }
 }
 
@@ -173,45 +240,58 @@
 .jump-latest.has-new { color: var(--brand-press); }
 
 /* ==========================================================================
-   Message body — rendered markdown
+   Message body — rendered markdown, math (KaTeX), code & tables
    ========================================================================== */
-.message-body { overflow-wrap: break-word; }
+.message-body {
+  overflow-wrap: break-word;
+  line-height: 1.68;
+}
 .message-body > *:first-child { margin-top: 0; }
 .message-body > *:last-child { margin-bottom: 0; }
-.message-body p { margin: 0.4em 0; }
-.message-body a { color: var(--link); text-decoration: underline; text-underline-offset: 2px; }
+.message-body p { margin: 0.55em 0; }
+.message-body strong { font-weight: 650; }
+.message-body a { color: var(--link); text-decoration: underline; text-underline-offset: 2.5px; }
 .msg-self .message-body a { color: var(--bubble-self-link); }
 
 .message-body h1, .message-body h2, .message-body h3,
 .message-body h4, .message-body h5, .message-body h6 {
-  margin: 0.8em 0 0.35em;
+  margin: 1.15em 0 0.45em;
   font-weight: 650;
-  line-height: var(--lh-tight);
-  letter-spacing: -0.01em;
+  line-height: 1.32;
+  letter-spacing: -0.012em;
+  color: var(--ink);
 }
-.message-body h1 { font-size: 1.2em; }
-.message-body h2 { font-size: 1.12em; }
+.msg-self .message-body h1,
+.msg-self .message-body h2,
+.msg-self .message-body h3 { color: var(--bubble-self-ink); }
+.message-body h1 { font-size: 1.24em; }
+.message-body h2 { font-size: 1.14em; }
 .message-body h3 { font-size: 1.05em; }
-.message-body h4, .message-body h5, .message-body h6 { font-size: 1em; }
+.message-body h4, .message-body h5, .message-body h6 { font-size: 0.98em; }
 
-.message-body ul, .message-body ol { margin: 0.4em 0; padding-left: 1.35em; }
+.message-body ul, .message-body ol { margin: 0.5em 0; padding-left: 1.45em; }
 .message-body ul { list-style: disc; }
 .message-body ol { list-style: decimal; }
-.message-body li { margin: 0.2em 0; }
+.message-body li { margin: 0.28em 0; }
+.message-body li > p { margin: 0.28em 0; }
 .message-body li::marker { color: var(--ink-3); }
 
-.message-body hr { margin: 0.8em 0; border: 0; border-top: 1px solid var(--line); }
+.message-body hr { margin: 1em 0; border: 0; border-top: 1px solid var(--line); }
 
 .message-body blockquote {
-  margin: 0.5em 0;
-  padding: 0.1em 0 0.1em 0.8em;
+  margin: 0.7em 0;
+  padding: 0.1em 0 0.1em 0.9em;
   color: var(--ink-2);
-  border-left: 3px solid var(--line-strong);
+  background: transparent;
+  border-left: 2.5px solid var(--line-strong);
+  border-radius: 0;
 }
+.message-body blockquote > *:first-child { margin-top: 0; }
+.message-body blockquote > *:last-child { margin-bottom: 0; }
 
 .message-body img {
-  max-width: min(100%, 320px);
-  max-height: 260px;
+  max-width: min(100%, 340px);
+  max-height: 280px;
   height: auto;
   border-radius: var(--r-sm);
   border: 1px solid var(--line);
@@ -240,14 +320,13 @@
   text-decoration: none;
 }
 
-/* Code — inline chips stay in the text colour so they do not compete with
-   links; blocks scroll horizontally rather than wrapping mid-token. */
+/* Inline code — borderless soft fill tuned to align with Latin & CJK prose. */
 .message-body code {
   font-family: var(--font-mono);
-  font-size: 0.82em;
-  padding: 0.12em 0.32em;
+  font-size: 0.85em;
+  padding: 0.14em 0.38em;
   background: var(--code-bg);
-  border-radius: var(--r-xs);
+  border-radius: 5px;
 }
 .msg-self .message-body code {
   color: var(--bubble-self-ink);
@@ -260,101 +339,151 @@
 .msg-self .message-body pre code {
   background: none;
 }
+
+/* Unified code block: single calm surface with quiet inline header (language
+   left when present, ghost Copy button right) above scrollable <pre>. */
+.code-block {
+  display: flex;
+  flex-direction: column;
+  margin: 0.75em 0;
+  border: 1px solid var(--code-border);
+  border-radius: var(--r-md);
+  background: var(--code-bg);
+  overflow: hidden;
+}
+.code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding: 6px 10px 0 14px;
+  background: var(--code-bg);
+  min-height: 30px;
+}
+.code-language {
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  color: var(--ink-3);
+  user-select: none;
+}
+.code-copy {
+  padding: 3px 8px;
+  font-family: var(--font-ui);
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+  color: var(--ink-3);
+  background: transparent;
+  border: 0;
+  border-radius: var(--r-xs);
+  transition: color var(--dur-1) var(--ease), background-color var(--dur-1) var(--ease);
+}
+.code-copy:hover { color: var(--ink); background: var(--press-veil); }
+.code-copy:active { background: var(--surface-press); }
+.code-copy[data-copied="1"] { color: var(--brand-ink); }
+
 .message-body pre {
-  --scroll-bg: var(--code-bg);
   position: relative;
-  margin: 0.5em 0;
-  padding: var(--sp-3);
+  margin: 0.75em 0;
+  padding: 0.75rem 1rem 0.9rem;
   overflow-x: auto;
   overscroll-behavior-x: contain;
   -webkit-overflow-scrolling: touch;
   background-color: var(--code-bg);
-  border: 1px solid var(--line);
-  border-radius: var(--r-sm);
+  border: 1px solid var(--code-border);
+  border-radius: var(--r-md);
   scrollbar-width: thin;
 }
-
-/* Sideways-scrollable blocks earn an edge shadow that appears only when there
-   is more to see: the cover gradients scroll with the content (`local`) and
-   uncover the fixed shadows (`scroll`) as soon as it moves. */
-.message-body pre,
-.message-body table,
-.message-body .katex-display {
-  background-image:
-    linear-gradient(to right, var(--scroll-bg) 40%, transparent),
-    linear-gradient(to left, var(--scroll-bg) 40%, transparent),
-    radial-gradient(farthest-side at 0 50%, rgba(16, 24, 40, 0.13), transparent),
-    radial-gradient(farthest-side at 100% 50%, rgba(16, 24, 40, 0.13), transparent);
-  background-position: 0 0, 100% 0, 0 0, 100% 0;
-  background-repeat: no-repeat;
-  background-size: 30px 100%, 30px 100%, 13px 100%, 13px 100%;
-  background-attachment: local, local, scroll, scroll;
+.code-block > pre {
+  margin: 0;
+  padding-top: 0.5rem;
+  border: 0;
+  border-radius: 0;
 }
-.msg-self .bubble { --scroll-bg: var(--bubble-self); }
-
-/* Copy affordance on code blocks. It sits under the block rather than over it:
-   <pre> scrolls sideways, so anything overlaid either rides away with the
-   scroll or covers the first line. Quiet by default — the code is the content,
-   this is a tool. The wrapper is added at runtime, next to the <pre>. */
-.code-block { display: flex; flex-direction: column; }
-.code-copy {
-  align-self: flex-end;
-  margin: -0.25em 0 0.35em;
-  padding: 3px var(--sp-2);
-  font-family: var(--font-ui);
-  font-size: var(--fs-2xs);
-  color: var(--ink-3);
-  background: var(--code-bg);
-  border: 1px solid var(--line);
-  border-radius: var(--r-xs);
-  transition: color var(--dur-1) var(--ease);
-}
-.code-block:hover .code-copy { color: var(--ink-2); }
-.code-copy:active { color: var(--ink); background: var(--surface-press); }
 .message-body pre code {
   display: block;
   padding: 0;
-  font-size: var(--fs-sm);
-  line-height: 1.5;
+  font-size: 0.84rem;
+  line-height: 1.58;
   white-space: pre;
   background: none;
   border-radius: 0;
+  tab-size: 4;
 }
 
-.message-body table {
-  --scroll-bg: var(--surface);
-  display: block;
-  width: max-content;
-  max-width: 100%;
-  margin: 0.5em 0;
+/* Syntax highlight tokens (emitted by markdown.ts; theme-adaptive via tokens.css) */
+.message-body .tok-kw { color: var(--tok-kw); font-weight: 500; }
+.message-body .tok-str { color: var(--tok-str); }
+.message-body .tok-num { color: var(--tok-num); }
+.message-body .tok-cmt { color: var(--tok-cmt); font-style: italic; }
+.message-body .tok-fn { color: var(--tok-fn); }
+.message-body .tok-type { color: var(--tok-type); }
+.message-body .tok-attr { color: var(--tok-attr); }
+.message-body .tok-add { color: var(--tok-add); }
+.message-body .tok-del { color: var(--tok-del); }
+.message-body .tok-meta { color: var(--tok-meta); font-weight: 500; }
+
+/* Tables — quiet horizontal dividers, tabular numerals, clean scroll wrapper
+   without noisy column gridlines or zebra stripes. */
+.message-body .table-wrap {
+  margin: 0.75em 0;
   overflow-x: auto;
   overscroll-behavior-x: contain;
   -webkit-overflow-scrolling: touch;
-  border-collapse: collapse;
-  font-size: var(--fs-sm);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface);
   scrollbar-width: thin;
 }
+.message-body table {
+  width: 100%;
+  margin: 0;
+  border-collapse: collapse;
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
+}
 .message-body th, .message-body td {
-  padding: 0.4em 0.7em;
-  border: 1px solid var(--line);
+  padding: 0.55em 0.85em;
+  border-bottom: 1px solid var(--line);
   text-align: left;
+  vertical-align: top;
+}
+.message-body tbody tr:last-child td { border-bottom: 0; }
+.message-body thead th {
+  font-weight: 600;
+  color: var(--ink-2);
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--line-strong);
   white-space: nowrap;
 }
-.message-body th {
-  font-weight: 600;
-  border-bottom-color: var(--line-strong);
+.message-body td {
+  min-width: 72px;
+  white-space: normal;
 }
 
+/* Math (KaTeX) — balanced inline size for CJK + Latin prose, and clean un-boxed
+   display equations so derivations flow naturally and `\boxed{}` stands out. */
+.message-body .katex {
+  font-size: 1.08em;
+}
 .message-body .katex-display {
-  --scroll-bg: var(--surface);
   display: block;
-  margin: 0.6em 0;
+  margin: 0.85em 0;
   /* Tall glyphs can extend beyond KaTeX's line box. */
-  padding-block: 0.5em;
+  padding-block: 0.55em;
   overflow-x: auto;
   overflow-y: hidden;
   overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
   text-align: center;
+  scrollbar-width: thin;
+}
+.message-body .katex-display > .katex {
+  display: inline-block;
+  font-size: 1.12em;
+  white-space: nowrap;
 }
 
 /* A standing note above the composer, not a toast: it stays for as long as the
@@ -474,39 +603,19 @@
 
 
 
-/* Unified message cards: agent/other messages share the same crisp surface,
-   padding, border, shadow, and typography as call summary cards. */
-.msg-other .bubble {
-  max-width: 100%;
-  width: 100%;
-  padding: var(--sp-3) var(--sp-4);
-  background: var(--surface);
-  border: 1px solid var(--line);
-  box-shadow: var(--shadow-1);
-}
-.msg-other .msg-col { flex: 1; min-width: 0; }
-.message-body { line-height: var(--lh-loose); }
-.message-body > :first-child { margin-top: 0; }
-.message-body > :last-child { margin-bottom: 0; }
-.message-body h2 { margin-top: 1.2em; }
-.message-body h3 { margin-top: 1em; }
-.message-body p + p { margin-top: 0.7em; }
-.code-language { padding: 6px 12px 0; color: var(--ink-3); font: 12px var(--font-mono); }
 .message-action { min-height: 44px; padding: 6px 10px; color: var(--link); font-size: var(--fs-xs); border-radius: var(--r-sm); text-align: left; }
 .message-action:hover { background: var(--surface-press); }
 .message-action:disabled { color: var(--ink-3); }
-.shared-origin { display: block; }
-.thread-toggle { align-self: flex-start; }
-.thread-content { max-width: var(--col-max); margin-inline: auto; padding-inline: var(--sp-4); }
-.thread-parent { padding-bottom: var(--sp-4); border-bottom: 1px solid var(--line-strong); }
-.thread-replies { min-width: 0; }
-.thread-reply { min-width: 0; padding: 12px 0; border-bottom: 1px solid var(--line); }
-.reply-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; font-size: var(--fs-sm); margin-bottom: 8px; }
-.reply-heading time { color: var(--ink-3); font-size: var(--fs-2xs); }
-.pending-reply { opacity: 0.7; }
-.thread-activity { max-width: var(--col-max); margin: 12px auto; padding: 10px; border: 1px solid var(--line); border-radius: var(--r-sm); display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: var(--fs-xs); }
-.thread-activity button { min-height: 44px; text-align: left; color: var(--link); overflow-wrap: anywhere; }
-.staged-files { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 0; margin: 0 auto; width: min(var(--col-max), calc(100% - 2 * var(--gutter))); list-style: none; }
+.staged-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+  max-width: var(--col-max);
+  margin: 0 auto;
+  padding: var(--sp-2) var(--sp-3) 0;
+  list-style: none;
+}
 .staged-file { display: flex; align-items: center; gap: 10px; min-width: 0; width: min(100%, 320px); padding: 8px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface); }
 .staged-file > img { width: 56px; height: 56px; object-fit: cover; border-radius: var(--r-xs); }
 .staged-file-info { flex: 1; min-width: 0; display: flex; flex-direction: column; font-size: var(--fs-xs); overflow-wrap: anywhere; }
@@ -514,15 +623,57 @@
 .staged-file-info progress { display: block; width: 100%; height: 4px; margin: 4px 0; }
 .staged-file-info button { min-height: 44px; text-align: left; color: var(--link); }
 .attachment-remove { flex-shrink: 0; min-width: 44px; min-height: 44px; font-size: 24px; }
-.message-body .attachment-card { display: flex; flex-direction: column; max-width: 400px; gap: 4px; padding: 12px 16px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface); overflow-wrap: anywhere; }
-.attachment-card .attachment-name { font-weight: 600; text-decoration: none; }
-.attachment-card small { color: var(--ink-3); font-size: var(--fs-xs); }
-.attachment-card .message-action { align-self: flex-start; margin-left: -10px; }
-.file-preview-frame { border: 0; width: 100%; height: 75dvh; }
-.file-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; font: var(--fs-sm)/1.6 var(--font-mono); }
-@media (max-width: 600px) { .staged-file { width: 100%; } }
-.msg-other .message-body table,
-.msg-other .message-body .katex-display { --scroll-bg: var(--surface); }
-.thread-content .message-body table,
-.thread-content .message-body .katex-display { --scroll-bg: var(--surface-2); }
+.message-body .attachment-card {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  max-width: 100%;
+  gap: 6px 8px;
+  margin: 0.2em 0;
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  vertical-align: middle;
+  overflow-wrap: anywhere;
+}
+.attachment-card .attachment-name {
+  font-size: var(--fs-sm);
+  font-weight: 550;
+  text-decoration: none;
+  color: var(--link);
+}
+.attachment-card .attachment-name:hover { text-decoration: underline; }
+.attachment-card small {
+  color: var(--ink-3);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+}
+.attachment-preview-btn {
+  padding: 2px 8px;
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+  color: var(--ink-2);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-xs);
+  transition: color var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease),
+    background-color var(--dur-1) var(--ease);
+}
+.attachment-preview-btn:hover { color: var(--ink); border-color: var(--line-strong); }
+.attachment-preview-btn:active { background: var(--surface-press); }
+.file-preview-body { padding: 0 var(--sp-4) var(--sp-4); }
+.file-preview-frame { border: 0; width: 100%; height: 75dvh; border-radius: var(--r-sm); }
+.file-preview-text {
+  padding: var(--sp-3);
+  background: var(--code-bg);
+  border: 1px solid var(--code-border);
+  border-radius: var(--r-md);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: var(--fs-sm)/1.6 var(--font-mono);
+}
+@media (max-width: 600px) {
+  .staged-file { width: 100%; }
+}
 

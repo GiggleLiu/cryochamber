@@ -74,6 +74,9 @@ input, select, textarea { font: inherit; color: inherit; }
   transition: background-color var(--dur-1) var(--ease);
 }
 .icon-btn:active { background: var(--press-veil); }
+@media (hover: hover) {
+  .icon-btn:hover:not(:disabled) { background: var(--press-veil); }
+}
 .icon-btn:disabled { opacity: 0.35; cursor: default; }
 
 /* ==========================================================================
@@ -222,9 +225,9 @@ input, select, textarea { font: inherit; color: inherit; }
 .banner-dismiss {
   display: inline-grid;
   place-items: center;
-  min-width: 24px;
-  min-height: 24px;
-  margin-left: var(--sp-1);
+  min-width: 36px;
+  min-height: 36px;
+  margin: -6px -6px -6px var(--sp-1);
   font-size: var(--fs-md);
   line-height: 1;
   color: inherit;

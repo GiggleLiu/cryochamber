@@ -27,15 +27,12 @@ export function SettingsTab({
   status,
   chamberId,
   onAgentChanged,
-  onOpenInstructions,
   onOpenDiagnostics,
 }: {
   status: ChamberStatus
   chamberId: string
   /** Refetch the status so the rows below the dropdown catch up. */
   onAgentChanged: () => void
-  /** Navigate to the standing instructions (`AGENTS.md`) editor sub-view. */
-  onOpenInstructions?: () => void
   /** Navigate to the maintainer diagnostics (`agent.log`) sub-view. */
   onOpenDiagnostics?: () => void
 }) {
@@ -88,35 +85,24 @@ export function SettingsTab({
   }
 
   const isV2 = isV2ChamberStatus(status)
-  const maintainerSection =
-    onOpenInstructions || onOpenDiagnostics ? (
-      <>
-        <p className="group-label">{t('chamberSettings.maintainer')}</p>
-        <div className="group">
-          {onOpenInstructions && (
-            <button type="button" className="row row-nav" onClick={onOpenInstructions}>
-              {t(isV2 ? 'controls.instructions' : 'controls.instructionsV1')}
-              <span className="row-chevron" aria-hidden="true">
-                ›
-              </span>
-            </button>
-          )}
-          {onOpenDiagnostics && (
-            <button type="button" className="row row-nav" onClick={onOpenDiagnostics}>
-              {t(isV2 ? 'controls.diagnostics' : 'controls.diagnosticsV1')}
-              <span className="row-chevron" aria-hidden="true">
-                ›
-              </span>
-            </button>
-          )}
-        </div>
-      </>
-    ) : null
+  const diagnosticsSection = onOpenDiagnostics ? (
+    <>
+      <p className="group-label">{t('chamberSettings.diagnostics')}</p>
+      <div className="group">
+        <button type="button" className="row row-nav" onClick={onOpenDiagnostics}>
+          {t(isV2 ? 'controls.diagnostics' : 'controls.diagnosticsV1')}
+          <span className="row-chevron" aria-hidden="true">
+            ›
+          </span>
+        </button>
+      </div>
+    </>
+  ) : null
 
   if (!status.has_config) {
     return (
       <>
-        {maintainerSection}
+        {diagnosticsSection}
         <p className="tab-empty">{t('chamberSettings.noConfig')}</p>
       </>
     )
@@ -125,7 +111,6 @@ export function SettingsTab({
   const rows = status.settings_rows.filter(isVisibleConfigRow)
   return (
     <>
-      <p className="group-label">{t('chamberSettings.agent')}</p>
       <div className="group">
         <AgentSelect
           label={t('chamberSettings.agent')}
@@ -171,7 +156,7 @@ export function SettingsTab({
         </>
       )}
 
-      {maintainerSection}
+      {diagnosticsSection}
 
       {status.settings_rows.length === 0 ? (
         <p className="tab-empty">{t('chamberSettings.parseError')}</p>

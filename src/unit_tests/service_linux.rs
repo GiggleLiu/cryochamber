@@ -1445,19 +1445,30 @@ fn verify_systemd_policy_only_dropins_allowed_non_policy_and_missing_busctl_fail
     }
 
     // 5. Run the missing-`busctl` check in an isolated child process with empty PATH (P3-2).
+    // Hold `EnvVarGuard::hold()` across `spawn()` so parallel tests mutating process-global
+    // `XDG_*` / `HOME` vars cannot leak transient invalid values into the child environment.
     let empty_path_dir = tmp.path().join("no-busctl");
     std::fs::create_dir_all(&empty_path_dir).unwrap();
     let cur_exe = std::env::current_exe().unwrap();
-    let out = std::process::Command::new(cur_exe)
-        .args([
-            "--exact",
-            "service::linux_tests::verify_systemd_policy_only_dropins_allowed_non_policy_and_missing_busctl_fail_closed",
-        ])
-        .env("PATH", &empty_path_dir)
-        .env("CRYO_SUBPROC_STUB_DIR", &empty_path_dir)
-        .env("CRYO_SUBPROC_MISSING_BUSCTL", "1")
-        .output()
-        .unwrap();
+    let child = {
+        let _env_guard = crate::test_support::EnvVarGuard::hold();
+        std::process::Command::new(cur_exe)
+            .args([
+                "--exact",
+                "service::linux_tests::verify_systemd_policy_only_dropins_allowed_non_policy_and_missing_busctl_fail_closed",
+            ])
+            .env("PATH", &empty_path_dir)
+            .env("CRYO_SUBPROC_STUB_DIR", &empty_path_dir)
+            .env("CRYO_SUBPROC_MISSING_BUSCTL", "1")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_RUNTIME_DIR")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let out = child.wait_with_output().unwrap();
     assert!(
         out.status.success(),
         "isolated missing-busctl child test failed:\nstdout: {}\nstderr: {}",
