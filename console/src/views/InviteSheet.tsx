@@ -8,7 +8,7 @@ import type { HubAccount } from '../store/hubs'
 import { splitChamberKey } from '../lib/hubKeys'
 import { relativeTimeLabel } from '../lib/format'
 import { Sheet } from '../components/Sheet'
-import { AlertCircle } from '../components/Icon'
+import { NoticeBanner } from '../components/NoticeBanner'
 import { renderUiMessage, useI18n, type UiMessage } from '../lib/i18n'
 
 /** First unused `guest-<N>`, so an unnamed link still gets a name the owner can
@@ -270,12 +270,7 @@ export function InviteSheet({
 
   return (
     <Sheet title={t('invite.title', { name: chamberName })} label={t('invite.label')} onClose={onClose}>
-      {error && (
-        <p className="alert" role="alert">
-          <AlertCircle size={18} />
-          <span className="alert-body">{renderUiMessage(error, locale)}</span>
-        </p>
-      )}
+      {error && <NoticeBanner>{renderUiMessage(error, locale)}</NoticeBanner>}
 
       <div className="group">
         <label className="row">

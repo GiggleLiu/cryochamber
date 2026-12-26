@@ -65,7 +65,7 @@ test('a watermark at the newest message clears the badge', () => {
 
 test('tapping a card navigates to the conversation by chamber id', async () => {
   render(<ProjectsView />)
-  await userEvent.click(screen.getByRole('button', { name: /alpha/ }))
+  await userEvent.click(screen.getByText('alpha'))
   expect(useAppStore.getState().view).toEqual({ name: 'conversation', chamberId: 'cham-a' })
 })
 

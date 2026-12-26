@@ -225,7 +225,8 @@ test('invite link → scoped project → markdown thread → send', async ({ pag
   await expect(page.locator('.stream-list li')).toHaveCount(1)
   await expect(page.getByRole('button', { name: /private-lab/ })).toHaveCount(0)
 
-  await page.getByRole('button', { name: /autoresearch/ }).click()
+  await page.locator('.stream-card', { hasText: 'autoresearch' }).click()
+  await page.getByRole('button', { name: 'Switch to keyboard' }).click()
   await page.getByRole('textbox').fill('continue')
   await page.keyboard.press('Enter')
   await expect.poll(() => hub.sent).toEqual([{ body: 'continue' }])
@@ -238,6 +239,7 @@ test('a message pushed over SSE appears without a reload, as the server named it
   await page.goto(`/#invite=${TOKEN}`)
   await expect(page.locator('.message-body strong')).toHaveText('done')
 
+  await page.getByRole('button', { name: 'Switch to keyboard' }).click()
   await page.getByRole('textbox').fill('continue')
   await page.keyboard.press('Enter')
   await expect.poll(() => hub.sent).toEqual([{ body: 'continue' }])
@@ -257,6 +259,7 @@ test('a token revoked mid-session ends up back on login with a reason', async ({
   await page.goto(`/#invite=${TOKEN}`)
   await expect(page.locator('.message-body strong')).toHaveText('done')
 
+  await page.getByRole('button', { name: 'Switch to keyboard' }).click()
   await page.getByRole('textbox').fill('continue')
   await page.keyboard.press('Enter')
 
@@ -292,7 +295,7 @@ test('an owner mints a chamber-scoped invite link from the conversation header',
 
   // The owner sees the whole index; the invite below is scoped to one chamber.
   await expect(page.locator('.stream-list li')).toHaveCount(2)
-  await page.getByRole('button', { name: /autoresearch/ }).click()
+  await page.locator('.stream-card', { hasText: 'autoresearch' }).click()
   await page.getByRole('button', { name: 'Invite' }).click()
 
   await expect(page.getByRole('heading', { name: 'Invite to autoresearch' })).toBeVisible()
@@ -310,7 +313,7 @@ test('an owner mints a chamber-scoped invite link from the conversation header',
 test('an owner manages status/todos from top status and flat settings from ⋯', async ({ page }) => {
   const hub = await mockHub(page, { role: 'owner' })
   await page.goto(`/#invite=${OWNER_TOKEN}`)
-  await page.getByRole('button', { name: /autoresearch/ }).click()
+  await page.locator('.stream-card', { hasText: 'autoresearch' }).click()
 
   // Tapping top status opens the unified Status + Todos/Calls/Feedback sheet directly.
   await page.getByRole('button', { name: /autoresearch status/i }).click()
@@ -387,7 +390,7 @@ test('removing someone from People with access revokes their link', async ({ pag
     ],
   })
   await page.goto(`/#invite=${OWNER_TOKEN}`)
-  await page.getByRole('button', { name: /autoresearch/ }).click()
+  await page.locator('.stream-card', { hasText: 'autoresearch' }).click()
   await page.getByRole('button', { name: 'Invite' }).click()
 
   await expect(page.getByText('Mei')).toBeVisible()

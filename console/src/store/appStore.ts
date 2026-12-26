@@ -38,6 +38,7 @@ import {
   type ActiveCallBarSnapshot,
   type AppState,
   type Connection,
+  type HubIdentityStatus,
   type HubRole,
   type OutboxItem,
   type View,
@@ -73,6 +74,7 @@ export {
   type ActiveCallBarSnapshot,
   type AppState,
   type Connection,
+  type HubIdentityStatus,
   type HubRole,
   type OutboxItem,
   type View,
@@ -97,6 +99,7 @@ const initialData = {
   accessPendingHubs: [] as string[],
   capabilitiesByHub: {} as Record<string, HubCapabilities>,
   voiceEnabledByHub: {} as Record<string, boolean>,
+  identityStatusByHub: {} as Record<string, HubIdentityStatus>,
   selfNameByHub: {} as Record<string, string>,
   versionByHub: {} as Record<string, string | null>,
   connectionByHub: {} as Record<string, Connection>,
@@ -328,6 +331,10 @@ export const useAppStore = create<AppState>()((set, get) => {
         ),
         accessPendingHubs: hubs.filter((h) => h.role !== 'owner').map((h) => h.id),
         capabilitiesByHub: {},
+        voiceEnabledByHub: {},
+        identityStatusByHub: Object.fromEntries(
+          hubs.map((h) => [h.id, 'pending' as HubIdentityStatus]),
+        ),
         selfNameByHub: Object.fromEntries(hubs.map((h) => [h.id, h.name])),
         versionByHub: {},
         connectionByHub: Object.fromEntries(hubs.map((h) => [h.id, 'connecting' as Connection])),
@@ -347,6 +354,10 @@ export const useAppStore = create<AppState>()((set, get) => {
       const state = get()
       const known = state.hubs.find((h) => h.id === hub.id)
       const hubs = known ? state.hubs.map((h) => (h.id === hub.id ? hub : h)) : [...state.hubs, hub]
+      const identityChanged = Boolean(
+        known &&
+          (known.token !== hub.token || JSON.stringify(known.trust) !== JSON.stringify(hub.trust)),
+      )
       const resolvedAccess: AccessLevel | undefined =
         identity?.access !== undefined
           ? identity.access
@@ -370,7 +381,20 @@ export const useAppStore = create<AppState>()((set, get) => {
       const voiceEnabledByHub =
         identity?.voiceEnabled !== undefined
           ? { ...state.voiceEnabledByHub, [hub.id]: identity.voiceEnabled }
-          : state.voiceEnabledByHub
+          : identityChanged
+            ? Object.fromEntries(
+                Object.entries(state.voiceEnabledByHub).filter(([id]) => id !== hub.id),
+              )
+            : state.voiceEnabledByHub
+      const identityStatusByHub = {
+        ...state.identityStatusByHub,
+        [hub.id]:
+          identity !== undefined
+            ? ('synced' as HubIdentityStatus)
+            : known && !identityChanged && state.identityStatusByHub[hub.id]
+              ? state.identityStatusByHub[hub.id]
+              : ('pending' as HubIdentityStatus),
+      }
       const versionByHub =
         identity?.version !== undefined
           ? { ...state.versionByHub, [hub.id]: identity.version }
@@ -385,6 +409,7 @@ export const useAppStore = create<AppState>()((set, get) => {
         accessPendingHubs,
         capabilitiesByHub,
         voiceEnabledByHub,
+        identityStatusByHub,
         selfNameByHub: { ...state.selfNameByHub, [hub.id]: hub.name },
         versionByHub,
         ...(purgeVisitor
@@ -431,6 +456,7 @@ export const useAppStore = create<AppState>()((set, get) => {
       const accessByHub = { ...state.accessByHub }
       const capabilitiesByHub = { ...state.capabilitiesByHub }
       const voiceEnabledByHub = { ...state.voiceEnabledByHub }
+      const identityStatusByHub = { ...state.identityStatusByHub }
       const selfNameByHub = { ...state.selfNameByHub }
       const versionByHub = { ...state.versionByHub }
       delete connectionByHub[hubId]
@@ -438,6 +464,7 @@ export const useAppStore = create<AppState>()((set, get) => {
       delete accessByHub[hubId]
       delete capabilitiesByHub[hubId]
       delete voiceEnabledByHub[hubId]
+      delete identityStatusByHub[hubId]
       delete selfNameByHub[hubId]
       delete versionByHub[hubId]
       const onThisHub = (key: string) => splitChamberKey(key).hubId === hubId
@@ -484,6 +511,7 @@ export const useAppStore = create<AppState>()((set, get) => {
         accessPendingHubs: state.accessPendingHubs.filter((id) => id !== hubId),
         capabilitiesByHub,
         voiceEnabledByHub,
+        identityStatusByHub,
         selfNameByHub,
         versionByHub,
         connectionByHub,
@@ -537,6 +565,7 @@ export const useAppStore = create<AppState>()((set, get) => {
             who.voiceEnabled === undefined
               ? state.voiceEnabledByHub
               : { ...state.voiceEnabledByHub, [hubId]: who.voiceEnabled },
+          identityStatusByHub: { ...state.identityStatusByHub, [hubId]: 'synced' },
           selfNameByHub:
             who.name === undefined
               ? state.selfNameByHub
@@ -877,6 +906,18 @@ export const useAppStore = create<AppState>()((set, get) => {
         state.pinFailedHubs.includes(hubId)
           ? state
           : { pinFailedHubs: [...state.pinFailedHubs, hubId] },
+      ),
+
+    markHubIdentityFailed: (hubId) =>
+      set((state) =>
+        state.identityStatusByHub[hubId] === 'failed'
+          ? state
+          : {
+              identityStatusByHub: {
+                ...state.identityStatusByHub,
+                [hubId]: 'failed',
+              },
+            },
       ),
 
     navigate: (v, options) => {
@@ -1512,6 +1553,43 @@ export function useVoiceEnabled(scope?: string): boolean {
   return useAppStore((s) => voiceEnabledFor(s, scope))
 }
 
+export type VoiceUnavailableReason = 'not_configured' | 'offline'
+
+/** Returns why a new voice call cannot currently be placed for `chamberId`, or
+ * `null` when voice is enabled on that hub and the hub is reachable. */
+export function voiceUnavailableReasonFor(
+  s: Pick<
+    AppState,
+    | 'mode'
+    | 'connection'
+    | 'connectionByHub'
+    | 'authFailedHubs'
+    | 'pinFailedHubs'
+    | 'voiceEnabled'
+    | 'voiceEnabledByHub'
+  >,
+  chamberId: string,
+): VoiceUnavailableReason | null {
+  if (s.mode === 'app') {
+    const hubId = splitChamberKey(chamberId).hubId
+    if (
+      s.pinFailedHubs.includes(hubId) ||
+      s.authFailedHubs.includes(hubId) ||
+      s.connectionByHub[hubId] === 'offline'
+    ) {
+      return 'offline'
+    }
+  } else if (s.connection === 'offline') {
+    return 'offline'
+  }
+  if (!voiceEnabledFor(s, chamberId)) return 'not_configured'
+  return null
+}
+
+export function useVoiceUnavailableReason(chamberId: string): VoiceUnavailableReason | null {
+  return useAppStore((s) => voiceUnavailableReasonFor(s, chamberId))
+}
+
 /** True when a new voice call can actually be initiated for `chamberId`:
  * voice must be enabled on its hub AND that hub must be reachable/authenticated. */
 export function isVoiceCallable(
@@ -1527,13 +1605,7 @@ export function isVoiceCallable(
   >,
   chamberId: string,
 ): boolean {
-  if (!voiceEnabledFor(s, chamberId)) return false
-  if (s.mode === 'app') {
-    const hubId = splitChamberKey(chamberId).hubId
-    if (s.pinFailedHubs.includes(hubId) || s.authFailedHubs.includes(hubId)) return false
-    return s.connectionByHub[hubId] !== 'offline'
-  }
-  return s.connection !== 'offline'
+  return voiceUnavailableReasonFor(s, chamberId) === null
 }
 
 export function useVoiceCallable(chamberId: string): boolean {

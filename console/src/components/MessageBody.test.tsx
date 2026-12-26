@@ -487,9 +487,52 @@ describe('chamber-relative links (files the agent produced on disk)', () => {
 
   test('a relative link without a chamberId keeps default navigation', async () => {
     const { fetchBlob, fetchFn } = fetcher(okBlobResponse)
-    await renderBody({ source: '[x](articles/review.pdf)', fetchBlob }, 'a')
+    const { container } = await renderBody({ source: '[x](articles/review.pdf)', fetchBlob }, 'a')
+    expect(container.querySelector('.attachment-card')).toBeNull()
+    expect(container.querySelector('button[data-file-preview]')).toBeNull()
     await userEvent.click(screen.getByText('x'))
     expect(fetchFn).not.toHaveBeenCalled()
+  })
+
+  test('chamber-relative PDF with descriptive label gets a Preview button using the href filename', async () => {
+    const { fetchBlob, fetchFn } = fetcher(
+      () => new Response('%PDF-1.4\nhello', { status: 200, headers: { 'Content-Type': 'application/pdf' } }),
+    )
+    const { container } = await renderBody(
+      { source: '[📄 调研报告 PDF](articles/review.pdf)', fetchBlob, chamberId: 'cham-a' },
+      '.attachment-card',
+    )
+    const previewBtn = await waitFor(() => {
+      const btn = container.querySelector<HTMLButtonElement>('button[data-file-preview]')
+      expect(btn).not.toBeNull()
+      return btn!
+    })
+    expect(previewBtn).toHaveAttribute('aria-label', 'Preview review.pdf')
+    expect(previewBtn.dataset.filePreview).toBe(
+      '/api/chambers/cham-a/file?path=articles%2Freview.pdf',
+    )
+    expect(previewBtn.dataset.fileName).toBe('review.pdf')
+    await userEvent.click(previewBtn)
+    expect(await screen.findByRole('dialog', { name: 'Preview review.pdf' })).toBeInTheDocument()
+    expect(fetchFn).toHaveBeenCalledWith(
+      '/api/chambers/cham-a/file?path=articles%2Freview.pdf',
+      AUTH_GET,
+    )
+  })
+
+  test('chamber-relative markdown file gets a Preview button and renders text content', async () => {
+    const { fetchBlob } = fetcher(
+      () => new Response('# Research notes\nHello world', { status: 200, headers: { 'Content-Type': 'text/markdown' } }),
+    )
+    await renderBody(
+      { source: '[notes](articles/notes.md)', fetchBlob, chamberId: 'cham-a' },
+      'button[data-file-preview]',
+    )
+    await userEvent.click(screen.getByRole('button', { name: 'Preview notes.md' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Preview notes.md' })
+    expect(await waitFor(() => dialog.querySelector('.file-preview-text')?.textContent)).toContain(
+      '# Research notes',
+    )
   })
 
   test('failed chamber-file download surfaces the same visible error', async () => {

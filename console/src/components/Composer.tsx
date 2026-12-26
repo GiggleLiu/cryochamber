@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
-import { useAppStore } from '../store/appStore'
+import { useAppStore, type VoiceUnavailableReason } from '../store/appStore'
 import { draftKey, sendViaOutbox } from '../lib/outbox'
 import { accountKey } from '../lib/account'
 import { IMAGE_EXT_RE } from '../lib/images'
 import { ArrowUp, Keyboard, Mic, Paperclip, Phone } from './Icon'
 import { attachmentMarkdown, fileSize } from '../lib/attachments'
-import type { Credentials } from '../api/types'
+import { ApiError, isUnauthorized, type Credentials } from '../api/types'
 import { renderUiMessage, useI18n, type UiMessage } from '../lib/i18n'
+import { NoticeBanner, VoiceWarningBanner } from './NoticeBanner'
 
 /** True when this room already holds an unsent text draft or staged files so
  * the voice-first room dock can keep the text composer open without hiding it. */
@@ -46,20 +47,40 @@ export interface VoiceDockProps {
   /** Full accessible name including chamber context (e.g. "Call alpha"). */
   ariaLabel: string
   variant: 'default' | 'urgent' | 'live'
-  disabled: boolean
+  disabled?: boolean
+  /** Set false when keyboard input is unavailable (e.g. legacy visitor hub without feedback API). */
+  canSwitchToKeyboard?: boolean
+  warning?: VoiceUnavailableReason | null
+  onDismissWarning?: () => void
   onCall: () => void
   onModeChange: (voiceMode: boolean) => void
+}
+
+export interface ComposerTextMode {
+  /** Custom async submitter (e.g. Discuss Visitor private feedback). */
+  onSubmit: (text: string) => Promise<void>
+  /** Optional Unicode character cap enforced before calling `onSubmit`. */
+  maxChars?: number
+  inputLabel: string
+  placeholder: string
+  submitLabel?: string
+  allowAttachments?: boolean
+  sentMessage?: UiMessage
+  tooLongMessage?: UiMessage
+  errorFallbackMessage?: UiMessage
 }
 
 /** The key remounts drafts and upload state when switching conversations. */
 export function Composer({
   chamberId,
   voiceDock,
+  textMode,
   pendingInsert,
   onUserActivity,
 }: {
   chamberId: string
   voiceDock?: VoiceDockProps
+  textMode?: ComposerTextMode
   pendingInsert?: { id: number; text: string } | null
   onUserActivity?: () => void
 }) {
@@ -72,6 +93,7 @@ export function Composer({
       chamberId={chamberId}
       storageKey={key}
       voiceDock={voiceDock}
+      textMode={textMode}
       pendingInsert={pendingInsert}
       onUserActivity={onUserActivity}
     />
@@ -82,19 +104,23 @@ function DraftComposer({
   chamberId,
   storageKey,
   voiceDock,
+  textMode,
   pendingInsert,
   onUserActivity,
 }: {
   chamberId: string
   storageKey: string
   voiceDock?: VoiceDockProps
+  textMode?: ComposerTextMode
   pendingInsert?: { id: number; text: string } | null
   onUserActivity?: () => void
 }) {
   const { locale, t } = useI18n()
   const client = useAppStore(s => s.client)
-  const [text, setText] = useState(() => localStorage.getItem(storageKey) ?? '')
+  const allowAttachments = textMode ? textMode.allowAttachments === true : true
+  const [text, setText] = useState(() => (textMode ? '' : (localStorage.getItem(storageKey) ?? '')))
   const [files, setFiles] = useState<StagedFile[]>(() => {
+    if (!allowAttachments) return []
     try {
       const saved: unknown = JSON.parse(localStorage.getItem(`${storageKey}.files`) ?? '[]')
       return Array.isArray(saved) ? saved.filter((f): f is StagedFile =>
@@ -103,6 +129,8 @@ function DraftComposer({
     } catch { return [] }
   })
   const [notice, setNotice] = useState<UiMessage | null>(null)
+  const [statusMessage, setStatusMessage] = useState<UiMessage | null>(null)
+  const [submitting, setSubmitting] = useState(false)
   const [isDrop, setIsDrop] = useState(false)
   const ta = useRef<HTMLTextAreaElement>(null)
   const modeBtn = useRef<HTMLButtonElement>(null)
@@ -116,7 +144,7 @@ function DraftComposer({
   const draftDirtyRef = useRef(false)
   const draftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const lastInsertIdRef = useRef<number>(0)
-  const pending = files.some(f => f.state !== 'ready')
+  const pending = submitting || files.some(f => f.state !== 'ready')
   const voiceActive = Boolean(voiceDock?.active)
 
   useEffect(() => {
@@ -157,7 +185,7 @@ function DraftComposer({
   // ONLY when this composer actually has dirty edits (never clobbering another
   // tab's newer draft on unmount of an untouched empty composer).
   useEffect(() => {
-    if (!draftDirtyRef.current) return
+    if (textMode || !draftDirtyRef.current) return
     if (draftTimerRef.current !== null) {
       clearTimeout(draftTimerRef.current)
       draftTimerRef.current = null
@@ -172,8 +200,9 @@ function DraftComposer({
       draftDirtyRef.current = false
       try { localStorage.setItem(storageKey, text) } catch { /* storage unavailable */ }
     }, 150)
-  }, [text, storageKey])
+  }, [text, storageKey, textMode])
   useEffect(() => {
+    if (textMode) return
     const flushDraft = () => {
       if (draftTimerRef.current !== null) {
         clearTimeout(draftTimerRef.current)
@@ -191,12 +220,13 @@ function DraftComposer({
       window.removeEventListener('pagehide', flushDraft)
       flushDraft()
     }
-  }, [storageKey])
+  }, [storageKey, textMode])
   useEffect(() => {
+    if (!allowAttachments) return
     const ready = files.filter(f => f.state === 'ready').map(({ id, name, size, url, state }) => ({ id, name, size, url, state }))
     if (ready.length) localStorage.setItem(`${storageKey}.files`, JSON.stringify(ready))
     else localStorage.removeItem(`${storageKey}.files`)
-  }, [files, storageKey])
+  }, [allowAttachments, files, storageKey])
   useEffect(() => {
     if (voiceActive || !ta.current) return
     ta.current.style.height = 'auto'
@@ -246,9 +276,38 @@ function DraftComposer({
     if (file.preview) { URL.revokeObjectURL(file.preview); previews.current.delete(file.preview) }
   }
 
-  function send() {
-    if (!client || pending || (!text.trim() && !files.length)) return
-    const body = [text.trim(), ...files.map(f => attachmentMarkdown(f.name, f.url!, f.size))].filter(Boolean).join('\n\n')
+  async function send() {
+    if (pending) return
+    const trimmed = text.trim()
+    if (textMode) {
+      if (!trimmed) return
+      if (textMode.maxChars && [...trimmed].length > textMode.maxChars) {
+        setNotice(textMode.tooLongMessage ?? { key: 'visitor.feedbackTooLong', vars: { max: textMode.maxChars } })
+        setStatusMessage(null)
+        return
+      }
+      setSubmitting(true)
+      setNotice(null)
+      setStatusMessage(null)
+      try {
+        await textMode.onSubmit(trimmed)
+        if (!alive.current) return
+        setText('')
+        if (textMode.sentMessage) setStatusMessage(textMode.sentMessage)
+      } catch (e) {
+        if (!alive.current || isUnauthorized(e)) return
+        setNotice(
+          e instanceof ApiError && e.hubSaid
+            ? { raw: e.message }
+            : (textMode.errorFallbackMessage ?? { key: 'visitor.feedbackError' }),
+        )
+      } finally {
+        if (alive.current) setSubmitting(false)
+      }
+      return
+    }
+    if (!client || (!trimmed && !files.length)) return
+    const body = [trimmed, ...files.map(f => attachmentMarkdown(f.name, f.url!, f.size))].filter(Boolean).join('\n\n')
     sendViaOutbox(chamberId, body)
     // Only mark the text draft dirty when text actually changes; clearing an
     // already-empty textarea during an attachment-only send would skip the
@@ -263,11 +322,27 @@ function DraftComposer({
   }
 
   return <div className={`composer-dock${isDrop ? ' is-drop' : ''}`}
-    onDragOver={e => { if (Array.from(e.dataTransfer.types).includes('Files')) { e.preventDefault(); setIsDrop(true) } }}
+    onDragOver={e => { if (allowAttachments && Array.from(e.dataTransfer.types).includes('Files')) { e.preventDefault(); setIsDrop(true) } }}
     onDragLeave={e => { if (!(e.relatedTarget instanceof Node) || !e.currentTarget.contains(e.relatedTarget)) setIsDrop(false) }}
-    onDrop={e => { if (Array.from(e.dataTransfer.types).includes('Files')) { e.preventDefault(); setIsDrop(false); addFiles(Array.from(e.dataTransfer.files)) } }}>
-    {notice && <p role="alert" className="composer-alert">{renderUiMessage(notice, locale)}</p>}
-    {files.length > 0 && <ul className="staged-files" aria-label={t('composer.attachments')}>
+    onDrop={e => { if (allowAttachments && Array.from(e.dataTransfer.types).includes('Files')) { e.preventDefault(); setIsDrop(false); addFiles(Array.from(e.dataTransfer.files)) } }}>
+    {notice && (
+      <NoticeBanner compact className="composer-voice-warn" onDismiss={() => setNotice(null)}>
+        {renderUiMessage(notice, locale)}
+      </NoticeBanner>
+    )}
+    {statusMessage && (
+      <NoticeBanner tone="success" compact className="composer-voice-warn" onDismiss={() => setStatusMessage(null)}>
+        {renderUiMessage(statusMessage, locale)}
+      </NoticeBanner>
+    )}
+    {voiceDock?.warning && voiceDock.onDismissWarning && (
+      <VoiceWarningBanner
+        reason={voiceDock.warning}
+        onDismiss={voiceDock.onDismissWarning}
+        className="composer-voice-warn"
+      />
+    )}
+    {allowAttachments && files.length > 0 && <ul className="staged-files" aria-label={t('composer.attachments')}>
       {files.map(file => <li key={file.id} className="staged-file">
         {file.preview ? <img src={file.preview} alt={file.name} /> : <Paperclip size={22} />}
         <div className="staged-file-info"><strong>{file.name}</strong><small>{fileSize(file.size)}</small>
@@ -278,21 +353,25 @@ function DraftComposer({
         <button type="button" className="attachment-remove" aria-label={t('composer.removeFile', { name: file.name })} onClick={() => remove(file)}>×</button>
       </li>)}
     </ul>}
-    <input ref={input} type="file" aria-label={t('composer.attachFile')} hidden multiple onChange={e => { addFiles(Array.from(e.target.files ?? [])); e.target.value = '' }} />
+    {allowAttachments && (
+      <input ref={input} type="file" aria-label={t('composer.attachFile')} hidden multiple onChange={e => { addFiles(Array.from(e.target.files ?? [])); e.target.value = '' }} />
+    )}
     {voiceDock?.active ? (
       <div className="composer composer-voice">
-        <button
-          ref={modeBtn}
-          type="button"
-          className="icon-btn dock-mode-btn"
-          aria-label={t('composer.switchToKeyboard')}
-          onClick={() => {
-            focusNext.current = 'textarea'
-            voiceDock.onModeChange(false)
-          }}
-        >
-          <Keyboard size={21} />
-        </button>
+        {voiceDock.canSwitchToKeyboard !== false && (
+          <button
+            ref={modeBtn}
+            type="button"
+            className="icon-btn dock-mode-btn"
+            aria-label={t('composer.switchToKeyboard')}
+            onClick={() => {
+              focusNext.current = 'textarea'
+              voiceDock.onModeChange(false)
+            }}
+          >
+            <Keyboard size={21} />
+          </button>
+        )}
         <button
           type="button"
           className={`voice-call-pill${
@@ -313,14 +392,16 @@ function DraftComposer({
           )}
           <span className="voice-talk-label">{voiceDock.label}</span>
         </button>
-        <button
-          type="button"
-          className="icon-btn"
-          aria-label={t('composer.attachFile')}
-          onClick={() => input.current?.click()}
-        >
-          <Paperclip size={21} />
-        </button>
+        {allowAttachments && (
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label={t('composer.attachFile')}
+            onClick={() => input.current?.click()}
+          >
+            <Paperclip size={21} />
+          </button>
+        )}
       </div>
     ) : (
       <div className="composer">
@@ -337,7 +418,7 @@ function DraftComposer({
           >
             <Mic size={20} />
           </button>
-        ) : (
+        ) : allowAttachments ? (
           <button
             type="button"
             className="icon-btn"
@@ -346,13 +427,13 @@ function DraftComposer({
           >
             <Paperclip size={21} />
           </button>
-        )}
-        <textarea ref={ta} rows={1} value={text} aria-label={t('composer.messageLabel')} placeholder={t('composer.placeholder')}
+        ) : null}
+        <textarea ref={ta} rows={1} value={text} disabled={submitting} aria-label={textMode?.inputLabel ?? t('composer.messageLabel')} placeholder={textMode?.placeholder ?? t('composer.placeholder')}
           onFocus={() => onUserActivity?.()}
-          onChange={e => { onUserActivity?.(); draftDirtyRef.current = true; setText(e.target.value) }}
-          onPaste={e => { onUserActivity?.(); const pasted = Array.from(e.clipboardData.files); if (pasted.length) { e.preventDefault(); addFiles(pasted) } }}
-          onKeyDown={e => { if (!e.nativeEvent.isComposing && e.key === 'Enter' && !e.shiftKey && hasHardwareKeyboard()) { e.preventDefault(); send() } }} />
-        {voiceDock && (
+          onChange={e => { onUserActivity?.(); draftDirtyRef.current = true; setText(e.target.value); if (notice) setNotice(null); if (statusMessage) setStatusMessage(null) }}
+          onPaste={e => { if (!allowAttachments) return; onUserActivity?.(); const pasted = Array.from(e.clipboardData.files); if (pasted.length) { e.preventDefault(); addFiles(pasted) } }}
+          onKeyDown={e => { if (!e.nativeEvent.isComposing && e.key === 'Enter' && !e.shiftKey && hasHardwareKeyboard()) { e.preventDefault(); void send() } }} />
+        {voiceDock && allowAttachments && (
           <button
             type="button"
             className="icon-btn"
@@ -362,7 +443,7 @@ function DraftComposer({
             <Paperclip size={21} />
           </button>
         )}
-        <button type="button" className="send-btn" aria-label={t('common.send')} onClick={send} disabled={pending || (!text.trim() && !files.length)}><ArrowUp size={21} /></button>
+        <button type="button" className="send-btn" aria-label={textMode?.submitLabel ?? t('common.send')} onClick={() => void send()} disabled={pending || (!text.trim() && !files.length)}><ArrowUp size={21} /></button>
       </div>
     )}
   </div>

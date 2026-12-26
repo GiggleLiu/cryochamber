@@ -2,6 +2,9 @@ const GRADLE: &str = include_str!("../gen/android/app/build.gradle.kts");
 const MANIFEST: &str = include_str!("../gen/android/app/src/main/AndroidManifest.xml");
 const MAIN_ACTIVITY: &str =
     include_str!("../gen/android/app/src/main/java/com/cryochamber/console/MainActivity.kt");
+const SHELL_PLUGIN: &str =
+    include_str!("../gen/android/app/src/main/java/com/cryochamber/console/ShellPlugin.kt");
+const APP_LIB: &str = include_str!("../src/lib.rs");
 const MACOS_PLIST: &str = include_str!("../Info.plist");
 const RELEASE_WORKFLOW: &str = include_str!("../../../.github/workflows/release.yml");
 const BRAND_ICON: &[u8] = include_bytes!("../icons/android/mipmap-xxxhdpi/ic_launcher.png");
@@ -54,4 +57,15 @@ fn mobile_and_macos_shell_support_deep_links_insets_and_back_navigation() {
     assert!(MAIN_ACTIVITY.contains("cryo:android-back"));
     assert!(MACOS_PLIST.contains("<key>CFBundleURLTypes</key>"));
     assert!(MACOS_PLIST.contains("<string>cryochamber</string>"));
+}
+
+#[test]
+fn native_shell_supports_verified_pdf_opening() {
+    assert!(APP_LIB.contains("shell::open_pdf_file"));
+    assert!(SHELL_PLUGIN.contains("fun openPdfFile("));
+    assert!(SHELL_PLUGIN.contains("Intent.ACTION_VIEW"));
+    assert!(SHELL_PLUGIN.contains("\"application/pdf\""));
+    assert!(SHELL_PLUGIN.contains("FLAG_GRANT_READ_URI_PERMISSION"));
+    assert!(SHELL_PLUGIN.contains("ActivityNotFoundException"));
+    assert!(SHELL_PLUGIN.contains("0x25, 0x50, 0x44, 0x46, 0x2D"));
 }

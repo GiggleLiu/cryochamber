@@ -4,9 +4,10 @@ import {
   accessStateFor,
   hubIdOf,
   isOwnerFor,
-  isVoiceCallable,
   unreadCount,
   useAppStore,
+  voiceUnavailableReasonFor,
+  type VoiceUnavailableReason,
 } from '../store/appStore'
 import { useOwnerHub } from '../hooks/useOwnerHub'
 import { Gear, Inbox, Phone, Plus } from '../components/Icon'
@@ -16,6 +17,7 @@ import { AddHubView } from './AddHubView'
 import { NewChamberSheet } from './NewChamberSheet'
 import { Sheet } from '../components/Sheet'
 import { StatusDot } from '../components/StatusDot'
+import { VoiceWarningBanner } from '../components/NoticeBanner'
 import { getLocale, t as tr, useI18n, type Locale } from '../lib/i18n'
 
 export const SETUP_GUIDE_URL =
@@ -176,8 +178,8 @@ export function ProjectsView() {
       { hubRole, roleByHub, hubAccess, accessByHub, hubAccessPending, accessPendingHubs },
       c.id,
     )
-  const callableFor = (c: Chamber) =>
-    isVoiceCallable(
+  const voiceUnavailableReasonForChamber = (c: Chamber) =>
+    voiceUnavailableReasonFor(
       {
         mode,
         connection,
@@ -189,6 +191,8 @@ export function ProjectsView() {
       },
       c.id,
     )
+  const callableFor = (c: Chamber) => voiceUnavailableReasonForChamber(c) === null
+  const [voiceWarning, setVoiceWarning] = useState<VoiceUnavailableReason | null>(null)
   // Creating a chamber is a hub-level act: owning *any* hub opens the creation
   // form directly. When the session only holds guest invite link(s), keep the
   // `+` button visible so tapping it explains why and guides the user straight
@@ -258,9 +262,16 @@ export function ProjectsView() {
 
   function startOrCallback(c: Chamber) {
     if (activeCallChamberId === c.id) {
+      setVoiceWarning(null)
       setCallMinimized(false)
       return
     }
+    const unavailable = voiceUnavailableReasonForChamber(c)
+    if (unavailable) {
+      setVoiceWarning(unavailable)
+      return
+    }
+    setVoiceWarning(null)
     if (c.hasMissedCall && ownerFor(c)) {
       const missed = resolveMissedTarget(c, messagesByChamber[c.id])
       if (missed) {
@@ -301,7 +312,6 @@ export function ProjectsView() {
         ? ''
         : rowPreview(last, locale)
     const inCallHere = activeCallChamberId === c.id
-    const showQuickCall = inCallHere || callableFor(c)
     const rowLabelSuffix = showHubs && hub ? ` (${hub.label})` : ''
     const rowMissedTarget =
       c.hasMissedCall && ownerFor(c) ? resolveMissedTarget(c, messagesByChamber[c.id]) : null
@@ -360,24 +370,22 @@ export function ProjectsView() {
             <span className="stream-wake">{t('projects.nextWake', { when: c.nextWakeDisplay })}</span>
           )}
         </button>
-        {showQuickCall && (
-          <button
-            type="button"
-            className={`room-row-call${inCallHere ? ' is-live' : isRowMissed ? ' is-missed' : ''}`}
-            aria-label={
-              inCallHere
-                ? t('projects.quickCallReturn', { name: c.name, suffix: rowLabelSuffix })
-                : rowMissedTarget
-                  ? t('projects.quickCallBack', { name: c.name, suffix: rowLabelSuffix })
-                  : isRowMissed
-                    ? t('projects.quickCallMissed', { name: c.name, suffix: rowLabelSuffix })
-                    : t('projects.quickCall', { name: c.name, suffix: rowLabelSuffix })
-            }
-            onClick={() => startOrCallback(c)}
-          >
-            <Phone size={18} />
-          </button>
-        )}
+        <button
+          type="button"
+          className={`room-row-call${inCallHere ? ' is-live' : isRowMissed ? ' is-missed' : ''}`}
+          aria-label={
+            inCallHere
+              ? t('projects.quickCallReturn', { name: c.name, suffix: rowLabelSuffix })
+              : rowMissedTarget
+                ? t('projects.quickCallBack', { name: c.name, suffix: rowLabelSuffix })
+                : isRowMissed
+                  ? t('projects.quickCallMissed', { name: c.name, suffix: rowLabelSuffix })
+                  : t('projects.quickCall', { name: c.name, suffix: rowLabelSuffix })
+          }
+          onClick={() => startOrCallback(c)}
+        >
+          <Phone size={18} />
+        </button>
       </li>
     )
   }
@@ -411,6 +419,11 @@ export function ProjectsView() {
       </header>
 
       <div className="projects-scroll">
+        <VoiceWarningBanner
+          reason={voiceWarning}
+          onDismiss={() => setVoiceWarning(null)}
+          className="projects-voice-warn"
+        />
         {loading && <SkeletonList />}
 
         {!loading && missedAttention.length > 0 && (

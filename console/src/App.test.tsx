@@ -419,7 +419,7 @@ describe('invite-link onboarding', () => {
     // Pasting a valid different invite hash prompts again; confirming switches cleanly.
     // Open the chamber conversation, then paste a different invite hash: canceling
     // must preserve the open conversation instead of bouncing back to Projects!
-    await userEvent.click(await screen.findByRole('button', { name: /alpha/ }))
+    await userEvent.click((await screen.findByText('alpha')).closest('button')!)
     await waitFor(() => expect(useAppStore.getState().view.name).toBe('conversation'))
     act(() => {
       window.location.hash = `#invite=${COLLAB_TOK}`
@@ -527,7 +527,7 @@ describe('the app shell', () => {
     await screen.findByRole('heading', { name: 'Chambers' })
 
     // Open a chamber, then open Settings, then click external link, then unwind with Android Back.
-    await userEvent.click(await screen.findByRole('button', { name: /alpha/ }))
+    await userEvent.click((await screen.findByText('alpha')).closest('button')!)
     expect(useAppStore.getState().view.name).toBe('conversation')
     act(() => {
       useAppStore.getState().setSettingsOpen(true)
@@ -557,5 +557,161 @@ describe('the app shell', () => {
       window.dispatchEvent(new CustomEvent('cryo:android-back'))
     })
     expect(invoke).toHaveBeenCalledWith('minimize_app', undefined)
+  })
+
+  test('app mode retries whoami after failed boot when the hub comes live and heals voiceEnabledByHub', async () => {
+    ;(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {}
+    ;(window as unknown as { __TAURI__?: unknown }).__TAURI__ = {
+      core: { invoke: vi.fn(async () => []) },
+      event: { listen: vi.fn(async () => vi.fn()) },
+    }
+    const backend = new MemoryHubsBackend()
+    const hub = makeHubAccount({
+      url: 'https://hub.example',
+      label: 'Hub 1',
+      token: 'ab'.repeat(16),
+      name: 'Friend',
+      role: 'invite',
+      trust: { kind: 'https' },
+    })
+    await backend.save([hub])
+    let whoamiCalls = 0
+    setAppRuntime({
+      backend,
+      transportFor: () =>
+        (async (url: RequestInfo | URL) => {
+          const s = String(url)
+          if (s.endsWith('/api/whoami')) {
+            whoamiCalls += 1
+            if (whoamiCalls === 1) {
+              throw new TypeError('Network unavailable at boot')
+            }
+            return new Response(
+              JSON.stringify({
+                role: 'invite',
+                access: 'collaborator',
+                name: 'Friend',
+                voice_enabled: true,
+                capabilities: { collaborator_todos: true },
+                hub_version: '0.5.1',
+              }),
+              { status: 200 },
+            )
+          }
+          if (s.includes('/api/events')) {
+            return new Response(new ReadableStream({ start() {} }), { status: 200 })
+          }
+          return new Response(JSON.stringify([{ id: 'cham-a', name: 'alpha' }]), { status: 200 })
+        }) as typeof fetch,
+    })
+
+    render(<App />)
+    await screen.findByRole('heading', { name: 'Chambers' })
+
+    await waitFor(() => {
+      const st = useAppStore.getState()
+      expect(whoamiCalls).toBeGreaterThanOrEqual(2)
+      expect(st.voiceEnabledByHub[hub.id]).toBe(true)
+      expect(st.accessByHub[hub.id]).toBe('collaborator')
+      expect(st.accessPendingHubs).not.toContain(hub.id)
+      expect(st.capabilitiesByHub[hub.id]).toEqual({ collaborator_todos: true })
+      expect(st.versionByHub[hub.id]).toBe('0.5.1')
+      expect(st.identityStatusByHub[hub.id]).toBe('synced')
+    })
+  })
+
+  test('app mode refreshes whoami after an offline-to-live recovery', async () => {
+    ;(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {}
+    ;(window as unknown as { __TAURI__?: unknown }).__TAURI__ = {
+      core: { invoke: vi.fn(async () => []) },
+      event: { listen: vi.fn(async () => vi.fn()) },
+    }
+    const backend = new MemoryHubsBackend()
+    const hub = makeHubAccount({
+      url: 'https://hub.example',
+      label: 'Hub 1',
+      token: 'cd'.repeat(16),
+      name: 'Alice',
+      role: 'owner',
+      trust: { kind: 'https' },
+    })
+    await backend.save([hub])
+    let whoamiCalls = 0
+    setAppRuntime({
+      backend,
+      transportFor: () =>
+        (async (url: RequestInfo | URL) => {
+          const s = String(url)
+          if (s.endsWith('/api/whoami')) {
+            whoamiCalls += 1
+            return new Response(
+              JSON.stringify({
+                role: 'owner',
+                access: 'owner',
+                name: 'Alice',
+                voice_enabled: whoamiCalls >= 2,
+              }),
+              { status: 200 },
+            )
+          }
+          if (s.includes('/api/events')) {
+            return new Response(new ReadableStream({ start() {} }), { status: 200 })
+          }
+          return new Response(JSON.stringify([{ id: 'cham-a', name: 'alpha' }]), { status: 200 })
+        }) as typeof fetch,
+    })
+
+    render(<App />)
+    await screen.findByRole('heading', { name: 'Chambers' })
+    await waitFor(() => expect(useAppStore.getState().identityStatusByHub[hub.id]).toBe('synced'))
+    expect(useAppStore.getState().voiceEnabledByHub[hub.id]).toBe(false)
+
+    act(() => {
+      useAppStore.getState().setConnectionForHub(hub.id, 'offline')
+    })
+    act(() => {
+      useAppStore.getState().setConnectionForHub(hub.id, 'connecting')
+    })
+    act(() => {
+      useAppStore.getState().setConnectionForHub(hub.id, 'live')
+    })
+
+    await waitFor(() => expect(useAppStore.getState().voiceEnabledByHub[hub.id]).toBe(true))
+    expect(whoamiCalls).toBe(2)
+  })
+})
+
+describe('browser mode whoami retry on reconnect', () => {
+  test('owner whoami failure at boot retries when connection becomes live', async () => {
+    saveCredentials(creds)
+    let whoamiCalls = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const s = String(url)
+        if (s.endsWith('/api/whoami')) {
+          whoamiCalls += 1
+          if (whoamiCalls === 1) {
+            throw new TypeError('Offline at boot')
+          }
+          return new Response(
+            JSON.stringify({ role: 'owner', access: 'owner', name: 'Alice', voice_enabled: true }),
+            { status: 200 },
+          )
+        }
+        if (s.includes('/api/events')) {
+          return new Response(new ReadableStream({ start() {} }), { status: 200 })
+        }
+        return new Response(JSON.stringify([]), { status: 200 })
+      }),
+    )
+
+    render(<App />)
+    await screen.findByRole('heading', { name: 'Chambers' })
+
+    await waitFor(() => {
+      expect(whoamiCalls).toBeGreaterThanOrEqual(2)
+      expect(useAppStore.getState().voiceEnabled).toBe(true)
+    })
   })
 })

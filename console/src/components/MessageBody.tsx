@@ -78,6 +78,7 @@ function setCachedHtml(key: string, value: string): void {
  * `MutationObserver` on plain prose avoids keeping ~100 live observers active
  * in every open conversation. */
 const NEEDS_DECORATION_RE = /<(?:pre|table|a|img)\b/i
+const PREVIEWABLE_EXT_RE = /\.(pdf|txt|md|csv|json|log|py|rs|ts|tsx|js|css|toml|yaml|yml)$/i
 
 /** What a markdown message shows for the moment before the renderer arrives:
  * its own source, escaped. Never parsed — this is untrusted text. */
@@ -231,8 +232,13 @@ export const MessageBody = memo(function MessageBody({
       // size shows only when known, and previewable files get an inline Preview button.
       for (const link of Array.from(root.querySelectorAll<HTMLAnchorElement>('a'))) {
         const href = link.getAttribute('href') ?? ''
-        if (!HUB_FILES_RE.test(href) || link.querySelector('img') || IMAGE_EXT_RE.test(href)) continue
-        const name = link.textContent || filenameFromHref(href)
+        const isHubFile = HUB_FILES_RE.test(href)
+        const localUrl = isHubFile ? null : chamberFileHref(href, chamberId)
+        const resolvedHref = isHubFile ? href : localUrl
+        const hrefFileName = filenameFromHref(href)
+        if (!resolvedHref || link.querySelector('img') || IMAGE_EXT_RE.test(hrefFileName)) continue
+        const labelText = link.textContent?.trim() || ''
+        const previewName = PREVIEWABLE_EXT_RE.test(labelText) ? labelText : hrefFileName
         const bytes =
           link.dataset.attachmentBytes ??
           (/^attachment:(\d+)$/.exec(link.getAttribute('title') ?? '')?.[1] ?? '')
@@ -246,9 +252,11 @@ export const MessageBody = memo(function MessageBody({
           const preview = card?.querySelector<HTMLButtonElement>('button[data-file-preview]')
           if (preview) {
             const pText = t('messageBody.preview')
-            const pAria = t('preview.label', { name })
+            const pAria = t('preview.label', { name: previewName })
             if (preview.textContent !== pText) preview.textContent = pText
             if (preview.getAttribute('aria-label') !== pAria) preview.setAttribute('aria-label', pAria)
+            if (preview.dataset.filePreview !== resolvedHref) preview.dataset.filePreview = resolvedHref
+            if (preview.dataset.fileName !== previewName) preview.dataset.fileName = previewName
           }
           continue
         }
@@ -263,14 +271,14 @@ export const MessageBody = memo(function MessageBody({
           size.textContent = fileSize(Number(bytes))
           wrap.appendChild(size)
         }
-        if (fetchBlob && /\.(pdf|txt|md|csv|json|log|py|rs|ts|tsx|js|css|toml|yaml|yml)$/i.test(name)) {
+        if (fetchBlob && PREVIEWABLE_EXT_RE.test(previewName)) {
           const preview = document.createElement('button')
           preview.type = 'button'
           preview.className = 'attachment-preview-btn'
           preview.textContent = t('messageBody.preview')
-          preview.setAttribute('aria-label', t('preview.label', { name }))
-          preview.dataset.filePreview = href
-          preview.dataset.fileName = name
+          preview.setAttribute('aria-label', t('preview.label', { name: previewName }))
+          preview.dataset.filePreview = resolvedHref
+          preview.dataset.fileName = previewName
           wrap.appendChild(preview)
         }
       }
@@ -327,7 +335,7 @@ export const MessageBody = memo(function MessageBody({
     const observer = new MutationObserver(decorate)
     observer.observe(root, { childList: true, subtree: true })
     return () => observer.disconnect()
-  }, [fetchBlob, sanitized, needsDecoration, locale, t])
+  }, [fetchBlob, sanitized, needsDecoration, locale, t, chamberId])
 
   // Revoke cached object URLs only when the component goes away for good.
   useEffect(() => {

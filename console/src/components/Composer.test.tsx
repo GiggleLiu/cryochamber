@@ -411,3 +411,50 @@ test('sending an attachment-only message does not erase another tab draft on unm
   view.unmount()
   expect(localStorage.getItem(textDraftKey)).toBe('draft from tab 2')
 })
+
+describe('custom textMode (visitor private feedback)', () => {
+  test('enforces maxChars, surfaces errors via NoticeBanner, submits cleanly, and resets on chamber switch', async () => {
+    const onSubmit = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('network'))
+      .mockResolvedValueOnce(undefined)
+    const mode = {
+      onSubmit,
+      maxChars: 10,
+      inputLabel: 'Leave feedback for the owner',
+      placeholder: 'Leave private feedback for the owner…',
+      submitLabel: 'Send feedback',
+      allowAttachments: false,
+      sentMessage: { key: 'visitor.feedbackSent' as const },
+      tooLongMessage: { key: 'visitor.feedbackTooLong' as const, vars: { max: 10 } },
+      errorFallbackMessage: { key: 'visitor.feedbackError' as const },
+    }
+    const { rerender } = render(<Composer chamberId="cham-a" textMode={mode} />)
+    expect(screen.queryByRole('button', { name: 'Attach file' })).toBeNull()
+
+    const box = screen.getByLabelText('Leave feedback for the owner')
+    const submitBtn = screen.getByRole('button', { name: 'Send feedback' })
+    expect(submitBtn).toBeDisabled()
+
+    await userEvent.type(box, '12345678901')
+    await userEvent.click(submitBtn)
+    expect(onSubmit).not.toHaveBeenCalled()
+    expect(screen.getByRole('alert')).toHaveTextContent(/10/)
+
+    await userEvent.clear(box)
+    await userEvent.type(box, 'Great!')
+    await userEvent.click(submitBtn)
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Could not send feedback/)
+    expect(box).toHaveValue('Great!')
+
+    await userEvent.click(submitBtn)
+    expect(await screen.findByRole('status')).toHaveTextContent(
+      'Feedback sent for the owner to review.',
+    )
+    expect(box).toHaveValue('')
+
+    await userEvent.type(box, 'unsent')
+    rerender(<Composer chamberId="cham-b" textMode={mode} />)
+    expect(screen.getByLabelText('Leave feedback for the owner')).toHaveValue('')
+  })
+})

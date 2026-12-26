@@ -1,4 +1,5 @@
 import { HubClient } from '../api/hubClient'
+import { HubRouter } from '../api/hubRouter'
 import { useAppStore } from '../store/appStore'
 import { MemoryHubsBackend, parseHubAccounts, type HubAccount, type HubsBackend } from '../store/hubs'
 import { normalizeHubUrl } from './hubKeys'
@@ -73,6 +74,55 @@ export const HUB_LOAD_ERROR =
  * reason on screen: staying in browser mode would leave the window on a blank
  * Add Hub screen that explains nothing, behind an unhandled rejection.
  */
+/** Identity fingerprint for a remembered hub account so delayed `/api/whoami`
+ * responses from a removed, re-pinned, or token-rotated entry are ignored. */
+export function hubIdentityFingerprint(hub: HubAccount): string {
+  return `${hub.id}\0${hub.url}\0${hub.token}\0${JSON.stringify(hub.trust)}`
+}
+
+/** Refresh one app-mode hub's `/api/whoami` identity, capabilities, and
+ * `voiceEnabled` flag. Returns `true` when the hub answered and state matched. */
+export async function refreshAppHubIdentity(
+  hub: HubAccount,
+  client: HubClient,
+): Promise<boolean> {
+  const expectedFp = hubIdentityFingerprint(hub)
+  try {
+    const who = await client.whoami()
+    const store = useAppStore.getState()
+    const current = store.hubs.find((h) => h.id === hub.id)
+    if (!current || hubIdentityFingerprint(current) !== expectedFp) {
+      return false
+    }
+    const name = who.name ?? current.name
+    const identity = {
+      role: who.role,
+      access: who.access ?? (who.role === 'owner' ? 'owner' : 'collaborator'),
+      capabilities: who.capabilities ?? {},
+      voiceEnabled: who.voice_enabled === true,
+      name: who.name,
+      version: who.hub_version ?? null,
+    }
+    store.setHubIdentity(hub.id, identity)
+    // Only a changed answer is written back: `addHub` rebuilds the router,
+    // which restarts every hub's event loop — a needless cost on a boot
+    // where the hub said what the file already holds.
+    if (who.role !== current.role || name !== current.name) {
+      store.addHub({ ...current, role: who.role, name }, identity).catch(() => {})
+    }
+    return true
+  } catch {
+    // A refused token has already gone through the client's own hook; mark
+    // identity failed so reconnects can retry `whoami()` once the hub is back.
+    const store = useAppStore.getState()
+    const current = store.hubs.find((h) => h.id === hub.id)
+    if (current && hubIdentityFingerprint(current) === expectedFp) {
+      store.markHubIdentityFailed(hub.id)
+    }
+    return false
+  }
+}
+
 export async function bootApp(rt: AppRuntime): Promise<void> {
   let hubs: HubAccount[] = []
   let loadError: string | null = null
@@ -84,41 +134,11 @@ export async function bootApp(rt: AppRuntime): Promise<void> {
   const makeClient = makeClientFactory(rt)
   useAppStore.getState().initApp(hubs, rt.backend, makeClient, Boolean(loadError))
   if (loadError) useAppStore.setState({ loginReason: loadError })
+  const router = useAppStore.getState().client
   for (const hub of hubs) {
-    void makeClient(hub)
-      .whoami()
-      .then((who) => {
-        const store = useAppStore.getState()
-        // The answer is about the hub as booted. If the user removed it or
-        // re-added it with a fresh token while whoami was in flight, writing
-        // it back would resurrect the removed entry — token included — or
-        // clobber the fresh token with this stale one.
-        const current = store.hubs.find((h) => h.id === hub.id)
-        if (
-          !current ||
-          current.token !== hub.token ||
-          JSON.stringify(current.trust) !== JSON.stringify(hub.trust)
-        ) {
-          return
-        }
-        store.setHubIdentity(hub.id, {
-          role: who.role,
-          access: who.access ?? (who.role === 'owner' ? 'owner' : 'collaborator'),
-          capabilities: who.capabilities ?? {},
-          voiceEnabled: who.voice_enabled === true,
-          name: who.name,
-          version: who.hub_version ?? null,
-        })
-        const name = who.name ?? hub.name
-        // Only a changed answer is written back: `addHub` rebuilds the router,
-        // which restarts every hub's event loop — a needless cost on a boot
-        // where the hub said what the file already holds.
-        if (who.role === hub.role && name === hub.name) return
-        store.addHub({ ...hub, role: who.role, name }).catch(() => {})
-      })
-      // A refused token has already gone through the client's own hook; every
-      // other failure leaves the stored identity in place.
-      .catch(() => {})
+    const hubClient =
+      router instanceof HubRouter ? (router.forHub(hub.id) ?? makeClient(hub)) : makeClient(hub)
+    void refreshAppHubIdentity(hub, hubClient)
   }
 }
 

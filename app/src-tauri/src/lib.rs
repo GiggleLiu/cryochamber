@@ -48,6 +48,7 @@ pub fn run() {
             credentials::save_credentials,
             shell::open_external_url,
             shell::save_or_share_file,
+            shell::open_pdf_file,
             shell::minimize_app,
             shell::drain_pending_call_actions,
             shell::ack_call_action,

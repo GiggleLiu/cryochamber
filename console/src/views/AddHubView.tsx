@@ -7,7 +7,8 @@ import { probeHub } from '../lib/tauriRuntime'
 import { isTauri } from '../lib/env'
 import { useAppStore } from '../store/appStore'
 import { isUnauthorized } from '../api/types'
-import { AlertCircle, Logo } from '../components/Icon'
+import { AuthFooter, AuthHeader, TokenField } from '../components/AuthPrimitives'
+import { NoticeBanner } from '../components/NoticeBanner'
 import { Sheet } from '../components/Sheet'
 import {
   renderUiMessage,
@@ -84,14 +85,13 @@ export function AddHubView({
   repairMode?: 'repin' | 'token'
   compact?: boolean
 }) {
-  const { locale, t, setLanguage } = useI18n()
+  const { locale, t } = useI18n()
   const initial = parseInviteLink(initialLink)
   const lockedOrigin = repairMode && initialUrl ? normalizeHubUrl(initialUrl) : null
   const [link, setLink] = useState('')
   const [url, setUrl] = useState(lockedOrigin ?? initial?.url ?? initialUrl)
   const [token, setToken] = useState(initial?.token ?? initialToken)
   const [label, setLabel] = useState(initialLabel)
-  const [showToken, setShowToken] = useState(false)
   const [acknowledged, setAcknowledged] = useState(false)
   const [confirmOverwrite, setConfirmOverwrite] = useState(false)
   const [retryingBoot, setRetryingBoot] = useState(false)
@@ -317,39 +317,32 @@ export function AddHubView({
 
   return (
     <div className={`login-screen${compact ? ' is-compact' : ''}`}>
-      <div className="login-head">
-        {!compact && <Logo className="login-mark" />}
-        <h1>{t('addHub.title')}</h1>
-        <p className="login-tagline">{t('addHub.tagline')}</p>
-      </div>
+      <AuthHeader title={t('addHub.title')} tagline={t('addHub.tagline')} compact={compact} />
 
       {displayError && (
-        <div className="alert login-notice" role="alert">
-          <AlertCircle size={18} />
-          <div className="alert-body">
-            <p>{displayError}</p>
-            {hubLoadFailed && !error && (
-              <>
-                <button
-                  type="button"
-                  className="alert-action"
-                  disabled={retryingBoot}
-                  onClick={() => void retryLoadHubs()}
-                >
-                  {retryingBoot ? t('addHub.retrying') : t('addHub.retryUnlock')}
-                </button>
-                <label className="check-field">
-                  <input
-                    type="checkbox"
-                    checked={confirmOverwrite}
-                    onChange={(e) => setConfirmOverwrite(e.target.checked)}
-                  />
-                  {t('addHub.confirmOverwrite')}
-                </label>
-              </>
-            )}
-          </div>
-        </div>
+        <NoticeBanner className="login-notice">
+          <p>{displayError}</p>
+          {hubLoadFailed && !error && (
+            <>
+              <button
+                type="button"
+                className="alert-action"
+                disabled={retryingBoot}
+                onClick={() => void retryLoadHubs()}
+              >
+                {retryingBoot ? t('addHub.retrying') : t('addHub.retryUnlock')}
+              </button>
+              <label className="check-field">
+                <input
+                  type="checkbox"
+                  checked={confirmOverwrite}
+                  onChange={(e) => setConfirmOverwrite(e.target.checked)}
+                />
+                {t('addHub.confirmOverwrite')}
+              </label>
+            </>
+          )}
+        </NoticeBanner>
       )}
 
       <form className="login" onSubmit={submit}>
@@ -384,28 +377,7 @@ export function AddHubView({
           />
         </label>
         {repairMode !== 'repin' && (
-          <label className="field">
-            <span>{t('addHub.tokenLabel')}</span>
-            <span className="token-field">
-              <input
-                type={showToken ? 'text' : 'password'}
-                autoComplete="off"
-                autoCapitalize="none"
-                autoCorrect="off"
-                spellCheck={false}
-                value={token}
-                onChange={(e) => setToken(e.target.value)}
-              />
-              <button
-                type="button"
-                className="token-toggle"
-                aria-pressed={showToken}
-                onClick={() => setShowToken((shown) => !shown)}
-              >
-                {showToken ? t('common.hide') : t('common.show')}
-              </button>
-            </span>
-          </label>
+          <TokenField label={t('addHub.tokenLabel')} value={token} onChange={setToken} />
         )}
         <label className="field">
           <span>{t('addHub.labelField')}</span>
@@ -419,39 +391,24 @@ export function AddHubView({
         </label>
 
         {plainHttp && (
-          <div className="alert">
-            <AlertCircle size={18} />
-            <span className="alert-body">
-              <strong>{t('addHub.plainHttpTitle')}</strong> {t('addHub.plainHttpBody')}
-              <label className="check-field">
-                <input
-                  type="checkbox"
-                  checked={acknowledged}
-                  onChange={(e) => setAcknowledged(e.target.checked)}
-                />
-                {t('addHub.plainHttpAck')}
-              </label>
-            </span>
-          </div>
+          <NoticeBanner role={false}>
+            <strong>{t('addHub.plainHttpTitle')}</strong> {t('addHub.plainHttpBody')}
+            <label className="check-field">
+              <input
+                type="checkbox"
+                checked={acknowledged}
+                onChange={(e) => setAcknowledged(e.target.checked)}
+              />
+              {t('addHub.plainHttpAck')}
+            </label>
+          </NoticeBanner>
         )}
 
         <button className="btn-primary" type="submit" disabled={!ready || busy}>
           {busy ? t('addHub.connecting') : t('addHub.submit')}
         </button>
       </form>
-      <p className="login-hint">
-        {t('login.hintPrefix')} <code>cryohub token owner</code>
-        {t('login.hintSuffix')}
-      </p>
-      {!compact && (
-        <button
-          type="button"
-          className="login-lang-toggle"
-          onClick={() => setLanguage(locale === 'zh' ? 'en' : 'zh')}
-        >
-          {locale === 'zh' ? 'English' : '中文'}
-        </button>
-      )}
+      <AuthFooter compact={compact} />
 
       {pin && (
         <Sheet
@@ -460,12 +417,9 @@ export function AddHubView({
           onClose={() => setPin(null)}
         >
           <div className="pin-sheet">
-            <p className="alert" role="alert">
-              <AlertCircle size={18} />
-              <span className="alert-body">
-                <strong>{t('addHub.pinStrong')}</strong> {t('addHub.pinBody')}
-              </span>
-            </p>
+            <NoticeBanner>
+              <strong>{t('addHub.pinStrong')}</strong> {t('addHub.pinBody')}
+            </NoticeBanner>
             <p className="pin-host">{pin.account.url}</p>
             <p className="pin-fingerprint">{groupFingerprint(pin.sha256)}</p>
             <p className="login-hint">

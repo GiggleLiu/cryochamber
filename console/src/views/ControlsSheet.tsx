@@ -4,7 +4,7 @@ import { useAppStore } from '../store/appStore'
 import { subscribeChamberEvents } from '../store/chamberEvents'
 import { ApiError, isUnauthorized, type Chamber, type ChamberMessage } from '../api/types'
 import { Sheet } from '../components/Sheet'
-import { AlertCircle } from '../components/Icon'
+import { NoticeBanner } from '../components/NoticeBanner'
 import { TodosTab } from './controls/TodosTab'
 import { CallsTab } from './controls/CallsTab'
 import { FeedbackTab } from './controls/FeedbackTab'
@@ -144,6 +144,39 @@ function useOwnerChamberStatus(chamberId: string, chamberName: string, enabled: 
  *   #, and Next wake from the chamber index (never calls owner-only
  *   `GET /status`), followed directly by `Todos · Calls`.
  */
+function buildStatusViewModel(
+  chamber: Chamber,
+  status: ChamberStatus | null,
+  tab: WorkspaceTab,
+  isOwner: boolean,
+) {
+  const tabs: readonly WorkspaceTab[] = isOwner ? OWNER_STATUS_TABS : COLLABORATOR_STATUS_TABS
+  const activeTab: WorkspaceTab = !isOwner && tab === 'Feedback' ? 'Todos' : tab
+  if (isOwner) {
+    return {
+      tabs,
+      activeTab,
+      loading: status === null,
+      pill: status ? statePillLabel(status, chamber.archived) : null,
+      sessionNum: status?.session ?? null,
+      nextWake: status?.running ? status.next_wake : null,
+      openFeedbackCount: status?.open_feedback_count ?? chamber.openFeedbackCount ?? 0,
+    }
+  }
+  return {
+    tabs,
+    activeTab,
+    loading: false,
+    pill: statePillLabel(
+      { running: chamber.running === true, agent_running: chamber.agentRunning === true },
+      chamber.archived,
+    ),
+    sessionNum: typeof chamber.session === 'number' ? chamber.session : null,
+    nextWake: chamber.running ? chamber.nextWakeDisplay : null,
+    openFeedbackCount: 0,
+  }
+}
+
 export function ChamberStatusSheet({
   chamber,
   isOwner,
@@ -213,32 +246,8 @@ export function ChamberStatusSheet({
     }
   }
 
-  const tabs: readonly WorkspaceTab[] = isOwner ? OWNER_STATUS_TABS : COLLABORATOR_STATUS_TABS
-  const activeTab: WorkspaceTab = !isOwner && tab === 'Feedback' ? 'Todos' : tab
-
-  const pill = isOwner
-    ? status
-      ? statePillLabel(status, chamber.archived)
-      : null
-    : statePillLabel(
-        { running: chamber.running === true, agent_running: chamber.agentRunning === true },
-        chamber.archived,
-      )
-  const sessionNum = isOwner
-    ? (status?.session ?? null)
-    : typeof chamber.session === 'number'
-      ? chamber.session
-      : null
-  const nextWake = isOwner
-    ? status?.running
-      ? status.next_wake
-      : null
-    : chamber.running
-      ? chamber.nextWakeDisplay
-      : null
-  const openFeedbackCount = isOwner
-    ? (status?.open_feedback_count ?? chamber.openFeedbackCount ?? 0)
-    : 0
+  const { tabs, activeTab, loading, pill, sessionNum, nextWake, openFeedbackCount } =
+    buildStatusViewModel(chamber, status, tab, isOwner)
 
   const renderedActionError = actionError
     ? 'lifecycleAction' in actionError
@@ -257,19 +266,14 @@ export function ChamberStatusSheet({
       label={`${chamber.name} ${t('controls.statusSheetLabel')}`}
       onClose={onClose}
     >
-      {alert && (
-        <p className="alert" role="alert">
-          <AlertCircle size={18} />
-          <span className="alert-body">{alert}</span>
-        </p>
-      )}
+      {alert && <NoticeBanner>{alert}</NoticeBanner>}
       {renderedNotice && (
         <p className="sheet-toast" role="status">
           {renderedNotice}
         </p>
       )}
 
-      {isOwner && status === null ? (
+      {loading ? (
         loadError ? null : <p className="tab-empty">{t('common.loading')}</p>
       ) : (
         <div className="group">
@@ -502,12 +506,7 @@ export function ChamberSettingsSheet({
 
   return (
     <Sheet title={t('controls.settings')} label={t('controls.settingsLabel')} onClose={onClose}>
-      {alert && (
-        <p className="alert" role="alert">
-          <AlertCircle size={18} />
-          <span className="alert-body">{alert}</span>
-        </p>
-      )}
+      {alert && <NoticeBanner>{alert}</NoticeBanner>}
       {renderedNotice && (
         <p className="sheet-toast" role="status">
           {renderedNotice}

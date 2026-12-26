@@ -14,29 +14,35 @@ import {
   useAccessState,
   useAppStore,
   useIsOwner,
-  useVoiceCallable,
   useVoiceEnabled,
+  useVoiceUnavailableReason,
+  type VoiceUnavailableReason,
 } from '../store/appStore'
 import { sortByKey } from '../api/hubClient'
 import { ApiError, isUnauthorized, messageKey, type ChamberMessage } from '../api/types'
 import { rawChamberId, splitChamberKey } from '../lib/hubKeys'
 import { MessageBody } from '../components/MessageBody'
-import { CallRequestCard } from '../components/CallRequestCard'
-import { buildCallFollowUpDraft, CallSummaryCard } from '../components/CallSummaryCard'
-import { Composer, hasSavedDraft, type VoiceDockProps } from '../components/Composer'
+import { CallThreadItem } from '../components/CallThreadItem'
+import { buildCallFollowUpDraft } from '../components/CallSummaryCard'
+import {
+  Composer,
+  hasSavedDraft,
+  type ComposerTextMode,
+  type VoiceDockProps,
+} from '../components/Composer'
 import { isSystemNoticeMessage, SystemNoticeRow } from '../components/SystemNoticeRow'
-import { VisitorRoom } from '../components/VisitorRoom'
+import { NoticeBanner } from '../components/NoticeBanner'
 import { TranscriptSheet, type TranscriptState } from '../components/TranscriptSheet'
 import {
-  AlertCircle,
   ArrowDown,
   ChevronDown,
   ChevronLeft,
   Dots,
-  Message,
   Phone,
+  Refresh,
   UserPlus,
 } from '../components/Icon'
+import { MAX_VISITOR_FEEDBACK_CHARS, useVisitorStream } from '../hooks/useVisitorStream'
 import { StatusDot } from '../components/StatusDot'
 import { exactTimestamp, initial, messageSeconds, separatorLabel, tileColor } from '../lib/format'
 import { retryOutboxItem } from '../lib/outbox'
@@ -233,8 +239,11 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
   const isVisitor = accessState === 'visitor'
   const canAct = accessState === 'owner' || accessState === 'collaborator'
   const voiceEnabled = useVoiceEnabled(chamberId)
-  const voiceCallable = useVoiceCallable(chamberId)
-  const [composerOpen, setComposerOpen] = useState(() => hasSavedDraft(creds, chamberId))
+  const voiceUnavailableReason = useVoiceUnavailableReason(chamberId)
+  const [voiceWarning, setVoiceWarning] = useState<VoiceUnavailableReason | null>(null)
+  const [composerOpen, setComposerOpen] = useState(() =>
+    accessState === 'visitor' ? false : hasSavedDraft(creds, chamberId),
+  )
   const [pendingDraftInsert, setPendingDraftInsert] = useState<{ id: number; text: string } | null>(
     null,
   )
@@ -311,9 +320,19 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
   const messageCount = messages?.length ?? 0
   const outboxCount = outbox?.length ?? 0
 
+  const activeCallHere = activeCallChamberId === chamberId
+  const visitorStream = useVisitorStream({
+    chamberId,
+    enabled: isVisitor,
+    activeCallHere,
+    selfName,
+  })
+
   // Flat room stream: messages from appStore are already sorted by messageKey;
   // check linearly before allocating/sorting so steady-state renders are O(n) zero-alloc.
+  // Discuss Visitors receive ONLY their isolated private stream (own calls + own feedback).
   const streamMessages = useMemo(() => {
+    if (isVisitor) return visitorStream.messages
     const list = messages ?? []
     for (let i = 1; i < list.length; i += 1) {
       if (messageKey(list[i - 1]) > messageKey(list[i])) {
@@ -321,7 +340,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
       }
     }
     return list
-  }, [messages])
+  }, [isVisitor, messages, visitorStream.messages])
   const newestMessage = streamMessages.at(-1)
   const newestMessageId = newestMessage?.id ?? null
   const newestMessageKey = newestMessage ? messageKey(newestMessage) : ''
@@ -330,7 +349,6 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
     () => (firstVisible === 0 ? streamMessages : streamMessages.slice(firstVisible)),
     [streamMessages, firstVisible],
   )
-  const activeCallHere = activeCallChamberId === chamberId
 
   // Derive active Answer strictly from the live incoming-call queue so stale
   // history snapshots can never resurrect an already-resolved ring.
@@ -360,10 +378,15 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
 
   const handlePrimaryTalk = useCallback(() => {
     if (activeCallHere) {
+      setVoiceWarning(null)
       setCallMinimized(false)
       return
     }
-    if (!voiceCallable) return
+    if (voiceUnavailableReason) {
+      setVoiceWarning(voiceUnavailableReason)
+      return
+    }
+    setVoiceWarning(null)
     if (activeRingHere && isOwner) {
       startCall(chamberId, { callRequestId: activeRingHere.requestId, callback: false })
       return
@@ -381,7 +404,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
     latestMissedCall,
     setCallMinimized,
     startCall,
-    voiceCallable,
+    voiceUnavailableReason,
   ])
 
   const handleComposerUserActivity = useCallback(() => {
@@ -390,6 +413,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
 
   const handleDockModeChange = useCallback((voiceMode: boolean) => {
     setComposerOpen(!voiceMode)
+    if (!voiceMode) setVoiceWarning(null)
   }, [])
 
   const scrollToLatest = useCallback((behavior: ScrollBehavior = 'smooth') => {
@@ -555,9 +579,15 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
 
   const handleCallBack = useCallback(
     (requestId: string, callback: boolean) => {
+      if (voiceUnavailableReason) {
+        setSheet(null)
+        setVoiceWarning(voiceUnavailableReason)
+        return
+      }
+      setVoiceWarning(null)
       startCall(chamberId, { callRequestId: requestId, callback })
     },
-    [chamberId, startCall],
+    [chamberId, startCall, voiceUnavailableReason],
   )
 
   const handleDismissMissed = useCallback(
@@ -597,8 +627,13 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
     transcriptReqRef.current += 1
     setTranscriptSheet(null)
     setPendingDraftInsert(null)
-    setComposerOpen(hasSavedDraft(useAppStore.getState().creds, chamberId))
-  }, [chamberId])
+    setVoiceWarning(null)
+    setComposerOpen(isVisitor ? false : hasSavedDraft(useAppStore.getState().creds, chamberId))
+  }, [chamberId, isVisitor])
+
+  useEffect(() => {
+    if (voiceUnavailableReason === null) setVoiceWarning(null)
+  }, [voiceUnavailableReason])
 
   const copyMessage = useCallback((id: string, body: string) => {
     if (!navigator.clipboard) return
@@ -825,46 +860,76 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
     }
   }, [chamber, chamberId, navigate])
 
+  const visitorTextMode = useMemo<ComposerTextMode | undefined>(() => {
+    if (!isVisitor || !visitorStream.canSubmitFeedback) return undefined
+    return {
+      onSubmit: visitorStream.submitFeedback,
+      maxChars: MAX_VISITOR_FEEDBACK_CHARS,
+      inputLabel: t('visitor.feedbackLabel'),
+      placeholder: t('visitor.feedbackPlaceholder'),
+      submitLabel: t('visitor.feedbackSubmit'),
+      allowAttachments: false,
+      sentMessage: { key: 'visitor.feedbackSent' },
+      tooLongMessage: {
+        key: 'visitor.feedbackTooLong',
+        vars: { max: MAX_VISITOR_FEEDBACK_CHARS },
+      },
+      errorFallbackMessage: { key: 'visitor.feedbackError' },
+    }
+  }, [isVisitor, t, visitorStream.canSubmitFeedback, visitorStream.submitFeedback])
+
   if (!chamber) return null
 
-  const voiceDock: VoiceDockProps | undefined = voiceEnabled
-    ? {
-        active: !composerOpen,
-        label: activeCallHere
-          ? t('conv.returnToCall')
-          : activeRingHere && isOwner
-            ? t('conv.answer')
-            : latestMissedCall && isOwner
-              ? t('conv.callBack')
-              : t('conv.call'),
-        ariaLabel: activeCallHere
-          ? t('conv.returnToCall')
-          : activeRingHere && isOwner
-            ? t('conv.answerChamber', { name: chamber.name })
-            : latestMissedCall && isOwner
-              ? t('conv.callBackChamber', { name: chamber.name })
-              : t('conv.callChamber', { name: chamber.name }),
-        variant: activeCallHere
-          ? 'live'
-          : (activeRingHere || latestMissedCall) && isOwner
-            ? 'urgent'
-            : 'default',
-        disabled: !activeCallHere && !voiceCallable,
-        onCall: handlePrimaryTalk,
-        onModeChange: handleDockModeChange,
-      }
-    : undefined
+  const voiceDock: VoiceDockProps = {
+    active: !composerOpen,
+    label: activeCallHere
+      ? t('conv.returnToCall')
+      : activeRingHere && isOwner
+        ? t('conv.answer')
+        : latestMissedCall && isOwner
+          ? t('conv.callBack')
+          : t('conv.call'),
+    ariaLabel: activeCallHere
+      ? t('conv.returnToCall')
+      : activeRingHere && isOwner
+        ? t('conv.answerChamber', { name: chamber.name })
+        : latestMissedCall && isOwner
+          ? t('conv.callBackChamber', { name: chamber.name })
+          : t('conv.callChamber', { name: chamber.name }),
+    variant: activeCallHere
+      ? 'live'
+      : (activeRingHere || latestMissedCall) && isOwner
+        ? 'urgent'
+        : 'default',
+    canSwitchToKeyboard: isVisitor ? visitorStream.canSubmitFeedback : true,
+    warning: voiceWarning,
+    onDismissWarning: () => setVoiceWarning(null),
+    onCall: handlePrimaryTalk,
+    onModeChange: handleDockModeChange,
+  }
+
+  const streamLoaded = isVisitor
+    ? !visitorStream.loading || visitorStream.messages.length > 0
+    : loaded
+  const streamError: UiMessage | null = isVisitor
+    ? visitorStream.error
+      ? { key: 'visitor.callsLoadError' }
+      : null
+    : loadError
+  const retryStream = isVisitor ? () => void visitorStream.refresh() : retryHistoryLoad
 
   const openFeedbackCount = isOwner ? (chamber.openFeedbackCount ?? 0) : 0
   const topbarSubtext = !canAct
     ? activeCallHere
       ? t('conv.voiceInProgress')
-      : !voiceCallable
+      : voiceUnavailableReason === 'offline'
         ? t('conv.voiceOffline')
-        : t('conv.voiceReady')
+        : !voiceEnabled
+          ? t('conv.voiceUnavailable')
+          : t('conv.voiceReady')
     : activeCallHere
       ? t('conv.voiceInProgress')
-      : voiceEnabled && !voiceCallable
+      : voiceUnavailableReason === 'offline'
         ? t('conv.voiceOffline')
         : chamber.archived
           ? t('controls.state.Archived')
@@ -923,7 +988,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
                 <StatusDot running={chamber.running} agentRunning={chamber.agentRunning} />
                 <span className="topbar-title-text">{chamber.name}</span>
               </span>
-              {voiceEnabled && <span className="topbar-sub">{topbarSubtext}</span>}
+              <span className="topbar-sub">{topbarSubtext}</span>
             </span>
           )}
         </h1>
@@ -942,6 +1007,17 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
               </button>
             </>
           )}
+          {isVisitor && visitorStream.historySupported && (
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label={t('visitor.callsRefresh')}
+              disabled={visitorStream.loading}
+              onClick={() => void visitorStream.refresh()}
+            >
+              <Refresh size={20} />
+            </button>
+          )}
         </div>
       </header>
 
@@ -950,53 +1026,35 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
           <div className="message-scroll">
             <SkeletonThread />
           </div>
-        ) : isVisitor ? (
-          <VisitorRoom
-            chamberId={chamberId}
-            hubChamberId={hubChamberId}
-            chamberName={chamber.name}
-            selfName={selfName}
-            voiceEnabled={voiceEnabled}
-            voiceCallable={voiceCallable}
-            activeCallHere={activeCallHere}
-            fetchBlob={fetchBlob}
-            onTalk={handlePrimaryTalk}
-            onOpenTranscript={handleOpenVisitorTranscript}
-          />
         ) : (
           <>
             <div className="message-scroll" ref={scrollRef} onScroll={onScroll}>
-              {loadError && (
-                <div className="alert" role="alert">
-                  <AlertCircle size={18} />
-                  <div className="alert-body">
-                    <strong>{t('conv.loadErrorTitle')}</strong>
-                    <p className="alert-detail">{renderUiMessage(loadError, locale)}</p>
-                    <button
-                      className="alert-action"
-                      onClick={retryHistoryLoad}
-                    >
+              {streamError && (
+                <NoticeBanner
+                  title={isVisitor ? undefined : t('conv.loadErrorTitle')}
+                  action={
+                    <button type="button" className="alert-action" onClick={retryStream}>
                       {t('common.retry')}
                     </button>
-                  </div>
-                </div>
-              )}
-
-              {!loaded && !loadError && <SkeletonThread />}
-
-              {loaded && messages.length === 0 && !loadError && (
-                <div className="empty-state">
-                  {voiceEnabled ? <Phone size={40} /> : <Message size={40} />}
-                  <h2>{voiceEnabled ? t('conv.readyToTalk') : t('conv.noMessagesYet')}</h2>
-                  <p>
-                    {voiceEnabled
-                      ? t('conv.emptyVoiceCanAct')
-                      : t('conv.emptyTextOnly')}
+                  }
+                >
+                  <p className={isVisitor ? undefined : 'alert-detail'}>
+                    {renderUiMessage(streamError, locale)}
                   </p>
+                </NoticeBanner>
+              )}
+
+              {!streamLoaded && !streamError && <SkeletonThread />}
+
+              {streamLoaded && streamMessages.length === 0 && !streamError && (
+                <div className="empty-state">
+                  <Phone size={40} />
+                  <h2>{t('conv.readyToTalk')}</h2>
+                  <p>{isVisitor ? t('visitor.roomSubtitle') : t('conv.emptyVoiceCanAct')}</p>
                 </div>
               )}
 
-              {(firstVisible > 0 || (nextPage !== null && fetchedCurrentEpoch)) && (
+              {!isVisitor && (firstVisible > 0 || (nextPage !== null && fetchedCurrentEpoch)) && (
                 <button
                   type="button"
                   className="stream-reveal"
@@ -1020,7 +1078,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
                 const isCallRequest = m.kind === 'call_request'
                 const isSystemNotice = isSystemNoticeMessage(m)
                 const isCard = isCallSummary || isCallRequest || isSystemNotice
-                const isSelf = !isCard && m.sender === selfName
+                const isSelf = !isCard && (isVisitor || m.sender === selfName)
                 const grouped =
                   !isCard &&
                   !gap &&
@@ -1046,28 +1104,21 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
                         {separatorLabel(seconds, undefined, prev ? messageSeconds(prev) : undefined, locale)}
                       </div>
                     )}
-                    {isCallSummary ? (
-                      <CallSummaryCard
+                    {isCallSummary || isCallRequest ? (
+                      <CallThreadItem
                         message={m}
                         selfName={selfName}
                         compact
                         fetchBlob={fetchBlob}
                         hubChamberId={hubChamberId}
-                        onOpenTranscript={handleOpenTranscript}
-                        onFollowUp={handleFollowUpCall}
-                      />
-                    ) : isCallRequest ? (
-                      <CallRequestCard
-                        message={m}
-                        fetchBlob={fetchBlob}
-                        hubChamberId={hubChamberId}
-                        canCallBack={voiceCallable && isOwner}
+                        canCallBack={isOwner}
+                        isLatestMissed={Boolean(
+                          chamber && latestMissedCall?.requestId === m.callRequest?.request_id,
+                        )}
+                        onOpenTranscript={isVisitor ? handleOpenVisitorTranscript : handleOpenTranscript}
+                        onFollowUp={isVisitor ? undefined : handleFollowUpCall}
                         onCallBack={handleCallBack}
-                        onDismiss={
-                          chamber && latestMissedCall?.requestId === m.callRequest?.request_id
-                            ? handleDismissMissed
-                            : undefined
-                        }
+                        onDismissMissed={handleDismissMissed}
                       />
                     ) : isSystemNotice ? (
                       <SystemNoticeRow
@@ -1093,7 +1144,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
                 )
               })}
 
-              {(outbox ?? []).map((o) => (
+              {canAct && (outbox ?? []).map((o) => (
                 <div className="msg-row msg-self msg-pending" key={o.clientId}>
                   <div className="msg-col">
                     <div className="bubble">
@@ -1130,9 +1181,9 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
         )}
       </div>
 
-      {canAct && (
+      {(canAct || isVisitor) && (
         <>
-          {(!voiceEnabled || composerOpen) && chamber.running === false && (
+          {canAct && composerOpen && chamber.running === false && (
             <p className="asleep-note is-stopped" role="status">
               {t('conv.chamberStopped')}
             </p>
@@ -1140,7 +1191,8 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
           <Composer
             chamberId={chamberId}
             voiceDock={voiceDock}
-            pendingInsert={pendingDraftInsert}
+            textMode={visitorTextMode}
+            pendingInsert={canAct ? pendingDraftInsert : null}
             onUserActivity={handleComposerUserActivity}
           />
         </>
@@ -1171,7 +1223,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
           isOwner={isOwner}
           hubChamberId={hubChamberId}
           fetchBlob={fetchBlob}
-          canCallBack={voiceCallable && isOwner}
+          canCallBack={isOwner}
           latestMissedCallId={latestMissedCall?.requestId ?? null}
           historyLoading={!loaded && !loadError}
           historyError={loadError ? renderUiMessage(loadError, locale) : null}

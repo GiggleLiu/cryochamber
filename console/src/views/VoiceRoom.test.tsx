@@ -101,12 +101,14 @@ describe('Voice Room access tiers', () => {
     expect(screen.queryByLabelText('Message')).toBeNull()
     expect(screen.queryByText(/asleep/i)).toBeNull()
 
-    // Prominent Call button starts a voice call.
-    const hero = screen.getByRole('button', { name: 'Call alpha' })
-    await userEvent.click(hero)
+    // Unified voice-first Call pill starts a voice call; switching to keyboard sends private feedback.
+    const callBtn = screen.getByRole('button', { name: 'Call alpha' })
+    await userEvent.click(callBtn)
     expect(useAppStore.getState().activeCallChamberId).toBe('cham-a')
 
-    // Submitting private feedback confirms and lists it in this session.
+    // Switch to keyboard in the same dock to send private feedback (no file upload button).
+    expect(screen.queryByRole('button', { name: 'Attach file' })).toBeNull()
+    await userEvent.click(screen.getByRole('button', { name: 'Switch to keyboard' }))
     const fbInput = screen.getByLabelText('Leave feedback for the owner')
     await userEvent.type(fbInput, 'Great demo!')
     await userEvent.click(screen.getByRole('button', { name: 'Send feedback' }))
@@ -115,7 +117,7 @@ describe('Voice Room access tiers', () => {
     expect(screen.getByText('Great demo!')).toBeInTheDocument()
   })
 
-  test('a Discuss visitor sees a read-only notice when voice is disabled on the hub', async () => {
+  test('a Discuss visitor keeps the same Call UI and sees a warning when tapping Call if voice is unavailable', async () => {
     const client = fakeClient()
     useAppStore.setState({
       creds: visitorCreds,
@@ -130,7 +132,46 @@ describe('Voice Room access tiers', () => {
 
     expect(client.getMessages).not.toHaveBeenCalled()
     expect(screen.queryByLabelText('Message')).toBeNull()
-    expect(screen.getByRole('status')).toHaveTextContent(/voice calls are not enabled/i)
+    expect(screen.getByText('Voice unavailable')).toBeInTheDocument()
+    const callBtn = screen.getByRole('button', { name: 'Call alpha' })
+    expect(callBtn).toBeEnabled()
+    expect(screen.queryByRole('alert')).toBeNull()
+
+    await userEvent.click(callBtn)
+    expect(useAppStore.getState().activeCallChamberId).toBeNull()
+    expect(screen.getByRole('alert')).toHaveTextContent(/voice agent is not available/i)
+
+    await userEvent.click(screen.getByRole('button', { name: 'Dismiss' }))
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  test('an Owner keeps the voice-first dock when voice is unavailable and gets a warning on tapping Call', async () => {
+    useAppStore.setState({
+      creds: ownerCreds,
+      selfName: ownerCreds.name,
+      hubRole: 'owner',
+      hubAccess: 'owner',
+      voiceEnabled: false,
+      client: fakeClient(),
+      chambers: [makeChamber({ agentRunning: false })],
+    })
+    render(<ConversationView chamberId="cham-a" />)
+    await screen.findByText('Voice call with Friend')
+
+    const callBtn = screen.getByRole('button', { name: 'Call alpha' })
+    expect(callBtn).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Switch to keyboard' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Attach file' })).toBeInTheDocument()
+    expect(screen.queryByText('Voice ready 24/7')).toBeNull()
+
+    await userEvent.click(callBtn)
+    expect(useAppStore.getState().activeCallChamberId).toBeNull()
+    expect(screen.getByRole('alert')).toHaveTextContent(/voice agent is not available/i)
+
+    // Switching to keyboard clears the warning cleanly and opens the text composer.
+    await userEvent.click(screen.getByRole('button', { name: 'Switch to keyboard' }))
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.getByRole('textbox')).toBeInTheDocument()
   })
 
   test('an Owner with voice enabled gets a single WeChat-style Call/Keyboard dock with upload always visible', async () => {
@@ -327,6 +368,26 @@ describe('ProjectsView quick call button', () => {
     expect(callBtn).toHaveTextContent('')
     await userEvent.click(callBtn)
     expect(useAppStore.getState().activeCallChamberId).toBe('cham-a')
+  })
+
+  test('keeps the quick-call button when voice is unavailable and warns on tap', async () => {
+    useAppStore.setState({
+      creds: ownerCreds,
+      selfName: ownerCreds.name,
+      hubRole: 'owner',
+      hubAccess: 'owner',
+      voiceEnabled: false,
+      connection: 'live',
+      chambersLoaded: true,
+      chambers: [makeChamber()],
+    })
+    render(<ProjectsView />)
+    const callBtn = screen.getByRole('button', { name: 'Call alpha' })
+    await userEvent.click(callBtn)
+    expect(useAppStore.getState().activeCallChamberId).toBeNull()
+    expect(screen.getByRole('alert')).toHaveTextContent(/voice agent is not available/i)
+    await userEvent.click(screen.getByRole('button', { name: 'Dismiss' }))
+    expect(screen.queryByRole('alert')).toBeNull()
   })
 })
 
@@ -1351,7 +1412,8 @@ describe('Agent-initiated calls UI', () => {
     render(<ConversationView chamberId="cham-a" />)
     await screen.findByText('Voice call with Friend')
 
-    // User begins typing before whoami flips voiceEnabled to true.
+    // User switches to keyboard and begins typing before whoami flips voiceEnabled to true.
+    await userEvent.click(screen.getByRole('button', { name: 'Switch to keyboard' }))
     const box = screen.getByRole('textbox')
     await userEvent.type(box, 'keep typing')
     act(() => {
@@ -1513,7 +1575,7 @@ describe('Agent-initiated calls UI', () => {
     }
   })
 
-  test('offline hub disables voice calls in ConversationView instead of advertising Voice ready 24/7', async () => {
+  test('offline hub keeps Call visible and warns when tapped instead of advertising Voice ready 24/7', async () => {
     useAppStore.setState({
       creds: ownerCreds,
       selfName: ownerCreds.name,
@@ -1527,7 +1589,11 @@ describe('Agent-initiated calls UI', () => {
     render(<ConversationView chamberId="cham-a" />)
     await screen.findByText('Voice call with Friend')
     expect(screen.getByText('Offline — voice unavailable')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Call alpha' })).toBeDisabled()
+    const callBtn = screen.getByRole('button', { name: 'Call alpha' })
+    expect(callBtn).toBeEnabled()
+    await userEvent.click(callBtn)
+    expect(useAppStore.getState().activeCallChamberId).toBeNull()
+    expect(screen.getByRole('alert')).toHaveTextContent(/offline/i)
   })
 
   test('VoiceSession retries once on transient pre-open code 1006 and surfaces CSP violations without retrying', async () => {
@@ -2018,7 +2084,7 @@ describe('Agent-initiated calls UI', () => {
     })
 
     const { unmount } = render(<ConversationView chamberId="cham-a" />)
-    expect(await screen.findByRole('heading', { name: 'Your calls' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Refresh' })).toBeInTheDocument()
     const pill = await screen.findByRole('button', { name: 'Expand summary for Voice call' })
     expect(pill).toHaveTextContent('1m 35s')
 
@@ -2036,7 +2102,7 @@ describe('Agent-initiated calls UI', () => {
     expect(await screen.findByText(/Hello/)).toBeInTheDocument()
     unmount()
 
-    // Older hub without `visitor_call_history` hides "Your calls" and skips `/my-calls`.
+    // Older hub without `visitor_call_history` hides Refresh and skips `/my-calls`.
     const legacyMyCalls = vi.fn(async () => [])
     useAppStore.setState({
       creds: visitorCreds,
@@ -2049,7 +2115,7 @@ describe('Agent-initiated calls UI', () => {
       chambers: [makeChamber()],
     })
     render(<ConversationView chamberId="cham-a" />)
-    expect(screen.queryByRole('heading', { name: 'Your calls' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Refresh' })).toBeNull()
     expect(legacyMyCalls).not.toHaveBeenCalled()
   })
 

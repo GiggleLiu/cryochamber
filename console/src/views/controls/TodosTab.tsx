@@ -3,7 +3,7 @@ import type { TodoItem } from '../../api/hubClient'
 import { useAppStore } from '../../store/appStore'
 import { subscribeChamberEvents } from '../../store/chamberEvents'
 import { ApiError, isUnauthorized } from '../../api/types'
-import { AlertCircle } from '../../components/Icon'
+import { NoticeBanner } from '../../components/NoticeBanner'
 import { useI18n, type MessageKey } from '../../lib/i18n'
 
 /**
@@ -68,12 +68,7 @@ export function TodosTab({ chamberId }: { chamberId: string }) {
   // A failed *refresh* must not blank a list that is already on screen: status
   // events arrive every few seconds while a session runs, and one flaky reply
   // would otherwise flicker the whole panel into an error line and back.
-  const alert = errorKey ? (
-    <p className="alert" role="alert">
-      <AlertCircle size={18} />
-      <span className="alert-body">{t(errorKey)}</span>
-    </p>
-  ) : null
+  const alert = errorKey ? <NoticeBanner>{t(errorKey)}</NoticeBanner> : null
   if (items === null) return alert ?? <p className="tab-empty">{t('common.loading')}</p>
   if (items.length === 0) {
     return (
