@@ -171,4 +171,58 @@ describe('FilePreview', () => {
     expect(frame.tagName).toBe('IFRAME')
     expect(frame).toHaveAttribute('src', 'blob:mock-pdf')
   })
+
+  test('in Tauri mode, keeps Open in PDF viewer retryable after a failed Download attempt', async () => {
+    const invoke = vi
+      .fn<(cmd: string, args?: Record<string, unknown>) => Promise<unknown>>()
+      .mockRejectedValueOnce(new Error('no viewer'))
+      .mockResolvedValueOnce(undefined)
+    stubTauri(invoke)
+    URL.createObjectURL = vi.fn(() => {
+      throw new Error('download failed')
+    }) as typeof URL.createObjectURL
+    const onClose = vi.fn()
+    const fetchBlob = vi.fn(() => pdfBlob('%PDF-1.7\ndata'))
+
+    render(
+      <FilePreview
+        href="/api/chambers/cham-a/files/retry.pdf"
+        name="retry.pdf"
+        fetchBlob={fetchBlob}
+        onClose={onClose}
+      />,
+    )
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Could not open this PDF/i)
+    await userEvent.click(screen.getByRole('button', { name: 'Download retry.pdf' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Could not load this file/i)
+
+    await userEvent.click(screen.getByRole('button', { name: 'Open in PDF viewer' }))
+    await waitFor(() => expect(invoke).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1))
+  })
+
+  test('in Tauri mode, never shows Open in PDF viewer for a rejected non-PDF even after failed Download', async () => {
+    const invoke = vi.fn(async () => undefined)
+    stubTauri(invoke)
+    URL.createObjectURL = vi.fn(() => {
+      throw new Error('download failed')
+    }) as typeof URL.createObjectURL
+    const fetchBlob = vi.fn(() => pdfBlob('<html>not a pdf</html>'))
+
+    render(
+      <FilePreview
+        href="/api/chambers/cham-a/files/spoof.pdf"
+        name="spoof.pdf"
+        fetchBlob={fetchBlob}
+        onClose={vi.fn()}
+      />,
+    )
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/PDF preview is unavailable/i)
+    await userEvent.click(screen.getByRole('button', { name: 'Download spoof.pdf' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Could not load this file/i)
+    expect(screen.queryByRole('button', { name: 'Open in PDF viewer' })).toBeNull()
+    expect(invoke).not.toHaveBeenCalled()
+  })
 })

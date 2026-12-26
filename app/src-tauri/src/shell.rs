@@ -13,9 +13,9 @@ const MAX_DOWNLOAD_BYTES: usize = 50 * 1024 * 1024;
 const MAX_DOWNLOAD_B64_LEN: usize = MAX_DOWNLOAD_BYTES.div_ceil(3) * 4;
 const PDF_MAGIC: &[u8] = b"%PDF-";
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "android", target_os = "macos", target_os = "linux", test))]
 const PDF_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "android", target_os = "macos", target_os = "linux", test))]
 static PDF_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub fn init() -> tauri::plugin::TauriPlugin<tauri::Wry> {
@@ -206,7 +206,7 @@ pub fn decode_verified_pdf(data_b64: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "android", target_os = "macos", target_os = "linux", test))]
 pub fn write_cached_pdf(
     cache_root: &std::path::Path,
     safe_pdf_name: &str,
@@ -290,14 +290,29 @@ pub async fn open_pdf_file(
 
     #[cfg(target_os = "android")]
     {
-        let _ = bytes;
+        let cache_root = _app
+            .path()
+            .app_cache_dir()
+            .map_err(|e| format!("Could not resolve cache directory: {e}"))?;
+        let (transfer_id, safe_name_out) = tauri::async_runtime::spawn_blocking(move || {
+            let out_path = write_cached_pdf(&cache_root, &safe_name, &bytes)?;
+            let transfer_id = out_path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| "Could not determine PDF transfer id.".to_string())?
+                .to_string();
+            Ok::<_, String>((transfer_id, safe_name))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         _app.state::<ShellBridge>()
             .0
             .run_mobile_plugin::<serde_json::Value>(
                 "openPdfFile",
                 serde_json::json!({
-                    "filename": safe_name,
-                    "data_b64": data_b64,
+                    "transfer_id": transfer_id,
+                    "filename": safe_name_out,
                 }),
             )
             .map(|_| ())

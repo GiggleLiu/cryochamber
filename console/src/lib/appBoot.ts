@@ -74,6 +74,9 @@ export const HUB_LOAD_ERROR =
  * reason on screen: staying in browser mode would leave the window on a blank
  * Add Hub screen that explains nothing, behind an unhandled rejection.
  */
+let nextIdentityProbeSeq = 0
+const latestIdentityProbeByFp = new Map<string, number>()
+
 /** Identity fingerprint for a remembered hub account so delayed `/api/whoami`
  * responses from a removed, re-pinned, or token-rotated entry are ignored. */
 export function hubIdentityFingerprint(hub: HubAccount): string {
@@ -81,14 +84,21 @@ export function hubIdentityFingerprint(hub: HubAccount): string {
 }
 
 /** Refresh one app-mode hub's `/api/whoami` identity, capabilities, and
- * `voiceEnabled` flag. Returns `true` when the hub answered and state matched. */
+ * `voiceEnabled` flag. Tracks the latest probe generation per account so a
+ * superseded boot or pre-reconnect response can never overwrite newer state. */
 export async function refreshAppHubIdentity(
   hub: HubAccount,
   client: HubClient,
 ): Promise<boolean> {
   const expectedFp = hubIdentityFingerprint(hub)
+  const seq = ++nextIdentityProbeSeq
+  latestIdentityProbeByFp.set(expectedFp, seq)
   try {
     const who = await client.whoami()
+    if (latestIdentityProbeByFp.get(expectedFp) !== seq) {
+      return false
+    }
+    latestIdentityProbeByFp.delete(expectedFp)
     const store = useAppStore.getState()
     const current = store.hubs.find((h) => h.id === hub.id)
     if (!current || hubIdentityFingerprint(current) !== expectedFp) {
@@ -112,6 +122,10 @@ export async function refreshAppHubIdentity(
     }
     return true
   } catch {
+    if (latestIdentityProbeByFp.get(expectedFp) !== seq) {
+      return false
+    }
+    latestIdentityProbeByFp.delete(expectedFp)
     // A refused token has already gone through the client's own hook; mark
     // identity failed so reconnects can retry `whoami()` once the hub is back.
     const store = useAppStore.getState()

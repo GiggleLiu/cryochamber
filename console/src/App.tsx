@@ -102,8 +102,11 @@ export default function App() {
   const switchProbeSeqRef = useRef(0)
   const appSawOfflineRef = useRef<Set<string>>(new Set())
   const appLastAttemptEpochRef = useRef<Record<string, number>>({})
-  const appInflightFpRef = useRef<Set<string>>(new Set())
-  const [browserWhoamiFailed, setBrowserWhoamiFailed] = useState(false)
+  const appInflightFpRef = useRef<Map<string, number>>(new Map())
+  const appLaunchSeqRef = useRef(0)
+  const browserWhoamiSeqRef = useRef(0)
+  const browserWhoamiInflightRef = useRef(false)
+  const browserWhoamiFailedRef = useRef(false)
   const browserSawOfflineRef = useRef(false)
   const browserAttemptEpochRef = useRef<number | null>(null)
   const [pendingSwitch, setPendingSwitch] = useState<{ token: string; who: WhoAmI } | null>(null)
@@ -236,6 +239,37 @@ export default function App() {
     useAppStore.setState({ creds: next, selfName: next.name })
   }
 
+  function startBrowserWhoami(reqClient: HubClient, epoch: number | null) {
+    const seq = ++browserWhoamiSeqRef.current
+    browserWhoamiInflightRef.current = true
+    if (epoch !== null) browserAttemptEpochRef.current = epoch
+    reqClient
+      .whoami()
+      .then((who) => {
+        if (browserWhoamiSeqRef.current !== seq || useAppStore.getState().client !== reqClient) {
+          return
+        }
+        browserWhoamiInflightRef.current = false
+        browserWhoamiFailedRef.current = false
+        applyBrowserWhoami(who)
+      })
+      .catch(() => {
+        if (browserWhoamiSeqRef.current !== seq || useAppStore.getState().client !== reqClient) {
+          return
+        }
+        browserWhoamiInflightRef.current = false
+        browserWhoamiFailedRef.current = true
+        const stateNow = useAppStore.getState()
+        const currentEpoch = stateNow.hubEpochByHub[''] ?? 0
+        if (
+          stateNow.connection === 'live' &&
+          browserAttemptEpochRef.current !== currentEpoch
+        ) {
+          startBrowserWhoami(reqClient, currentEpoch)
+        }
+      })
+  }
+
   // App mode has no session-wide identity: retry `/api/whoami` per hub when a
   // hub recovers from offline or reaches `live` after a failed initial attempt,
   // so `voiceEnabledByHub` / access / capabilities heal automatically.
@@ -277,11 +311,17 @@ export default function App() {
       const hubClient = client.forHub(hub.id)
       if (!hubClient) continue
       const fp = hubIdentityFingerprint(hub)
-      if (appInflightFpRef.current.has(fp)) continue
+      // On offline-to-live recovery, always start a new generation even if an
+      // older pre-offline probe is still in flight; `refreshAppHubIdentity`
+      // supersedes and ignores the stale attempt.
+      if (!recoveredFromOffline && appInflightFpRef.current.has(fp)) continue
+      const launchToken = ++appLaunchSeqRef.current
       appLastAttemptEpochRef.current[hub.id] = epoch
-      appInflightFpRef.current.add(fp)
+      appInflightFpRef.current.set(fp, launchToken)
       void refreshAppHubIdentity(hub, hubClient).finally(() => {
-        appInflightFpRef.current.delete(fp)
+        if (appInflightFpRef.current.get(fp) === launchToken) {
+          appInflightFpRef.current.delete(fp)
+        }
       })
     }
   }, [mode, client, hubs, connectionByHub, identityStatusByHub, authFailedHubs, pinFailedHubs])
@@ -295,25 +335,16 @@ export default function App() {
     // Browser mode's single hub. App mode has no session-wide identity to
     // refresh: each hub answers its own whoami through `setHubIdentity`, which
     // `bootApp` and the app-mode reconnect effect above own.
-    setBrowserWhoamiFailed(false)
+    browserWhoamiSeqRef.current += 1
+    browserWhoamiInflightRef.current = false
+    browserWhoamiFailedRef.current = false
     browserSawOfflineRef.current = false
     browserAttemptEpochRef.current = null
     if (isTauri() || !(client instanceof HubClient)) return
-    let cancelled = false
-    const reqClient = client
-    reqClient
-      .whoami()
-      .then((who) => {
-        if (cancelled || useAppStore.getState().client !== reqClient) return
-        setBrowserWhoamiFailed(false)
-        applyBrowserWhoami(who)
-      })
-      .catch(() => {
-        if (cancelled || useAppStore.getState().client !== reqClient) return
-        setBrowserWhoamiFailed(true)
-      })
+    startBrowserWhoami(client, null)
     return () => {
-      cancelled = true
+      browserWhoamiSeqRef.current += 1
+      browserWhoamiInflightRef.current = false
     }
     // Keyed on the client, not the credentials: a corrected name writes creds
     // back without replacing the client, and re-asking whoami for our own edit
@@ -323,6 +354,8 @@ export default function App() {
   // If a restored invite or owner session booted briefly offline (or recovered
   // after an offline gap), re-verify `/api/whoami` once SSE reaches `live` so
   // access gates and `voiceEnabled` always recover automatically.
+  // Coordinated with `browserWhoamiSeqRef` so an older failure never cancels
+  // a newer in-flight retry.
   useEffect(() => {
     if (isTauri() || !(client instanceof HubClient)) return
     if (connection === 'offline') {
@@ -333,26 +366,12 @@ export default function App() {
     const recovered = browserSawOfflineRef.current
     if (recovered) browserSawOfflineRef.current = false
     const epoch = useAppStore.getState().hubEpochByHub[''] ?? 0
-    if (!recovered && !hubAccessPending && !browserWhoamiFailed) return
-    if (!recovered && browserAttemptEpochRef.current === epoch) return
-    browserAttemptEpochRef.current = epoch
-    let cancelled = false
-    const reqClient = client
-    reqClient
-      .whoami()
-      .then((who) => {
-        if (cancelled || useAppStore.getState().client !== reqClient) return
-        setBrowserWhoamiFailed(false)
-        applyBrowserWhoami(who)
-      })
-      .catch(() => {
-        if (cancelled || useAppStore.getState().client !== reqClient) return
-        setBrowserWhoamiFailed(true)
-      })
-    return () => {
-      cancelled = true
+    if (!recovered && !hubAccessPending && !browserWhoamiFailedRef.current) return
+    if (!recovered && (browserWhoamiInflightRef.current || browserAttemptEpochRef.current === epoch)) {
+      return
     }
-  }, [client, connection, hubAccessPending, browserWhoamiFailed])
+    startBrowserWhoami(client, epoch)
+  }, [client, connection, hubAccessPending])
 
   useEffect(() => {
     const onHash = () => {

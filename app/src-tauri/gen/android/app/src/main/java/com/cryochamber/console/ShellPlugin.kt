@@ -34,8 +34,8 @@ class ShareFileArgs {
 
 @InvokeArg
 class OpenPdfArgs {
+    lateinit var transfer_id: String
     lateinit var filename: String
-    lateinit var data_b64: String
 }
 
 @InvokeArg
@@ -78,6 +78,7 @@ class ShellPlugin(private val activity: Activity) : Plugin(activity) {
         private const val MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
         private const val MAX_DOWNLOAD_B64_LEN = ((MAX_DOWNLOAD_BYTES.toLong() + 2L) / 3L) * 4L + 4L
         private val PDF_MAGIC = byteArrayOf(0x25, 0x50, 0x44, 0x46, 0x2D)
+        private val TRANSFER_ID_REGEX = Regex("^[0-9-]+$")
     }
 
     private fun writeCachedDownload(safeName: String, bytes: ByteArray): Uri {
@@ -180,19 +181,8 @@ class ShellPlugin(private val activity: Activity) : Plugin(activity) {
     fun openPdfFile(invoke: Invoke) {
         try {
             val args = invoke.parseArgs(OpenPdfArgs::class.java)
-            if (args.data_b64.length.toLong() > MAX_DOWNLOAD_B64_LEN) {
-                invoke.reject("File exceeds the 50 MiB download limit.")
-                return
-            }
-            val bytes = Base64.decode(args.data_b64, Base64.DEFAULT)
-            if (bytes.size > MAX_DOWNLOAD_BYTES) {
-                invoke.reject("File exceeds the 50 MiB download limit.")
-                return
-            }
-            val isPdf = bytes.size >= PDF_MAGIC.size &&
-                PDF_MAGIC.indices.all { i -> bytes[i] == PDF_MAGIC[i] }
-            if (!isPdf) {
-                invoke.reject("File is not a valid PDF document.")
+            if (!TRANSFER_ID_REGEX.matches(args.transfer_id)) {
+                invoke.reject("Invalid PDF transfer identifier.")
                 return
             }
             val baseName = sanitizeName(args.filename, "document")
@@ -201,7 +191,29 @@ class ShellPlugin(private val activity: Activity) : Plugin(activity) {
             } else {
                 "${baseName.take(176).trimEnd('.').ifEmpty { "document" }}.pdf"
             }
-            val uri = writeCachedDownload(safeName, bytes)
+            val rootDir = File(activity.cacheDir, "pdf-previews")
+            val rootCanonical = rootDir.canonicalFile.path + File.separator
+            val pdfFile = File(File(rootDir, args.transfer_id), safeName)
+            if (!pdfFile.canonicalFile.path.startsWith(rootCanonical) || !pdfFile.isFile) {
+                invoke.reject("PDF preview file not found.")
+                return
+            }
+            val size = pdfFile.length()
+            if (size < PDF_MAGIC.size.toLong() || size > MAX_DOWNLOAD_BYTES.toLong()) {
+                invoke.reject("File is not a valid PDF document.")
+                return
+            }
+            val header = ByteArray(PDF_MAGIC.size)
+            val read = pdfFile.inputStream().use { it.read(header) }
+            if (read != PDF_MAGIC.size || !PDF_MAGIC.indices.all { i -> header[i] == PDF_MAGIC[i] }) {
+                invoke.reject("File is not a valid PDF document.")
+                return
+            }
+            val uri = FileProvider.getUriForFile(
+                activity,
+                "${activity.packageName}.fileprovider",
+                pdfFile
+            )
             val viewIntent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, "application/pdf")
                 clipData = ClipData.newRawUri(safeName, uri)

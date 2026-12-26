@@ -714,4 +714,146 @@ describe('browser mode whoami retry on reconnect', () => {
       expect(useAppStore.getState().voiceEnabled).toBe(true)
     })
   })
+
+  test('restored invite retries immediately when initial whoami fails after /api/chambers responds', async () => {
+    saveCredentials({ token: 'inv-tok', name: 'Friend', role: 'invite' })
+    let rejectFirstWhoami!: (err: Error) => void
+    let resolveSecondWhoami!: (res: Response) => void
+    let whoamiCalls = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const s = String(url)
+        if (s.endsWith('/api/whoami')) {
+          whoamiCalls += 1
+          if (whoamiCalls === 1) {
+            return new Promise<Response>((_resolve, reject) => {
+              rejectFirstWhoami = reject
+            })
+          }
+          return new Promise<Response>((resolve) => {
+            resolveSecondWhoami = resolve
+          })
+        }
+        if (s.includes('/api/events')) {
+          return new Response(new ReadableStream({ start() {} }), { status: 200 })
+        }
+        return new Response(JSON.stringify([{ id: 'cham-a', name: 'alpha' }]), { status: 200 })
+      }),
+    )
+
+    render(<App />)
+    await waitFor(() => {
+      expect(whoamiCalls).toBe(1)
+      expect(useAppStore.getState().connection).toBe('live')
+    })
+
+    // Initial boot whoami fails AFTER /api/chambers has already brought the hub live.
+    rejectFirstWhoami(new TypeError('Initial timeout'))
+
+    await waitFor(() => expect(whoamiCalls).toBe(2))
+    resolveSecondWhoami(
+      new Response(
+        JSON.stringify({
+          role: 'invite',
+          access: 'collaborator',
+          name: 'Friend',
+          voice_enabled: true,
+        }),
+        { status: 200 },
+      ),
+    )
+
+    await waitFor(() => {
+      const st = useAppStore.getState()
+      expect(st.hubAccessPending).toBe(false)
+      expect(st.hubAccess).toBe('collaborator')
+      expect(st.voiceEnabled).toBe(true)
+    })
+  })
+})
+
+describe('app mode identity probe ordering', () => {
+  afterEach(() => {
+    delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__
+    delete (window as unknown as { __TAURI__?: unknown }).__TAURI__
+  })
+
+  test('stale boot whoami resolving after offline-to-live recovery does not overwrite voiceEnabledByHub', async () => {
+    ;(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {}
+    ;(window as unknown as { __TAURI__?: unknown }).__TAURI__ = {
+      core: { invoke: vi.fn(async () => []) },
+      event: { listen: vi.fn(async () => vi.fn()) },
+    }
+    const backend = new MemoryHubsBackend()
+    const hub = makeHubAccount({
+      url: 'https://hub.example',
+      label: 'Hub 1',
+      token: 'ee'.repeat(16),
+      name: 'Alice',
+      role: 'owner',
+      trust: { kind: 'https' },
+    })
+    await backend.save([hub])
+    let resolveBootWhoami!: (res: Response) => void
+    let resolveRecoveryWhoami!: (res: Response) => void
+    let whoamiCalls = 0
+    setAppRuntime({
+      backend,
+      transportFor: () =>
+        (async (url: RequestInfo | URL) => {
+          const s = String(url)
+          if (s.endsWith('/api/whoami')) {
+            whoamiCalls += 1
+            if (whoamiCalls === 1) {
+              return new Promise<Response>((resolve) => {
+                resolveBootWhoami = resolve
+              })
+            }
+            return new Promise<Response>((resolve) => {
+              resolveRecoveryWhoami = resolve
+            })
+          }
+          if (s.includes('/api/events')) {
+            return new Response(new ReadableStream({ start() {} }), { status: 200 })
+          }
+          return new Response(JSON.stringify([{ id: 'cham-a', name: 'alpha' }]), { status: 200 })
+        }) as typeof fetch,
+    })
+
+    render(<App />)
+    await screen.findByRole('heading', { name: 'Chambers' })
+    await waitFor(() => expect(whoamiCalls).toBe(1))
+
+    // Offline -> connecting -> live starts a newer recovery probe while boot probe is still pending.
+    act(() => {
+      useAppStore.getState().setConnectionForHub(hub.id, 'offline')
+    })
+    act(() => {
+      useAppStore.getState().setConnectionForHub(hub.id, 'connecting')
+    })
+    act(() => {
+      useAppStore.getState().setConnectionForHub(hub.id, 'live')
+    })
+    await waitFor(() => expect(whoamiCalls).toBe(2))
+
+    // Recovery finishes first with voice enabled.
+    resolveRecoveryWhoami(
+      new Response(
+        JSON.stringify({ role: 'owner', access: 'owner', name: 'Alice', voice_enabled: true }),
+        { status: 200 },
+      ),
+    )
+    await waitFor(() => expect(useAppStore.getState().voiceEnabledByHub[hub.id]).toBe(true))
+
+    // Stale boot response arrives later with voice_enabled: false and must be ignored.
+    resolveBootWhoami(
+      new Response(
+        JSON.stringify({ role: 'owner', access: 'owner', name: 'Alice', voice_enabled: false }),
+        { status: 200 },
+      ),
+    )
+    await new Promise((r) => setTimeout(r, 20))
+    expect(useAppStore.getState().voiceEnabledByHub[hub.id]).toBe(true)
+  })
 })

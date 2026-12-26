@@ -63,6 +63,8 @@ fn mobile_and_macos_shell_support_deep_links_insets_and_back_navigation() {
 fn native_shell_supports_verified_pdf_opening() {
     assert!(APP_LIB.contains("shell::open_pdf_file"));
     assert!(SHELL_PLUGIN.contains("fun openPdfFile("));
+    assert!(SHELL_PLUGIN.contains("transfer_id"));
+    assert!(SHELL_PLUGIN.contains("pdf-previews"));
     assert!(SHELL_PLUGIN.contains("Intent.ACTION_VIEW"));
     assert!(SHELL_PLUGIN.contains("\"application/pdf\""));
     assert!(SHELL_PLUGIN.contains("FLAG_GRANT_READ_URI_PERMISSION"));

@@ -2481,4 +2481,124 @@ describe('Agent-initiated calls UI', () => {
     expect(screen.getByText('Voice call & private feedback')).toBeInTheDocument()
     expect(screen.queryByText(/Discussed the gateway architecture/)).toBeNull()
   })
+
+  test('switching from Visitor to Collaborator remounts Composer so private feedback does not leak into shared chat', async () => {
+    const client = fakeClient({
+      submitFeedback: vi.fn(async () => ({
+        id: 'fb-1',
+        author: 'Friend',
+        text: 'secret',
+        source: 'text' as const,
+        status: 'open' as const,
+        created: '2026-12-22T12:00:00',
+      })),
+    })
+    useAppStore.setState({
+      creds: visitorCreds,
+      selfName: visitorCreds.name,
+      hubRole: 'invite',
+      hubAccess: 'visitor',
+      voiceEnabled: true,
+      client,
+      chambers: [makeChamber()],
+    })
+    render(<ConversationView chamberId="cham-a" />)
+    await userEvent.click(screen.getByRole('button', { name: 'Switch to keyboard' }))
+    const fbInput = screen.getByLabelText('Leave feedback for the owner')
+    await userEvent.type(fbInput, 'private draft text')
+
+    act(() => {
+      useAppStore.setState({ hubAccess: 'collaborator' })
+    })
+
+    // Shared chat must NOT inherit the unsent private feedback draft.
+    expect(screen.queryByDisplayValue('private draft text')).toBeNull()
+    const { draftKey } = await import('../lib/outbox')
+    const { accountKey } = await import('../lib/account')
+    expect(localStorage.getItem(draftKey(accountKey(visitorCreds), 'cham-a'))).toBeNull()
+  })
+
+  test('visitor feedback uses the hub-returned created timestamp for stream ordering', async () => {
+    const client = fakeClient({
+      chamberMyCalls: vi.fn(async () => [
+        makeCallSummary({
+          id: 'call-earlier',
+          timestamp: '2026-12-22T01:00:00',
+          body: 'Earlier call summary',
+        }),
+        makeCallSummary({
+          id: 'call-later',
+          timestamp: '2026-12-22T03:00:00',
+          body: 'Later call summary',
+        }),
+      ]),
+      submitFeedback: vi.fn(async () => ({
+        id: 'fb-mid',
+        author: 'Friend',
+        text: 'Middle feedback',
+        source: 'text' as const,
+        status: 'open' as const,
+        created: '2026-12-22T02:00:00',
+      })),
+    })
+    useAppStore.setState({
+      creds: visitorCreds,
+      selfName: visitorCreds.name,
+      hubRole: 'invite',
+      hubAccess: 'visitor',
+      hubCapabilities: { visitor_isolated: true, visitor_call_history: true },
+      voiceEnabled: true,
+      client,
+      chambers: [makeChamber()],
+    })
+    render(<ConversationView chamberId="cham-a" />)
+    await screen.findByText('Voice call with Friend', { selector: 'span' }).catch(() => {})
+    await waitFor(() => expect(client.chamberMyCalls).toHaveBeenCalled())
+
+    await userEvent.click(screen.getByRole('button', { name: 'Switch to keyboard' }))
+    await userEvent.type(screen.getByLabelText('Leave feedback for the owner'), 'Middle feedback')
+    await userEvent.click(screen.getByRole('button', { name: 'Send feedback' }))
+    expect(await screen.findByText('Middle feedback')).toBeInTheDocument()
+
+    // Ensure DOM order matches hub timestamps: 01:00 call -> 02:00 feedback -> 03:00 call.
+    const fbEl = screen.getByText('Middle feedback')
+    const pillButtons = screen.getAllByRole('button', { name: /Expand summary/i })
+    expect(pillButtons).toHaveLength(2)
+    expect(pillButtons[0].compareDocumentPosition(fbEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(fbEl.compareDocumentPosition(pillButtons[1]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  })
+
+  test('visitor without submitFeedback keeps attachments disabled', () => {
+    const client = fakeClient({ submitFeedback: undefined })
+    useAppStore.setState({
+      creds: visitorCreds,
+      selfName: visitorCreds.name,
+      hubRole: 'invite',
+      hubAccess: 'visitor',
+      voiceEnabled: true,
+      client,
+      chambers: [makeChamber()],
+    })
+    render(<ConversationView chamberId="cham-a" />)
+    expect(screen.queryByRole('button', { name: 'Attach file' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Switch to keyboard' })).toBeNull()
+  })
+
+  test('ProjectsView renders unavailable quick-call warning outside projects-scroll', async () => {
+    useAppStore.setState({
+      creds: ownerCreds,
+      selfName: ownerCreds.name,
+      hubRole: 'owner',
+      hubAccess: 'owner',
+      voiceEnabled: false,
+      connection: 'live',
+      chambersLoaded: true,
+      chambers: [makeChamber()],
+    })
+    const { container } = render(<ProjectsView />)
+    await userEvent.click(screen.getByRole('button', { name: 'Call alpha' }))
+    const alert = await screen.findByRole('alert')
+    const scrollEl = container.querySelector('.projects-scroll')!
+    expect(scrollEl.contains(alert)).toBe(false)
+  })
 })

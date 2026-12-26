@@ -663,8 +663,10 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
     scrollToLatest('auto')
   }, [chamberId, scrollToLatest])
 
+  const displayedMessageCount = streamMessages.length
+
   useEffect(() => {
-    if (messageCount === 0 || !newestMessageId) return
+    if (isPendingAccess || displayedMessageCount === 0 || !newestMessageId) return
     const prevNewest = newestIdRef.current
     newestIdRef.current = newestMessageId
     // Only an append at the bottom (new latest message) should scroll or raise
@@ -675,7 +677,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
     } else if (prevNewest !== null) {
       setHasNew(true)
     }
-  }, [messageCount, newestMessageId, scrollToLatest])
+  }, [displayedMessageCount, newestMessageId, isPendingAccess, scrollToLatest])
 
   // Sending a new outbox message pins the user to the bottom so they see their
   // pending bubble immediately even if scrolled slightly up.
@@ -699,7 +701,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
       resizeObserverRef.current = null
       observedChildrenRef.current.clear()
     }
-  }, [chamberId, scrollToLatest])
+  }, [chamberId, isPendingAccess, scrollToLatest])
 
   useEffect(() => {
     const el = scrollRef.current
@@ -719,7 +721,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
         observer.observe(child)
       }
     }
-  }, [visibleMessages, outbox])
+  }, [visibleMessages, outbox, isPendingAccess])
 
   // Reset in-flight older-page loading state whenever the active chamber,
   // client, or hub registration generation changes.
@@ -1054,7 +1056,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
                 </div>
               )}
 
-              {!isVisitor && (firstVisible > 0 || (nextPage !== null && fetchedCurrentEpoch)) && (
+              {(firstVisible > 0 || (!isVisitor && nextPage !== null && fetchedCurrentEpoch)) && (
                 <button
                   type="button"
                   className="stream-reveal"
@@ -1189,11 +1191,17 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
             </p>
           )}
           <Composer
+            key={isVisitor ? 'visitor' : 'chat'}
             chamberId={chamberId}
             voiceDock={voiceDock}
             textMode={visitorTextMode}
+            allowAttachments={!isVisitor}
             pendingInsert={canAct ? pendingDraftInsert : null}
-            onUserActivity={handleComposerUserActivity}
+            onUserActivity={
+              isVisitor && !visitorStream.canSubmitFeedback
+                ? undefined
+                : handleComposerUserActivity
+            }
           />
         </>
       )}

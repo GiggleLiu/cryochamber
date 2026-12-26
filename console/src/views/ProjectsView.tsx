@@ -418,12 +418,13 @@ export function ProjectsView() {
         </div>
       </header>
 
+      <VoiceWarningBanner
+        reason={voiceWarning}
+        onDismiss={() => setVoiceWarning(null)}
+        className="projects-voice-warn"
+      />
+
       <div className="projects-scroll">
-        <VoiceWarningBanner
-          reason={voiceWarning}
-          onDismiss={() => setVoiceWarning(null)}
-          className="projects-voice-warn"
-        />
         {loading && <SkeletonList />}
 
         {!loading && missedAttention.length > 0 && (

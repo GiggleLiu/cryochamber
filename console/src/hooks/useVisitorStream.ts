@@ -114,7 +114,7 @@ export function useVisitorStream({
   const submitFeedback = useCallback(
     async (text: string) => {
       if (!client?.submitFeedback) return
-      await client.submitFeedback(chamberId, text)
+      const created = await client.submitFeedback(chamberId, text)
       const seq = ++feedbackSeqRef.current
       const entry: ChamberMessage = {
         id: `visitor-feedback-${Date.now()}-${seq}`,
@@ -123,7 +123,7 @@ export function useVisitorStream({
         sender: selfName ?? 'You',
         subject: '',
         body: text,
-        timestamp: localIsoNow(),
+        timestamp: created?.created?.trim() || localIsoNow(),
         session: null,
         isQuestion: false,
       }

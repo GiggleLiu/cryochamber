@@ -75,12 +75,14 @@ export function Composer({
   chamberId,
   voiceDock,
   textMode,
+  allowAttachments,
   pendingInsert,
   onUserActivity,
 }: {
   chamberId: string
   voiceDock?: VoiceDockProps
   textMode?: ComposerTextMode
+  allowAttachments?: boolean
   pendingInsert?: { id: number; text: string } | null
   onUserActivity?: () => void
 }) {
@@ -94,6 +96,7 @@ export function Composer({
       storageKey={key}
       voiceDock={voiceDock}
       textMode={textMode}
+      allowAttachments={allowAttachments}
       pendingInsert={pendingInsert}
       onUserActivity={onUserActivity}
     />
@@ -105,6 +108,7 @@ function DraftComposer({
   storageKey,
   voiceDock,
   textMode,
+  allowAttachments: allowAttachmentsProp,
   pendingInsert,
   onUserActivity,
 }: {
@@ -112,12 +116,15 @@ function DraftComposer({
   storageKey: string
   voiceDock?: VoiceDockProps
   textMode?: ComposerTextMode
+  allowAttachments?: boolean
   pendingInsert?: { id: number; text: string } | null
   onUserActivity?: () => void
 }) {
   const { locale, t } = useI18n()
   const client = useAppStore(s => s.client)
-  const allowAttachments = textMode ? textMode.allowAttachments === true : true
+  const allowAttachments = textMode
+    ? textMode.allowAttachments === true
+    : allowAttachmentsProp !== false
   const [text, setText] = useState(() => (textMode ? '' : (localStorage.getItem(storageKey) ?? '')))
   const [files, setFiles] = useState<StagedFile[]>(() => {
     if (!allowAttachments) return []

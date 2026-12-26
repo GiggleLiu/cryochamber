@@ -14,6 +14,7 @@ export function FilePreview({ href, name, fetchBlob, onClose }: {
   const [file, setFile] = useState<{ blob: Blob; url?: string; text?: string; truncated?: boolean } | null>(null)
   const [errorKey, setErrorKey] = useState<MessageKey | null>(null)
   const [openingNative, setOpeningNative] = useState(false)
+  const [verifiedNativePdf, setVerifiedNativePdf] = useState(false)
   const isPdf = /\.pdf$/i.test(name)
   const useNativePdf = isPdf && isTauri()
 
@@ -24,6 +25,7 @@ export function FilePreview({ href, name, fetchBlob, onClose }: {
     setFile(null)
     setErrorKey(null)
     setOpeningNative(false)
+    setVerifiedNativePdf(false)
     void fetchBlob(href).then(async blob => {
       if (!active) return
       if (isPdf) {
@@ -36,6 +38,7 @@ export function FilePreview({ href, name, fetchBlob, onClose }: {
         }
         if (useNativePdf) {
           setFile({ blob })
+          setVerifiedNativePdf(true)
           setOpeningNative(true)
           try {
             await openNativePdf(blob, name)
@@ -69,7 +72,7 @@ export function FilePreview({ href, name, fetchBlob, onClose }: {
   }, [href, name, fetchBlob, isPdf, useNativePdf])
 
   async function handleRetryNativeOpen() {
-    if (!file || !useNativePdf || openingNative || errorKey !== 'preview.openPdfFailed') return
+    if (!file || !verifiedNativePdf || openingNative) return
     setErrorKey(null)
     setOpeningNative(true)
     try {
@@ -93,7 +96,7 @@ export function FilePreview({ href, name, fetchBlob, onClose }: {
       {openingNative && <p role="status">{t('preview.openingNative')}</p>}
       {file && !openingNative && <>
         <div className="file-preview-actions">
-          {useNativePdf && errorKey !== 'preview.pdfUnavailable' && (
+          {verifiedNativePdf && (
             <button type="button" className="message-action" onClick={() => void handleRetryNativeOpen()}>
               {t('preview.openNative')}
             </button>
