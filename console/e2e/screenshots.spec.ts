@@ -21,7 +21,7 @@ async function shot(page: Page, name: string, fullPage = false): Promise<void> {
 }
 
 async function openConversation(page: Page): Promise<void> {
-  await page.getByRole('button', { name: /qec-decoders/ }).click()
+  await page.locator('.stream-card', { hasText: 'qec-decoders' }).click()
   await expect(page.getByText('Decoder sweep complete')).toBeVisible()
 }
 
@@ -48,7 +48,7 @@ test('login error', async ({ page }) => {
 test('projects', async ({ page }) => {
   await mockHub(page)
   await signIn(page)
-  await expect(page.getByRole('button', { name: /qec-decoders/ })).toBeVisible()
+  await expect(page.locator('.stream-card', { hasText: 'qec-decoders' })).toBeVisible()
   await shot(page, '04-projects')
 })
 
@@ -82,14 +82,14 @@ test('conversation scrolled back through the thread', async ({ page }) => {
 test('conversation loading', async ({ page }) => {
   await mockHub(page, { hangHistory: true })
   await signIn(page)
-  await page.getByRole('button', { name: /qec-decoders/ }).click()
+  await page.locator('.stream-card', { hasText: 'qec-decoders' }).click()
   await shot(page, '10-conversation-loading')
 })
 
 test('conversation error', async ({ page }) => {
   await mockHub(page, { failHistory: true })
   await signIn(page)
-  await page.getByRole('button', { name: /qec-decoders/ }).click()
+  await page.locator('.stream-card', { hasText: 'qec-decoders' }).click()
   await expect(page.getByRole('alert')).toBeVisible()
   await shot(page, '11-conversation-error')
 })
@@ -98,6 +98,7 @@ test('composer with multiline and mention-like text', async ({ page }) => {
   await mockHub(page)
   await signIn(page)
   await openConversation(page)
+  await page.getByRole('button', { name: 'Switch to keyboard' }).click()
   const box = page.getByRole('textbox', { name: /message/i })
   await box.fill('Go ahead with distance 9 tonight, and ping me when the first round lands.')
   await shot(page, '12-composer-multiline')

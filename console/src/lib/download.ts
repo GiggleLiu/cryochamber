@@ -1,8 +1,10 @@
 /** Shared attachment helpers. Fetching is the client's job (it owns the token
  * and the 401 hook); what stays here is everything about the href and the save. */
-import { isAndroidTauri } from './env'
+import { isAndroidTauri, isTauri } from './env'
 import { b64encode } from './pinnedFetch'
 import { tauriInvoke } from './tauri'
+
+const MAX_NATIVE_PDF_BYTES = 50 * 1024 * 1024
 
 /** Chamber attachment routes: /api/chambers/{id}/files/{name}. They need the
  * Authorization header, so a plain navigation would 401. */
@@ -94,6 +96,21 @@ export async function triggerBlobDownload(blob: Blob, name: string): Promise<voi
   link.click()
   link.remove()
   setTimeout(() => URL.revokeObjectURL(url), 60_000)
+}
+
+/** Open a verified PDF blob in the OS PDF viewer via the native Tauri shell. */
+export async function openNativePdf(blob: Blob, name: string): Promise<void> {
+  if (!isTauri()) {
+    throw new Error('Native PDF viewer is only available in the app.')
+  }
+  if (blob.size > MAX_NATIVE_PDF_BYTES) {
+    throw new Error('File exceeds the 50 MiB download limit.')
+  }
+  const bytes = await blobToUint8Array(blob)
+  await tauriInvoke('open_pdf_file', {
+    filename: name,
+    dataB64: b64encode(bytes),
+  })
 }
 
 /** Fetch with the given authenticated fetcher and save under the href's name. */

@@ -37,10 +37,11 @@ test('token login → projects → conversation → send', async ({ page }) => {
 
   await signIn(page)
 
-  await expect(page.getByRole('button', { name: /qec-decoders/ })).toBeVisible()
-  await page.getByRole('button', { name: /qec-decoders/ }).click()
+  await expect(page.locator('.stream-card', { hasText: 'qec-decoders' })).toBeVisible()
+  await page.locator('.stream-card', { hasText: 'qec-decoders' }).click()
 
   await expect(page.getByText('Decoder sweep complete')).toBeVisible()
+  await page.getByRole('button', { name: 'Switch to keyboard' }).click()
   await page.getByRole('textbox').fill('run the next batch')
   await page.getByRole('button', { name: /^send$/i }).click()
   await expect(page.getByRole('textbox')).toHaveValue('')
@@ -54,7 +55,7 @@ test.describe('phone layout contract', () => {
   test('nothing overflows sideways and every control is thumb-sized', async ({ page }) => {
     await mockHub(page)
     await signIn(page)
-    await page.getByRole('button', { name: /qec-decoders/ }).click()
+    await page.locator('.stream-card', { hasText: 'qec-decoders' }).click()
     await expect(page.getByText('Decoder sweep complete')).toBeVisible()
 
     // Wide code lines and a four-column table must scroll inside their own
@@ -85,7 +86,7 @@ test.describe('phone layout contract', () => {
   test('the projects list does not overflow either', async ({ page }) => {
     await mockHub(page)
     await signIn(page)
-    await expect(page.getByRole('button', { name: /qec-decoders/ })).toBeVisible()
+    await expect(page.locator('.stream-card', { hasText: 'qec-decoders' })).toBeVisible()
     const overflow = await page.evaluate(() => ({
       scrollWidth: document.documentElement.scrollWidth,
       clientWidth: document.documentElement.clientWidth,
@@ -123,7 +124,7 @@ test.describe('desktop layout contract', () => {
   test('the conversation is a centred reading column, not a full-width smear', async ({ page }) => {
     await mockHub(page)
     await signIn(page)
-    await page.getByRole('button', { name: /qec-decoders/ }).click()
+    await page.locator('.stream-card', { hasText: 'qec-decoders' }).click()
     await expect(page.getByText('Decoder sweep complete')).toBeVisible()
 
     const overflow = await page.evaluate(() => ({
@@ -145,7 +146,7 @@ test.describe('desktop layout contract', () => {
   test('the projects list is a centred rail', async ({ page }) => {
     await mockHub(page)
     await signIn(page)
-    await expect(page.getByRole('button', { name: /qec-decoders/ })).toBeVisible()
+    await expect(page.locator('.stream-card', { hasText: 'qec-decoders' })).toBeVisible()
     expectCentred(await column(page, '.stream-list', '.projects-scroll'))
   })
 })

@@ -7,7 +7,7 @@ import { chamberKey } from '../lib/hubKeys'
 import { isUnauthorized } from '../api/types'
 import { AgentSelect } from '../components/AgentSelect'
 import { Sheet } from '../components/Sheet'
-import { AlertCircle } from '../components/Icon'
+import { NoticeBanner } from '../components/NoticeBanner'
 import { renderUiMessage, t as tr, useI18n, type MessageKey, type UiMessage } from '../lib/i18n'
 
 /** Derive a clean default chamber name from a remote Git URL, e.g.
@@ -193,12 +193,7 @@ export function NewChamberSheet({
 
   return (
     <Sheet title={t('newChamber.title')} label={t('newChamber.title')} onClose={guardedClose}>
-      {error && (
-        <p className="alert" role="alert">
-          <AlertCircle size={18} />
-          <span className="alert-body">{renderUiMessage(error, locale)}</span>
-        </p>
-      )}
+      {error && <NoticeBanner>{renderUiMessage(error, locale)}</NoticeBanner>}
 
       <div className="group">
         {ownedHubs.length > 1 && (

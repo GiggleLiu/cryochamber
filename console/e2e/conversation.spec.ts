@@ -27,7 +27,7 @@ test('a CSV preview escapes file content and restores focus after Escape', async
     }),
   )
   await signIn(page)
-  await page.getByRole('button', { name: /qec-decoders/ }).click()
+  await page.locator('.stream-card', { hasText: 'qec-decoders' }).click()
 
   const preview = page.getByRole('button', { name: 'Preview results.csv' })
   await preview.click()
@@ -73,7 +73,7 @@ test('unsafe or unsupported PDFs fall back to download without creating a frame'
     }),
   )
   await signIn(page)
-  await page.getByRole('button', { name: /qec-decoders/ }).click()
+  await page.locator('.stream-card', { hasText: 'qec-decoders' }).click()
 
   await page.getByRole('button', { name: 'Preview fake.pdf' }).click()
   const fakeDialog = page.getByRole('dialog', { name: 'Preview fake.pdf' })
@@ -93,7 +93,8 @@ test('unsafe or unsupported PDFs fall back to download without creating a frame'
 test('the composer grows without a scrollbar until its height cap', async ({ page }) => {
   await mockHub(page, { chambers: [{ id: 'cham-a', name: 'qec-decoders' }] })
   await signIn(page)
-  await page.getByRole('button', { name: /qec-decoders/ }).click()
+  await page.locator('.stream-card', { hasText: 'qec-decoders' }).click()
+  await page.getByRole('button', { name: 'Switch to keyboard' }).click()
   const box = page.getByRole('textbox', { name: 'Message' })
   await page.evaluate(() => document.fonts.ready)
   const size = () =>
@@ -109,7 +110,7 @@ test('the composer grows without a scrollbar until its height cap', async ({ pag
   await expect.poll(async () => { const s = await size(); return s.scrollHeight - s.clientHeight }).toBeLessThanOrEqual(0)
 
   await page.getByRole('button', { name: 'Back' }).click()
-  await page.getByRole('button', { name: /qec-decoders/ }).click()
+  await page.locator('.stream-card', { hasText: 'qec-decoders' }).click()
   const restored = page.getByRole('textbox', { name: 'Message' })
   await expect(restored).toHaveValue('one\ntwo\nthree')
   await expect.poll(() => restored.evaluate((element) => element.scrollHeight - element.clientHeight)).toBeLessThanOrEqual(0)
@@ -129,7 +130,7 @@ test('display math contains tall glyphs and scrolls only when it is wide', async
     route.fulfill({ json: { messages, next: null } }),
   )
   await signIn(page)
-  await page.getByRole('button', { name: /qec-decoders/ }).click()
+  await page.locator('.stream-card', { hasText: 'qec-decoders' }).click()
 
   async function geometry(id: string) {
     const display = page.locator(`#thread-${id} .katex-display`)

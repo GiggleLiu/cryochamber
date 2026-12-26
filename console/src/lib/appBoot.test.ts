@@ -138,6 +138,28 @@ describe('bootApp', () => {
       expect(s.authFailedHubs).toContain(hub.id)
       // A revoked token must not leave the row pinned at "connecting".
       expect(s.connectionByHub[hub.id]).toBe('offline')
+      expect(s.identityStatusByHub[hub.id]).toBe('failed')
+    })
+  })
+
+  it('marks identityStatusByHub failed when whoami fails transiently so reconnect can retry', async () => {
+    const hub = makeHubAccount({
+      url: 'http://a.local:1',
+      token: 'ta',
+      trust: { kind: 'plain-http' },
+    })
+    const backend = new MemoryHubsBackend()
+    await backend.save([hub])
+    const rt: AppRuntime = {
+      backend,
+      transportFor: () =>
+        (async () => {
+          throw new TypeError('Failed to fetch')
+        }) as typeof fetch,
+    }
+    await bootApp(rt)
+    await vi.waitFor(() => {
+      expect(useAppStore.getState().identityStatusByHub[hub.id]).toBe('failed')
     })
   })
 

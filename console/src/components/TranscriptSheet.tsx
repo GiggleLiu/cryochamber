@@ -1,6 +1,6 @@
 import { renderUiMessage, useI18n, type UiMessage } from '../lib/i18n'
-import { AlertCircle } from './Icon'
 import { MessageBody } from './MessageBody'
+import { NoticeBanner } from './NoticeBanner'
 import { Sheet } from './Sheet'
 
 export interface TranscriptState {
@@ -32,10 +32,7 @@ export function TranscriptSheet({
   return (
     <Sheet title={title} label={t('transcript.label')} onClose={onClose}>
       {errorText ? (
-        <p className="alert" role="alert">
-          <AlertCircle size={18} />
-          <span className="alert-body">{errorText}</span>
-        </p>
+        <NoticeBanner>{errorText}</NoticeBanner>
       ) : transcript.body === null ? (
         <p className="tab-empty">{t('transcript.loading')}</p>
       ) : (

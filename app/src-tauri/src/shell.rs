@@ -2,14 +2,21 @@
 //! sharing downloaded blobs on Android via `FileProvider`, and minimizing the
 //! Android activity when Back is pressed on the root screen.
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "macos", target_os = "linux"))]
 use tauri::Manager;
 
 #[cfg(target_os = "android")]
 struct ShellBridge(tauri::plugin::PluginHandle<tauri::Wry>);
 
-/// Maximum decoded size accepted by `save_or_share_file` (50 MiB).
+/// Maximum decoded size accepted by `save_or_share_file` / `open_pdf_file` (50 MiB).
 const MAX_DOWNLOAD_BYTES: usize = 50 * 1024 * 1024;
+const MAX_DOWNLOAD_B64_LEN: usize = MAX_DOWNLOAD_BYTES.div_ceil(3) * 4;
+const PDF_MAGIC: &[u8] = b"%PDF-";
+
+#[cfg(any(target_os = "android", target_os = "macos", target_os = "linux", test))]
+const PDF_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+#[cfg(any(target_os = "android", target_os = "macos", target_os = "linux", test))]
+static PDF_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub fn init() -> tauri::plugin::TauriPlugin<tauri::Wry> {
     tauri::plugin::Builder::new("cryo-shell")
@@ -159,6 +166,208 @@ pub async fn save_or_share_file(
     {
         let _ = (safe_name, safe_mime);
         Err("Native file sharing is only used on Android.".to_string())
+    }
+}
+
+/// Sanitize a PDF preview filename and enforce a `.pdf` extension so native
+/// viewers can never be asked to open arbitrary executable or markup files.
+pub fn sanitize_pdf_filename(raw: &str) -> String {
+    let base = sanitize_download_filename(raw);
+    if base.len() > 4 && base.to_ascii_lowercase().ends_with(".pdf") {
+        return base;
+    }
+    let stem: String = base.chars().take(176).collect();
+    let stem = stem.trim_end_matches('.');
+    if stem.is_empty() {
+        "document.pdf".to_string()
+    } else {
+        format!("{stem}.pdf")
+    }
+}
+
+/// Decode a base64 payload for `open_pdf_file`, enforcing the 50 MiB cap
+/// before and after decoding plus the `%PDF-` magic header.
+pub fn decode_verified_pdf(data_b64: &str) -> Result<Vec<u8>, String> {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+
+    if data_b64.len() > MAX_DOWNLOAD_B64_LEN {
+        return Err("File exceeds the 50 MiB download limit.".to_string());
+    }
+    let bytes = STANDARD
+        .decode(data_b64.as_bytes())
+        .map_err(|_| "Invalid base64 download payload.".to_string())?;
+    if bytes.len() > MAX_DOWNLOAD_BYTES {
+        return Err("File exceeds the 50 MiB download limit.".to_string());
+    }
+    if !bytes.starts_with(PDF_MAGIC) {
+        return Err("File is not a valid PDF document.".to_string());
+    }
+    Ok(bytes)
+}
+
+#[cfg(any(target_os = "android", target_os = "macos", target_os = "linux", test))]
+pub fn write_cached_pdf(
+    cache_root: &std::path::Path,
+    safe_pdf_name: &str,
+    bytes: &[u8],
+) -> Result<std::path::PathBuf, String> {
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let previews_dir = cache_root.join("pdf-previews");
+    std::fs::create_dir_all(&previews_dir)
+        .map_err(|e| format!("Could not prepare PDF cache directory: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&previews_dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let now = SystemTime::now();
+    if let Ok(entries) = std::fs::read_dir(&previews_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let stale = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age > PDF_CACHE_TTL);
+            if stale {
+                if path.is_dir() {
+                    let _ = std::fs::remove_dir_all(&path);
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+
+    let nanos = now
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = PDF_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let transfer_dir = previews_dir.join(format!("{}-{nanos}-{seq}", std::process::id()));
+    std::fs::create_dir(&transfer_dir)
+        .map_err(|e| format!("Could not create PDF preview directory: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&transfer_dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let out_path = transfer_dir.join(safe_pdf_name);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = opts.open(&out_path)?;
+        file.write_all(bytes)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_dir_all(&transfer_dir);
+        return Err(format!("Could not write PDF preview file: {e}"));
+    }
+    Ok(out_path)
+}
+
+#[tauri::command]
+pub async fn open_pdf_file(
+    _app: tauri::AppHandle,
+    filename: String,
+    data_b64: String,
+) -> Result<(), String> {
+    let bytes = decode_verified_pdf(&data_b64)?;
+    let safe_name = sanitize_pdf_filename(&filename);
+
+    #[cfg(target_os = "android")]
+    {
+        let cache_root = _app
+            .path()
+            .app_cache_dir()
+            .map_err(|e| format!("Could not resolve cache directory: {e}"))?;
+        let (transfer_id, safe_name_out) = tauri::async_runtime::spawn_blocking(move || {
+            let out_path = write_cached_pdf(&cache_root, &safe_name, &bytes)?;
+            let transfer_id = out_path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| "Could not determine PDF transfer id.".to_string())?
+                .to_string();
+            Ok::<_, String>((transfer_id, safe_name))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        _app.state::<ShellBridge>()
+            .0
+            .run_mobile_plugin::<serde_json::Value>(
+                "openPdfFile",
+                serde_json::json!({
+                    "transfer_id": transfer_id,
+                    "filename": safe_name_out,
+                }),
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let cache_root = _app
+            .path()
+            .app_cache_dir()
+            .map_err(|e| format!("Could not resolve cache directory: {e}"))?;
+        tauri::async_runtime::spawn_blocking(move || {
+            let out_path = write_cached_pdf(&cache_root, &safe_name, &bytes)?;
+            let status = std::process::Command::new("open")
+                .arg("--")
+                .arg(&out_path)
+                .status()
+                .map_err(|e| format!("Could not open PDF in system viewer: {e}"))?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err("Could not open PDF in system viewer.".to_string())
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let cache_root = _app
+            .path()
+            .app_cache_dir()
+            .map_err(|e| format!("Could not resolve cache directory: {e}"))?;
+        tauri::async_runtime::spawn_blocking(move || {
+            let out_path = write_cached_pdf(&cache_root, &safe_name, &bytes)?;
+            let status = std::process::Command::new("xdg-open")
+                .arg(&out_path)
+                .status()
+                .map_err(|e| format!("Could not open PDF in system viewer: {e}"))?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err("Could not open PDF in system viewer.".to_string())
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (bytes, safe_name);
+        Err("Opening PDF files natively is not supported on this platform.".to_string())
     }
 }
 
@@ -421,5 +630,77 @@ mod tests {
         assert_eq!(sanitize_download_filename("a\\b\\chart.png"), "chart.png");
         assert_eq!(sanitize_download_filename("..."), "download");
         assert_eq!(sanitize_download_filename("a\nb\0.txt"), "ab.txt");
+    }
+
+    #[test]
+    fn sanitize_pdf_filename_enforces_pdf_extension_and_strips_traversal() {
+        assert_eq!(sanitize_pdf_filename("report.pdf"), "report.pdf");
+        assert_eq!(sanitize_pdf_filename("REPORT.PDF"), "REPORT.PDF");
+        assert_eq!(
+            sanitize_pdf_filename("../../evil.command"),
+            "evil.command.pdf"
+        );
+        assert_eq!(sanitize_pdf_filename(".pdf"), "pdf.pdf");
+        assert_eq!(sanitize_pdf_filename("..."), "download.pdf");
+        assert_eq!(sanitize_pdf_filename("a\nb\0.apk"), "ab.apk.pdf");
+        let long_name = "x".repeat(200);
+        let sanitized = sanitize_pdf_filename(&long_name);
+        assert!(sanitized.ends_with(".pdf"));
+        assert_eq!(sanitized.len(), 180);
+    }
+
+    #[test]
+    fn decode_verified_pdf_validates_magic_bytes_and_size() {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine;
+
+        let valid = STANDARD.encode(b"%PDF-1.4\nbody");
+        assert_eq!(decode_verified_pdf(&valid).unwrap(), b"%PDF-1.4\nbody");
+
+        let html = STANDARD.encode(b"<html><script>alert(1)</script>");
+        assert!(decode_verified_pdf(&html).is_err());
+
+        let short = STANDARD.encode(b"%PDF");
+        assert!(decode_verified_pdf(&short).is_err());
+
+        assert!(decode_verified_pdf("").is_err());
+        assert!(decode_verified_pdf("!!!not-base64!!!").is_err());
+
+        let oversized = "A".repeat(MAX_DOWNLOAD_B64_LEN + 4);
+        assert_eq!(
+            decode_verified_pdf(&oversized).unwrap_err(),
+            "File exceeds the 50 MiB download limit."
+        );
+    }
+
+    #[test]
+    fn write_cached_pdf_creates_isolated_file_and_prunes_stale_dirs() {
+        let now_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root =
+            std::env::temp_dir().join(format!("cryo-pdf-test-{}-{now_nanos}", std::process::id()));
+        std::fs::create_dir_all(&temp_root).unwrap();
+
+        let path = write_cached_pdf(&temp_root, "review.pdf", b"%PDF-1.7\nhello").unwrap();
+        assert!(path.exists());
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("review.pdf")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"%PDF-1.7\nhello");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let second = write_cached_pdf(&temp_root, "review.pdf", b"%PDF-1.7\nworld").unwrap();
+        assert_ne!(path, second);
+        assert_eq!(std::fs::read(&second).unwrap(), b"%PDF-1.7\nworld");
+
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }

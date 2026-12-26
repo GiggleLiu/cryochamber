@@ -590,19 +590,6 @@
   animation: spin 700ms linear infinite;
 }
 
-.composer-alert {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  max-width: var(--col-max);
-  margin-inline: auto;
-  padding: var(--sp-2) var(--sp-4) 0;
-  font-size: var(--fs-xs);
-  color: var(--danger);
-}
-
-
-
 .message-action { min-height: 44px; padding: 6px 10px; color: var(--link); font-size: var(--fs-xs); border-radius: var(--r-sm); text-align: left; }
 .message-action:hover { background: var(--surface-press); }
 .message-action:disabled { color: var(--ink-3); }
@@ -663,6 +650,7 @@
 .attachment-preview-btn:hover { color: var(--ink); border-color: var(--line-strong); }
 .attachment-preview-btn:active { background: var(--surface-press); }
 .file-preview-body { padding: 0 var(--sp-4) var(--sp-4); }
+.file-preview-actions { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin-bottom: var(--sp-3); }
 .file-preview-frame { border: 0; width: 100%; height: 75dvh; border-radius: var(--r-sm); }
 .file-preview-text {
   padding: var(--sp-3);

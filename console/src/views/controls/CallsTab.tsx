@@ -2,9 +2,9 @@ import { useMemo } from 'react'
 import type { ChamberMessage } from '../../api/types'
 import { selfNameFor, useAppStore } from '../../store/appStore'
 import { useI18n } from '../../lib/i18n'
-import { CallSummaryCard } from '../../components/CallSummaryCard'
-import { CallRequestCard } from '../../components/CallRequestCard'
-import { AlertCircle, Phone } from '../../components/Icon'
+import { CallThreadItem } from '../../components/CallThreadItem'
+import { Phone } from '../../components/Icon'
+import { NoticeBanner } from '../../components/NoticeBanner'
 
 /**
  * Dedicated Calls meeting log inside Workspace (`Todos · Calls · Feedback`
@@ -62,18 +62,18 @@ export function CallsTab({
   }, [messages])
 
   const errorBanner = historyError ? (
-    <div className="alert" role="alert">
-      <AlertCircle size={18} />
-      <div className="alert-body">
-        <strong>{t('conv.loadErrorTitle')}</strong>
-        <p className="alert-detail">{historyError}</p>
-        {onRetryHistory && (
+    <NoticeBanner
+      title={t('conv.loadErrorTitle')}
+      action={
+        onRetryHistory ? (
           <button type="button" className="alert-action" onClick={onRetryHistory}>
             {t('common.retry')}
           </button>
-        )}
-      </div>
-    </div>
+        ) : undefined
+      }
+    >
+      <p className="alert-detail">{historyError}</p>
+    </NoticeBanner>
   ) : null
 
   if (callItems.length === 0) {
@@ -114,34 +114,22 @@ export function CallsTab({
   return (
     <div className="calls-tab-list">
       {errorBanner}
-      {callItems.map((m) =>
-        m.kind === 'call_summary' ? (
-          <CallSummaryCard
-            key={m.id}
-            message={m}
-            selfName={selfName}
-            compact={false}
-            fetchBlob={fetchBlob}
-            hubChamberId={hubChamberId}
-            onOpenTranscript={onOpenTranscript ?? (() => {})}
-            onFollowUp={onFollowUp}
-          />
-        ) : (
-          <CallRequestCard
-            key={m.id}
-            message={m}
-            fetchBlob={fetchBlob}
-            hubChamberId={hubChamberId}
-            canCallBack={canCallBack}
-            onCallBack={onCallBack ?? (() => {})}
-            onDismiss={
-              latestMissedCallId && m.callRequest?.request_id === latestMissedCallId
-                ? onDismissMissed
-                : undefined
-            }
-          />
-        ),
-      )}
+      {callItems.map((m) => (
+        <CallThreadItem
+          key={m.id}
+          message={m}
+          selfName={selfName}
+          compact={false}
+          fetchBlob={fetchBlob}
+          hubChamberId={hubChamberId}
+          canCallBack={canCallBack}
+          isLatestMissed={Boolean(latestMissedCallId && m.callRequest?.request_id === latestMissedCallId)}
+          onOpenTranscript={onOpenTranscript ?? (() => {})}
+          onFollowUp={onFollowUp}
+          onCallBack={onCallBack ?? (() => {})}
+          onDismissMissed={onDismissMissed}
+        />
+      ))}
       {hasEarlier && onLoadEarlier && (
         <button
           type="button"

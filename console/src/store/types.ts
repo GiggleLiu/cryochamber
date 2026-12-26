@@ -50,6 +50,7 @@ export const ACCESS_REVOKED_NOTICE = 'You no longer have access to this chamber.
 export type View = { name: 'projects' } | { name: 'conversation'; chamberId: string }
 export type Connection = 'live' | 'connecting' | 'offline'
 export type HubRole = 'owner' | 'invite'
+export type HubIdentityStatus = 'pending' | 'synced' | 'failed'
 
 /** A message the user sent that the thread has not shown back yet. `sending`
  * → in flight; `sent` → the hub took it and minted `serverId`, waiting for
@@ -87,6 +88,7 @@ export interface AppState {
   accessPendingHubs: string[]
   capabilitiesByHub: Record<string, HubCapabilities>
   voiceEnabledByHub: Record<string, boolean>
+  identityStatusByHub: Record<string, HubIdentityStatus>
   selfNameByHub: Record<string, string>
   versionByHub: Record<string, string | null>
   /** Per-hub liveness; `connection` is the aggregate the chrome shows. */
@@ -252,6 +254,7 @@ export interface AppState {
   reconcileHubCalls(hubId: string, liveCalls: IncomingCall[], opts?: { startedSeq?: number }): void
   markHubAuthFailed(hubId: string): void
   markHubPinFailed(hubId: string): void
+  markHubIdentityFailed(hubId: string): void
   navigate(v: View, options?: { replace?: boolean }): void
   setSettingsOpen(open: boolean): void
   setUpdateAvailable(v: boolean): void

@@ -3,7 +3,7 @@ import type { FeedbackItem } from '../../api/hubClient'
 import { useAppStore } from '../../store/appStore'
 import { subscribeChamberEvents } from '../../store/chamberEvents'
 import { ApiError, isUnauthorized } from '../../api/types'
-import { AlertCircle } from '../../components/Icon'
+import { NoticeBanner } from '../../components/NoticeBanner'
 import { useI18n, type MessageKey } from '../../lib/i18n'
 
 /**
@@ -105,12 +105,7 @@ export function FeedbackTab({ chamberId }: { chamberId: string }) {
   }
 
   const errorText = actionError ?? (loadErrorKey ? t(loadErrorKey) : null)
-  const alert = errorText ? (
-    <p className="alert" role="alert">
-      <AlertCircle size={18} />
-      <span className="alert-body">{errorText}</span>
-    </p>
-  ) : null
+  const alert = errorText ? <NoticeBanner>{errorText}</NoticeBanner> : null
 
   if (items === null) return alert ?? <p className="tab-empty">{t('common.loading')}</p>
   if (items.length === 0) {

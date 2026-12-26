@@ -299,6 +299,7 @@ test('send clears composer on success', async () => {
   useAppStore.setState({ client })
   render(<ConversationView chamberId="cham-a" />)
   await screen.findByText('msg-1')
+  await userEvent.click(screen.getByRole('button', { name: 'Switch to keyboard' }))
   const box = screen.getByRole('textbox')
   await userEvent.type(box, 'do the thing')
   await userEvent.click(screen.getByRole('button', { name: /^send$/i }))
@@ -316,6 +317,7 @@ test('a failed send becomes a retryable bubble and empties the composer', async 
   useAppStore.setState({ client })
   render(<ConversationView chamberId="cham-a" />)
   await screen.findByText('msg-1')
+  await userEvent.click(screen.getByRole('button', { name: 'Switch to keyboard' }))
   const box = screen.getByRole('textbox')
   await userEvent.type(box, 'important command')
   await userEvent.click(screen.getByRole('button', { name: /^send$/i }))
@@ -630,6 +632,7 @@ describe('the stopped-chamber banner', () => {
     setChamber({ running: true, agentRunning: false, nextWakeDisplay: 'in 2 h' })
     render(<ConversationView chamberId="cham-a" />)
     await screen.findByText('msg-1')
+    await userEvent.click(screen.getByRole('button', { name: 'Switch to keyboard' }))
     expect(screen.queryByRole('status')).toBeNull()
     expect(screen.getByRole('textbox')).toBeEnabled()
   })
@@ -640,6 +643,8 @@ describe('the stopped-chamber banner', () => {
     // scheduled. Passed here as the store would ever hold it.
     setChamber({ running: false, agentRunning: false, nextWakeDisplay: null })
     render(<ConversationView chamberId="cham-a" />)
+    await screen.findByText('msg-1')
+    await userEvent.click(screen.getByRole('button', { name: 'Switch to keyboard' }))
     const note = await screen.findByRole('status')
     expect(note).toHaveTextContent(
       'Chamber is not running — messages will wait in its inbox until it is started',
@@ -736,6 +741,7 @@ describe('outbox bubbles', () => {
     useAppStore.setState({ client })
     render(<ConversationView chamberId="cham-a" />)
     await screen.findByText('msg-1')
+    await userEvent.click(screen.getByRole('button', { name: 'Switch to keyboard' }))
     await userEvent.type(screen.getByRole('textbox'), 'run the sweep')
     await userEvent.click(screen.getByRole('button', { name: /^send$/i }))
 
