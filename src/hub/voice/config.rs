@@ -12,6 +12,13 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_DOUBAO_WS_URL: &str = "wss://openspeech.bytedance.com/api/v3/seedrealtime";
 pub const DEFAULT_DOUBAO_MODEL: &str = "1.3.0.0";
 pub const DEFAULT_DOUBAO_VOICE: &str = "zh_female_vv_jupiter_bigtts";
+pub const DEFAULT_QWEN_WS_URL: &str = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime";
+pub const DEFAULT_QWEN_MODEL: &str = "qwen3.5-omni-plus-realtime";
+pub const DEFAULT_QWEN_VOICE: &str = "Jennifer";
+pub const DEFAULT_QWEN_TRANSCRIPTION_MODEL: &str = "qwen3-asr-flash-realtime";
+pub const DEFAULT_QWEN_VAD_TYPE: &str = "semantic_vad";
+pub const DEFAULT_QWEN_VAD_THRESHOLD: &str = "0.5";
+pub const DEFAULT_QWEN_SILENCE_MS: u64 = 800;
 pub const DEFAULT_VISITOR_CALL_SECS: u64 = 900;
 pub const DEFAULT_COLLABORATOR_CALL_SECS: u64 = 3600;
 pub const DEFAULT_SEARCH_TIMEOUT_SECS: u64 = 8;
@@ -32,6 +39,8 @@ pub struct VoiceConfig {
     #[serde(default)]
     pub doubao: Option<DoubaoVoiceConfig>,
     #[serde(default)]
+    pub qwen: Option<QwenVoiceConfig>,
+    #[serde(default)]
     pub search: SearchConfig,
     #[serde(default)]
     pub summarizer: Option<SummarizerConfig>,
@@ -46,6 +55,7 @@ impl Default for VoiceConfig {
             max_visitor_call_secs: default_visitor_call_secs(),
             max_collaborator_call_secs: default_collaborator_call_secs(),
             doubao: None,
+            qwen: None,
             search: SearchConfig::default(),
             summarizer: None,
             outbound_calls: OutboundCallConfig::default(),
@@ -59,6 +69,10 @@ impl VoiceConfig {
         match self.provider.trim().to_ascii_lowercase().as_str() {
             "doubao" | "doubao-seed-realtime" => self
                 .doubao
+                .as_ref()
+                .is_some_and(|cfg| !cfg.api_key.trim().is_empty()),
+            "qwen" | "qwen-omni-realtime" | "qwen-realtime" | "dashscope" => self
+                .qwen
                 .as_ref()
                 .is_some_and(|cfg| !cfg.api_key.trim().is_empty()),
             _ => false,
@@ -119,6 +133,46 @@ impl DoubaoVoiceConfig {
             enable_websearch: false,
             volc_websearch_type: None,
             volc_websearch_api_key: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QwenVoiceConfig {
+    #[serde(default)]
+    pub api_key: String,
+    /// DashScope realtime endpoint (model goes in the query string).
+    #[serde(default = "default_qwen_ws_url")]
+    pub ws_url: String,
+    #[serde(default = "default_qwen_model")]
+    pub model: String,
+    #[serde(default = "default_qwen_voice")]
+    pub voice: String,
+    #[serde(default = "default_qwen_transcription_model")]
+    pub transcription_model: String,
+    /// Use semantic_vad (recommended for qwen3.5-omni-realtime) or server_vad.
+    #[serde(default = "default_qwen_vad_type")]
+    pub vad_type: String,
+    /// VAD threshold as a decimal string in 0.0..=1.0 (kept as string so the
+    /// config stays Eq-comparable).
+    #[serde(default = "default_qwen_vad_threshold")]
+    pub vad_threshold: String,
+    #[serde(default = "default_qwen_silence_ms")]
+    pub silence_duration_ms: u64,
+}
+
+impl QwenVoiceConfig {
+    /// Construct a Qwen-Omni-Realtime config with default endpoint, model, and voice.
+    pub fn with_api_key(api_key: String) -> Self {
+        Self {
+            api_key,
+            ws_url: default_qwen_ws_url(),
+            model: default_qwen_model(),
+            voice: default_qwen_voice(),
+            transcription_model: default_qwen_transcription_model(),
+            vad_type: default_qwen_vad_type(),
+            vad_threshold: default_qwen_vad_threshold(),
+            silence_duration_ms: default_qwen_silence_ms(),
         }
     }
 }
@@ -208,6 +262,34 @@ fn default_doubao_model() -> String {
 
 fn default_doubao_voice() -> String {
     DEFAULT_DOUBAO_VOICE.to_string()
+}
+
+fn default_qwen_ws_url() -> String {
+    DEFAULT_QWEN_WS_URL.to_string()
+}
+
+fn default_qwen_model() -> String {
+    DEFAULT_QWEN_MODEL.to_string()
+}
+
+fn default_qwen_voice() -> String {
+    DEFAULT_QWEN_VOICE.to_string()
+}
+
+fn default_qwen_transcription_model() -> String {
+    DEFAULT_QWEN_TRANSCRIPTION_MODEL.to_string()
+}
+
+fn default_qwen_vad_type() -> String {
+    DEFAULT_QWEN_VAD_TYPE.to_string()
+}
+
+fn default_qwen_vad_threshold() -> String {
+    DEFAULT_QWEN_VAD_THRESHOLD.to_string()
+}
+
+fn default_qwen_silence_ms() -> u64 {
+    DEFAULT_QWEN_SILENCE_MS
 }
 
 fn default_visitor_call_secs() -> u64 {

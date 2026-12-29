@@ -10,6 +10,7 @@ pub mod context;
 pub mod doubao;
 pub mod provider;
 pub mod push;
+pub mod qwen;
 pub mod session;
 pub mod summary;
 pub mod tools;
@@ -25,6 +26,7 @@ use crate::hub::tokens::Role;
 use crate::hub::voice::config::VoiceConfig;
 use crate::hub::voice::doubao::DoubaoSeedRealtimeFactory;
 use crate::hub::voice::provider::VoiceProviderFactory;
+use crate::hub::voice::qwen::QwenRealtimeFactory;
 
 /// Lifetime of a single-use WebSocket ticket minted by `POST .../voice/ticket`.
 pub const VOICE_TICKET_TTL: Duration = Duration::from_secs(30);
@@ -237,6 +239,13 @@ impl VoiceHub {
                         .clone()
                         .ok_or_else(|| anyhow::anyhow!("missing [doubao] section"))?;
                     Arc::new(DoubaoSeedRealtimeFactory::new(doubao))
+                }
+                "qwen" | "qwen-omni-realtime" | "qwen-realtime" | "dashscope" => {
+                    let qwen = cfg
+                        .qwen
+                        .clone()
+                        .ok_or_else(|| anyhow::anyhow!("missing [qwen] section"))?;
+                    Arc::new(QwenRealtimeFactory::new(qwen))
                 }
                 other => bail!("unsupported voice provider '{other}'"),
             };
