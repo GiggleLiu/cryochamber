@@ -2602,3 +2602,270 @@ describe('Agent-initiated calls UI', () => {
     expect(scrollEl.contains(alert)).toBe(false)
   })
 })
+
+describe('CallOverlay audio output switching', () => {
+  const originalAudioCtx = window.AudioContext
+  const originalAudioWorkletNode = (window as unknown as { AudioWorkletNode?: unknown }).AudioWorkletNode
+  const originalMediaDevices = navigator.mediaDevices
+  const originalUa = navigator.userAgent
+
+  function setupMockCallAudio(opts: {
+    devices?: Array<{ deviceId: string; kind: MediaDeviceKind; label: string }>
+    setSinkId?: ReturnType<typeof vi.fn>
+  }) {
+    const setSinkId = opts.setSinkId ?? vi.fn(async () => {})
+    const devices = opts.devices ?? []
+
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn(async () => ({ getTracks: () => [{ stop: vi.fn() }] })),
+        enumerateDevices: vi.fn(async () => devices),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+    })
+
+    class FakeAudioContext {
+      state = 'running'
+      destination = {}
+      audioWorklet = { addModule: vi.fn(async () => {}) }
+      setSinkId = opts.devices ? setSinkId : undefined
+      createMediaStreamSource = vi.fn(() => ({ connect: vi.fn() }))
+      createGain = vi.fn(() => ({ gain: { value: 1 }, connect: vi.fn() }))
+      resume = vi.fn(async () => {})
+      close = vi.fn(async () => {})
+    }
+    ;(window as unknown as { AudioContext: unknown }).AudioContext = FakeAudioContext
+    ;(window as unknown as { AudioWorkletNode: unknown }).AudioWorkletNode = class {
+      port = { onmessage: null, postMessage: vi.fn() }
+      connect = vi.fn()
+      disconnect = vi.fn()
+    }
+    return { setSinkId }
+  }
+
+  afterEach(() => {
+    ;(window as unknown as { AudioContext: unknown }).AudioContext = originalAudioCtx
+    ;(window as unknown as { AudioWorkletNode: unknown }).AudioWorkletNode = originalAudioWorkletNode
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: originalMediaDevices,
+    })
+    Object.defineProperty(navigator, 'userAgent', {
+      configurable: true,
+      value: originalUa,
+    })
+    delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__
+    delete (window as unknown as { __TAURI__?: unknown }).__TAURI__
+  })
+
+  test('hides audio output button when setSinkId and native Android bridge are unavailable', async () => {
+    setupMockCallAudio({})
+    const client = fakeClient({
+      createVoiceTicket: vi.fn(async () => {
+        throw new Error('stop after audio init')
+      }),
+    })
+    useAppStore.setState({
+      creds: ownerCreds,
+      selfName: ownerCreds.name,
+      hubRole: 'owner',
+      hubAccess: 'owner',
+      voiceEnabled: true,
+      client,
+      chambers: [makeChamber()],
+    })
+    render(<CallOverlay chamberId="cham-a" />)
+    await screen.findByRole('alert')
+    expect(screen.queryByRole('button', { name: /audio output/i })).toBeNull()
+    expect(screen.queryByRole('button', { name: /switch to speaker/i })).toBeNull()
+  })
+
+  test('desktop Web opens audio output drawer, switches sink, and closes on Escape before confirmEnd', async () => {
+    const { setSinkId } = setupMockCallAudio({
+      devices: [
+        { deviceId: 'default', kind: 'audiooutput', label: 'Default - Speakers' },
+        { deviceId: 'airpods', kind: 'audiooutput', label: 'AirPods Pro' },
+      ],
+    })
+    const client = fakeClient({
+      createVoiceTicket: () => new Promise(() => {}),
+    })
+    useAppStore.setState({
+      creds: ownerCreds,
+      selfName: ownerCreds.name,
+      hubRole: 'owner',
+      hubAccess: 'owner',
+      voiceEnabled: true,
+      client,
+      chambers: [makeChamber()],
+    })
+    render(<CallOverlay chamberId="cham-a" />)
+
+    const outputBtn = await screen.findByRole('button', { name: 'Choose audio output device' })
+    await userEvent.click(outputBtn)
+
+    const drawer = await screen.findByRole('region', { name: 'Audio output devices' })
+    expect(within(drawer).getByRole('radio', { name: 'Default - Speakers' })).toHaveAttribute(
+      'aria-checked',
+      'true',
+    )
+    expect(within(drawer).getByRole('radio', { name: 'AirPods Pro' })).toHaveAttribute(
+      'aria-checked',
+      'false',
+    )
+
+    // Escape closes the audio output drawer without showing "End this voice call?".
+    await userEvent.keyboard('{Escape}')
+    expect(screen.queryByRole('region', { name: 'Audio output devices' })).toBeNull()
+    expect(screen.queryByText('End this voice call?')).toBeNull()
+
+    // Reopen and select AirPods Pro.
+    await userEvent.click(outputBtn)
+    await userEvent.click(screen.getByRole('radio', { name: 'AirPods Pro' }))
+    await waitFor(() => expect(setSinkId).toHaveBeenCalledWith('airpods'))
+    expect(screen.queryByRole('region', { name: 'Audio output devices' })).toBeNull()
+  })
+
+  test('Android Tauri toggles directly between Earpiece and Speaker when 2 routes exist', async () => {
+    setupMockCallAudio({})
+    let activeId = 'android:1'
+    const invoke = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'prepare_call_audio' || cmd === 'list_audio_outputs') {
+        return {
+          supported: true,
+          devices: [
+            { id: 'android:1', label: '', kind: 'earpiece' },
+            { id: 'android:2', label: '', kind: 'speaker' },
+          ],
+          activeId,
+          needsBluetoothPermission: false,
+        }
+      }
+      if (cmd === 'set_audio_output') {
+        activeId = String(args?.deviceId ?? activeId)
+        return {
+          supported: true,
+          devices: [
+            { id: 'android:1', label: '', kind: 'earpiece' },
+            { id: 'android:2', label: '', kind: 'speaker' },
+          ],
+          activeId,
+          needsBluetoothPermission: false,
+        }
+      }
+      return null
+    })
+    ;(window as unknown as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__ = {}
+    ;(window as unknown as { __TAURI__: unknown }).__TAURI__ = { core: { invoke } }
+    Object.defineProperty(navigator, 'userAgent', {
+      configurable: true,
+      value: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36',
+    })
+
+    const client = fakeClient({
+      createVoiceTicket: () => new Promise(() => {}),
+    })
+    useAppStore.setState({
+      creds: ownerCreds,
+      selfName: ownerCreds.name,
+      hubRole: 'owner',
+      hubAccess: 'owner',
+      voiceEnabled: true,
+      client,
+      chambers: [makeChamber()],
+    })
+    render(<CallOverlay chamberId="cham-a" />)
+
+    const toggleBtn = await screen.findByRole('button', { name: 'Switch to speaker' })
+    expect(toggleBtn).toHaveAttribute('aria-pressed', 'false')
+
+    await userEvent.click(toggleBtn)
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith('set_audio_output', { deviceId: 'android:2' }),
+    )
+    const speakerActiveBtn = await screen.findByRole('button', { name: 'Switch to earpiece' })
+    expect(speakerActiveBtn).toHaveAttribute('aria-pressed', 'true')
+    expect(speakerActiveBtn.className).toContain('is-active')
+  })
+
+  test('Android Tauri opens picker when headset is present and requests Bluetooth permission once if needed', async () => {
+    setupMockCallAudio({})
+    let hasBtPerm = false
+    const invoke = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'prepare_call_audio' || cmd === 'list_audio_outputs') {
+        if (cmd === 'list_audio_outputs' && args?.requestBluetoothPermission) {
+          hasBtPerm = true
+        }
+        return {
+          supported: true,
+          devices: hasBtPerm
+            ? [
+                { id: 'android:9', label: 'Pixel Buds Pro', kind: 'bluetooth' },
+                { id: 'android:1', label: '', kind: 'earpiece' },
+                { id: 'android:2', label: '', kind: 'speaker' },
+              ]
+            : [
+                { id: 'android:1', label: '', kind: 'earpiece' },
+                { id: 'android:2', label: '', kind: 'speaker' },
+              ],
+          activeId: 'android:1',
+          needsBluetoothPermission: !hasBtPerm,
+        }
+      }
+      if (cmd === 'set_audio_output') {
+        return {
+          supported: true,
+          devices: [
+            { id: 'android:9', label: 'Pixel Buds Pro', kind: 'bluetooth' },
+            { id: 'android:1', label: '', kind: 'earpiece' },
+            { id: 'android:2', label: '', kind: 'speaker' },
+          ],
+          activeId: String(args?.deviceId ?? ''),
+          needsBluetoothPermission: false,
+        }
+      }
+      return null
+    })
+    ;(window as unknown as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__ = {}
+    ;(window as unknown as { __TAURI__: unknown }).__TAURI__ = { core: { invoke } }
+    Object.defineProperty(navigator, 'userAgent', {
+      configurable: true,
+      value: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36',
+    })
+
+    const client = fakeClient({
+      createVoiceTicket: () => new Promise(() => {}),
+    })
+    useAppStore.setState({
+      creds: ownerCreds,
+      selfName: ownerCreds.name,
+      hubRole: 'owner',
+      hubAccess: 'owner',
+      voiceEnabled: true,
+      client,
+      chambers: [makeChamber()],
+    })
+    render(<CallOverlay chamberId="cham-a" />)
+
+    const outputBtn = await screen.findByRole('button', { name: 'Choose audio output device' })
+    await userEvent.click(outputBtn)
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith('list_audio_outputs', {
+        requestBluetoothPermission: true,
+      }),
+    )
+    const drawer = await screen.findByRole('region', { name: 'Audio output devices' })
+    expect(within(drawer).getByRole('radio', { name: 'Pixel Buds Pro' })).toBeInTheDocument()
+    expect(within(drawer).getByRole('radio', { name: 'Earpiece' })).toBeInTheDocument()
+    expect(within(drawer).getByRole('radio', { name: 'Speaker' })).toBeInTheDocument()
+
+    await userEvent.click(within(drawer).getByRole('radio', { name: 'Pixel Buds Pro' }))
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith('set_audio_output', { deviceId: 'android:9' }),
+    )
+    expect(screen.queryByRole('region', { name: 'Audio output devices' })).toBeNull()
+  })
+})

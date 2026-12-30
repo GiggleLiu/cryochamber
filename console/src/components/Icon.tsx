@@ -147,6 +147,41 @@ export const Layers = (p: IconProps) => (
   </Svg>
 )
 
+export const Volume2 = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M11 5L6 9H2v6h4l5 4V5z" />
+    <path d="M15.5 8.5a5 5 0 0 1 0 7" />
+    <path d="M18.8 5.2a9.5 9.5 0 0 1 0 13.6" />
+  </Svg>
+)
+
+export const Volume1 = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M11 5L6 9H2v6h4l5 4V5z" />
+    <path d="M15.5 8.5a5 5 0 0 1 0 7" />
+  </Svg>
+)
+
+export const Headphones = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M4 13a8 8 0 0 1 16 0" />
+    <rect x="3" y="13" width="4" height="7" rx="1.5" />
+    <rect x="17" y="13" width="4" height="7" rx="1.5" />
+  </Svg>
+)
+
+export const Bluetooth = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M6.5 7.5l11 9-5.5 4.5V3l5.5 4.5-11 9" />
+  </Svg>
+)
+
+export const Check = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M5 12.5l4.5 4.5L19 7.5" />
+  </Svg>
+)
+
 export const StopCircle = (p: IconProps) => (
   <Svg {...p}>
     <circle cx="12" cy="12" r="9" />

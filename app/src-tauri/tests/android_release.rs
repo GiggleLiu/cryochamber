@@ -4,6 +4,8 @@ const MAIN_ACTIVITY: &str =
     include_str!("../gen/android/app/src/main/java/com/cryochamber/console/MainActivity.kt");
 const SHELL_PLUGIN: &str =
     include_str!("../gen/android/app/src/main/java/com/cryochamber/console/ShellPlugin.kt");
+const CALL_AUDIO_ROUTER: &str =
+    include_str!("../gen/android/app/src/main/java/com/cryochamber/console/CallAudioRouter.kt");
 const APP_LIB: &str = include_str!("../src/lib.rs");
 const MACOS_PLIST: &str = include_str!("../Info.plist");
 const RELEASE_WORKFLOW: &str = include_str!("../../../.github/workflows/release.yml");
@@ -70,4 +72,26 @@ fn native_shell_supports_verified_pdf_opening() {
     assert!(SHELL_PLUGIN.contains("FLAG_GRANT_READ_URI_PERMISSION"));
     assert!(SHELL_PLUGIN.contains("ActivityNotFoundException"));
     assert!(SHELL_PLUGIN.contains("0x25, 0x50, 0x44, 0x46, 0x2D"));
+}
+
+#[test]
+fn native_shell_supports_audio_output_routing() {
+    assert!(MANIFEST.contains("android.permission.BLUETOOTH\" android:maxSdkVersion=\"30\""));
+    assert!(MANIFEST.contains("android.permission.BLUETOOTH_CONNECT"));
+    assert!(APP_LIB.contains("shell::prepare_call_audio"));
+    assert!(APP_LIB.contains("shell::list_audio_outputs"));
+    assert!(APP_LIB.contains("shell::set_audio_output"));
+    assert!(APP_LIB.contains("shell::reset_audio_output"));
+    assert!(SHELL_PLUGIN.contains("fun prepareCallAudio("));
+    assert!(SHELL_PLUGIN.contains("fun listAudioOutputs("));
+    assert!(SHELL_PLUGIN.contains("fun setAudioOutput("));
+    assert!(SHELL_PLUGIN.contains("fun resetAudioOutput("));
+    assert!(MAIN_ACTIVITY.contains("requestBluetoothConnectPermission"));
+    assert!(MAIN_ACTIVITY.contains("cryo:audio-outputs-changed"));
+    assert!(MAIN_ACTIVITY.contains("CallAudioRouter.reset(applicationContext)"));
+    assert!(CALL_AUDIO_ROUTER.contains("availableCommunicationDevices"));
+    assert!(CALL_AUDIO_ROUTER.contains("setCommunicationDevice"));
+    assert!(CALL_AUDIO_ROUTER.contains("clearCommunicationDevice"));
+    assert!(CALL_AUDIO_ROUTER.contains("isSpeakerphoneOn"));
+    assert!(CALL_AUDIO_ROUTER.contains("startBluetoothSco"));
 }

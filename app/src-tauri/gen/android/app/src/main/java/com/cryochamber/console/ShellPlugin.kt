@@ -70,6 +70,16 @@ class AckCallActionArgs {
     var action: String = ""
 }
 
+@InvokeArg
+class ListAudioOutputsArgs {
+    var request_bluetooth_permission: Boolean = false
+}
+
+@InvokeArg
+class SetAudioOutputArgs {
+    var device_id: String = ""
+}
+
 /** Native Android bridge for external browser links, FileProvider downloads,
  *  root-screen minimize on hardware/gesture Back, and incoming-call ringing. */
 @TauriPlugin
@@ -432,6 +442,72 @@ class ShellPlugin(private val activity: Activity) : Plugin(activity) {
             invoke.resolve(res)
         } catch (err: Exception) {
             invoke.reject(err.message ?: "Could not read pending native declines.")
+        }
+    }
+
+    @Command
+    fun prepareCallAudio(invoke: Invoke) {
+        try {
+            val snapshot = CallAudioRouter.prepare(activity.applicationContext)
+            invoke.resolve(snapshot)
+        } catch (err: Exception) {
+            invoke.reject(err.message ?: "Could not prepare call audio routing.")
+        }
+    }
+
+    @Command
+    fun listAudioOutputs(invoke: Invoke) {
+        try {
+            val args = invoke.parseArgs(ListAudioOutputsArgs::class.java)
+            if (args.request_bluetooth_permission) {
+                activity.runOnUiThread {
+                    val mainAct = activity as? MainActivity
+                    if (mainAct != null) {
+                        mainAct.requestBluetoothConnectPermission { _ ->
+                            try {
+                                invoke.resolve(CallAudioRouter.list(activity.applicationContext))
+                            } catch (err: Exception) {
+                                invoke.reject(err.message ?: "Could not list audio outputs.")
+                            }
+                        }
+                    } else {
+                        try {
+                            invoke.resolve(CallAudioRouter.list(activity.applicationContext))
+                        } catch (err: Exception) {
+                            invoke.reject(err.message ?: "Could not list audio outputs.")
+                        }
+                    }
+                }
+            } else {
+                invoke.resolve(CallAudioRouter.list(activity.applicationContext))
+            }
+        } catch (err: Exception) {
+            invoke.reject(err.message ?: "Could not list audio outputs.")
+        }
+    }
+
+    @Command
+    fun setAudioOutput(invoke: Invoke) {
+        try {
+            val args = invoke.parseArgs(SetAudioOutputArgs::class.java)
+            if (args.device_id.isBlank()) {
+                invoke.reject("Audio device id cannot be empty.")
+                return
+            }
+            val snapshot = CallAudioRouter.setOutput(activity.applicationContext, args.device_id)
+            invoke.resolve(snapshot)
+        } catch (err: Exception) {
+            invoke.reject(err.message ?: "Could not switch audio output.")
+        }
+    }
+
+    @Command
+    fun resetAudioOutput(invoke: Invoke) {
+        try {
+            CallAudioRouter.reset(activity.applicationContext)
+            invoke.resolve()
+        } catch (err: Exception) {
+            invoke.reject(err.message ?: "Could not reset audio output routing.")
         }
     }
 }

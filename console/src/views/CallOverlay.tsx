@@ -13,6 +13,15 @@ import {
   applyVoicePhaseToCaptions,
 } from '../lib/voiceCaptions'
 import {
+  canSwitchAudioOutput,
+  EMPTY_AUDIO_OUTPUT_STATE,
+  isDirectSpeakerToggle,
+  nextDirectSpeakerTarget,
+  type AudioOutputDevice,
+  type AudioOutputKind,
+  type AudioOutputState,
+} from '../lib/audioOutput'
+import {
   AudioActivationRequiredError,
   buildVoiceWsUrl,
   prewarmVoiceAudio,
@@ -26,14 +35,70 @@ import { MessageBody } from '../components/MessageBody'
 import { renderUiMessage, t as tr, useI18n, type Locale, type UiMessage } from '../lib/i18n'
 import {
   AlertCircle,
+  Bluetooth,
+  Check,
   ChevronDown,
   Close,
+  Headphones,
   Layers,
   Message,
   Mic,
   MicOff,
   PhoneOff,
+  Volume1,
+  Volume2,
 } from '../components/Icon'
+
+function renderOutputKindIcon(kind: AudioOutputKind, size = 20) {
+  switch (kind) {
+    case 'speaker':
+      return <Volume2 size={size} />
+    case 'earpiece':
+      return <Volume1 size={size} />
+    case 'wired':
+      return <Headphones size={size} />
+    case 'bluetooth':
+      return <Bluetooth size={size} />
+    default:
+      return <Volume2 size={size} />
+  }
+}
+
+function outputShortLabelKey(kind: AudioOutputKind) {
+  switch (kind) {
+    case 'speaker':
+      return 'call.audioOutputShort.speaker' as const
+    case 'earpiece':
+      return 'call.audioOutputShort.earpiece' as const
+    case 'wired':
+      return 'call.audioOutputShort.wired' as const
+    case 'bluetooth':
+      return 'call.audioOutputShort.bluetooth' as const
+    default:
+      return 'call.audioOutputShort.other' as const
+  }
+}
+
+function formatDeviceLabel(
+  device: AudioOutputDevice,
+  index: number,
+  locale: Locale,
+): string {
+  if (device.label) return device.label
+  if (device.isDefault) return tr('call.audioOutputDefault', undefined, locale)
+  switch (device.kind) {
+    case 'earpiece':
+      return tr('call.audioOutputEarpiece', undefined, locale)
+    case 'speaker':
+      return tr('call.audioOutputSpeaker', undefined, locale)
+    case 'wired':
+      return tr('call.audioOutputWired', undefined, locale)
+    case 'bluetooth':
+      return tr('call.audioOutputBluetooth', undefined, locale)
+    default:
+      return tr('call.audioOutputFallback', { index: index + 1 }, locale)
+  }
+}
 
 function phaseLabel(
   phase: VoicePhase,
@@ -95,6 +160,9 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   const [unreadCards, setUnreadCards] = useState(0)
   const [noteOpen, setNoteOpen] = useState(false)
   const [noteText, setNoteText] = useState('')
+  const [audioOutput, setAudioOutput] = useState<AudioOutputState>(EMPTY_AUDIO_OUTPUT_STATE)
+  const [outputPickerOpen, setOutputPickerOpen] = useState(false)
+  const [switchingOutput, setSwitchingOutput] = useState(false)
   const [warning, setWarning] = useState<UiMessage | null>(null)
   const [notice, setNotice] = useState<UiMessage | null>(null)
   const [error, setError] = useState<UiMessage | null>(null)
@@ -113,10 +181,27 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   const userHungUpRef = useRef(false)
   const hasErrorRef = useRef(false)
   const privateHistoryRef = useRef(false)
+  const btPermAskedRef = useRef(false)
   const cardsOpenRef = useRef(cardsOpen)
   cardsOpenRef.current = cardsOpen
-  const stateRef = useRef({ noteOpen, cardsOpen, phase, error, notice, confirmEnd })
-  stateRef.current = { noteOpen, cardsOpen, phase, error, notice, confirmEnd }
+  const stateRef = useRef({
+    noteOpen,
+    cardsOpen,
+    outputPickerOpen,
+    phase,
+    error,
+    notice,
+    confirmEnd,
+  })
+  stateRef.current = {
+    noteOpen,
+    cardsOpen,
+    outputPickerOpen,
+    phase,
+    error,
+    notice,
+    confirmEnd,
+  }
 
   const hubChamberId = useMemo(
     () => (mode === 'app' ? splitChamberKey(chamberId).chamberId : chamberId),
@@ -138,6 +223,10 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
     const cur = stateRef.current
     if (cur.noteOpen) {
       setNoteOpen(false)
+      return true
+    }
+    if (cur.outputPickerOpen) {
+      setOutputPickerOpen(false)
       return true
     }
     if (cur.cardsOpen) {
@@ -215,9 +304,13 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
     userHungUpRef.current = false
     hasErrorRef.current = false
     privateHistoryRef.current = false
+    btPermAskedRef.current = false
     setMuted(false)
     setRecorded(true)
     setPrivateHistory(false)
+    setAudioOutput(EMPTY_AUDIO_OUTPUT_STATE)
+    setOutputPickerOpen(false)
+    setSwitchingOutput(false)
     setPhase('connecting')
     setDetail({ key: 'call.preparingMic' })
     setStartedAtMs(null)
@@ -238,6 +331,13 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
       },
       onPlaybackChange: (playing) => {
         if (!cancelled) setAudioPlaying(playing)
+      },
+      onAudioOutputsChange: (next) => {
+        if (cancelled) return
+        setAudioOutput(next)
+        if (!canSwitchAudioOutput(next)) {
+          setOutputPickerOpen(false)
+        }
       },
       onReady: (info) => {
         if (cancelled) return
@@ -414,6 +514,12 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
     captionsPinnedRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 24
   }
 
+  useEffect(() => {
+    if (phase === 'ending' || phase === 'ended') {
+      setOutputPickerOpen(false)
+    }
+  }, [phase])
+
   function toggleMute() {
     const next = !muted
     setMuted(next)
@@ -423,7 +529,123 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   function toggleCards() {
     const next = !cardsOpen
     setCardsOpen(next)
-    if (next) setUnreadCards(0)
+    if (next) {
+      setUnreadCards(0)
+      setOutputPickerOpen(false)
+      setNoteOpen(false)
+    }
+  }
+
+  function toggleNote() {
+    setNoteOpen((prev) => {
+      const next = !prev
+      if (next) {
+        setOutputPickerOpen(false)
+        setCardsOpen(false)
+      }
+      return next
+    })
+  }
+
+  function isBluetoothPermError(err: unknown): boolean {
+    const msg = err instanceof Error ? err.message : String(err ?? '')
+    return /bluetooth.*permission|SecurityException/i.test(msg)
+  }
+
+  async function selectAudioOutput(deviceId: string) {
+    const session = sessionRef.current
+    if (!session || switchingOutput) return
+    setSwitchingOutput(true)
+    try {
+      const next = await session.setAudioOutput(deviceId)
+      setAudioOutput(next)
+      setOutputPickerOpen(false)
+    } catch (err) {
+      setWarning({
+        key: isBluetoothPermError(err)
+          ? 'call.audioOutputBluetoothDenied'
+          : 'call.audioOutputSwitchFailed',
+      })
+    } finally {
+      setSwitchingOutput(false)
+    }
+  }
+
+  async function promptSystemAudioOutput() {
+    const session = sessionRef.current
+    if (!session || switchingOutput) return
+    setSwitchingOutput(true)
+    try {
+      const next = await session.promptWebAudioOutput()
+      setAudioOutput(next)
+      setOutputPickerOpen(false)
+    } catch (err) {
+      setWarning({
+        key: isBluetoothPermError(err)
+          ? 'call.audioOutputBluetoothDenied'
+          : 'call.audioOutputSwitchFailed',
+      })
+    } finally {
+      setSwitchingOutput(false)
+    }
+  }
+
+  async function handleAudioOutputClick() {
+    const session = sessionRef.current
+    if (!session || switchingOutput) return
+
+    if (
+      audioOutput.backend === 'android-native' &&
+      audioOutput.needsBluetoothPermission &&
+      !btPermAskedRef.current
+    ) {
+      btPermAskedRef.current = true
+      setSwitchingOutput(true)
+      try {
+        const refreshed = await session.refreshAudioOutputs({
+          requestBluetoothPermission: true,
+        })
+        setAudioOutput(refreshed)
+        if (isDirectSpeakerToggle(refreshed)) {
+          const target = nextDirectSpeakerTarget(refreshed)
+          if (target) {
+            const next = await session.setAudioOutput(target)
+            setAudioOutput(next)
+          }
+          return
+        }
+        setOutputPickerOpen(true)
+        setCardsOpen(false)
+        setNoteOpen(false)
+      } catch (err) {
+        setWarning({
+          key: isBluetoothPermError(err)
+            ? 'call.audioOutputBluetoothDenied'
+            : 'call.audioOutputSwitchFailed',
+        })
+      } finally {
+        setSwitchingOutput(false)
+      }
+      return
+    }
+
+    if (isDirectSpeakerToggle(audioOutput)) {
+      const target = nextDirectSpeakerTarget(audioOutput)
+      if (target) await selectAudioOutput(target)
+      return
+    }
+
+    if (audioOutput.devices.length < 2 && audioOutput.canPromptSystemPicker) {
+      await promptSystemAudioOutput()
+      return
+    }
+
+    const next = !outputPickerOpen
+    setOutputPickerOpen(next)
+    if (next) {
+      setCardsOpen(false)
+      setNoteOpen(false)
+    }
   }
 
   async function submitNote() {
@@ -470,6 +692,18 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   }
 
   const latestCard = cards[0] ?? null
+  const showAudioOutputBtn = canSwitchAudioOutput(audioOutput)
+  const directToggle = isDirectSpeakerToggle(audioOutput)
+  const activeOutputDevice =
+    audioOutput.devices.find((d) => d.id === audioOutput.activeId) ?? audioOutput.devices[0]
+  const activeOutputKind: AudioOutputKind = activeOutputDevice?.kind ?? 'other'
+  const outputBtnActive = outputPickerOpen || (directToggle && activeOutputKind === 'speaker')
+  const outputBtnAria = directToggle
+    ? activeOutputKind === 'speaker'
+      ? t('call.toggleToEarpieceAria')
+      : t('call.toggleToSpeakerAria')
+    : t('call.audioOutputAria')
+  const outputBtnLabel = t(outputShortLabelKey(activeOutputKind))
   const roleBadge = isOwner ? t('role.owner') : canAct ? t('role.collaborator') : t('role.discuss')
   const orbPhase: VoicePhase = phase === 'listening' && audioPlaying ? 'speaking' : phase
   const canInterrupt =
@@ -702,6 +936,70 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
           </button>
         )}
 
+        {outputPickerOpen && (
+          <section
+            className="call-drawer call-output-drawer"
+            role="region"
+            aria-label={t('call.audioOutputDrawerLabel')}
+          >
+            <div className="call-drawer-head">
+              <strong>{t('call.audioOutputTitle')}</strong>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label={t('call.closeAudioOutput')}
+                onClick={() => setOutputPickerOpen(false)}
+              >
+                <Close size={20} />
+              </button>
+            </div>
+            <div className="call-drawer-body">
+              {audioOutput.devices.length === 0 ? (
+                <p className="call-drawer-empty">{t('call.audioOutputEmpty')}</p>
+              ) : (
+                <div className="call-output-list" role="radiogroup" aria-label={t('call.audioOutputTitle')}>
+                  {audioOutput.devices.map((device, index) => {
+                    const isActive = device.id === audioOutput.activeId
+                    return (
+                      <button
+                        key={device.id || '__system_default__'}
+                        type="button"
+                        role="radio"
+                        aria-checked={isActive}
+                        className={`call-output-option${isActive ? ' is-active' : ''}`}
+                        disabled={switchingOutput}
+                        onClick={() => void selectAudioOutput(device.id)}
+                      >
+                        <span className="call-output-option-icon" aria-hidden="true">
+                          {renderOutputKindIcon(device.kind, 18)}
+                        </span>
+                        <span className="call-output-option-label">
+                          {formatDeviceLabel(device, index, locale)}
+                        </span>
+                        {isActive && (
+                          <span className="call-output-option-check" aria-hidden="true">
+                            <Check size={18} />
+                          </span>
+                        )}
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+              {audioOutput.canPromptSystemPicker && (
+                <button
+                  type="button"
+                  className="call-output-more-btn"
+                  disabled={switchingOutput}
+                  onClick={() => void promptSystemAudioOutput()}
+                >
+                  {t('call.audioOutputChooseAnother')}
+                </button>
+              )}
+            </div>
+          </section>
+        )}
+
         {cardsOpen && (
           <section className="call-drawer" aria-label={t('call.cardsDrawerLabel')}>
             <div className="call-drawer-head">
@@ -783,11 +1081,26 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
           <span>{muted ? t('call.unmute') : t('call.mute')}</span>
         </button>
 
+        {showAudioOutputBtn && (
+          <button
+            type="button"
+            className={`call-ctrl-btn${outputBtnActive ? ' is-active' : ''}`}
+            aria-label={outputBtnAria}
+            aria-pressed={directToggle ? activeOutputKind === 'speaker' : undefined}
+            aria-expanded={!directToggle && audioOutput.devices.length >= 2 ? outputPickerOpen : undefined}
+            onClick={() => void handleAudioOutputClick()}
+            disabled={switchingOutput || phase === 'ending' || phase === 'ended'}
+          >
+            {renderOutputKindIcon(activeOutputKind, 20)}
+            <span>{outputBtnLabel}</span>
+          </button>
+        )}
+
         <button
           type="button"
           className={`call-ctrl-btn${noteOpen ? ' is-active' : ''}`}
           aria-label={t('call.noteAria')}
-          onClick={() => setNoteOpen((v) => !v)}
+          onClick={toggleNote}
           disabled={phase === 'connecting' || phase === 'ending' || phase === 'ended'}
         >
           <Message size={20} />
