@@ -212,6 +212,85 @@ pub fn open_daemon_log_file(dir: &Path) -> Result<std::fs::File> {
 
 /// Spawn the `cryo daemon` subprocess in the background.
 ///
+/// Backoff schedule when `execve` transiently fails with `ETXTBSY` (Linux os error 26).
+///
+/// In a multi-threaded process on Linux, a concurrent `fork()`/`spawn()` on
+/// another thread briefly inherits writable file descriptors (even `O_CLOEXEC`
+/// ones) until the forked child reaches its own `execve()`. If this thread just
+/// wrote an executable script or binary and immediately spawns it, the kernel
+/// can return `ETXTBSY` for a few milliseconds until the sibling child finishes
+/// `execve()`.
+#[cfg(unix)]
+const ETXTBSY_RETRY_DELAYS_MS: &[u64] = &[5, 10, 20, 40, 80, 160];
+
+fn is_text_file_busy(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.kind() == std::io::ErrorKind::ExecutableFileBusy
+            || err.raw_os_error() == Some(libc::ETXTBSY)
+    }
+    #[cfg(not(unix))]
+    {
+        err.kind() == std::io::ErrorKind::ExecutableFileBusy
+    }
+}
+
+fn spawn_sync_with_retry<T>(
+    mut spawn_fn: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    #[cfg(unix)]
+    let delays = ETXTBSY_RETRY_DELAYS_MS;
+    #[cfg(not(unix))]
+    let delays: &[u64] = &[];
+
+    let mut attempt = 0;
+    loop {
+        match spawn_fn() {
+            Ok(child) => return Ok(child),
+            Err(err) if is_text_file_busy(&err) && attempt < delays.len() => {
+                std::thread::sleep(std::time::Duration::from_millis(delays[attempt]));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+async fn spawn_async_with_retry<T>(
+    mut spawn_fn: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    #[cfg(unix)]
+    let delays = ETXTBSY_RETRY_DELAYS_MS;
+    #[cfg(not(unix))]
+    let delays: &[u64] = &[];
+
+    let mut attempt = 0;
+    loop {
+        match spawn_fn() {
+            Ok(child) => return Ok(child),
+            Err(err) if is_text_file_busy(&err) && attempt < delays.len() => {
+                tokio::time::sleep(std::time::Duration::from_millis(delays[attempt])).await;
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Spawn a `std::process::Command`, retrying briefly on transient `ETXTBSY`.
+pub(crate) fn spawn_with_etxtbsy_retry(
+    cmd: &mut std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    spawn_sync_with_retry(|| cmd.spawn())
+}
+
+/// Spawn a `tokio::process::Command`, retrying briefly on transient `ETXTBSY`.
+pub(crate) async fn spawn_tokio_with_etxtbsy_retry(
+    cmd: &mut tokio::process::Command,
+) -> std::io::Result<tokio::process::Child> {
+    spawn_async_with_retry(|| cmd.spawn()).await
+}
+
 /// `exe` must be the path to the `cryo` binary. Callers are responsible for
 /// resolving it — when the caller is itself `cryo`, `std::env::current_exe()`
 /// works; from another binary (e.g. `cryohub`), use a sibling/PATH lookup.
@@ -235,15 +314,14 @@ pub fn spawn_daemon_with_log_file(dir: &Path, exe: &Path, log_file: std::fs::Fil
     // example, a foreground hub launched from another chamber's shell) can
     // never redirect `cryo daemon` to a different chamber (Round 61 P2-11).
     let canonical_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-    let mut child = std::process::Command::new(exe)
-        .arg("daemon")
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("daemon")
         .current_dir(&canonical_dir)
         .env("CRYO_CHAMBER_DIR", &canonical_dir)
         .stdin(std::process::Stdio::null())
         .stdout(log_file)
-        .stderr(err_file)
-        .spawn()
-        .context("Failed to spawn daemon process")?;
+        .stderr(err_file);
+    let mut child = spawn_with_etxtbsy_retry(&mut cmd).context("Failed to spawn daemon process")?;
     // Reap exited children in long-lived callers (e.g. `cryohub` under
     // `CRYO_NO_SERVICE`) so finished daemons do not linger as zombies.
     let _ = std::thread::Builder::new()
@@ -518,9 +596,8 @@ pub(crate) fn run_command_with_timeout(
         cmd.process_group(0);
     }
 
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("Failed to invoke `{label}`"))?;
+    let mut child =
+        spawn_with_etxtbsy_retry(cmd).with_context(|| format!("Failed to invoke `{label}`"))?;
     let child_pid = child.id();
 
     #[cfg(unix)]

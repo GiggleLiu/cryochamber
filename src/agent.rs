@@ -395,8 +395,7 @@ fn spawn_agent_with_dir(
         &["PATH", crate::CHAMBER_DIR_ENV],
     )?;
 
-    let child = cmd
-        .spawn()
+    let child = crate::process::spawn_with_etxtbsy_retry(&mut cmd)
         .map_err(|e| anyhow::anyhow!("Failed to spawn agent: {e}"))?;
     Ok(child)
 }
