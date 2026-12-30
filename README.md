@@ -17,7 +17,7 @@ Call your project from a phone or laptop to walk through code, logs, and recent 
 
 ## Quick start
 
-> **Platform support.** macOS and Linux only. Windows is not supported because the daemon relies on Unix domain sockets, POSIX signals, and launchd or systemd services (see issue #27).
+> **Platform support.** The `cryohub` server runs on macOS and Linux. Windows is not supported for hosting because the daemon relies on Unix domain sockets, POSIX signals, and launchd or systemd services (see issue #27). On the client side, any modern web browser on Windows, macOS, Linux, Android, or iOS can open the Agent Console, and native apps are available for Android and macOS.
 
 **Let your AI agent set up Cryohub.** Paste this one-liner into Claude Code, Codex, OpenCode, or another coding agent on your host machine:
 
