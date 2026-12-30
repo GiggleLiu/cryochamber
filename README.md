@@ -7,11 +7,11 @@
   <img src="docs/logo/logo.svg" alt="cryochamber logo" width="500">
 </p>
 
-**Cryochamber** turns any repository into a project you can call from your phone and share with a link.
+**Cryochamber** lets you introduce a project or onboard a collaborator in 10 minutes. Share a link, and anyone can call a voice agent that knows your codebase while a hibernating coding agent handles the real work.
 
-- **Check in away from your desk.** Call a voice front desk from any browser or phone to review code and results, queue tasks, and get a ring when a job needs your decision.
-- **Stop babysitting long-running work.** Your coding agent (Pi, Claude, Codex, OpenCode, Kimi Code, or Antigravity) sleeps at zero cost between runs and wakes on its own schedule, on new messages, or when files change.
-- **Share one project, not your whole machine.** Send a colleague a scoped browser link to ask the codebase questions by voice, leave feedback, or collaborate on tasks while everything else stays private.
+- **Introduce a project in 10 minutes.** Send a browser link instead of booking a walkthrough. Guests call the voice agent to ask about your code and results, then leave feedback with zero setup while your other projects stay private.
+- **Onboard a collaborator in 10 minutes.** Send a Collaborator link so a teammate can talk through the repo, see shared chat and TODOs, and queue tasks for the coding agent right away.
+- **Keep work moving while you are away.** Your coding agent (Pi, Claude, Codex, OpenCode, Kimi Code, or Antigravity) sleeps at zero cost between runs, wakes on its own schedule, messages, or file changes, and rings your phone when a job needs a decision.
 
 <p align="center">
   <img src="https://github.com/user-attachments/assets/0f07093f-4a54-443e-8886-7bcdde97a451" alt="Cryochamber illustration titled 'Share a project. Call an agent.' showing a guest sharing a project folder at the window, a developer on the phone with a voice assistant over an open blueprint, a hard-hat worker robot carrying a task clipboard to the workbench, and a hibernating robot asleep in a frosted cryochamber" width="900">
