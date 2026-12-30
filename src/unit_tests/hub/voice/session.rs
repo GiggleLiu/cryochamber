@@ -73,6 +73,23 @@ fn opening_templates_keep_call_scopes_separate_and_do_not_expand_data() {
         build_voice_greeting(opening, "{subject}", true, Some(&req)).unwrap(),
         "{subject} / {brief} / 你好 {chamber}"
     );
+
+    let mut overrides = cfg.opening;
+    overrides.owner = None;
+    overrides.guest = Some("Hello {chamber} {unknown}!".into());
+    overrides.outbound = Some(String::new());
+    assert_eq!(
+        build_voice_greeting(&overrides, "fugu", true, None).unwrap(),
+        "Welcome to fugu!"
+    );
+    assert_eq!(
+        build_voice_greeting(&overrides, "fugu", false, None).unwrap(),
+        "Hello fugu {unknown}!"
+    );
+    assert_eq!(
+        build_voice_greeting(&overrides, "fugu", true, Some(&req)),
+        None
+    );
 }
 
 #[test]

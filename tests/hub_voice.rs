@@ -452,7 +452,7 @@ fn fallback_summary_neutralizes_local_markdown_links_but_keeps_https() {
 }
 
 #[test]
-fn doubao_session_create_omits_volc_websearch_without_fusion_key() {
+fn doubao_session_create_requires_opt_in_and_fusion_key_for_websearch() {
     let cfg = DoubaoVoiceConfig {
         api_key: "test-key".into(),
         ws_url: "wss://openspeech.bytedance.com/api/v3/seedrealtime".into(),
@@ -481,6 +481,20 @@ fn doubao_session_create_omits_volc_websearch_without_fusion_key() {
         "Cryochamber"
     );
     assert!(payload["extension"].get("dialog").is_none());
+
+    let mut search = cfg;
+    search.volc_websearch_api_key = Some("fusion-key".into());
+    search.volc_websearch_type = Some("web".into());
+    let with_search = build_session_create(&search, &params);
+    let dialog = &with_search["extension"]["dialog"];
+    assert_eq!(dialog["enable_volc_websearch"], true);
+    assert_eq!(dialog["volc_websearch_type"], "web");
+    assert_eq!(dialog["volc_websearch_api_key"], "fusion-key");
+    search.enable_websearch = false;
+    assert!(!build_session_create(&search, &params)
+        .to_string()
+        .contains("fusion-key"));
+
     // Visitor tool list excludes add_todo and read_chamber_context
     let names: Vec<&str> = payload["session"]["tools"]
         .as_array()
@@ -935,30 +949,26 @@ async fn visitor_voice_call_reads_repo_refuses_delegation_and_stays_private() {
     );
 }
 
-#[tokio::test]
-async fn collaborator_voice_call_delegates_to_inbox_and_receives_live_outbox_reply() {
-    let tmp = tempfile::tempdir().unwrap();
-    let alpha = make_chamber(tmp.path(), "alpha", vec![]);
-    let chamber_dir = tmp.path().join("alpha");
+async fn open_collaborator_call(
+    root: &Path,
+    voice_hub: Arc<VoiceHub>,
+) -> (
+    String,
+    Arc<AppState>,
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+) {
+    let alpha = make_chamber(root, "alpha", vec![]);
 
     let mut tf = TokenFile::default();
     tf.ensure_owner().unwrap();
     let collab = tf
         .create_invite_with_access("Bob", vec![alpha.clone()], InviteAccess::Collaborator)
         .unwrap();
-    let tokens_path = tmp.path().join("tokens.json");
+    let tokens_path = root.join("tokens.json");
     save_tokens(&tokens_path, &tf).unwrap();
     let ctx = AuthCtx::load(&tokens_path).unwrap();
 
-    let recorded = Arc::new(MockRecorded::default());
-    let voice_hub = Arc::new(VoiceHub::with_factory(
-        Arc::new(MockVoiceFactory {
-            recorded: recorded.clone(),
-            scenario: MockScenario::CollaboratorDelegateAndLiveUpdate,
-        }),
-        VoiceConfig::default(),
-    ));
-    let app = Arc::new(AppState::local_only(tmp.path().to_path_buf()).with_voice(voice_hub));
+    let app = Arc::new(AppState::local_only(root.to_path_buf()).with_voice(voice_hub));
     app.refresh();
     let router =
         cryochamber::hub::build_router_public_with_config(app.clone(), ctx, HubConfig::default());
@@ -975,9 +985,168 @@ async fn collaborator_voice_call_delegates_to_inbox_and_receives_live_outbox_rep
     let ws_path = ticket_json["ws_path"].as_str().unwrap().to_string();
 
     let addr = spawn_test_server(router).await;
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}{ws_path}"))
+    let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}{ws_path}"))
         .await
         .unwrap();
+    (alpha, app, ws)
+}
+
+#[tokio::test]
+async fn qwen_opening_reaches_caller_but_only_the_caller_turn_can_delegate() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use cryochamber::hub::voice::config::{save_voice_config_at, OpeningConfig, QwenVoiceConfig};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut qwen = QwenVoiceConfig::with_api_key("mock".into());
+    qwen.ws_url = format!("ws://{}/voice", listener.local_addr().unwrap());
+    let path = tmp.path().join("voice.toml");
+    save_voice_config_at(
+        &path,
+        &VoiceConfig {
+            provider: "qwen".into(),
+            qwen: Some(qwen),
+            opening: OpeningConfig {
+                guest: Some("Welcome to {chamber}!".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Mock only the remote endpoint. The caller goes through the real ticket,
+    // hub, provider factory, WebSocket adapter and tool executor.
+    let run = async {
+        let voice = Arc::new(VoiceHub::with_config_path(path));
+        let (_, _, mut caller) = open_collaborator_call(tmp.path(), voice).await;
+        let mut agent = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        let text = |v: Value| WsMsg::Text(v.to_string().into());
+        agent
+            .send(text(json!({"type":"session.created"})))
+            .await
+            .unwrap();
+        assert_eq!(read_agent_frame(&mut agent).await["type"], "session.update");
+        agent
+            .send(text(json!({"type":"session.updated"})))
+            .await
+            .unwrap();
+        let opening = read_agent_frame(&mut agent).await;
+        assert!(opening["item"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Welcome to alpha!"));
+        assert_eq!(
+            read_agent_frame(&mut agent).await["type"],
+            "response.create"
+        );
+
+        let todo = |id: &str, task: &str| {
+            json!({
+                "type":"response.function_call_arguments.done", "name":"add_todo",
+                "call_id":id, "arguments":json!({"text": task}).to_string()
+            })
+        };
+        for frame in [
+            json!({"type":"input_audio_buffer.speech_started"}),
+            json!({"type":"response.created","response":{"id":"greeting"}}),
+            json!({"type":"response.audio_transcript.done","transcript":"Welcome to alpha!"}),
+            json!({"type":"response.audio.delta","delta":"AQIDBA=="}),
+            todo("opening", "Unrequested action"),
+            json!({"type":"response.done","response":{"status":"completed"}}),
+        ] {
+            agent.send(text(frame)).await.unwrap();
+        }
+        let mut caption = false;
+        let mut audio = false;
+        while !(audio && caption) {
+            match caller.next().await.unwrap().unwrap() {
+                WsMsg::Text(msg) => {
+                    let v: Value = serde_json::from_str(&msg).unwrap();
+                    if v["type"] == "caption" {
+                        assert_eq!(v["text"], "Welcome to alpha!");
+                        caption = true;
+                    }
+                }
+                WsMsg::Binary(pcm) => {
+                    assert_eq!(pcm.as_ref(), [1, 2, 3, 4]);
+                    audio = true;
+                }
+                other => panic!("unexpected caller event {other:?}"),
+            }
+        }
+        let mic = vec![7; 640];
+        caller
+            .send(WsMsg::Binary(mic.clone().into()))
+            .await
+            .unwrap();
+        loop {
+            let frame = read_agent_frame(&mut agent).await;
+            assert_eq!(frame["type"], "input_audio_buffer.append");
+            if frame["audio"] == STANDARD.encode(&mic) {
+                break;
+            }
+        }
+        let action = todo("requested", "Run tests");
+        for frame in [
+            json!({"type":"conversation.item.input_audio_transcription.completed","transcript":"Run tests"}),
+            json!({"type":"response.created","response":{"id":"answer"}}),
+            action.clone(),
+            action,
+            json!({"type":"response.done","response":{"status":"completed"}}),
+        ] {
+            agent.send(text(frame)).await.unwrap();
+        }
+        loop {
+            let frame = read_agent_frame(&mut agent).await;
+            if frame["type"] == "input_audio_buffer.append" {
+                continue;
+            }
+            assert_eq!(frame["item"]["type"], "function_call_output");
+            assert_eq!(frame["item"]["call_id"], "requested");
+            break;
+        }
+        assert_eq!(
+            read_agent_frame(&mut agent).await["type"],
+            "response.create"
+        );
+        caller.send(text(json!({"type":"hangup"}))).await.unwrap();
+        while let Some(Ok(msg)) = caller.next().await {
+            if msg.is_close() {
+                break;
+            }
+        }
+        let tasks = cryochamber::chamber_status::todos(&tmp.path().join("alpha"));
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].text, "Run tests");
+    };
+    tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .unwrap();
+}
+
+async fn read_agent_frame(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+) -> Value {
+    let msg = ws.next().await.unwrap().unwrap();
+    serde_json::from_str(msg.to_text().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn collaborator_voice_call_delegates_to_inbox_and_receives_live_outbox_reply() {
+    let tmp = tempfile::tempdir().unwrap();
+    let chamber_dir = tmp.path().join("alpha");
+    let recorded = Arc::new(MockRecorded::default());
+    let voice_hub = Arc::new(VoiceHub::with_factory(
+        Arc::new(MockVoiceFactory {
+            recorded: recorded.clone(),
+            scenario: MockScenario::CollaboratorDelegateAndLiveUpdate,
+        }),
+        VoiceConfig::default(),
+    ));
+    let (alpha, app, mut ws) = open_collaborator_call(tmp.path(), voice_hub).await;
 
     let mut saw_delegated_card = false;
     let mut saw_live_update_card = false;

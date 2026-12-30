@@ -33,11 +33,17 @@ impl Responses {
     }
 
     pub(super) fn cancel(&mut self) -> bool {
-        self.opening = false;
         self.buffered_audio = false;
+        // No cancel frame is sent before response.created. The requested
+        // opening can still arrive, so it must retain its tool restriction.
+        if !self.active {
+            return false;
+        }
+        self.active = false;
+        self.opening = false;
         self.pending_calls.clear();
         self.tracker.reset_deltas();
-        std::mem::take(&mut self.active)
+        true
     }
 
     pub(super) fn receive(&mut self, val: &Value) -> Result<Vec<ProviderEvent>> {
@@ -49,7 +55,6 @@ impl Responses {
             .or_else(|| val.pointer("/response/id").and_then(Value::as_str));
         match kind {
             "input_audio_buffer.speech_started" if qwen => {
-                self.opening = false;
                 // PCM can still be queued in the client after response.done.
                 if self.active || self.buffered_audio {
                     self.cancel();
@@ -287,6 +292,18 @@ impl CallTracker {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn replay_history_evicts_only_the_oldest_id_when_full() {
+        let mut tracker = CallTracker::default();
+        let call = |i: usize| json!({"call_id":i.to_string(), "name":"read_project_file"});
+        for i in 0..=512 {
+            assert_eq!(tracker.extract_done(&call(i)).len(), 1);
+        }
+        assert!(tracker.extract_done(&call(1)).is_empty());
+        assert!(tracker.extract_done(&call(512)).is_empty());
+        assert_eq!(tracker.extract_done(&call(0)).len(), 1);
+    }
 
     #[test]
     fn call_tracker_preserves_interleaved_argument_deltas() {
