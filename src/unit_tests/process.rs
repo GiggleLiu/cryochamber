@@ -179,3 +179,144 @@ fn round57_p3_3_pipe_drain_honors_shared_deadline_and_kills_descendant() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn spawn_sync_with_retry_recovers_from_transient_etxtbsy() {
+    let mut attempts = 0usize;
+    let res = spawn_sync_with_retry(|| {
+        attempts += 1;
+        if attempts < 3 {
+            Err(std::io::Error::from_raw_os_error(libc::ETXTBSY))
+        } else {
+            Ok(42usize)
+        }
+    });
+    assert_eq!(res.unwrap(), 42);
+    assert_eq!(attempts, 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn spawn_sync_with_retry_does_not_retry_other_errors() {
+    let mut attempts = 0usize;
+    let err = spawn_sync_with_retry::<()>(|| {
+        attempts += 1;
+        Err(std::io::Error::from_raw_os_error(libc::ENOENT))
+    })
+    .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
+    assert_eq!(attempts, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn spawn_sync_with_retry_gives_up_after_retry_budget() {
+    let mut attempts = 0usize;
+    let err = spawn_sync_with_retry::<()>(|| {
+        attempts += 1;
+        Err(std::io::Error::from_raw_os_error(libc::ETXTBSY))
+    })
+    .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ETXTBSY));
+    assert_eq!(attempts, 1 + ETXTBSY_RETRY_DELAYS_MS.len());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn spawn_async_with_retry_recovers_from_transient_etxtbsy() {
+    let mut attempts = 0usize;
+    let res = spawn_async_with_retry(|| {
+        attempts += 1;
+        if attempts < 3 {
+            Err(std::io::Error::from_raw_os_error(libc::ETXTBSY))
+        } else {
+            Ok(7usize)
+        }
+    })
+    .await;
+    assert_eq!(res.unwrap(), 7);
+    assert_eq!(attempts, 3);
+
+    let mut enoent_attempts = 0usize;
+    let err = spawn_async_with_retry::<()>(|| {
+        enoent_attempts += 1;
+        Err(std::io::Error::from_raw_os_error(libc::ENOENT))
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
+    assert_eq!(enoent_attempts, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn spawn_with_etxtbsy_retry_handles_brief_write_handle_and_preserves_stdout() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let script = tmp.path().join("probe.sh");
+    std::fs::write(&script, "#!/bin/sh\necho recovered-sync\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&script)
+        .unwrap();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(15));
+        drop(writer);
+    });
+
+    let log_path = tmp.path().join("out.log");
+    let log_file = std::fs::File::create(&log_path).unwrap();
+    let mut cmd = std::process::Command::new(&script);
+    cmd.stdout(log_file);
+
+    let spawn_res = spawn_with_etxtbsy_retry(&mut cmd);
+    releaser.join().unwrap();
+    let mut child = spawn_res.expect("spawn should recover from transient ETXTBSY");
+    let status = child.wait().unwrap();
+    assert!(status.success());
+    assert_eq!(
+        std::fs::read_to_string(&log_path).unwrap().trim(),
+        "recovered-sync"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn spawn_tokio_with_etxtbsy_retry_handles_brief_write_handle_and_preserves_stdout() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let script = tmp.path().join("probe.sh");
+    std::fs::write(&script, "#!/bin/sh\necho recovered-async\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&script)
+        .unwrap();
+    let releaser = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        drop(writer);
+    });
+
+    let log_path = tmp.path().join("out.log");
+    let log_file = std::fs::File::create(&log_path).unwrap();
+    let mut cmd = tokio::process::Command::new(&script);
+    cmd.stdout(log_file);
+
+    let spawn_res = spawn_tokio_with_etxtbsy_retry(&mut cmd).await;
+    releaser.await.unwrap();
+    let mut child = spawn_res.expect("tokio spawn should recover from transient ETXTBSY");
+    let status = child.wait().await.unwrap();
+    assert!(status.success());
+    assert_eq!(
+        std::fs::read_to_string(&log_path).unwrap().trim(),
+        "recovered-async"
+    );
+}

@@ -843,7 +843,7 @@ impl ChamberRuntime {
             }
         };
 
-        let mut child = match cmd.spawn() {
+        let mut child = match crate::process::spawn_tokio_with_etxtbsy_retry(&mut cmd).await {
             Ok(c) => c,
             Err(err) => {
                 token_guard.revoke_now();
