@@ -1066,6 +1066,80 @@
 }
 .call-card-body { font-size: var(--fs-sm); line-height: var(--lh); }
 
+.call-output-drawer .call-drawer-body {
+  gap: var(--sp-2);
+}
+.call-output-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+.call-output-option {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  width: 100%;
+  min-height: var(--tap);
+  padding: var(--sp-2) var(--sp-3);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--ink);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  text-align: left;
+  transition: background-color var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease);
+}
+.call-output-option:hover:not(:disabled) {
+  background: var(--surface-press);
+}
+.call-output-option:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+.call-output-option.is-active {
+  color: var(--brand-ink);
+  background: var(--brand-tint);
+  border-color: var(--brand);
+  font-weight: 600;
+}
+.call-output-option:disabled {
+  opacity: 0.6;
+}
+.call-output-option-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  color: inherit;
+}
+.call-output-option-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.call-output-option-check {
+  display: grid;
+  place-items: center;
+  flex: none;
+  color: var(--brand-ink);
+}
+.call-output-more-btn {
+  width: 100%;
+  min-height: 40px;
+  padding: var(--sp-2) var(--sp-3);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--link);
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+}
+.call-output-more-btn:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+
 .call-note-bar {
   display: flex;
   align-items: center;
@@ -1117,6 +1191,13 @@
 .call-ctrl-btn {
   color: #f3f5f7;
   background: rgba(255, 255, 255, 0.14);
+}
+.call-ctrl-btn span {
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  padding-inline: 2px;
 }
 .call-ctrl-btn.is-active {
   color: #0b1610;

@@ -14,6 +14,8 @@ For **Owners** and **Collaborators**, each room has a single bottom dock (while 
 
 During an active call, you can **minimize** the call overlay into a compact top bar to scroll the room history, inspect attachments, or read **Visual Cards** (code snippets, file excerpts, search results) pushed by the assistant without hanging up. Tapping the center voice orb while the agent is speaking acts as a manual interrupt fallback alongside automatic speech barge-in.
 
+During a call, use the audio output button to choose a speaker or headset when your device supports switching. On Android, the button toggles directly between earpiece and speaker when those are the only two choices. If Android asks for Bluetooth permission, choose the device after the prompt.
+
 ## What the voice assistant can do
 
 Capabilities and context visibility depend on your access tier. **Owners** connect with standing instructions (`AGENTS.md`), TODOs, live status, recent messages, and a Git snapshot preloaded; **Collaborators** receive worker status, open TODOs, recent room messages, shared call summaries, and read-only tools over attached source repositories (`list_project_files`, `search_project`, `read_project_file`); **Discuss (Visitor)** guests receive only read-only tools over attached source repositories, web search, and `submit_feedback` (no internal dev chat history, `AGENTS.md`, TODOs, live status, chamber artifacts, or Git snapshots):

@@ -212,3 +212,268 @@ describe('VoiceSession audio lifecycle and interruption guarantees', () => {
     expect(phases[phases.length - 1]?.phase).toBe('ending')
   })
 })
+
+describe('VoiceSession audio output routing', () => {
+  const originalMediaDevices = navigator.mediaDevices
+  const originalUa = navigator.userAgent
+  const originalCreateElement = document.createElement.bind(document)
+
+  afterEach(() => {
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: originalMediaDevices,
+    })
+    Object.defineProperty(navigator, 'userAgent', {
+      configurable: true,
+      value: originalUa,
+    })
+    document.createElement = originalCreateElement
+    delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__
+    delete (window as unknown as { __TAURI__?: unknown }).__TAURI__
+  })
+
+  it('enumerates and switches sinks via AudioContext.setSinkId and recovers on device removal', async () => {
+    const deviceChangeListeners: Array<() => void> = []
+    let devices: Array<{ deviceId: string; kind: MediaDeviceKind; label: string }> = [
+      { deviceId: 'default', kind: 'audiooutput', label: 'Default - Speakers' },
+      { deviceId: 'usb-1', kind: 'audiooutput', label: 'USB Headphones' },
+    ]
+    const setSinkId = vi.fn(async () => {})
+    const outputs: Array<{ activeId: string; devices: Array<{ id: string }> }> = []
+
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn(async () => ({ getTracks: () => [{ stop: vi.fn() }] })),
+        enumerateDevices: vi.fn(async () => devices),
+        addEventListener: vi.fn((type: string, cb: () => void) => {
+          if (type === 'devicechange') deviceChangeListeners.push(cb)
+        }),
+        removeEventListener: vi.fn(),
+      },
+    })
+
+    const session = new VoiceSession({
+      onPhase: () => {},
+      onAudioOutputsChange: (state) => outputs.push({ activeId: state.activeId, devices: state.devices }),
+      onReady: () => {},
+      onCaption: () => {},
+      onCard: () => {},
+      onLevel: () => {},
+      onWarning: () => {},
+      onError: () => {},
+      onSummaryReady: () => {},
+      onClosed: () => {},
+    })
+
+    const s = session as unknown as {
+      audioCtx: { setSinkId: (id: string) => Promise<void>; close: () => Promise<void> }
+      playbackNode: { connect: () => void; disconnect: () => void }
+      initAudioOutputs(): Promise<void>
+    }
+    s.audioCtx = { setSinkId, close: vi.fn(async () => {}) }
+    s.playbackNode = { connect: vi.fn(), disconnect: vi.fn() }
+
+    await s.initAudioOutputs()
+    expect(outputs[outputs.length - 1]?.activeId).toBe('default')
+    expect(outputs[outputs.length - 1]?.devices).toHaveLength(2)
+
+    await session.setAudioOutput('usb-1')
+    expect(setSinkId).toHaveBeenCalledWith('usb-1')
+    expect(outputs[outputs.length - 1]?.activeId).toBe('usb-1')
+
+    await session.setAudioOutput('default')
+    expect(setSinkId).toHaveBeenCalledWith('')
+    expect(outputs[outputs.length - 1]?.activeId).toBe('default')
+
+    // A stale devicechange snapshot must not roll back the user's later choice.
+    let finish!: (snapshot: typeof devices) => void
+    const stale = new Promise<typeof devices>((resolve) => { finish = resolve })
+    vi.mocked(navigator.mediaDevices.enumerateDevices).mockImplementationOnce(
+      () => stale as Promise<MediaDeviceInfo[]>,
+    )
+    const refreshing = session.refreshAudioOutputs()
+    await session.setAudioOutput('usb-1')
+    finish(devices.slice(0, 1))
+    await refreshing
+    expect(session.getAudioOutputState().activeId).toBe('usb-1')
+    expect(setSinkId).toHaveBeenLastCalledWith('usb-1')
+
+    // Retain the last confirmed route if recovery fails. Retry on devicechange.
+    setSinkId.mockRejectedValueOnce(new Error('temporarily unavailable'))
+    devices = devices.slice(0, 1)
+    await session.refreshAudioOutputs()
+    expect(session.getAudioOutputState().activeId).toBe('usb-1')
+    setSinkId.mockClear()
+    devices = [{ deviceId: 'default', kind: 'audiooutput', label: 'Default - Speakers' }]
+    for (const cb of deviceChangeListeners) cb()
+    await new Promise((r) => setTimeout(r, 10))
+    expect(setSinkId).toHaveBeenCalledWith('')
+    expect(outputs[outputs.length - 1]?.activeId).toBe('default')
+
+    session.dispose()
+  })
+
+  it('falls back to MediaStreamAudioDestinationNode + <audio>.setSinkId and rolls back on failure', async () => {
+    const devices = [
+      { deviceId: 'spk', kind: 'audiooutput' as MediaDeviceKind, label: 'MacBook Pro Speakers' },
+      { deviceId: 'bt-1', kind: 'audiooutput' as MediaDeviceKind, label: 'AirPods Pro' },
+    ]
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        enumerateDevices: vi.fn(async () => devices),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+    })
+
+    const elSetSinkId = vi.fn(async () => {})
+    const elPlay = vi.fn(async () => {})
+    const elPause = vi.fn()
+    const createdEls: Array<{ srcObject: unknown }> = []
+    document.createElement = ((tag: string) => {
+      if (tag === 'audio') {
+        const el = {
+          autoplay: false,
+          playsInline: false,
+          srcObject: null as unknown,
+          setSinkId: elSetSinkId,
+          play: elPlay,
+          pause: elPause,
+        }
+        createdEls.push(el)
+        return el as unknown as HTMLElement
+      }
+      return originalCreateElement(tag)
+    }) as typeof document.createElement
+
+    const dest = { stream: { id: 'mock-stream' }, disconnect: vi.fn() }
+    const destination = { id: 'ctx-dest' }
+    const playbackNode = { connect: vi.fn(), disconnect: vi.fn() }
+
+    const session = new VoiceSession({
+      onPhase: () => {},
+      onReady: () => {},
+      onCaption: () => {},
+      onCard: () => {},
+      onLevel: () => {},
+      onWarning: () => {},
+      onError: () => {},
+      onSummaryReady: () => {},
+      onClosed: () => {},
+    })
+    const s = session as unknown as {
+      audioCtx: {
+        destination: unknown
+        createMediaStreamDestination: () => typeof dest
+        close: () => Promise<void>
+      }
+      playbackNode: typeof playbackNode
+      initAudioOutputs(): Promise<void>
+    }
+    s.audioCtx = {
+      destination,
+      createMediaStreamDestination: vi.fn(() => dest),
+      close: vi.fn(async () => {}),
+    }
+    s.playbackNode = playbackNode
+
+    await s.initAudioOutputs()
+
+    // Failing setSinkId must NOT disconnect playbackNode from ctx.destination.
+    elSetSinkId.mockRejectedValueOnce(new Error('sink unavailable'))
+    await expect(session.setAudioOutput('bt-1')).rejects.toThrow('sink unavailable')
+    expect(playbackNode.disconnect).not.toHaveBeenCalled()
+    expect(dest.disconnect).toHaveBeenCalledTimes(1)
+
+    // Succeeding setSinkId routes playbackNode to MediaStreamAudioDestinationNode.
+    await session.setAudioOutput('bt-1')
+    expect(elPause).toHaveBeenCalled()
+    expect(elSetSinkId).toHaveBeenCalledWith('bt-1')
+    expect(elPlay).toHaveBeenCalled()
+    expect(playbackNode.connect).toHaveBeenCalledWith(dest)
+
+    const active = createdEls.find((el) => el.srcObject === dest.stream)!
+    expect(active).toBeDefined()
+    elSetSinkId.mockRejectedValueOnce(new Error('second sink unavailable'))
+    await expect(session.setAudioOutput('spk')).rejects.toThrow('second sink unavailable')
+    elPlay.mockRejectedValueOnce(new Error('play denied'))
+    await expect(session.setAudioOutput('spk')).rejects.toThrow('play denied')
+    expect(active.srcObject).toBe(dest.stream)
+    expect(playbackNode.disconnect).toHaveBeenCalledTimes(1)
+    expect(session.getAudioOutputState().activeId).toBe('bt-1')
+
+    // Switching back to System Default reconnects to ctx.destination and tears down element.
+    await session.setAudioOutput('')
+    expect(playbackNode.connect).toHaveBeenLastCalledWith(destination)
+    expect(createdEls[createdEls.length - 1]?.srcObject).toBeNull()
+
+    session.dispose()
+  })
+
+  it('uses Android native AudioManager IPC commands and resets routing on dispose', async () => {
+    const invoke = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'prepare_call_audio' || cmd === 'list_audio_outputs') {
+        return {
+          supported: true,
+          devices: [
+            { id: 'android:1', label: '', kind: 'earpiece' },
+            { id: 'android:2', label: '', kind: 'speaker' },
+          ],
+          activeId: 'android:1',
+          needsBluetoothPermission: false,
+        }
+      }
+      if (cmd === 'set_audio_output') {
+        return {
+          supported: true,
+          devices: [
+            { id: 'android:1', label: '', kind: 'earpiece' },
+            { id: 'android:2', label: '', kind: 'speaker' },
+          ],
+          activeId: String(args?.deviceId ?? ''),
+          needsBluetoothPermission: false,
+        }
+      }
+      return null
+    })
+    ;(window as unknown as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__ = {}
+    ;(window as unknown as { __TAURI__: unknown }).__TAURI__ = { core: { invoke } }
+    Object.defineProperty(navigator, 'userAgent', {
+      configurable: true,
+      value: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36',
+    })
+
+    const states: Array<{ activeId: string }> = []
+    const session = new VoiceSession({
+      onPhase: () => {},
+      onAudioOutputsChange: (state) => states.push({ activeId: state.activeId }),
+      onReady: () => {},
+      onCaption: () => {},
+      onCard: () => {},
+      onLevel: () => {},
+      onWarning: () => {},
+      onError: () => {},
+      onSummaryReady: () => {},
+      onClosed: () => {},
+    })
+
+    await (session as unknown as { initAudioOutputs(): Promise<void> }).initAudioOutputs()
+    expect(invoke).toHaveBeenCalledWith('prepare_call_audio', undefined)
+    expect(states[states.length - 1]?.activeId).toBe('android:1')
+
+    await session.setAudioOutput('android:2')
+    expect(invoke).toHaveBeenCalledWith('set_audio_output', { deviceId: 'android:2' })
+    expect(states[states.length - 1]?.activeId).toBe('android:2')
+
+    window.dispatchEvent(new CustomEvent('cryo:audio-outputs-changed'))
+    await new Promise((r) => setTimeout(r, 10))
+    expect(invoke).toHaveBeenCalledWith('list_audio_outputs', {
+      requestBluetoothPermission: false,
+    })
+
+    session.dispose()
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith('reset_audio_output', undefined))
+  })
+})
