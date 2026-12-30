@@ -36,26 +36,42 @@ pub(super) fn build_outbound_call_brief(
 }
 
 pub(super) fn build_voice_greeting(
+    opening: &crate::hub::voice::config::OpeningConfig,
     chamber_name: &str,
     is_owner: bool,
     call_request: Option<&crate::call_request::CallRequest>,
-) -> String {
-    match call_request {
-        Some(req) => format!(
-            "你好，我是 {} 项目的语音助手，这次主动致电是想和你同步一下「{}」：{}",
-            chamber_name,
-            req.subject,
-            truncate_chars(&req.brief, 180)
+) -> Option<String> {
+    let template = match call_request {
+        Some(_) => opening.outbound.as_deref().unwrap_or(
+            "你好，我是 {chamber} 项目的语音助手，这次主动致电是想和你同步一下「{subject}」：{brief}"
         ),
-        None if is_owner => format!(
-            "你好，这里是 {} 房间，有什么想聊或者需要后台处理的？",
-            chamber_name
-        ),
-        None => format!(
-            "你好，我是 {} 项目的语音助手，想了解哪部分技术细节可以直接问我。",
-            chamber_name
-        ),
+        None if is_owner => opening.owner.as_deref().or(opening.inbound.as_deref())
+            .unwrap_or("你好，这里是 {chamber} 房间，有什么想聊或者需要后台处理的？"),
+        None => opening.guest.as_deref().or(opening.inbound.as_deref())
+            .unwrap_or("你好，我是 {chamber} 项目的语音助手，想了解哪部分技术细节可以直接问我。"),
+    };
+
+    // Substitute only in the configured template. Braces in names and call
+    // briefs are literal data and must never expand a second time.
+    let mut line = String::new();
+    for (index, part) in template.split('{').enumerate() {
+        if index == 0 {
+            line.push_str(part);
+        } else if let Some(rest) = part.strip_prefix("chamber}") {
+            line.push_str(chamber_name);
+            line.push_str(rest);
+        } else if let (Some(req), Some(rest)) = (call_request, part.strip_prefix("subject}")) {
+            line.push_str(&req.subject);
+            line.push_str(rest);
+        } else if let (Some(req), Some(rest)) = (call_request, part.strip_prefix("brief}")) {
+            line.push_str(&truncate_chars(&req.brief, 180));
+            line.push_str(rest);
+        } else {
+            line.push('{');
+            line.push_str(part);
+        }
     }
+    (!line.trim().is_empty()).then_some(line)
 }
 
 pub(super) fn build_voice_instructions(

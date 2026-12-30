@@ -404,11 +404,12 @@ pub async fn run_voice_session(
         outbound_brief.as_deref(),
     );
     let tools = tool_definitions(is_owner, can_act);
-    let greeting = Some(build_voice_greeting(
+    let greeting = build_voice_greeting(
+        &voice_cfg.opening,
         &chamber_name,
         is_owner,
         ticket.call_request.as_ref(),
-    ));
+    );
 
     // Bound provider handshake by a hard deadline and cancel immediately if the
     // caller disconnects before the provider finishes connecting, so a stalled

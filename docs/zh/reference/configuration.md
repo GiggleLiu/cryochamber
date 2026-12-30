@@ -90,10 +90,14 @@ urgent_bypasses_quiet_hours = false
 
 | 配置段 / 字段 | 默认值 | 说明 |
 | --- | --- | --- |
-| `provider` | `"doubao"` | 实时语音提供方（`"doubao"` / `"doubao-seed-realtime"`）。配置非空 `[doubao].api_key` 后自动启用语音房间。 |
+| `provider` | `"doubao"` | 可选 `doubao` 或 `qwen`。请配置对应提供方的 API Key。 |
+| `[opening].inbound`, `owner`, `guest`, `outbound` | 内置中文开场白 | 两个提供方共用的[开场白模板](/zh/guide/voice-and-calls#自定义开场白)。空字符串表示先听。 |
+| `[qwen].api_key`, `ws_url` | 选择 Qwen 时需填写密钥 | DashScope API Key，默认端点为 `wss://dashscope.aliyuncs.com/api-ws/v1/realtime`。 |
+| `[qwen].model`, `voice`, `transcription_model` | `qwen3.5-omni-plus-realtime`, `Jennifer`, `qwen3-asr-flash-realtime` | 模型、音色与语音识别模型。 |
+| `[qwen].vad_type`, `vad_threshold`, `silence_duration_ms` | `semantic_vad`, `0.5`, `800` | 语音活动检测方式、阈值（−1 至 1）与静音时长（200 至 6000 毫秒）。 |
 | `max_visitor_call_secs` | `900` | 讨论（Discuss）邀请的单次通话上限秒数（`0` 不限）；所有者不限时长。 |
 | `max_collaborator_call_secs` | `3600` | 协作（Collaborator）邀请的单次通话上限秒数（`0` 不限）。 |
-| `[doubao].api_key` | *（必填）* | 豆包实时语音（Doubao-Seed-Realtime）API Key。 |
+| `[doubao].api_key` | 选择豆包时必填 | 豆包实时语音（Doubao-Seed-Realtime）API Key。 |
 | `[doubao].ws_url`, `model`, `voice`, `speed`, `loudness` | 火山引擎默认值 | WebSocket 地址、模型版本（`"1.3.0.0"`）、音色 ID 及语速/音量调节。 |
 | `[search].provider`, `api_key`, `timeout_secs` | `"duckduckgo"`、空、`8` | 语音助手 `web_search` 工具使用的搜索后端。 |
 | `[summarizer]` | *（可选）* | 用于生成通话摘要的 OpenAI 兼容接口（未配置或超时时回退为本地摘要；**New TODOs** 始终显式列出）。 |
@@ -104,7 +108,7 @@ urgent_bypasses_quiet_hours = false
 | `[outbound_calls].urgent_bypasses_quiet_hours` | `false` | 是否允许 `--urgency urgent` 穿透免打扰时段。 |
 | `[outbound_calls].webhook_url`, `webhook_bearer` | *（未设）* | 每次响铃触发的可选 HTTP POST Webhook，发送 `call_ring` JSON 载荷（含 `chamber_id`、`chamber_name`、`request_id`、`subject`、最多 240 字符的 `brief`、`urgency`、`expires_at`、`expires_at_ms`）。由于载荷包含来电主题与简报，请使用带鉴权的端点，若推送到 `ntfy.sh` 等公共中继务必使用不可猜测的私有主题名。 |
 
-编辑 `cryohub-voice.toml` 后运行 `cryohub restart` 生效。
+Cryohub 会在每次新通话开始时重新读取 `cryohub-voice.toml`。
 
 ## 运行时文件与环境变量
 

@@ -258,7 +258,7 @@ fn collect_voice_agent_choice(
     if file_exists || existing.is_some() {
         writeln!(
             output,
-            "Voice agent: existing {} has no active API key; leaving file untouched so your settings and comments are preserved. Add `[doubao].api_key` there (over wss://) to enable Voice Rooms.",
+            "Voice agent: existing {} has no active API key; leaving file untouched so your settings and comments are preserved. Add `[doubao].api_key` or `[qwen].api_key` for your selected provider (over wss://) to enable Voice Rooms.",
             voice_path.display()
         )?;
         return Ok(VoicePromptOutcome::SkippedOrExistingPartial);

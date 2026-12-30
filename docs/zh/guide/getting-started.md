@@ -72,10 +72,10 @@ Cryochamber 由**两类协同智能体**分工配合：
 
 ### 前台语音智能体（可选，语音房间与主动来电）
 
-实时语音房间与 `cryo-agent call` 由宿主机独立的 `~/.config/cryo/cryohub-voice.toml`（`0600` 权限）驱动，目前接入 **豆包实时语音（Doubao-Seed-Realtime）**，密钥与休眠舱目录完全隔离。
+实时语音房间与 `cryo-agent call` 由宿主机独立的 `~/.config/cryo/cryohub-voice.toml`（`0600` 权限）驱动，支持 **豆包实时语音（Doubao-Seed-Realtime）** 和 **Qwen-Omni-Realtime**，密钥与休眠舱目录完全隔离。
 
 - **交互式配置：** 在 `cryohub setup` 询问是否配置语音智能体时输入 `y` 并粘贴 Doubao-Seed-Realtime API Key（输入自动隐藏，并以 `0600` 权限写入）。
-- **手动 / 进阶配置：** 随时编辑 `~/.config/cryo/cryohub-voice.toml` 自定义音色、联网搜索（`duckduckgo` / `tavily` / `brave`）、通话摘要 `[summarizer]` 或 `[outbound_calls]` 免打扰与 Webhook，详见 [语音房间与主动来电](/zh/guide/voice-and-calls#setup)。
+- **手动 / 进阶配置：** 随时编辑 `~/.config/cryo/cryohub-voice.toml` 切换到 Qwen，或自定义开场白、音色、联网搜索（`duckduckgo` / `tavily` / `brave`）、通话摘要 `[summarizer]` 或 `[outbound_calls]` 免打扰与 Webhook，详见 [语音房间与主动来电](/zh/guide/voice-and-calls#setup)。
 
 如果暂不配置语音智能体，文字对话、附件上传、计划、待办、日志与生命周期控制等全部功能依然开箱可用。
 
