@@ -72,10 +72,10 @@ If your runner reads model API keys from the environment, export them in the `cr
 
 ### Voice agent (optional, Voice Rooms & calls)
 
-Live Voice Rooms and `cryo-agent call` use a separate host-level config (`~/.config/cryo/cryohub-voice.toml`, mode `0600`) powered by **Doubao-Seed-Realtime** so API keys stay isolated from chamber files.
+Live Voice Rooms and `cryo-agent call` use a separate host-level config (`~/.config/cryo/cryohub-voice.toml`, mode `0600`) for **Doubao-Seed-Realtime** or **Qwen-Omni-Realtime** so API keys stay isolated from chamber files.
 
 - **Guided:** answer `y` when `cryohub setup` asks to configure the Voice Room agent and paste your Doubao-Seed-Realtime API key (input is hidden and saved with mode `0600`).
-- **Manual / advanced:** edit `~/.config/cryo/cryohub-voice.toml` anytime to set custom voices, web search (`duckduckgo` / `tavily` / `brave`), an optional post-call `[summarizer]` LLM, or `[outbound_calls]` quiet hours & webhooks — see [Voice rooms & agent calls](/guide/voice-and-calls#setup).
+- **Manual / advanced:** edit `~/.config/cryo/cryohub-voice.toml` to select Qwen, customize the opening and voice, or configure web search (`duckduckgo` / `tavily` / `brave`), an optional post-call `[summarizer]` LLM, or `[outbound_calls]` quiet hours & webhooks — see [Voice rooms & agent calls](/guide/voice-and-calls#setup).
 
 If you skip voice setup, text chat, attachments, plans, TODOs, logs, and chamber controls all work out of the box.
 

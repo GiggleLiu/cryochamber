@@ -90,10 +90,14 @@ urgent_bypasses_quiet_hours = false
 
 | Section / Field | Default | Description |
 | --- | --- | --- |
-| `provider` | `"doubao"` | Realtime voice provider (`"doubao"` / `"doubao-seed-realtime"`). Voice Rooms activate once `[doubao].api_key` is non-empty. |
+| `provider` | `"doubao"` | Select `doubao` or `qwen` and configure the matching API key. |
+| `[opening].inbound`, `owner`, `guest`, `outbound` | Built-in Chinese greetings | Shared [opening templates](/guide/voice-and-calls#customize-the-opening). Use an empty string to listen first. |
+| `[qwen].api_key`, `ws_url` | Key required for Qwen | DashScope key and endpoint, defaulting to `wss://dashscope.aliyuncs.com/api-ws/v1/realtime`. |
+| `[qwen].model`, `voice`, `transcription_model` | `qwen3.5-omni-plus-realtime`, `Jennifer`, `qwen3-asr-flash-realtime` | Realtime model, speaker and transcription model. |
+| `[qwen].vad_type`, `vad_threshold`, `silence_duration_ms` | `semantic_vad`, `0.5`, `800` | Voice activity detection mode, sensitivity (−1 to 1), and silence duration (200 to 6000 ms). |
 | `max_visitor_call_secs` | `900` | Max duration (s) for Discuss invites (`0` = unlimited). Owner calls are uncapped. |
 | `max_collaborator_call_secs` | `3600` | Max duration (s) for Collaborator invites (`0` = unlimited). |
-| `[doubao].api_key` | *(required)* | Doubao-Seed-Realtime API key. |
+| `[doubao].api_key` | Required for Doubao | Doubao-Seed-Realtime API key. |
 | `[doubao].ws_url`, `model`, `voice`, `speed`, `loudness` | Volcengine defaults | Endpoint URL, model ID (`"1.3.0.0"`), speaker voice ID, and speech tuning. |
 | `[search].provider`, `api_key`, `timeout_secs` | `"duckduckgo"`, unset, `8` | Web search backend for the Voice Room `web_search` tool. |
 | `[summarizer]` | *(optional)* | OpenAI-compatible chat completions endpoint for post-call summaries (falls back to deterministic local summary; **New TODOs** are always listed). |
@@ -104,7 +108,7 @@ urgent_bypasses_quiet_hours = false
 | `[outbound_calls].urgent_bypasses_quiet_hours` | `false` | Allow `--urgency urgent` calls to ring during `quiet_hours`. |
 | `[outbound_calls].webhook_url`, `webhook_bearer` | *(unset)* | Optional HTTP POST webhook triggered on every `call_ring` with a JSON payload (`chamber_id`, `chamber_name`, `request_id`, `subject`, `brief` up to 240 chars, `urgency`, `expires_at`, `expires_at_ms`). Because the payload includes the call subject and brief, use an authenticated endpoint or an unpredictable private topic if targeting a public relay such as `ntfy.sh`. |
 
-Restart Cryohub (`cryohub restart`) after editing `cryohub-voice.toml`.
+Cryohub reads `cryohub-voice.toml` again for each new call.
 
 ## Runtime files & environment
 

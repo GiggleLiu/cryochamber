@@ -80,8 +80,8 @@ pub enum ProviderEvent {
 }
 
 /// Coordinated teardown handle for a live provider transport. Calling
-/// [`Self::shutdown_and_wait`] cancels both transport tasks (even mid-handshake)
-/// and waits up to `timeout` for them to exit before the session permit drops.
+/// [`Self::shutdown_and_wait`] cancels pending I/O and waits up to `timeout`
+/// for the transport to exit before the session permit drops.
 pub struct ProviderShutdown {
     cancel_tx: watch::Sender<bool>,
     done_rx: watch::Receiver<bool>,

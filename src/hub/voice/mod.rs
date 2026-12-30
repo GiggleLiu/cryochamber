@@ -1,7 +1,7 @@
 //! Voice gateway module for Cryohub.
 //!
 //! Bridges browser/Tauri mobile clients over `/api/chambers/{id}/voice` to an
-//! extensible [`provider::VoiceProviderFactory`] (Doubao-Seed-Realtime first),
+//! extensible [`provider::VoiceProviderFactory`] (Doubao or Qwen),
 //! backed by read-only local project context, live web search, visual companion
 //! cards, optional chamber-agent task delegation, and shared post-call summaries.
 
@@ -10,6 +10,8 @@ pub mod context;
 pub mod doubao;
 pub mod provider;
 pub mod push;
+pub mod qwen;
+mod realtime;
 pub mod session;
 pub mod summary;
 pub mod tools;
@@ -22,9 +24,10 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Result};
 
 use crate::hub::tokens::Role;
-use crate::hub::voice::config::VoiceConfig;
+use crate::hub::voice::config::{ActiveProvider, VoiceConfig};
 use crate::hub::voice::doubao::DoubaoSeedRealtimeFactory;
 use crate::hub::voice::provider::VoiceProviderFactory;
+use crate::hub::voice::qwen::QwenRealtimeFactory;
 
 /// Lifetime of a single-use WebSocket ticket minted by `POST .../voice/ticket`.
 pub const VOICE_TICKET_TTL: Duration = Duration::from_secs(30);
@@ -223,23 +226,10 @@ impl VoiceHub {
                 crate::hub::paths::hub_voice_config_path().display()
             );
         };
-        if !cfg.is_configured() {
-            bail!(
-                "voice provider '{}' is missing credentials in cryohub-voice.toml",
-                cfg.provider
-            );
-        }
-        let factory: Arc<dyn VoiceProviderFactory> =
-            match cfg.provider.trim().to_ascii_lowercase().as_str() {
-                "doubao" | "doubao-seed-realtime" => {
-                    let doubao = cfg
-                        .doubao
-                        .clone()
-                        .ok_or_else(|| anyhow::anyhow!("missing [doubao] section"))?;
-                    Arc::new(DoubaoSeedRealtimeFactory::new(doubao))
-                }
-                other => bail!("unsupported voice provider '{other}'"),
-            };
+        let factory: Arc<dyn VoiceProviderFactory> = match cfg.active_provider()? {
+            ActiveProvider::Doubao(c) => Arc::new(DoubaoSeedRealtimeFactory::new(c.clone())),
+            ActiveProvider::Qwen(c) => Arc::new(QwenRealtimeFactory::new(c.clone())),
+        };
         Ok((factory, cfg))
     }
 
