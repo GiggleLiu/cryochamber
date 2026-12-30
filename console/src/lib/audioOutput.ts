@@ -59,11 +59,6 @@ function normalizeKind(raw: unknown): AudioOutputKind {
     : 'other'
 }
 
-function isMissingNativeCommandError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err ?? '')
-  return /unknown command|not found|command .* not allowed|unimplemented/i.test(msg)
-}
-
 export function supportsAudioContextSinkId(ctx: AudioContext | null | undefined): boolean {
   if (!ctx) return false
   return typeof (ctx as AudioContext & { setSinkId?: unknown }).setSinkId === 'function'
@@ -158,6 +153,7 @@ export function isDirectSpeakerToggle(state: AudioOutputState): boolean {
   if (
     state.backend !== 'android-native' ||
     state.needsBluetoothPermission ||
+    !state.devices.some((device) => device.id === state.activeId) ||
     state.devices.length !== 2
   ) {
     return false
@@ -213,13 +209,24 @@ function parseNativeAudioOutputList(raw: NativeAudioOutputListRaw | null | undef
   }
 }
 
+// Android's AudioManager is process-wide. Queue mutations in call order so
+// a slow prepare or switch from a previous call can never outlive its reset.
+// Permission prompts and read-only snapshots do not block teardown.
+let nativeChanges = Promise.resolve()
+
+function changeNativeAudio<T>(operation: () => Promise<T>): Promise<T> {
+  const result = nativeChanges.then(operation)
+  nativeChanges = result.then(() => undefined, () => undefined)
+  return result
+}
+
 export async function prepareNativeCallAudio(): Promise<AudioOutputState> {
   if (!isAndroidTauri()) return EMPTY_AUDIO_OUTPUT_STATE
   try {
-    const raw = await tauriInvoke<NativeAudioOutputListRaw>('prepare_call_audio')
-    return parseNativeAudioOutputList(raw)
-  } catch (err) {
-    if (isMissingNativeCommandError(err)) return EMPTY_AUDIO_OUTPUT_STATE
+    return parseNativeAudioOutputList(await changeNativeAudio(() =>
+      tauriInvoke<NativeAudioOutputListRaw>('prepare_call_audio'),
+    ))
+  } catch {
     return EMPTY_AUDIO_OUTPUT_STATE
   }
 }
@@ -233,8 +240,7 @@ export async function listNativeAudioOutputs(
       requestBluetoothPermission,
     })
     return parseNativeAudioOutputList(raw)
-  } catch (err) {
-    if (isMissingNativeCommandError(err)) return EMPTY_AUDIO_OUTPUT_STATE
+  } catch {
     return EMPTY_AUDIO_OUTPUT_STATE
   }
 }
@@ -243,16 +249,16 @@ export async function setNativeAudioOutput(deviceId: string): Promise<AudioOutpu
   if (!isAndroidTauri()) {
     throw new Error('Native audio output switching is only available on Android.')
   }
-  const raw = await tauriInvoke<NativeAudioOutputListRaw>('set_audio_output', {
-    deviceId,
-  })
+  const raw = await changeNativeAudio(() =>
+    tauriInvoke<NativeAudioOutputListRaw>('set_audio_output', { deviceId }),
+  )
   return parseNativeAudioOutputList(raw)
 }
 
 export async function resetNativeAudioOutput(): Promise<void> {
   if (!isAndroidTauri()) return
   try {
-    await tauriInvoke('reset_audio_output')
+    await changeNativeAudio(() => tauriInvoke('reset_audio_output'))
   } catch {
     /* ignore older shells or teardown failures */
   }

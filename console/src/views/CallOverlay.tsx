@@ -537,115 +537,77 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   }
 
   function toggleNote() {
-    setNoteOpen((prev) => {
-      const next = !prev
-      if (next) {
-        setOutputPickerOpen(false)
-        setCardsOpen(false)
-      }
-      return next
-    })
-  }
-
-  function isBluetoothPermError(err: unknown): boolean {
-    const msg = err instanceof Error ? err.message : String(err ?? '')
-    return /bluetooth.*permission|SecurityException/i.test(msg)
-  }
-
-  async function selectAudioOutput(deviceId: string) {
-    const session = sessionRef.current
-    if (!session || switchingOutput) return
-    setSwitchingOutput(true)
-    try {
-      const next = await session.setAudioOutput(deviceId)
-      setAudioOutput(next)
+    setNoteOpen(!noteOpen)
+    if (!noteOpen) {
       setOutputPickerOpen(false)
-    } catch (err) {
-      setWarning({
-        key: isBluetoothPermError(err)
-          ? 'call.audioOutputBluetoothDenied'
-          : 'call.audioOutputSwitchFailed',
-      })
-    } finally {
-      setSwitchingOutput(false)
+      setCardsOpen(false)
     }
   }
 
-  async function promptSystemAudioOutput() {
-    const session = sessionRef.current
-    if (!session || switchingOutput) return
-    setSwitchingOutput(true)
-    try {
-      const next = await session.promptWebAudioOutput()
-      setAudioOutput(next)
-      setOutputPickerOpen(false)
-    } catch (err) {
-      setWarning({
-        key: isBluetoothPermError(err)
-          ? 'call.audioOutputBluetoothDenied'
-          : 'call.audioOutputSwitchFailed',
-      })
-    } finally {
-      setSwitchingOutput(false)
-    }
-  }
-
-  async function handleAudioOutputClick() {
-    const session = sessionRef.current
-    if (!session || switchingOutput) return
-
-    if (
-      audioOutput.backend === 'android-native' &&
-      audioOutput.needsBluetoothPermission &&
-      !btPermAskedRef.current
-    ) {
-      btPermAskedRef.current = true
-      setSwitchingOutput(true)
-      try {
-        const refreshed = await session.refreshAudioOutputs({
-          requestBluetoothPermission: true,
-        })
-        setAudioOutput(refreshed)
-        if (isDirectSpeakerToggle(refreshed)) {
-          const target = nextDirectSpeakerTarget(refreshed)
-          if (target) {
-            const next = await session.setAudioOutput(target)
-            setAudioOutput(next)
-          }
-          return
-        }
-        setOutputPickerOpen(true)
-        setCardsOpen(false)
-        setNoteOpen(false)
-      } catch (err) {
-        setWarning({
-          key: isBluetoothPermError(err)
-            ? 'call.audioOutputBluetoothDenied'
-            : 'call.audioOutputSwitchFailed',
-        })
-      } finally {
-        setSwitchingOutput(false)
-      }
-      return
-    }
-
-    if (isDirectSpeakerToggle(audioOutput)) {
-      const target = nextDirectSpeakerTarget(audioOutput)
-      if (target) await selectAudioOutput(target)
-      return
-    }
-
-    if (audioOutput.devices.length < 2 && audioOutput.canPromptSystemPicker) {
-      await promptSystemAudioOutput()
-      return
-    }
-
-    const next = !outputPickerOpen
-    setOutputPickerOpen(next)
-    if (next) {
+  function showOutputPicker(open: boolean) {
+    setOutputPickerOpen(open)
+    if (open) {
       setCardsOpen(false)
       setNoteOpen(false)
     }
+  }
+
+  async function changeOutput(
+    action: (session: VoiceSession) => Promise<AudioOutputState>,
+    showChoices = false,
+  ) {
+    const session = sessionRef.current
+    if (!session || switchingOutput) return
+    setSwitchingOutput(true)
+    try {
+      const next = await action(session)
+      if (session !== sessionRef.current) return
+      // The session reports changes via onAudioOutputsChange. A permission
+      // grant authorizes discovery only, even if the headset disappeared.
+      showOutputPicker(showChoices && canSwitchAudioOutput(next))
+      setWarning((current) =>
+        current && 'key' in current && current.key.startsWith('call.audioOutput') ? null : current,
+      )
+    } catch (err) {
+      if (session !== sessionRef.current) return
+      const msg = err instanceof Error ? err.message : String(err ?? '')
+      setWarning({
+        key: /bluetooth.*permission|SecurityException/i.test(msg)
+          ? 'call.audioOutputBluetoothDenied'
+          : 'call.audioOutputSwitchFailed',
+      })
+    } finally {
+      if (session === sessionRef.current) setSwitchingOutput(false)
+    }
+  }
+
+  function selectAudioOutput(deviceId: string) {
+    return changeOutput((session) => session.setAudioOutput(deviceId))
+  }
+
+  function promptSystemAudioOutput() {
+    return changeOutput((session) => session.promptWebAudioOutput())
+  }
+
+  function handleAudioOutputClick() {
+    if (switchingOutput) return
+    if (outputPickerOpen) {
+      showOutputPicker(false)
+      return
+    }
+    if (audioOutput.needsBluetoothPermission && !btPermAskedRef.current) {
+      btPermAskedRef.current = true
+      return changeOutput(
+        (session) => session.refreshAudioOutputs({ requestBluetoothPermission: true }),
+        true,
+      )
+    }
+    const target = nextDirectSpeakerTarget(audioOutput)
+    if (target) return selectAudioOutput(target)
+    if (audioOutput.devices.length < 2 && audioOutput.canPromptSystemPicker) {
+      return promptSystemAudioOutput()
+    }
+    showOutputPicker(true)
   }
 
   async function submitNote() {
@@ -693,9 +655,9 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
 
   const latestCard = cards[0] ?? null
   const showAudioOutputBtn = canSwitchAudioOutput(audioOutput)
-  const directToggle = isDirectSpeakerToggle(audioOutput)
+  const directToggle = !outputPickerOpen && isDirectSpeakerToggle(audioOutput)
   const activeOutputDevice =
-    audioOutput.devices.find((d) => d.id === audioOutput.activeId) ?? audioOutput.devices[0]
+    audioOutput.devices.find((d) => d.id === audioOutput.activeId)
   const activeOutputKind: AudioOutputKind = activeOutputDevice?.kind ?? 'other'
   const outputBtnActive = outputPickerOpen || (directToggle && activeOutputKind === 'speaker')
   const outputBtnAria = directToggle

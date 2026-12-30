@@ -12,7 +12,6 @@ import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
 import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
 import app.tauri.plugin.JSArray
@@ -29,8 +28,7 @@ import app.tauri.plugin.JSObject
  */
 object CallAudioRouter {
     private const val ANDROID_ID_PREFIX = "android:"
-    private const val PENDING_TARGET_WINDOW_MS = 1_500L
-    private const val PENDING_OVERRIDE_CLEAR_DELAY_MS = 150L
+    private const val ROUTE_RECHECK_MS = 1_500L
     private const val LEGACY_EARPIECE_ID = "earpiece"
     private const val LEGACY_SPEAKER_ID = "speaker"
     private const val LEGACY_WIRED_ID = "wired"
@@ -50,8 +48,9 @@ object CallAudioRouter {
 
     private var activeCallRouting: Boolean = false
     private var savedAudioMode: Int? = null
-    private var pendingTargetId: String? = null
-    private var pendingTargetAtMs: Long = 0L
+    private var savedSpeakerphone: Boolean? = null
+    private var scoConnected = false
+    private val recheckRoute = Runnable { MainActivity.notifyAudioOutputsChanged() }
     private var scoRequested: Boolean = false
 
     private var deviceCallback: AudioDeviceCallback? = null
@@ -59,10 +58,15 @@ object CallAudioRouter {
     private var scoReceiver: BroadcastReceiver? = null
     private var registeredAppContext: Context? = null
 
+    @Suppress("DEPRECATION")
     fun prepare(context: Context): JSObject {
         val appCtx = context.applicationContext
         val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         synchronized(lock) {
+            if (!activeCallRouting && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                savedSpeakerphone = am.isSpeakerphoneOn
+                scoConnected = am.isBluetoothScoOn
+            }
             activeCallRouting = true
             if (savedAudioMode == null && am.mode != AudioManager.MODE_IN_COMMUNICATION) {
                 savedAudioMode = am.mode
@@ -77,13 +81,13 @@ object CallAudioRouter {
         return list(appCtx)
     }
 
-    fun list(context: Context, overrideActiveId: String? = null): JSObject {
+    fun list(context: Context): JSObject {
         val appCtx = context.applicationContext
         val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            listApi31(appCtx, am, overrideActiveId)
+            listApi31(appCtx, am)
         } else {
-            listLegacy(am, overrideActiveId)
+            listLegacy(am)
         }
     }
 
@@ -94,11 +98,13 @@ object CallAudioRouter {
         if (trimmed.isEmpty()) {
             throw IllegalArgumentException("Audio device id cannot be empty.")
         }
-        prepare(appCtx)
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            setOutputApi31(appCtx, am, trimmed)
-        } else {
-            setOutputLegacy(am, trimmed)
+        return synchronized(lock) {
+            check(activeCallRouting) { "Call has ended." }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                setOutputApi31(appCtx, am, trimmed)
+            } else {
+                setOutputLegacy(am, trimmed)
+            }
         }
     }
 
@@ -106,6 +112,8 @@ object CallAudioRouter {
         val appCtx = context.applicationContext
         val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         synchronized(lock) {
+            if (!activeCallRouting) return
+            mainHandler.removeCallbacks(recheckRoute)
             unregisterListenersLocked(am)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 resetApi31(am)
@@ -122,8 +130,8 @@ object CallAudioRouter {
             savedAudioMode = null
             activeCallRouting = false
             scoRequested = false
-            pendingTargetId = null
-            pendingTargetAtMs = 0L
+            savedSpeakerphone = null
+            scoConnected = false
         }
     }
 
@@ -173,21 +181,7 @@ object CallAudioRouter {
     @RequiresApi(Build.VERSION_CODES.S)
     private fun registerCommDeviceListenerApi31Locked(appCtx: Context, am: AudioManager) {
         if (commDeviceListener != null) return
-        val listener = AudioManager.OnCommunicationDeviceChangedListener { device ->
-            val currentRawId = device?.id
-            synchronized(lock) {
-                val pending = pendingTargetId
-                if (pending != null && currentRawId != null) {
-                    val expectedRawId = pending.removePrefix(ANDROID_ID_PREFIX).toIntOrNull()
-                    if (expectedRawId == currentRawId) {
-                        pendingTargetId = null
-                        pendingTargetAtMs = 0L
-                    } else if (SystemClock.elapsedRealtime() - pendingTargetAtMs > PENDING_OVERRIDE_CLEAR_DELAY_MS) {
-                        pendingTargetId = null
-                        pendingTargetAtMs = 0L
-                    }
-                }
-            }
+        val listener = AudioManager.OnCommunicationDeviceChangedListener {
             MainActivity.notifyAudioOutputsChanged()
         }
         try {
@@ -224,9 +218,16 @@ object CallAudioRouter {
                     AudioManager.EXTRA_SCO_AUDIO_STATE,
                     AudioManager.SCO_AUDIO_STATE_DISCONNECTED
                 )
-                if (state == AudioManager.SCO_AUDIO_STATE_DISCONNECTED) {
-                    synchronized(lock) {
-                        scoRequested = false
+                synchronized(lock) {
+                    if (this !== scoReceiver || !activeCallRouting) return
+                    scoConnected = state == AudioManager.SCO_AUDIO_STATE_CONNECTED
+                    if (scoRequested && !isInitialStickyBroadcast) {
+                        val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                        when (state) {
+                            AudioManager.SCO_AUDIO_STATE_CONNECTED -> am.isBluetoothScoOn = true
+                            AudioManager.SCO_AUDIO_STATE_DISCONNECTED,
+                            AudioManager.SCO_AUDIO_STATE_ERROR -> stopScoLocked(am)
+                        }
                     }
                 }
                 MainActivity.notifyAudioOutputsChanged()
@@ -266,27 +267,32 @@ object CallAudioRouter {
     }
 
     @Suppress("DEPRECATION")
-    private fun resetLegacy(am: AudioManager) {
+    private fun stopScoLocked(am: AudioManager) {
+        if (!scoRequested) return
+        scoRequested = false
+        scoConnected = false
         try {
-            if (scoRequested || am.isBluetoothScoOn) {
-                am.stopBluetoothSco()
-                am.isBluetoothScoOn = false
-            }
+            am.stopBluetoothSco()
+            am.isBluetoothScoOn = false
         } catch (_: Exception) {
-            /* ignore */
+            // Device may already be gone.
         }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun resetLegacy(am: AudioManager) {
+        stopScoLocked(am)
         try {
-            am.isSpeakerphoneOn = false
+            savedSpeakerphone?.let { am.isSpeakerphoneOn = it }
         } catch (_: Exception) {
-            /* ignore */
+            // Best effort on teardown.
         }
     }
 
     @RequiresApi(Build.VERSION_CODES.S)
     private fun listApi31(
         appCtx: Context,
-        am: AudioManager,
-        overrideActiveId: String?
+        am: AudioManager
     ): JSObject {
         val hasBtPermission = hasBluetoothConnectPermission(appCtx)
         val rawDevices = try {
@@ -360,15 +366,13 @@ object CallAudioRouter {
         val hasConnectedBtOutput = hasConnectedBluetoothOutput(am)
         val needsBtPermission = !hasBtPermission && hasConnectedBtOutput
 
-        val activeId = resolveActiveIdApi31(am, entries, aliasMap, overrideActiveId)
+        val activeId = resolveActiveIdApi31(am, entries, aliasMap)
         return buildResultJson(entries, activeId, needsBtPermission)
     }
 
     private fun sameBluetoothPeer(a: DeviceEntry, b: DeviceEntry): Boolean {
-        if (a.address.isNotEmpty() && b.address.isNotEmpty() &&
-            a.address.equals(b.address, ignoreCase = true)
-        ) {
-            return true
+        if (a.address.isNotEmpty() && b.address.isNotEmpty()) {
+            return a.address.equals(b.address, ignoreCase = true)
         }
         return a.label.isNotEmpty() && b.label.isNotEmpty() &&
             a.label.equals(b.label, ignoreCase = true)
@@ -378,26 +382,9 @@ object CallAudioRouter {
     private fun resolveActiveIdApi31(
         am: AudioManager,
         entries: List<DeviceEntry>,
-        aliasMap: Map<Int, String>,
-        overrideActiveId: String?
+        aliasMap: Map<Int, String>
     ): String {
         if (entries.isEmpty()) return ""
-        if (overrideActiveId != null && entries.any { it.id == overrideActiveId }) {
-            return overrideActiveId
-        }
-        val pending = synchronized(lock) {
-            val target = pendingTargetId
-            if (target != null && SystemClock.elapsedRealtime() - pendingTargetAtMs <= PENDING_TARGET_WINDOW_MS) {
-                target
-            } else {
-                pendingTargetId = null
-                pendingTargetAtMs = 0L
-                null
-            }
-        }
-        if (pending != null && entries.any { it.id == pending }) {
-            return pending
-        }
         val current = try {
             am.communicationDevice
         } catch (_: Exception) {
@@ -406,13 +393,12 @@ object CallAudioRouter {
         if (current != null) {
             val mapped = aliasMap[current.id] ?: "$ANDROID_ID_PREFIX${current.id}"
             entries.firstOrNull { it.id == mapped }?.let { return it.id }
-            val currentKind = classifyDeviceType(current.type)
-            entries.firstOrNull { it.kind == currentKind }?.let { return it.id }
+            val kind = classifyDeviceType(current.type)
+            if (kind == "speaker" || kind == "earpiece") {
+                return entries.firstOrNull { it.kind == kind }?.id.orEmpty()
+            }
         }
-        return entries.firstOrNull { it.kind == "wired" }?.id
-            ?: entries.firstOrNull { it.kind == "earpiece" }?.id
-            ?: entries.firstOrNull { it.kind == "speaker" }?.id
-            ?: entries.first().id
+        return ""
     }
 
     @RequiresApi(Build.VERSION_CODES.S)
@@ -430,28 +416,18 @@ object CallAudioRouter {
         } catch (_: Exception) {
             /* ignore */
         }
-        var ok = am.setCommunicationDevice(target)
-        if (!ok) {
-            try {
-                am.clearCommunicationDevice()
-            } catch (_: Exception) {
-                /* ignore */
-            }
-            ok = am.setCommunicationDevice(target)
-        }
-        if (!ok) {
+        // An accepted request may take time to become active. Keep reporting
+        // the actual route and refresh even if Android omits the callback.
+        if (!am.setCommunicationDevice(target)) {
             throw IllegalStateException("Could not switch audio output to selected device.")
         }
-        val canonicalId = "$ANDROID_ID_PREFIX${target.id}"
-        synchronized(lock) {
-            pendingTargetId = canonicalId
-            pendingTargetAtMs = SystemClock.elapsedRealtime()
-        }
-        return listApi31(appCtx, am, canonicalId)
+        mainHandler.removeCallbacks(recheckRoute)
+        mainHandler.postDelayed(recheckRoute, ROUTE_RECHECK_MS)
+        return listApi31(appCtx, am)
     }
 
     @Suppress("DEPRECATION")
-    private fun listLegacy(am: AudioManager, overrideActiveId: String?): JSObject {
+    private fun listLegacy(am: AudioManager): JSObject {
         val outputs = try {
             am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
         } catch (_: Exception) {
@@ -467,10 +443,7 @@ object CallAudioRouter {
 
         for (device in outputs) {
             when {
-                device.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                    device.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
-                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
-                        device.type == AudioDeviceInfo.TYPE_HEARING_AID) -> {
+                device.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> {
                     if (am.isBluetoothScoAvailableOffCall) {
                         hasBluetooth = true
                         if (btLabel.isEmpty()) {
@@ -506,8 +479,7 @@ object CallAudioRouter {
         }
 
         val activeId = when {
-            overrideActiveId != null && entries.any { it.id == overrideActiveId } -> overrideActiveId
-            hasBluetooth && (am.isBluetoothScoOn || synchronized(lock) { scoRequested }) -> LEGACY_BLUETOOTH_ID
+            hasBluetooth && synchronized(lock) { scoConnected } -> LEGACY_BLUETOOTH_ID
             hasSpeaker && am.isSpeakerphoneOn -> LEGACY_SPEAKER_ID
             hasWired -> LEGACY_WIRED_ID
             entries.any { it.id == LEGACY_EARPIECE_ID } -> LEGACY_EARPIECE_ID
@@ -526,42 +498,27 @@ object CallAudioRouter {
             /* ignore */
         }
         when (deviceId) {
-            LEGACY_SPEAKER_ID -> {
-                if (synchronized(lock) { scoRequested } || am.isBluetoothScoOn) {
-                    try {
-                        am.stopBluetoothSco()
-                        am.isBluetoothScoOn = false
-                    } catch (_: Exception) {
-                        /* ignore */
-                    }
-                    synchronized(lock) { scoRequested = false }
-                }
-                am.isSpeakerphoneOn = true
-            }
-            LEGACY_EARPIECE_ID, LEGACY_WIRED_ID -> {
-                if (synchronized(lock) { scoRequested } || am.isBluetoothScoOn) {
-                    try {
-                        am.stopBluetoothSco()
-                        am.isBluetoothScoOn = false
-                    } catch (_: Exception) {
-                        /* ignore */
-                    }
-                    synchronized(lock) { scoRequested = false }
-                }
-                am.isSpeakerphoneOn = false
+            LEGACY_SPEAKER_ID, LEGACY_EARPIECE_ID, LEGACY_WIRED_ID -> {
+                stopScoLocked(am)
+                am.isSpeakerphoneOn = deviceId == LEGACY_SPEAKER_ID
             }
             LEGACY_BLUETOOTH_ID -> {
-                if (!am.isBluetoothScoAvailableOffCall) {
+                if (!am.isBluetoothScoAvailableOffCall || scoReceiver == null ||
+                    am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).none {
+                        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                    }
+                ) {
                     throw IllegalStateException("Bluetooth call audio is unavailable on this device.")
                 }
+                if (!scoRequested) {
+                    am.startBluetoothSco()
+                    scoRequested = true
+                }
                 am.isSpeakerphoneOn = false
-                am.startBluetoothSco()
-                am.isBluetoothScoOn = true
-                synchronized(lock) { scoRequested = true }
             }
             else -> throw IllegalArgumentException("Unknown audio output device id.")
         }
-        return listLegacy(am, deviceId)
+        return listLegacy(am)
     }
 
     private fun hasBluetoothConnectPermission(appCtx: Context): Boolean {

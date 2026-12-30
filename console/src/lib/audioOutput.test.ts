@@ -106,6 +106,7 @@ describe('direct speaker toggle and visibility helpers', () => {
     }
     expect(isDirectSpeakerToggle(pair)).toBe(true)
     expect(nextDirectSpeakerTarget(pair)).toBe('android:2')
+    expect(nextDirectSpeakerTarget({ ...pair, activeId: '' })).toBeNull()
     expect(canSwitchAudioOutput(pair)).toBe(true)
 
     const onSpeaker: AudioOutputState = { ...pair, activeId: 'android:2' }
@@ -184,6 +185,25 @@ describe('native Android audio output IPC wrappers', () => {
 
     await resetNativeAudioOutput()
     expect(invoke).toHaveBeenCalledWith('reset_audio_output', undefined)
+  })
+
+  it('finishes teardown before a new call can take ownership of Android routing', async () => {
+    const calls: string[] = []
+    let finish!: () => void
+    const pending = new Promise<void>((resolve) => { finish = resolve })
+    mockAndroidTauri(async (cmd) => {
+      calls.push(cmd)
+      if (calls.length === 1) await pending
+      return { supported: true, devices: [] }
+    })
+    const first = prepareNativeCallAudio()
+    const reset = resetNativeAudioOutput()
+    const next = prepareNativeCallAudio()
+    await Promise.resolve()
+    expect(calls).toEqual(['prepare_call_audio'])
+    finish()
+    await Promise.all([first, reset, next])
+    expect(calls).toEqual(['prepare_call_audio', 'reset_audio_output', 'prepare_call_audio'])
   })
 
   it('degrades cleanly on older shells missing prepare/list commands, while rethrowing set errors', async () => {

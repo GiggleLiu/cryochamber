@@ -286,8 +286,24 @@ describe('VoiceSession audio output routing', () => {
     expect(setSinkId).toHaveBeenCalledWith('')
     expect(outputs[outputs.length - 1]?.activeId).toBe('default')
 
-    // Select USB headphones, then simulate unplugging them.
+    // A stale devicechange snapshot must not roll back the user's later choice.
+    let finish!: (snapshot: typeof devices) => void
+    const stale = new Promise<typeof devices>((resolve) => { finish = resolve })
+    vi.mocked(navigator.mediaDevices.enumerateDevices).mockImplementationOnce(
+      () => stale as Promise<MediaDeviceInfo[]>,
+    )
+    const refreshing = session.refreshAudioOutputs()
     await session.setAudioOutput('usb-1')
+    finish(devices.slice(0, 1))
+    await refreshing
+    expect(session.getAudioOutputState().activeId).toBe('usb-1')
+    expect(setSinkId).toHaveBeenLastCalledWith('usb-1')
+
+    // Retain the last confirmed route if recovery fails. Retry on devicechange.
+    setSinkId.mockRejectedValueOnce(new Error('temporarily unavailable'))
+    devices = devices.slice(0, 1)
+    await session.refreshAudioOutputs()
+    expect(session.getAudioOutputState().activeId).toBe('usb-1')
     setSinkId.mockClear()
     devices = [{ deviceId: 'default', kind: 'audiooutput', label: 'Default - Speakers' }]
     for (const cb of deviceChangeListeners) cb()
@@ -378,6 +394,16 @@ describe('VoiceSession audio output routing', () => {
     expect(elPlay).toHaveBeenCalled()
     expect(playbackNode.connect).toHaveBeenCalledWith(dest)
 
+    const active = createdEls.find((el) => el.srcObject === dest.stream)!
+    expect(active).toBeDefined()
+    elSetSinkId.mockRejectedValueOnce(new Error('second sink unavailable'))
+    await expect(session.setAudioOutput('spk')).rejects.toThrow('second sink unavailable')
+    elPlay.mockRejectedValueOnce(new Error('play denied'))
+    await expect(session.setAudioOutput('spk')).rejects.toThrow('play denied')
+    expect(active.srcObject).toBe(dest.stream)
+    expect(playbackNode.disconnect).toHaveBeenCalledTimes(1)
+    expect(session.getAudioOutputState().activeId).toBe('bt-1')
+
     // Switching back to System Default reconnects to ctx.destination and tears down element.
     await session.setAudioOutput('')
     expect(playbackNode.connect).toHaveBeenLastCalledWith(destination)
@@ -448,6 +474,6 @@ describe('VoiceSession audio output routing', () => {
     })
 
     session.dispose()
-    expect(invoke).toHaveBeenCalledWith('reset_audio_output', undefined)
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith('reset_audio_output', undefined))
   })
 })

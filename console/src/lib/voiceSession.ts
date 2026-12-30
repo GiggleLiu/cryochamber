@@ -535,10 +535,10 @@ export class VoiceSession {
   private activeWebSinkId = ''
   private sinkDestNode: MediaStreamAudioDestinationNode | null = null
   private sinkAudioEl: HTMLAudioElement | null = null
-  private playbackRoutedToElement = false
   private deviceChangeHandler: (() => void) | null = null
   private androidAudioChangeHandler: (() => void) | null = null
   private audioOutputOpGen = 0
+  private audioOutputRefreshGen = 0
 
   constructor(
     private readonly cb: VoiceCallbacks,
@@ -648,15 +648,8 @@ export class VoiceSession {
 
       // Enumerate/prepare audio output routing after getUserMedia succeeds so
       // browser device labels are unlocked and Android WebView has its audio path.
-      try {
-        await this.initAudioOutputs()
-      } catch {
-        /* audio output switching is optional and must never fail call startup */
-      }
-      if (this.disposed) {
-        this.cleanupAudio()
-        return
-      }
+      // Device enumeration may wait for a visible page. Never hold up a call.
+      void this.initAudioOutputs().catch(() => {})
 
       // Best-effort screen wake lock so phones don't dim/suspend audio mid-call.
       try {
@@ -1068,13 +1061,11 @@ export class VoiceSession {
   private async initAudioOutputs(): Promise<void> {
     if (this.disposed) return
     if (isAndroidTauri()) {
+      // Reserve cleanup before awaiting IPC, including hangup during prepare.
+      this.androidAudioPrepared = true
       const state = await prepareNativeCallAudio()
-      if (this.disposed) {
-        if (state.supported) void resetNativeAudioOutput()
-        return
-      }
+      if (this.disposed || this.ending) return
       if (state.supported) {
-        this.androidAudioPrepared = true
         if (!this.androidAudioChangeHandler && typeof window !== 'undefined') {
           this.androidAudioChangeHandler = () => {
             if (!this.disposed && !this.ending) {
@@ -1127,13 +1118,15 @@ export class VoiceSession {
       return fallback
     }
 
+    const refresh = ++this.audioOutputRefreshGen
+    const stale = () => this.disposed || this.ending || refresh !== this.audioOutputRefreshGen
     let raw: MediaDeviceInfo[] = []
     try {
       raw = await navigator.mediaDevices.enumerateDevices()
     } catch {
-      /* keep best-effort state */
+      if (this.audioOutputState.supported) return this.audioOutputState
     }
-    if (this.disposed) return EMPTY_AUDIO_OUTPUT_STATE
+    if (stale()) return this.audioOutputState
 
     const devices = normalizeWebAudioOutputs(raw)
     const defaultDevice = devices.find((d) => d.isDefault)
@@ -1150,9 +1143,10 @@ export class VoiceSession {
       try {
         await this.applyWebAudioSink('')
       } catch {
-        /* ignore recovery error */
+        // Retain the last confirmed route and retry on the next device change.
+        return this.audioOutputState
       }
-      if (this.disposed) return EMPTY_AUDIO_OUTPUT_STATE
+      if (stale()) return this.audioOutputState
       activeId = defaultDevice?.id ?? ''
       this.activeWebSinkId = activeId
     } else if (!activeId || !devices.some((d) => d.id === activeId)) {
@@ -1175,8 +1169,9 @@ export class VoiceSession {
   }): Promise<AudioOutputState> {
     if (this.disposed || this.ending) return this.audioOutputState
     if (isAndroidTauri()) {
+      const refresh = ++this.audioOutputRefreshGen
       const state = await listNativeAudioOutputs(opts?.requestBluetoothPermission === true)
-      if (!this.disposed && !this.ending) {
+      if (state.supported && refresh === this.audioOutputRefreshGen && !this.disposed && !this.ending) {
         this.setAudioOutputState(state)
       }
       return this.audioOutputState
@@ -1189,28 +1184,22 @@ export class VoiceSession {
     return this.refreshWebAudioOutputs(backend)
   }
 
-  private teardownSinkElement(): void {
-    if (this.sinkAudioEl) {
-      try {
-        this.sinkAudioEl.pause()
-        this.sinkAudioEl.srcObject = null
-      } catch {
-        /* ignore */
-      }
-      this.sinkAudioEl = null
+  private releaseSink(el: HTMLAudioElement | null, dest: MediaStreamAudioDestinationNode | null) {
+    if (el) {
+      el.pause()
+      el.srcObject = null
     }
-    if (this.sinkDestNode) {
-      try {
-        this.sinkDestNode.disconnect()
-      } catch {
-        /* ignore */
-      }
-      this.sinkDestNode = null
-    }
-    this.playbackRoutedToElement = false
+    dest?.stream.getTracks?.().forEach((track) => track.stop())
+    dest?.disconnect()
   }
 
-  private async applyWebAudioSink(deviceId: string, opGen?: number): Promise<void> {
+  private teardownSinkElement(): void {
+    this.releaseSink(this.sinkAudioEl, this.sinkDestNode)
+    this.sinkAudioEl = null
+    this.sinkDestNode = null
+  }
+
+  private async applyWebAudioSink(deviceId: string, opGen = this.audioOutputOpGen): Promise<void> {
     const ctx = this.audioCtx
     const playbackNode = this.playbackNode
     if (!ctx || !playbackNode) return
@@ -1225,7 +1214,7 @@ export class VoiceSession {
     }
 
     if (sinkId === '') {
-      if (this.playbackRoutedToElement) {
+      if (this.sinkDestNode) {
         playbackNode.disconnect()
         playbackNode.connect(ctx.destination)
         this.teardownSinkElement()
@@ -1233,88 +1222,35 @@ export class VoiceSession {
       return
     }
 
-    const hadExistingElement = this.playbackRoutedToElement
-    const createdDest = !this.sinkDestNode
-    const createdEl = !this.sinkAudioEl
-    const dest = this.sinkDestNode ?? ctx.createMediaStreamDestination()
-    const audioEl =
-      this.sinkAudioEl ??
-      (() => {
-        const el = document.createElement('audio')
-        el.autoplay = true
-        ;(el as HTMLAudioElement & { playsInline?: boolean }).playsInline = true
-        el.srcObject = dest.stream
-        return el
-      })()
-
+    // Stage an unconnected stream. Until both setSinkId and play succeed,
+    // playback stays on the previous route, even on a second headset switch.
+    const dest = ctx.createMediaStreamDestination()
+    const el = document.createElement('audio')
     try {
-      audioEl.pause()
-      await (audioEl as HTMLAudioElement & { setSinkId: (id: string) => Promise<void> }).setSinkId(
-        sinkId,
-      )
-      await audioEl.play()
-    } catch (err) {
-      if (!hadExistingElement) {
-        if (createdEl) {
-          try {
-            audioEl.pause()
-            audioEl.srcObject = null
-          } catch {
-            /* ignore */
-          }
-        }
-        if (createdDest) {
-          try {
-            dest.disconnect()
-          } catch {
-            /* ignore */
-          }
-        }
-      }
-      throw err
-    }
-
-    if (
-      this.disposed ||
-      this.ending ||
-      (opGen !== undefined && opGen !== this.audioOutputOpGen)
-    ) {
-      if (!hadExistingElement) {
-        if (createdEl) {
-          try {
-            audioEl.pause()
-            audioEl.srcObject = null
-          } catch {
-            /* ignore */
-          }
-        }
-        if (createdDest) {
-          try {
-            dest.disconnect()
-          } catch {
-            /* ignore */
-          }
-        }
-      }
-      return
-    }
-
-    this.sinkDestNode = dest
-    this.sinkAudioEl = audioEl
-    if (!this.playbackRoutedToElement) {
+      el.srcObject = dest.stream
+      await el.setSinkId(sinkId)
+      if (this.disposed || this.ending || opGen !== this.audioOutputOpGen) return
+      await el.play()
+      if (this.disposed || this.ending || opGen !== this.audioOutputOpGen) return
       playbackNode.disconnect()
       playbackNode.connect(dest)
-      this.playbackRoutedToElement = true
+      this.teardownSinkElement()
+      this.sinkAudioEl = el
+      this.sinkDestNode = dest
+    } finally {
+      if (this.sinkAudioEl !== el) this.releaseSink(el, dest)
     }
   }
 
   async setAudioOutput(deviceId: string): Promise<AudioOutputState> {
     if (this.disposed || this.ending) return this.audioOutputState
     const opGen = ++this.audioOutputOpGen
+    this.audioOutputRefreshGen++
 
     if (isAndroidTauri()) {
+      const refresh = this.audioOutputRefreshGen
       const next = await setNativeAudioOutput(deviceId)
-      if (!this.disposed && !this.ending && opGen === this.audioOutputOpGen) {
+      if (refresh === this.audioOutputRefreshGen && !this.disposed && !this.ending && opGen === this.audioOutputOpGen) {
         this.setAudioOutputState(next)
       }
       return this.audioOutputState
@@ -1358,6 +1294,7 @@ export class VoiceSession {
   private cleanupAudio(): void {
     this.clearLegacyPlaybackTimer()
     this.audioOutputOpGen += 1
+    this.audioOutputRefreshGen++
     if (
       this.deviceChangeHandler &&
       typeof navigator !== 'undefined' &&

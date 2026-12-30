@@ -2790,7 +2790,7 @@ describe('CallOverlay audio output switching', () => {
     expect(speakerActiveBtn.className).toContain('is-active')
   })
 
-  test('Android Tauri opens picker when headset is present and requests Bluetooth permission once if needed', async () => {
+  test.each([true, false])('Android Bluetooth permission refresh does not change routes (headset present: %s)', async (headsetPresent) => {
     setupMockCallAudio({})
     let hasBtPerm = false
     const invoke = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
@@ -2800,7 +2800,7 @@ describe('CallOverlay audio output switching', () => {
         }
         return {
           supported: true,
-          devices: hasBtPerm
+          devices: hasBtPerm && headsetPresent
             ? [
                 { id: 'android:9', label: 'Pixel Buds Pro', kind: 'bluetooth' },
                 { id: 'android:1', label: '', kind: 'earpiece' },
@@ -2858,6 +2858,15 @@ describe('CallOverlay audio output switching', () => {
       }),
     )
     const drawer = await screen.findByRole('region', { name: 'Audio output devices' })
+    expect(invoke).not.toHaveBeenCalledWith('set_audio_output', expect.anything())
+    if (!headsetPresent) {
+      expect(within(drawer).getByRole('radio', { name: 'Earpiece' })).toHaveAttribute('aria-checked', 'true')
+      await userEvent.click(within(drawer).getByRole('radio', { name: 'Speaker' }))
+      await waitFor(() =>
+        expect(invoke).toHaveBeenCalledWith('set_audio_output', { deviceId: 'android:2' }),
+      )
+      return
+    }
     expect(within(drawer).getByRole('radio', { name: 'Pixel Buds Pro' })).toBeInTheDocument()
     expect(within(drawer).getByRole('radio', { name: 'Earpiece' })).toBeInTheDocument()
     expect(within(drawer).getByRole('radio', { name: 'Speaker' })).toBeInTheDocument()
