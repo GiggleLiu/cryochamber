@@ -99,11 +99,27 @@ urgent_bypasses_quiet_hours = false
 # webhook_bearer = "<optional-bearer-token>"
 ```
 
-Then restart the hub:
+To use **Qwen-Omni-Realtime**, change the top-level `provider` to `"qwen"` and add a `[qwen]` section. The default endpoint is in Beijing. Use a DashScope API key for the endpoint's region.
 
-```bash
-cryohub restart
+```toml
+provider = "qwen"
+
+[qwen]
+api_key = "<your-dashscope-api-key>"
+model = "qwen3.5-omni-plus-realtime"
+voice = "Jennifer"
+
+[opening]
+inbound = "Welcome to {chamber}. What would you like to discuss?"
+owner = ""
+outbound = "Calling from {chamber} about {subject}. {brief}"
 ```
+
+### Customize the opening
+
+Both providers use the same optional `[opening]` settings. Changes apply on the next call. In the example above, invited callers hear the welcome line, the assistant waits for the owner to speak on inbound calls, and agent-initiated calls start with the subject and brief.
+
+`owner` and `guest` override `inbound` for the owner and invited callers respectively. Agent-initiated calls use only `outbound`. Omit the settings to keep the existing Chinese greetings. Set a line to `""` to listen first. All templates support `{chamber}`. Only `outbound` expands `{subject}` and `{brief}` (the first 180 characters of the brief). Qwen generates speech from a reading instruction, so its wording can vary.
 
 Cryohub warns on startup if `cryohub-voice.toml` is group- or world-readable. For the full field list, see [Configuration → `cryohub-voice.toml`](/reference/configuration#cryohub-voice-toml).
 

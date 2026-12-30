@@ -99,11 +99,27 @@ urgent_bypasses_quiet_hours = false
 # webhook_bearer = "<optional-bearer-token>"
 ```
 
-保存后重启 Cryohub 即可生效：
+也可以选择 **Qwen-Omni-Realtime**。将文件开头的 `provider` 改为 `"qwen"`，再添加 `[qwen]`。示例使用北京地域的端点，请使用对应地域的 DashScope API Key。
 
-```bash
-cryohub restart
+```toml
+provider = "qwen"
+
+[qwen]
+api_key = "<your-dashscope-api-key>"
+model = "qwen3.5-omni-plus-realtime"
+voice = "Jennifer"
+
+[opening]
+inbound = "你好，欢迎来到 {chamber}，今天想聊些什么？"
+owner = ""
+outbound = "这里是 {chamber}，想跟你确认一下{subject}。{brief}"
 ```
+
+### 自定义开场白
+
+两个提供方共用 `[opening]`，保存后从下一通电话开始生效。上例中，协作者和访客会听到欢迎语，所有者主动拨入时助手会先听，智能体来电时助手会说出来电主题和简报。
+
+`owner` 和 `guest` 分别覆盖所有者和受邀用户的 `inbound`。智能体来电单独使用 `outbound`。省略设置时保留原有中文开场白，空字符串表示等待对方先说话。所有模板都支持 `{chamber}`，仅 `outbound` 支持 `{subject}` 和 `{brief}`（简报前 180 个字符）。Qwen 会按提示朗读，实际措辞可能略有变化。
 
 如果 `cryohub-voice.toml` 权限过宽（同组或其他用户可读），Cryohub 会在启动时给出警告。完整字段说明见 [配置参考 → `cryohub-voice.toml`](/zh/reference/configuration#cryohub-voice-toml)。
 

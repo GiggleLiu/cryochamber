@@ -30,6 +30,8 @@ pub const DEFAULT_OUTBOUND_MIN_INTERVAL_SECS: u64 = 300;
 pub struct VoiceConfig {
     #[serde(default = "default_provider")]
     pub provider: String,
+    #[serde(default, skip_serializing_if = "OpeningConfig::is_empty")]
+    pub opening: OpeningConfig,
     /// Maximum call duration in seconds for `visitor` invite links (0 = no cap).
     #[serde(default = "default_visitor_call_secs")]
     pub max_visitor_call_secs: u64,
@@ -52,6 +54,7 @@ impl Default for VoiceConfig {
     fn default() -> Self {
         Self {
             provider: default_provider(),
+            opening: OpeningConfig::default(),
             max_visitor_call_secs: default_visitor_call_secs(),
             max_collaborator_call_secs: default_collaborator_call_secs(),
             doubao: None,
@@ -63,19 +66,47 @@ impl Default for VoiceConfig {
     }
 }
 
+/// Optional host-wide opening lines. An explicitly blank line means listen first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpeningConfig {
+    pub inbound: Option<String>,
+    pub owner: Option<String>,
+    pub guest: Option<String>,
+    pub outbound: Option<String>,
+}
+
+impl OpeningConfig {
+    fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+pub(super) enum ActiveProvider<'a> {
+    Doubao(&'a DoubaoVoiceConfig),
+    Qwen(&'a QwenVoiceConfig),
+}
+
 impl VoiceConfig {
-    /// True when the active voice provider has usable credentials configured.
     pub fn is_configured(&self) -> bool {
+        self.active_provider().is_ok()
+    }
+
+    /// Use the same aliases and credential checks for discovery and dialing.
+    pub(super) fn active_provider(&self) -> Result<ActiveProvider<'_>> {
         match self.provider.trim().to_ascii_lowercase().as_str() {
             "doubao" | "doubao-seed-realtime" => self
                 .doubao
                 .as_ref()
-                .is_some_and(|cfg| !cfg.api_key.trim().is_empty()),
+                .filter(|cfg| !cfg.api_key.trim().is_empty())
+                .map(ActiveProvider::Doubao)
+                .ok_or_else(|| anyhow::anyhow!("missing [doubao].api_key in cryohub-voice.toml")),
             "qwen" | "qwen-omni-realtime" | "qwen-realtime" | "dashscope" => self
                 .qwen
                 .as_ref()
-                .is_some_and(|cfg| !cfg.api_key.trim().is_empty()),
-            _ => false,
+                .filter(|cfg| !cfg.api_key.trim().is_empty())
+                .map(ActiveProvider::Qwen)
+                .ok_or_else(|| anyhow::anyhow!("missing [qwen].api_key in cryohub-voice.toml")),
+            _ => anyhow::bail!("unsupported voice provider in cryohub-voice.toml"),
         }
     }
 
@@ -153,15 +184,43 @@ pub struct QwenVoiceConfig {
     /// Use semantic_vad (recommended for qwen3.5-omni-realtime) or server_vad.
     #[serde(default = "default_qwen_vad_type")]
     pub vad_type: String,
-    /// VAD threshold as a decimal string in 0.0..=1.0 (kept as string so the
-    /// config stays Eq-comparable).
-    #[serde(default = "default_qwen_vad_threshold")]
+    /// Accept TOML numbers and decimal strings. Keep the serialized form
+    /// comparable for setup's atomic config verification.
+    #[serde(
+        default = "default_qwen_vad_threshold",
+        deserialize_with = "read_threshold"
+    )]
     pub vad_threshold: String,
     #[serde(default = "default_qwen_silence_ms")]
     pub silence_duration_ms: u64,
 }
 
+fn read_threshold<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Threshold {
+        Number(f64),
+        Text(String),
+    }
+    Ok(match Threshold::deserialize(deserializer)? {
+        Threshold::Number(n) => n.to_string(),
+        Threshold::Text(s) => s,
+    })
+}
+
 impl QwenVoiceConfig {
+    pub(super) fn validated_threshold(&self) -> Result<f64> {
+        if !(200..=6000).contains(&self.silence_duration_ms) {
+            anyhow::bail!("[qwen].silence_duration_ms must be between 200 and 6000");
+        }
+        self.vad_threshold
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| (-1.0..=1.0).contains(v))
+            .ok_or_else(|| anyhow::anyhow!("[qwen].vad_threshold must be between -1 and 1"))
+    }
+
     /// Construct a Qwen-Omni-Realtime config with default endpoint, model, and voice.
     pub fn with_api_key(api_key: String) -> Self {
         Self {
@@ -366,14 +425,7 @@ pub fn load_voice_config_at(path: &Path) -> Result<Option<VoiceConfig>> {
             line_hint
         )
     })?;
-    if let Some(ref window) = cfg.outbound_calls.quiet_hours {
-        let trimmed = window.trim();
-        if !trimmed.is_empty() {
-            crate::call_request::validate_quiet_hours(trimmed).with_context(|| {
-                format!("invalid [outbound_calls].quiet_hours in {}", path.display())
-            })?;
-        }
-    }
+    validate_voice_config(path, &cfg)?;
     Ok(Some(cfg))
 }
 
@@ -384,7 +436,7 @@ pub fn save_voice_config(cfg: &VoiceConfig) -> Result<()> {
 
 /// Persist `cryohub-voice.toml` atomically (mode `0600`) at an explicit path.
 pub fn save_voice_config_at(path: &Path, cfg: &VoiceConfig) -> Result<()> {
-    validate_voice_config_for_write(path, cfg)?;
+    validate_voice_config(path, cfg)?;
     let raw = toml::to_string_pretty(cfg)
         .with_context(|| format!("serializing voice config {}", path.display()))?;
     if raw.len() as u64 > crate::persistence::MAX_CONFIG_FILE_BYTES {
@@ -430,7 +482,7 @@ pub fn create_voice_config_exclusive_at_with_id(
     path: &Path,
     cfg: &VoiceConfig,
 ) -> Result<Option<CreatedVoiceConfig>> {
-    validate_voice_config_for_write(path, cfg)?;
+    validate_voice_config(path, cfg)?;
     let raw = toml::to_string_pretty(cfg)
         .with_context(|| format!("serializing voice config {}", path.display()))?;
     if raw.len() as u64 > crate::persistence::MAX_CONFIG_FILE_BYTES {
@@ -462,15 +514,15 @@ pub fn create_voice_config_exclusive_at(path: &Path, cfg: &VoiceConfig) -> Resul
     Ok(create_voice_config_exclusive_at_with_id(path, cfg)?.map(|(bytes, _)| bytes))
 }
 
-fn validate_voice_config_for_write(path: &Path, cfg: &VoiceConfig) -> Result<()> {
+fn validate_voice_config(path: &Path, cfg: &VoiceConfig) -> Result<()> {
+    if let Some(qwen) = &cfg.qwen {
+        qwen.validated_threshold()?;
+    }
     if let Some(ref window) = cfg.outbound_calls.quiet_hours {
         let trimmed = window.trim();
         if !trimmed.is_empty() {
             crate::call_request::validate_quiet_hours(trimmed).with_context(|| {
-                format!(
-                    "invalid [outbound_calls].quiet_hours for {}",
-                    path.display()
-                )
+                format!("invalid [outbound_calls].quiet_hours in {}", path.display())
             })?;
         }
     }
@@ -495,3 +547,43 @@ fn warn_if_world_readable(path: &Path) {
 
 #[cfg(not(unix))]
 fn warn_if_world_readable(_path: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qwen_settings_round_trip_and_invalid_vad_is_rejected_without_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("voice.toml");
+        let raw = r#"provider = " DashScope "
+[opening]
+inbound = "Hello {chamber}"
+guest = ""
+[qwen]
+api_key = "test-secret"
+vad_threshold = -0.25
+"#;
+        std::fs::write(&path, raw).unwrap();
+        let cfg = load_voice_config_at(&path).unwrap().unwrap();
+        assert!(cfg.is_configured());
+        assert_eq!(
+            cfg.qwen.as_ref().unwrap().validated_threshold().unwrap(),
+            -0.25
+        );
+        save_voice_config_at(&path, &cfg).unwrap();
+        let hub = crate::hub::voice::VoiceHub::with_config_path(path.clone());
+        let (factory, reread) = hub.resolve_factory().unwrap();
+        assert_eq!(reread, cfg);
+        assert_eq!(factory.name(), "qwen-omni-realtime");
+        for bad in [
+            raw.replace("-0.25", "1.01"),
+            format!("{raw}silence_duration_ms = 1"),
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            let message = load_voice_config_at(&path).unwrap_err().to_string();
+            assert!(message.contains("[qwen]"));
+            assert!(!message.contains("test-secret"));
+        }
+    }
+}

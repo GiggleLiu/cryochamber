@@ -39,12 +39,40 @@ fn voice_instructions_and_greeting_differentiate_owner_and_guest() {
     assert!(visitor_inst.contains("read-only discuss link"));
     assert!(!visitor_inst.contains("cryo-agent call"));
 
-    let owner_greeting = build_voice_greeting("fugu", true, None);
+    let owner_greeting = build_voice_greeting(&Default::default(), "fugu", true, None).unwrap();
     assert!(owner_greeting.contains("fugu 房间"));
     assert!(!owner_greeting.contains("想了解哪部分技术细节"));
 
-    let guest_greeting = build_voice_greeting("fugu", false, None);
+    let guest_greeting = build_voice_greeting(&Default::default(), "fugu", false, None).unwrap();
     assert!(guest_greeting.contains("想了解哪部分技术细节"));
+}
+
+#[test]
+fn opening_templates_keep_call_scopes_separate_and_do_not_expand_data() {
+    let cfg: crate::hub::voice::config::VoiceConfig = toml::from_str(
+        r#"
+        [opening]
+        inbound = "Welcome to {chamber}!"
+        owner = "  "
+        outbound = "{chamber} / {subject} / {brief}"
+    "#,
+    )
+    .unwrap();
+    let opening = &cfg.opening;
+    assert_eq!(build_voice_greeting(opening, "fugu", true, None), None);
+    assert_eq!(
+        build_voice_greeting(opening, "fugu", false, None).unwrap(),
+        "Welcome to fugu!"
+    );
+    let req = serde_json::from_value(serde_json::json!({
+        "id": "call", "subject": "{brief}", "brief": "你好 {chamber}",
+        "status": "ringing", "created_at": "", "expires_at": ""
+    }))
+    .unwrap();
+    assert_eq!(
+        build_voice_greeting(opening, "{subject}", true, Some(&req)).unwrap(),
+        "{subject} / {brief} / 你好 {chamber}"
+    );
 }
 
 #[test]
