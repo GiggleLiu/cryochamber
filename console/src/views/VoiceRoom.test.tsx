@@ -2790,43 +2790,35 @@ describe('CallOverlay audio output switching', () => {
     expect(speakerActiveBtn.className).toContain('is-active')
   })
 
-  test.each([true, false])('Android Bluetooth permission refresh does not change routes (headset present: %s)', async (headsetPresent) => {
+  test.each([
+    'headset available',
+    'disconnected during prompt',
+    'permission denied',
+  ])('Android Bluetooth permission refresh preserves the route when %s', async (scenario) => {
     setupMockCallAudio({})
     let hasBtPerm = false
+    let headsetPresent = true
+    let activeId = 'android:1'
     const invoke = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
-      if (cmd === 'prepare_call_audio' || cmd === 'list_audio_outputs') {
-        if (cmd === 'list_audio_outputs' && args?.requestBluetoothPermission) {
-          hasBtPerm = true
-        }
-        return {
-          supported: true,
-          devices: hasBtPerm && headsetPresent
-            ? [
-                { id: 'android:9', label: 'Pixel Buds Pro', kind: 'bluetooth' },
-                { id: 'android:1', label: '', kind: 'earpiece' },
-                { id: 'android:2', label: '', kind: 'speaker' },
-              ]
-            : [
-                { id: 'android:1', label: '', kind: 'earpiece' },
-                { id: 'android:2', label: '', kind: 'speaker' },
-              ],
-          activeId: 'android:1',
-          needsBluetoothPermission: !hasBtPerm,
-        }
+      if (cmd === 'list_audio_outputs' && args?.requestBluetoothPermission) {
+        hasBtPerm = scenario !== 'permission denied'
+        headsetPresent = scenario !== 'disconnected during prompt'
       }
-      if (cmd === 'set_audio_output') {
-        return {
-          supported: true,
-          devices: [
-            { id: 'android:9', label: 'Pixel Buds Pro', kind: 'bluetooth' },
-            { id: 'android:1', label: '', kind: 'earpiece' },
-            { id: 'android:2', label: '', kind: 'speaker' },
-          ],
-          activeId: String(args?.deviceId ?? ''),
-          needsBluetoothPermission: false,
-        }
+      if (cmd === 'set_audio_output') activeId = String(args?.deviceId)
+      if (!['prepare_call_audio', 'list_audio_outputs', 'set_audio_output'].includes(cmd)) return null
+      const devices = [
+        { id: 'android:1', label: '', kind: 'earpiece' },
+        { id: 'android:2', label: '', kind: 'speaker' },
+      ]
+      if (hasBtPerm && headsetPresent) {
+        devices.push({ id: 'android:9', label: 'Pixel Buds Pro', kind: 'bluetooth' })
       }
-      return null
+      return {
+        supported: true,
+        devices,
+        activeId,
+        needsBluetoothPermission: !hasBtPerm && headsetPresent,
+      }
     })
     ;(window as unknown as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__ = {}
     ;(window as unknown as { __TAURI__: unknown }).__TAURI__ = { core: { invoke } }
@@ -2857,9 +2849,17 @@ describe('CallOverlay audio output switching', () => {
         requestBluetoothPermission: true,
       }),
     )
-    const drawer = await screen.findByRole('region', { name: 'Audio output devices' })
+    await screen.findByRole('region', { name: 'Audio output devices' })
     expect(invoke).not.toHaveBeenCalledWith('set_audio_output', expect.anything())
-    if (!headsetPresent) {
+    if (scenario === 'permission denied') {
+      await userEvent.click(outputBtn)
+      await userEvent.click(outputBtn)
+      expect(invoke.mock.calls.filter(([, args]) => args?.requestBluetoothPermission)).toHaveLength(1)
+      expect(invoke).not.toHaveBeenCalledWith('set_audio_output', expect.anything())
+    }
+    const drawer = await screen.findByRole('region', { name: 'Audio output devices' })
+    if (scenario !== 'headset available') {
+      expect(within(drawer).queryByRole('radio', { name: 'Pixel Buds Pro' })).toBeNull()
       expect(within(drawer).getByRole('radio', { name: 'Earpiece' })).toHaveAttribute('aria-checked', 'true')
       await userEvent.click(within(drawer).getByRole('radio', { name: 'Speaker' }))
       await waitFor(() =>
@@ -2876,5 +2876,13 @@ describe('CallOverlay audio output switching', () => {
       expect(invoke).toHaveBeenCalledWith('set_audio_output', { deviceId: 'android:9' }),
     )
     expect(screen.queryByRole('region', { name: 'Audio output devices' })).toBeNull()
+
+    // Android changes the route itself when the active headset disconnects.
+    headsetPresent = false
+    activeId = 'android:1'
+    act(() => { window.dispatchEvent(new Event('cryo:audio-outputs-changed')) })
+    expect(await screen.findByRole('button', { name: 'Switch to speaker' })).toHaveAttribute('aria-pressed', 'false')
+    expect(invoke).toHaveBeenCalledWith('list_audio_outputs', { requestBluetoothPermission: false })
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === 'set_audio_output')).toHaveLength(1)
   })
 })
