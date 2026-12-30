@@ -19,9 +19,9 @@
 
 ## Quick start
 
-Cryochamber runs through **Cryohub** (`cryohub`), a single self-hosted background server you run once per user on your workstation or dev machine. Each project you add becomes a **chamber** with its own workspace, coding agent, TODO schedule, messages, and voice room. Backed by an embedded SQLite WAL database (`~/.cryo/cryohub.db`), `cryohub` supervises every chamber in-process and serves the **Agent Console** web UI straight from the same binary. Nothing else is needed on the host.
+Cryochamber runs through **Cryohub** (`cryohub`), a single self-hosted background server you run on your workstation or dev machine. Each project you add becomes a **chamber** with its own workspace, coding agent, task schedule, chat, and voice room. One `cryohub` process manages all your chambers and serves the **Agent Console** web app directly, with nothing else to install on the host.
 
-> **Platform support.** The `cryohub` server runs on macOS and Linux. Windows is not supported for hosting because the daemon relies on Unix domain sockets, POSIX signals, and launchd or systemd services (see issue #27). On the client side, any modern web browser on Windows, macOS, Linux, Android, or iOS can open the Agent Console, and native apps are available for Android and macOS.
+> **Platform support.** The `cryohub` server runs on macOS and Linux (Windows hosting is not supported yet; see issue #27). On the client side, any modern web browser on Windows, macOS, Linux, Android, or iOS can open the Agent Console, and native apps are available for Android and macOS.
 
 **Let your AI agent set up Cryohub.** Paste this one-liner into Claude Code, Codex, OpenCode, or another coding agent on your host machine:
 
@@ -29,7 +29,7 @@ Cryochamber runs through **Cryohub** (`cryohub`), a single self-hosted backgroun
 Follow https://giggleliu.github.io/cryochamber/guide/getting-started.html to install Cryochamber and set up Cryohub on this machine (ask me before choosing my worker/voice agent, entering secrets, or enabling remote HTTPS).
 ```
 
-Or install Cryochamber manually. The release archive ships the CLI and embedded Agent Console with no Rust toolchain required:
+Or install Cryochamber manually. The release archive ships the CLI and built-in Agent Console with no Rust toolchain required:
 
 ```bash
 (set -o pipefail; curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -LsSf https://giggleliu.github.io/cryochamber/install.sh | sh) \
@@ -38,17 +38,17 @@ Or install Cryochamber manually. The release archive ships the CLI and embedded 
 
 You can also install from crates.io with `cargo install cryochamber`.
 
-Install and authenticate a worker coding agent before running chambers (`pi` is the built-in default; `claude`, `opencode`, `codex`, `kimi`, and `agy` are also built in). Then run guided setup to pick your default worker agent, optionally configure the voice front-desk agent (`cryohub-voice.toml`), start Cryohub, and optionally enable Tailscale private HTTPS with a phone QR code:
+Install and sign in to a worker coding agent before running chambers (`pi` is the default; `claude`, `opencode`, `codex`, `kimi`, and `agy` are also built in). Then run guided setup to pick your default coding agent, optionally configure the voice assistant, start Cryohub, and optionally enable remote HTTPS with a phone QR code:
 
 ```bash
 cryohub setup
 ```
 
-To install the service without prompts, run `cryohub start` instead. See [worker & voice agent setup](https://giggleliu.github.io/cryochamber/guide/getting-started.html#set-up-an-agent-runner) for details.
+To install the background service without prompts, run `cryohub start` instead. See [worker & voice agent setup](https://giggleliu.github.io/cryochamber/guide/getting-started.html#set-up-an-agent-runner) for details.
 
-Open the URL it prints, or scan the QR code when remote HTTPS is configured. Bearer auth is on by default. If you ever opt out with `--no-public`, remove the reverse-proxy route first (for example `tailscale serve --https=443 off`, or `tailscale serve reset` to clear all Serve routes) and remove remote `public_hosts` so an unauthenticated hub is never exposed remotely.
+Open the URL it prints, or scan the QR code when remote HTTPS is enabled. Token login is on by default. If you ever disable it with `--no-public`, remove any remote proxy route and `public_hosts` first so an open hub is never exposed outside your machine.
 
-Create and manage chambers from the Agent Console, or from the terminal with `cryohub ch` (`cryohub chamber`):
+Create and manage chambers from the Agent Console, or from the terminal with `cryohub ch`:
 
 ```bash
 cryohub ch create my-chamber --attach ~/code/my-project --agent claude
@@ -62,29 +62,29 @@ cryohub ch send my-chamber "Run the overnight benchmark suite"
 
 ## Agent Console, voice rooms, and native app
 
-`cryohub` serves the Agent Console directly in a browser, as a phone PWA on Android and iOS, or inside the native Cryochamber app (Android APK on [GitHub Releases](https://github.com/GiggleLiu/cryochamber/releases), plus macOS builds). Use it to manage chambers, live voice rooms, chat, attachments, TODOs, visitor feedback, `AGENTS.md` instructions, and diagnostics.
+`cryohub` serves the Agent Console directly in any modern browser, as a phone web app on Android and iOS, or inside the native Cryochamber app (Android APK on [GitHub Releases](https://github.com/GiggleLiu/cryochamber/releases), plus macOS builds). Use it to manage chambers, live voice rooms, chat, attachments, TODOs, visitor feedback, standing instructions, and logs.
 
-- **Voice-first rooms.** Switch between live 1-on-1 voice calls (Doubao-Seed-Realtime or Qwen-Omni-Realtime via `cryohub-voice.toml`) and text chat from one bottom dock. The voice assistant has read-only access to the attached codebase and web search, queues immediate or scheduled work for the coding agent via `add_todo`, and posts a Call Summary with new TODOs back to the room when Owner or Collaborator calls end.
-- **Agent-initiated calls (`cryo-agent call`).** When a worker agent hits a blocker or needs a decision, it rings you directly in an open browser, via Web Push in a browser or iOS PWA, in the macOS app, or via native background call ringing on Android even while minimized or locked. Unanswered rings leave a missed-call summary in the room.
+- **Voice-first rooms.** Switch between live 1-on-1 voice calls (Doubao or Qwen realtime voice) and text chat from one bottom dock. The voice assistant has read-only access to the attached codebase and web search, queues immediate or scheduled work for the coding agent, and posts a call summary with new TODOs back to the room when Owner or Collaborator calls end.
+- **Agent-initiated calls.** When a coding agent hits a blocker or needs a decision, it rings you directly in an open browser, as a push alert in a browser or iOS web app, in the macOS app, or via native background call ringing on Android even while minimized or locked. Unanswered rings leave a missed-call summary in the room.
 - **Scoped invites.** Share a single chamber and revoke access at any time. Discuss links open an isolated voice, feedback, and private call-history room with read-only code Q&A and no internal dev chat. Collaborator links join the shared chat, voice calls, read-only TODOs, and immediate task queueing.
-- **Multi-hub native app.** Keep multiple owner and invite links across hubs, pin self-signed TLS certificates, store tokens in Android Keystore or macOS Keychain, and receive background call rings on Android. See [Apps & browser](https://giggleliu.github.io/cryochamber/deploy/apps.html).
+- **Multi-hub native app.** Keep multiple owner and invite links across hubs, pin self-signed TLS certificates, store sign-in tokens in OS-protected storage, and receive background call rings on Android. See [Apps & browser](https://giggleliu.github.io/cryochamber/deploy/apps.html).
 
-To reach your hub beyond loopback, put a TLS reverse proxy such as Caddy in front. Auth is already enforced:
+To reach your hub from outside your local machine, put a TLS reverse proxy such as Caddy or Tailscale in front. Token login is already enabled:
 
 ```bash
 cryohub start           # on first run, prints the owner token only in an interactive terminal
 cryohub token owner     # displays it any time (required when stdout is redirected/piped)
 ```
 
-Public mode puts every `/api` route behind a bearer token while keeping the console's own pages public as the login screen. The [documentation](https://giggleliu.github.io/cryochamber/deploy/self-hosting.html) covers sign-in, voice rooms, agent-initiated calls, invites, PWA install, and Tailscale or Caddy deployment. Developer notes live in [`console/README.md`](console/README.md).
+All API access requires a token while the sign-in screen stays accessible. The [documentation](https://giggleliu.github.io/cryochamber/deploy/self-hosting.html) covers sign-in, voice rooms, agent-initiated calls, invites, phone install, and Tailscale or Caddy deployment. Developer notes live in [`console/README.md`](console/README.md).
 
 ## Features
 
-- **Voice front desk plus coding worker.** Talk through code, plots, and progress live without interrupting running jobs, then let the coding agent handle edits, builds, and long runs asynchronously.
-- **Agent-guided hibernation.** The worker sleeps at zero token cost between sessions and chooses its own next wake time instead of polling on a fixed cron schedule.
+- **Voice front desk plus coding worker.** Talk through code, plots, and progress live without interrupting running jobs, then let the coding agent handle edits, builds, and long runs in the background.
+- **Agent-guided hibernation.** The worker sleeps at zero token cost between sessions and chooses its own next wake time instead of polling on a fixed schedule.
 - **Scoped project sharing.** Invite guests to a single chamber for private voice Q&A and feedback, or bring collaborators into shared chat and tasks without exposing other chambers.
-- **Single-process SQLite hub and crash recovery.** `cryohub start` installs one launchd or systemd user service that supervises every chamber in-process and stores messages, TODOs, feedback, calls, and tokens atomically in `~/.cryo/cryohub.db` (WAL). It migrates stopped v0.4 chambers on first boot (stop legacy daemons with `cryo cancel` first) and retries crashed TODO sessions with exponential backoff.
-- **External folder watching.** Pass `--watch <dir>` (`watch_dirs`) to wake a chamber when an external directory changes.
+- **Reliable background service and crash recovery.** `cryohub start` installs one user background service that survives reboots, keeps all state in one local database, migrates stopped v0.4 chambers on first boot (stop legacy daemons with `cryo cancel` first), and automatically retries crashed tasks.
+- **External folder watching.** Pass `--watch <dir>` to wake a chamber when an external folder changes.
 - **Configurable coding agents.** `pi`, `claude`, `opencode`, `codex`, `kimi`, and `agy` (Antigravity CLI) work out of the box, or pass any custom command. Create chambers locally or clone a Git repository straight from the Console.
 
 ## Development

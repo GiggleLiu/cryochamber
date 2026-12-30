@@ -3,7 +3,7 @@ import { defineConfig } from 'vitepress'
 export default defineConfig({
   base: '/cryochamber/',
   title: 'Cryochamber',
-  description: 'A hibernation chamber for AI agents',
+  description: 'Share a project. Call an agent. Introduce a project or onboard a collaborator in 10 minutes.',
   lastUpdated: false,
   srcExclude: ['plans/**', 'reports/**', 'superpowers/**', 'src/**', 'README.md'],
 
@@ -86,7 +86,7 @@ export default defineConfig({
       label: '中文',
       lang: 'zh-CN',
       title: 'Cryochamber',
-      description: 'AI 智能体的休眠舱',
+      description: '分享项目，致电智能体：10 分钟介绍项目或上手协作',
       themeConfig: {
         nav: [
           { text: '指南', link: '/zh/guide/getting-started' },

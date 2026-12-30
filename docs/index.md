@@ -3,8 +3,8 @@ layout: home
 
 hero:
   name: Cryochamber
-  text: A hibernation chamber for AI agents
-  tagline: Agents wake on their own schedule, work on long-running research and engineering tasks, talk with you by voice, and call you when they need a decision.
+  text: Share a project. Call an agent.
+  tagline: Introduce a project or onboard a collaborator in 10 minutes. Share a link so anyone can call a voice agent that knows your codebase while a hibernating coding agent handles the work.
   image:
     src: /mark.svg
     alt: Cryochamber
@@ -20,23 +20,23 @@ hero:
       link: https://github.com/GiggleLiu/cryochamber
 
 features:
-  - title: Self-scheduled hibernation
-    details: Agents decide when to wake next instead of burning tokens on a fixed cron schedule. Survives reboots via launchd and systemd.
-  - title: Voice-first rooms
-    details: Talk live to any chamber from your phone or laptop. A read-only front-desk voice assistant inspects your repo, records TODOs, and delegates deep work.
-  - title: Agent-initiated calls
-    details: When a running agent hits a blocker or finishes a long run, it rings your phone or macOS menu bar directly — and leaves a text summary if you miss it.
-  - title: Self-hosted & scoped sharing
-    details: Runs on your workstation or server behind bearer auth. Share a single chamber via a Discuss or Collaborator invite link and revoke it instantly.
+  - title: Introduce a project in 10 minutes
+    details: Send a browser link instead of booking a walkthrough. Guests call the voice agent to ask about your code and results, then leave feedback with zero setup while your other projects stay private.
+  - title: Onboard a collaborator in 10 minutes
+    details: Send a Collaborator link so a teammate can talk through the repo, see shared chat and TODOs, and queue tasks for the coding agent right away.
+  - title: Hibernating coding agent
+    details: Your worker agent (Pi, Claude, Codex, OpenCode, Kimi Code, or Antigravity) sleeps at zero cost between runs, wakes on its own schedule, messages, or file changes, and restarts automatically after reboots.
+  - title: Agent-initiated calls & any browser
+    details: When a job needs a decision, the agent rings your phone or macOS app directly and leaves a summary if you miss it. Any modern web browser can open the console on Windows, macOS, Linux, Android, or iOS.
 ---
 
 <div class="home-section">
 
 ## How it fits together
 
-Cryochamber runs one global **`cryohub`** process on your Linux or macOS machine backed by SQLite (`~/.cryo/cryohub.db`). It supervises all your chambers and **worker coding agents** (`pi`, `claude`, `codex`, `opencode`, `kimi`, `agy`) in-process over a single Unix socket (`hub.sock`), and serves the voice-first console, an optional **voice front-desk agent** (`cryohub-voice.toml`), and the native macOS / Android app.
+Cryochamber runs through **`cryohub`**, a single self-hosted background server on your Linux or macOS machine. Each project you add becomes a **chamber** with its own workspace, coding agent (Pi, Claude, Codex, OpenCode, Kimi Code, or Antigravity), task schedule, chat, and optional voice front desk. One `cryohub` process manages all your chambers and serves the built-in Agent Console to any modern web browser (Windows, macOS, Linux, Android, iOS) or the native macOS and Android apps.
 
-![An agent makes a plan, hibernates, wakes at the right time, and chooses its next wake](/images/cryochamber-concept.jpg)
+![Cryochamber illustration titled 'Share a project. Call an agent.' showing a guest sharing a project folder at the window, a developer on the phone with a voice assistant over an open blueprint, a hard-hat worker robot carrying a task clipboard to the workbench, and a hibernating robot asleep in a frosted cryochamber](/images/cryochamber-concept.jpg)
 
 ## Quick start
 

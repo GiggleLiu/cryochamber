@@ -3,8 +3,8 @@ layout: home
 
 hero:
   name: Cryochamber
-  text: AI 智能体的休眠舱
-  tagline: 让智能体按自己的节奏醒来执行长周期科研与工程任务，随时与你语音沟通，遇到阻塞主动给你打电话。
+  text: 分享项目，致电智能体
+  tagline: 10 分钟向他人介绍项目，10 分钟让协作者上手。发送浏览器链接即可致电熟悉代码库的语音助手，后台休眠的编程智能体持续推进实际工作。
   image:
     src: /mark.svg
     alt: Cryochamber
@@ -20,23 +20,23 @@ hero:
       link: https://github.com/GiggleLiu/cryochamber
 
 features:
-  - title: 自主调度与休眠
-    details: 智能体根据任务进展决定下次唤醒时间，告别固定 cron 的 token 浪费；借助 launchd 和 systemd 实现重启自动恢复。
-  - title: 语音优先房间
-    details: 在手机或电脑上直接与休眠舱语音通话。只读前台语音助手能查代码、记待办，并把重型开发任务派发给后台智能体。
-  - title: 智能体主动来电
-    details: 后台智能体遇到关键决策或长任务完成时，直接呼叫你的手机或 macOS 菜单栏；未接听时自动在房间留下文字摘要。
-  - title: 自托管与细粒度分享
-    details: 默认运行在你的工作站或服务器并启用 Bearer 鉴权。通过讨论（Discuss）或协作（Collaborator）链接只分享单个休眠舱，随时撤销。
+  - title: 10 分钟介绍项目
+    details: 无需约会议或本地配置环境。发送一个讨论（Discuss）链接，访客在任意浏览器中即可致电语音助手查代码、看结果并留下反馈，你的其他项目保持私密。
+  - title: 10 分钟上手协作
+    details: 发送协作者（Collaborator）链接，队友可以语音梳理代码仓库、查看共享聊天与待办，并直接向后台编程智能体排队下达开发任务。
+  - title: 按需唤醒与零成本休眠
+    details: 后台编程智能体（Pi、Claude、Codex、OpenCode、Kimi Code 或 Antigravity）在任务间隙零成本休眠，按自主计划、新消息或文件变化唤醒，机器重启后也会自动恢复运行。
+  - title: 主动来电与任意浏览器访问
+    details: 后台任务卡在关键决策时会直接呼叫你的手机或 macOS 应用，未接听则留下摘要。任何现代浏览器（Windows、macOS、Linux、Android、iOS）均可打开控制台，另有 Android 和 macOS 原生应用。
 ---
 
 <div class="home-section">
 
 ## 整体架构
 
-Cryochamber 在你的 Linux 或 macOS 机器上以全局唯一的 **`cryohub`** 进程运行，使用内置 SQLite（`~/.cryo/cryohub.db`）统一持久化状态，在进程内托管所有休眠舱及其**后台执行智能体**（`pi`、`claude`、`codex`、`opencode`、`kimi`、`agy`），通过单个 Unix 套接字（`hub.sock`）通信，并提供语音优先网页控制台、可选的**前台语音智能体**（`cryohub-voice.toml`）以及 macOS / Android 原生应用。
+Cryochamber 通过全局唯一的自托管后台服务 **`cryohub`** 运行在你的 Linux 或 macOS 机器上。每个接入的项目都会成为一个独立的休眠舱（chamber），拥有专属工作区、编程智能体（Pi、Claude、Codex、OpenCode、Kimi Code 或 Antigravity）、任务计划、消息记录和可选的语音前台。单个 `cryohub` 进程统一管理所有休眠舱，并直接内置网页控制台，支持任意现代浏览器（Windows、macOS、Linux、Android、iOS）以及 macOS 和 Android 原生客户端访问。
 
-![智能体制定计划、进入休眠、在合适时机醒来并自主决定下一次唤醒时间](/images/cryochamber-concept.jpg)
+![Cryochamber 插画（标题“Share a project. Call an agent.”）：窗边访客手持共享项目文件夹，开发者通过电话与语音助手共同查看项目蓝图，戴安全帽的执行机器人拿走待办前往工作台，右侧休眠舱内机器人正在休眠](/images/cryochamber-concept.jpg)
 
 ## 两分钟启动
 
