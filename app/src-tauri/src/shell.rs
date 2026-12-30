@@ -590,6 +590,115 @@ pub async fn ack_call_action(_app: tauri::AppHandle, id: String) -> Result<(), S
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioOutputDevice {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioOutputList {
+    pub supported: bool,
+    #[serde(default)]
+    pub devices: Vec<AudioOutputDevice>,
+    #[serde(default)]
+    pub active_id: String,
+    #[serde(default)]
+    pub needs_bluetooth_permission: bool,
+}
+
+/// Validate an audio output device identifier crossing the IPC bridge.
+pub fn validate_audio_device_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Audio device id cannot be empty.".to_string());
+    }
+    if trimmed.len() > 128 || !trimmed.chars().all(|c| c.is_ascii_graphic()) {
+        return Err("Invalid audio output device id.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+#[tauri::command]
+pub async fn prepare_call_audio(_app: tauri::AppHandle) -> Result<AudioOutputList, String> {
+    #[cfg(target_os = "android")]
+    {
+        _app.state::<ShellBridge>()
+            .0
+            .run_mobile_plugin::<AudioOutputList>("prepareCallAudio", ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Ok(AudioOutputList::default())
+    }
+}
+
+#[tauri::command]
+pub async fn list_audio_outputs(
+    _app: tauri::AppHandle,
+    request_bluetooth_permission: Option<bool>,
+) -> Result<AudioOutputList, String> {
+    #[cfg(target_os = "android")]
+    {
+        let req_bt = request_bluetooth_permission.unwrap_or(false);
+        _app.state::<ShellBridge>()
+            .0
+            .run_mobile_plugin::<AudioOutputList>(
+                "listAudioOutputs",
+                serde_json::json!({ "request_bluetooth_permission": req_bt }),
+            )
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = request_bluetooth_permission;
+        Ok(AudioOutputList::default())
+    }
+}
+
+#[tauri::command]
+pub async fn set_audio_output(
+    _app: tauri::AppHandle,
+    device_id: String,
+) -> Result<AudioOutputList, String> {
+    let validated = validate_audio_device_id(&device_id)?;
+    #[cfg(target_os = "android")]
+    {
+        _app.state::<ShellBridge>()
+            .0
+            .run_mobile_plugin::<AudioOutputList>(
+                "setAudioOutput",
+                serde_json::json!({ "device_id": validated }),
+            )
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = validated;
+        Err("Native audio output switching is only used on Android.".to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn reset_audio_output(_app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        _app.state::<ShellBridge>()
+            .0
+            .run_mobile_plugin::<serde_json::Value>("resetAudioOutput", ())
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Ok(())
+    }
+}
+
 #[tauri::command]
 pub async fn open_notification_settings(_app: tauri::AppHandle) -> Result<(), String> {
     #[cfg(target_os = "android")]
@@ -702,5 +811,44 @@ mod tests {
         assert_eq!(std::fs::read(&second).unwrap(), b"%PDF-1.7\nworld");
 
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn validate_audio_device_id_accepts_valid_ids_and_rejects_bad_input() {
+        assert_eq!(
+            validate_audio_device_id("android:12").unwrap(),
+            "android:12"
+        );
+        assert_eq!(validate_audio_device_id(" speaker ").unwrap(), "speaker");
+        assert!(validate_audio_device_id("").is_err());
+        assert!(validate_audio_device_id("   ").is_err());
+        assert!(validate_audio_device_id("bad id").is_err());
+        assert!(validate_audio_device_id("bad\nid").is_err());
+        assert!(validate_audio_device_id("非ascii").is_err());
+        assert!(validate_audio_device_id(&"a".repeat(129)).is_err());
+        assert!(validate_audio_device_id(&"a".repeat(128)).is_ok());
+    }
+
+    #[test]
+    fn audio_output_list_serializes_in_camel_case() {
+        let list = AudioOutputList {
+            supported: true,
+            devices: vec![AudioOutputDevice {
+                id: "android:7".to_string(),
+                label: "AirPods".to_string(),
+                kind: "bluetooth".to_string(),
+            }],
+            active_id: "android:7".to_string(),
+            needs_bluetooth_permission: true,
+        };
+        let json = serde_json::to_value(&list).unwrap();
+        assert_eq!(json["supported"], true);
+        assert_eq!(json["activeId"], "android:7");
+        assert_eq!(json["needsBluetoothPermission"], true);
+        assert_eq!(json["devices"][0]["id"], "android:7");
+        assert_eq!(json["devices"][0]["label"], "AirPods");
+        assert_eq!(json["devices"][0]["kind"], "bluetooth");
+        let parsed: AudioOutputList = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed, list);
     }
 }

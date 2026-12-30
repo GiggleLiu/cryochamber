@@ -18,6 +18,7 @@ import java.lang.ref.WeakReference
 class MainActivity : TauriActivity() {
   private var activeWebView: WebView? = null
   private var pendingNotifPermissionCallback: ((Boolean) -> Unit)? = null
+  private var pendingBluetoothPermissionCallback: ((Boolean) -> Unit)? = null
 
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
@@ -82,6 +83,9 @@ class MainActivity : TauriActivity() {
     activeWebView = null
     pendingNotifPermissionCallback?.invoke(false)
     pendingNotifPermissionCallback = null
+    pendingBluetoothPermissionCallback?.invoke(false)
+    pendingBluetoothPermissionCallback = null
+    CallAudioRouter.reset(applicationContext)
     super.onDestroy()
   }
 
@@ -107,6 +111,28 @@ class MainActivity : TauriActivity() {
     )
   }
 
+  fun requestBluetoothConnectPermission(callback: (Boolean) -> Unit) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+      callback(true)
+      return
+    }
+    val granted = ContextCompat.checkSelfPermission(
+      this,
+      Manifest.permission.BLUETOOTH_CONNECT
+    ) == PackageManager.PERMISSION_GRANTED
+    if (granted) {
+      callback(true)
+      return
+    }
+    pendingBluetoothPermissionCallback?.invoke(false)
+    pendingBluetoothPermissionCallback = callback
+    ActivityCompat.requestPermissions(
+      this,
+      arrayOf(Manifest.permission.BLUETOOTH_CONNECT),
+      REQ_BLUETOOTH_CONNECT
+    )
+  }
+
   override fun onRequestPermissionsResult(
     requestCode: Int,
     permissions: Array<out String>,
@@ -118,6 +144,12 @@ class MainActivity : TauriActivity() {
         grantResults[0] == PackageManager.PERMISSION_GRANTED
       val cb = pendingNotifPermissionCallback
       pendingNotifPermissionCallback = null
+      cb?.invoke(granted)
+    } else if (requestCode == REQ_BLUETOOTH_CONNECT) {
+      val granted = grantResults.isNotEmpty() &&
+        grantResults[0] == PackageManager.PERMISSION_GRANTED
+      val cb = pendingBluetoothPermissionCallback
+      pendingBluetoothPermissionCallback = null
       cb?.invoke(granted)
     }
   }
@@ -150,6 +182,7 @@ class MainActivity : TauriActivity() {
 
   companion object {
     private const val REQ_POST_NOTIFICATIONS = 1001
+    private const val REQ_BLUETOOTH_CONNECT = 1002
 
     @Volatile
     var isForeground: Boolean = false
@@ -168,6 +201,20 @@ class MainActivity : TauriActivity() {
       wv.post {
         wv.evaluateJavascript(
           "window.dispatchEvent(new CustomEvent('cryo:call-action-pending'));",
+          null
+        )
+      }
+    }
+
+    /**
+     * Notify the mounted WebView that available Android audio output routes or
+     * the active communication device changed.
+     */
+    fun notifyAudioOutputsChanged() {
+      val wv = sharedWebView?.get() ?: return
+      wv.post {
+        wv.evaluateJavascript(
+          "window.dispatchEvent(new CustomEvent('cryo:audio-outputs-changed'));",
           null
         )
       }

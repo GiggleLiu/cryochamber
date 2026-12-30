@@ -4,7 +4,20 @@
  */
 
 import type { HubAccount } from '../store/hubs'
-import { isTauri } from './env'
+import {
+  EMPTY_AUDIO_OUTPUT_STATE,
+  listNativeAudioOutputs,
+  normalizeWebAudioOutputs,
+  prepareNativeCallAudio,
+  resetNativeAudioOutput,
+  setNativeAudioOutput,
+  supportsAudioContextSinkId,
+  supportsMediaElementSinkId,
+  supportsSelectAudioOutput,
+  type AudioOutputBackend,
+  type AudioOutputState,
+} from './audioOutput'
+import { isAndroidTauri, isTauri } from './env'
 import { tauriChannel, tauriInvoke } from './tauri'
 
 export type VoicePhase = 'connecting' | 'listening' | 'thinking' | 'speaking' | 'ending' | 'ended'
@@ -54,6 +67,8 @@ export interface VoiceCallbacks {
    * while bursty audio drains and Interrupt stays available across `listening`
    * and `thinking`). */
   onPlaybackChange?(playing: boolean): void
+  /** Reports available audio output routes and the currently active route. */
+  onAudioOutputsChange?(state: AudioOutputState): void
   onReady(info: {
     callId: string
     canAct: boolean
@@ -515,6 +530,15 @@ export class VoiceSession {
   private playbackActive = false
   private audioStreamOpen = false
   private lastEmittedPlaying = false
+  private audioOutputState: AudioOutputState = EMPTY_AUDIO_OUTPUT_STATE
+  private androidAudioPrepared = false
+  private activeWebSinkId = ''
+  private sinkDestNode: MediaStreamAudioDestinationNode | null = null
+  private sinkAudioEl: HTMLAudioElement | null = null
+  private deviceChangeHandler: (() => void) | null = null
+  private androidAudioChangeHandler: (() => void) | null = null
+  private audioOutputOpGen = 0
+  private audioOutputRefreshGen = 0
 
   constructor(
     private readonly cb: VoiceCallbacks,
@@ -621,6 +645,11 @@ export class VoiceSession {
       captureNode.port.onmessage = (event) => this.handleCaptureMessage(event.data)
 
       playbackNode.port.onmessage = (event) => this.handlePlaybackMessage(event.data)
+
+      // Enumerate/prepare audio output routing after getUserMedia succeeds so
+      // browser device labels are unlocked and Android WebView has its audio path.
+      // Device enumeration may wait for a visible page. Never hold up a call.
+      void this.initAudioOutputs().catch(() => {})
 
       // Best-effort screen wake lock so phones don't dim/suspend audio mid-call.
       try {
@@ -1012,8 +1041,279 @@ export class VoiceSession {
     this.cb.onClosed()
   }
 
+  getAudioOutputState(): AudioOutputState {
+    return this.audioOutputState
+  }
+
+  private setAudioOutputState(next: AudioOutputState): void {
+    this.audioOutputState = next
+    if (!this.disposed) {
+      this.cb.onAudioOutputsChange?.(next)
+    }
+  }
+
+  private detectWebAudioBackend(): AudioOutputBackend {
+    if (supportsAudioContextSinkId(this.audioCtx)) return 'web-audiocontext'
+    if (supportsMediaElementSinkId()) return 'web-media-element'
+    return 'none'
+  }
+
+  private async initAudioOutputs(): Promise<void> {
+    if (this.disposed) return
+    if (isAndroidTauri()) {
+      // Reserve cleanup before awaiting IPC, including hangup during prepare.
+      this.androidAudioPrepared = true
+      const state = await prepareNativeCallAudio()
+      if (this.disposed || this.ending) return
+      if (state.supported) {
+        if (!this.androidAudioChangeHandler && typeof window !== 'undefined') {
+          this.androidAudioChangeHandler = () => {
+            if (!this.disposed && !this.ending) {
+              void this.refreshAudioOutputs()
+            }
+          }
+          window.addEventListener('cryo:audio-outputs-changed', this.androidAudioChangeHandler)
+        }
+        this.setAudioOutputState(state)
+      } else {
+        this.setAudioOutputState(EMPTY_AUDIO_OUTPUT_STATE)
+      }
+      return
+    }
+
+    const backend = this.detectWebAudioBackend()
+    if (backend === 'none') {
+      this.setAudioOutputState(EMPTY_AUDIO_OUTPUT_STATE)
+      return
+    }
+    if (
+      !this.deviceChangeHandler &&
+      typeof navigator !== 'undefined' &&
+      typeof navigator.mediaDevices?.addEventListener === 'function'
+    ) {
+      this.deviceChangeHandler = () => {
+        if (!this.disposed && !this.ending) {
+          void this.refreshAudioOutputs()
+        }
+      }
+      navigator.mediaDevices.addEventListener('devicechange', this.deviceChangeHandler)
+    }
+    await this.refreshWebAudioOutputs(backend)
+  }
+
+  private async refreshWebAudioOutputs(backend: AudioOutputBackend): Promise<AudioOutputState> {
+    const canPromptSystemPicker = supportsSelectAudioOutput()
+    if (
+      typeof navigator === 'undefined' ||
+      typeof navigator.mediaDevices?.enumerateDevices !== 'function'
+    ) {
+      const fallback: AudioOutputState = {
+        supported: canPromptSystemPicker,
+        backend,
+        devices: [],
+        activeId: this.activeWebSinkId,
+        canPromptSystemPicker,
+      }
+      this.setAudioOutputState(fallback)
+      return fallback
+    }
+
+    const refresh = ++this.audioOutputRefreshGen
+    const stale = () => this.disposed || this.ending || refresh !== this.audioOutputRefreshGen
+    let raw: MediaDeviceInfo[] = []
+    try {
+      raw = await navigator.mediaDevices.enumerateDevices()
+    } catch {
+      if (this.audioOutputState.supported) return this.audioOutputState
+    }
+    if (stale()) return this.audioOutputState
+
+    const devices = normalizeWebAudioOutputs(raw)
+    const defaultDevice = devices.find((d) => d.isDefault)
+    let activeId = this.activeWebSinkId
+
+    // Auto-recover to OS default if a previously selected non-default output
+    // disappears (e.g., Bluetooth or USB headphones unplugged mid-call).
+    if (
+      activeId &&
+      activeId !== 'default' &&
+      devices.length > 0 &&
+      !devices.some((d) => d.id === activeId)
+    ) {
+      try {
+        await this.applyWebAudioSink('')
+      } catch {
+        // Retain the last confirmed route and retry on the next device change.
+        return this.audioOutputState
+      }
+      if (stale()) return this.audioOutputState
+      activeId = defaultDevice?.id ?? ''
+      this.activeWebSinkId = activeId
+    } else if (!activeId || !devices.some((d) => d.id === activeId)) {
+      activeId = defaultDevice?.id ?? devices[0]?.id ?? ''
+    }
+
+    const next: AudioOutputState = {
+      supported: devices.length >= 2 || canPromptSystemPicker,
+      backend,
+      devices,
+      activeId,
+      canPromptSystemPicker,
+    }
+    this.setAudioOutputState(next)
+    return next
+  }
+
+  async refreshAudioOutputs(opts?: {
+    requestBluetoothPermission?: boolean
+  }): Promise<AudioOutputState> {
+    if (this.disposed || this.ending) return this.audioOutputState
+    if (isAndroidTauri()) {
+      const refresh = ++this.audioOutputRefreshGen
+      const state = await listNativeAudioOutputs(opts?.requestBluetoothPermission === true)
+      if (state.supported && refresh === this.audioOutputRefreshGen && !this.disposed && !this.ending) {
+        this.setAudioOutputState(state)
+      }
+      return this.audioOutputState
+    }
+    const backend = this.detectWebAudioBackend()
+    if (backend === 'none') {
+      this.setAudioOutputState(EMPTY_AUDIO_OUTPUT_STATE)
+      return EMPTY_AUDIO_OUTPUT_STATE
+    }
+    return this.refreshWebAudioOutputs(backend)
+  }
+
+  private releaseSink(el: HTMLAudioElement | null, dest: MediaStreamAudioDestinationNode | null) {
+    if (el) {
+      el.pause()
+      el.srcObject = null
+    }
+    dest?.stream.getTracks?.().forEach((track) => track.stop())
+    dest?.disconnect()
+  }
+
+  private teardownSinkElement(): void {
+    this.releaseSink(this.sinkAudioEl, this.sinkDestNode)
+    this.sinkAudioEl = null
+    this.sinkDestNode = null
+  }
+
+  private async applyWebAudioSink(deviceId: string, opGen = this.audioOutputOpGen): Promise<void> {
+    const ctx = this.audioCtx
+    const playbackNode = this.playbackNode
+    if (!ctx || !playbackNode) return
+
+    const sinkId = deviceId === 'default' ? '' : deviceId
+    if (supportsAudioContextSinkId(ctx)) {
+      await (ctx as AudioContext & { setSinkId: (id: string) => Promise<void> }).setSinkId(sinkId)
+      return
+    }
+    if (!supportsMediaElementSinkId()) {
+      throw new Error('Audio output switching is not supported in this browser.')
+    }
+
+    if (sinkId === '') {
+      if (this.sinkDestNode) {
+        playbackNode.disconnect()
+        playbackNode.connect(ctx.destination)
+        this.teardownSinkElement()
+      }
+      return
+    }
+
+    // Stage an unconnected stream. Until both setSinkId and play succeed,
+    // playback stays on the previous route, even on a second headset switch.
+    const dest = ctx.createMediaStreamDestination()
+    const el = document.createElement('audio')
+    try {
+      el.srcObject = dest.stream
+      await el.setSinkId(sinkId)
+      if (this.disposed || this.ending || opGen !== this.audioOutputOpGen) return
+      await el.play()
+      if (this.disposed || this.ending || opGen !== this.audioOutputOpGen) return
+      playbackNode.disconnect()
+      playbackNode.connect(dest)
+      this.teardownSinkElement()
+      this.sinkAudioEl = el
+      this.sinkDestNode = dest
+    } finally {
+      if (this.sinkAudioEl !== el) this.releaseSink(el, dest)
+    }
+  }
+
+  async setAudioOutput(deviceId: string): Promise<AudioOutputState> {
+    if (this.disposed || this.ending) return this.audioOutputState
+    const opGen = ++this.audioOutputOpGen
+    this.audioOutputRefreshGen++
+
+    if (isAndroidTauri()) {
+      const refresh = this.audioOutputRefreshGen
+      const next = await setNativeAudioOutput(deviceId)
+      if (refresh === this.audioOutputRefreshGen && !this.disposed && !this.ending && opGen === this.audioOutputOpGen) {
+        this.setAudioOutputState(next)
+      }
+      return this.audioOutputState
+    }
+
+    const backend = this.detectWebAudioBackend()
+    if (backend === 'none') {
+      throw new Error('Audio output switching is not supported in this browser.')
+    }
+    await this.applyWebAudioSink(deviceId, opGen)
+    if (this.disposed || this.ending || opGen !== this.audioOutputOpGen) {
+      return this.audioOutputState
+    }
+    this.activeWebSinkId = deviceId
+    return this.refreshWebAudioOutputs(backend)
+  }
+
+  async promptWebAudioOutput(): Promise<AudioOutputState> {
+    if (this.disposed || this.ending || !supportsSelectAudioOutput()) {
+      return this.audioOutputState
+    }
+    const picker = (
+      navigator.mediaDevices as MediaDevices & {
+        selectAudioOutput: () => Promise<MediaDeviceInfo>
+      }
+    ).selectAudioOutput.bind(navigator.mediaDevices)
+    let chosen: MediaDeviceInfo
+    try {
+      chosen = await picker()
+    } catch (err) {
+      const name = err instanceof DOMException || err instanceof Error ? err.name : ''
+      if (name === 'AbortError' || name === 'NotAllowedError') {
+        return this.audioOutputState
+      }
+      throw err
+    }
+    if (!chosen?.deviceId) return this.audioOutputState
+    return this.setAudioOutput(chosen.deviceId)
+  }
+
   private cleanupAudio(): void {
     this.clearLegacyPlaybackTimer()
+    this.audioOutputOpGen += 1
+    this.audioOutputRefreshGen++
+    if (
+      this.deviceChangeHandler &&
+      typeof navigator !== 'undefined' &&
+      typeof navigator.mediaDevices?.removeEventListener === 'function'
+    ) {
+      navigator.mediaDevices.removeEventListener('devicechange', this.deviceChangeHandler)
+    }
+    this.deviceChangeHandler = null
+    if (this.androidAudioChangeHandler && typeof window !== 'undefined') {
+      window.removeEventListener('cryo:audio-outputs-changed', this.androidAudioChangeHandler)
+    }
+    this.androidAudioChangeHandler = null
+    this.teardownSinkElement()
+    this.activeWebSinkId = ''
+    if (this.androidAudioPrepared) {
+      this.androidAudioPrepared = false
+      void resetNativeAudioOutput()
+    }
+    this.audioOutputState = EMPTY_AUDIO_OUTPUT_STATE
     this.sessionReady = false
     this.playbackActive = false
     this.audioStreamOpen = false
