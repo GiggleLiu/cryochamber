@@ -17,6 +17,8 @@ Call your project from a phone or laptop to walk through code, logs, and recent 
 
 ## Quick start
 
+Cryochamber runs through **Cryohub** (`cryohub`), a single self-hosted background server you run once per user on your workstation or dev machine. Each project you add becomes a **chamber** with its own workspace, coding agent, TODO schedule, messages, and voice room. Backed by an embedded SQLite WAL database (`~/.cryo/cryohub.db`), `cryohub` supervises every chamber in-process and serves the **Agent Console** web UI straight from the same binary. Nothing else is needed on the host.
+
 > **Platform support.** The `cryohub` server runs on macOS and Linux. Windows is not supported for hosting because the daemon relies on Unix domain sockets, POSIX signals, and launchd or systemd services (see issue #27). On the client side, any modern web browser on Windows, macOS, Linux, Android, or iOS can open the Agent Console, and native apps are available for Android and macOS.
 
 **Let your AI agent set up Cryohub.** Paste this one-liner into Claude Code, Codex, OpenCode, or another coding agent on your host machine:
@@ -52,15 +54,13 @@ cryohub ch ls
 cryohub ch send my-chamber "Run the overnight benchmark suite"
 ```
 
-Cryohub runs once per user as a single process backed by an embedded SQLite WAL database (`~/.cryo/cryohub.db`). It supervises every chamber in-process and serves the embedded Agent Console for voice rooms, chat, attachments, TODOs, visitor feedback, `AGENTS.md` instructions, diagnostics, and lifecycle controls. Nothing else is needed on the host.
-
 - Documentation: <https://giggleliu.github.io/cryochamber/>
 - CLI reference: <https://giggleliu.github.io/cryochamber/reference/cli.html>
 - 中文文档: <https://giggleliu.github.io/cryochamber/zh/>
 
 ## Agent Console, voice rooms, and native app
 
-`cryohub` serves the Agent Console directly in a browser, as a phone PWA on Android and iOS, or inside the native Cryochamber app (Android APK on [GitHub Releases](https://github.com/GiggleLiu/cryochamber/releases), plus macOS builds).
+`cryohub` serves the Agent Console directly in a browser, as a phone PWA on Android and iOS, or inside the native Cryochamber app (Android APK on [GitHub Releases](https://github.com/GiggleLiu/cryochamber/releases), plus macOS builds). Use it to manage chambers, live voice rooms, chat, attachments, TODOs, visitor feedback, `AGENTS.md` instructions, and diagnostics.
 
 - **Voice-first rooms.** Switch between live 1-on-1 voice calls (Doubao-Seed-Realtime or Qwen-Omni-Realtime via `cryohub-voice.toml`) and text chat from one bottom dock. The voice assistant has read-only access to the attached codebase and web search, queues immediate or scheduled work for the coding agent via `add_todo`, and posts a Call Summary with new TODOs back to the room when Owner or Collaborator calls end.
 - **Agent-initiated calls (`cryo-agent call`).** When a worker agent hits a blocker or needs a decision, it rings you directly in an open browser, via Web Push in a browser or iOS PWA, in the macOS app, or via native background call ringing on Android even while minimized or locked. Unanswered rings leave a missed-call summary in the room.
