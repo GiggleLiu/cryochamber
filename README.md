@@ -7,88 +7,51 @@
   <img src="docs/logo/logo.svg" alt="cryochamber logo" width="500">
 </p>
 
-**Cryochamber** is a hibernation chamber for AI agents (Claude, OpenCode, Codex, Pi, Kimi Code, Antigravity). It hibernates an AI agent between sessions and wakes it at the right time, not on a fixed schedule. The agent reads its plan, completes a task, and decides when to wake next. Cryochamber empowers AI agents to run tasks that span days, weeks, or even years, like interstellar travelers in stasis.
+**Cryochamber** lets you introduce a project or onboard a collaborator in 10 minutes. Share a link, and anyone can call a voice agent that knows your codebase while a hibernating coding agent handles the real work.
 
-The goal is to automate long-running activities that are too irregular for cron. A conference deadline slips because submissions are low. A space probe's next burn window depends on orbital mechanics. A code review depends on when the author pushes fixes. Cryochamber lets an AI agent reason about *when* to wake and *what* to do next, with a persistent daemon that manages the lifecycle.
+- **Introduce a project in 10 minutes.** Send a browser link instead of booking a walkthrough. Guests call the voice agent to ask about your code and results, then leave feedback with zero setup while your other projects stay private.
+- **Onboard a collaborator in 10 minutes.** Send a Collaborator link so a teammate can talk through the repo, see shared chat and TODOs, and queue tasks for the coding agent right away.
+- **Keep work moving while you are away.** Your coding agent (Pi, Claude, Codex, OpenCode, Kimi Code, or Antigravity) sleeps at zero cost between runs, wakes on its own schedule, messages, or file changes, and rings your phone when a job needs a decision.
 
 <p align="center">
-  <img src="https://github.com/user-attachments/assets/7be712b2-f704-4a39-a2a0-b0e70ae05109" alt="Cryochamber cartoon explaining make a plan, hibernate, wake at the right time, and choose the next wake" width="900">
+  <img src="https://github.com/user-attachments/assets/0f07093f-4a54-443e-8886-7bcdde97a451" alt="Cryochamber illustration titled 'Share a project. Call an agent.' showing a guest sharing a project folder at the window, a developer on the phone with a voice assistant over an open blueprint, a hard-hat worker robot carrying a task clipboard to the workbench, and a hibernating robot asleep in a frosted cryochamber" width="900">
 </p>
 
 ## Quick start
 
-> **Platform support:** macOS and Linux only. Windows is not supported — the daemon relies on Unix domain sockets, POSIX signals, and launchd/systemd services (see issue #27).
+Cryochamber runs through **Cryohub** (`cryohub`), a single self-hosted server on your macOS or Linux machine. Each project you add becomes a **chamber** with its own workspace, coding agent, schedule, chat, and voice room. On the client side, anyone can open the built-in **Agent Console** in any modern browser (Windows, macOS, Linux, Android, or iOS), install it as a phone web app, or use the native Android and macOS apps.
 
-**Let your AI agent set up Cryohub** — paste this one-liner into Claude Code, Codex, OpenCode, or another coding agent on your host machine:
+> **Platform support.** Hosting `cryohub` requires macOS or Linux (Windows hosting is not supported yet; see issue #27). Clients work in any modern browser on any OS.
+
+**Let your coding agent set it up.** Paste this into Claude Code, Codex, OpenCode, Pi, or another coding agent on your host machine:
 
 ```text
 Follow https://giggleliu.github.io/cryochamber/guide/getting-started.html to install Cryochamber and set up Cryohub on this machine (ask me before choosing my worker/voice agent, entering secrets, or enabling remote HTTPS).
 ```
 
-Or install Cryochamber manually (CLI + embedded Agent Console — no Rust toolchain required):
+Or install manually and run guided setup (see the [getting started guide](https://giggleliu.github.io/cryochamber/guide/getting-started.html) for agent setup and options):
 
 ```bash
 (set -o pipefail; curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -LsSf https://giggleliu.github.io/cryochamber/install.sh | sh) \
-  && export PATH="${CRYO_INSTALL_DIR:-$HOME/.local/bin}:$PATH"   # add to ~/.zshrc or ~/.bashrc if not already on PATH
+  && export PATH="${CRYO_INSTALL_DIR:-$HOME/.local/bin}:$PATH" \
+  && cryohub setup
 ```
 
-*(Or install from crates.io with `cargo install cryochamber`.)*
+Open the URL or scan the QR code `cryohub setup` prints, then add your first project. Token login is enabled by default.
 
-Install and authenticate a **worker coding agent** before running chambers (`pi` is the built-in default; `claude`, `opencode`, `codex`, `kimi`, and `agy` are also built in). Then run guided setup to choose your default worker agent, optionally configure the **voice front-desk agent** (`cryohub-voice.toml`), start Cryohub, and optionally enable Tailscale private HTTPS + a phone QR code:
+- Documentation: <https://giggleliu.github.io/cryochamber/>
+- Self-hosting & remote access: <https://giggleliu.github.io/cryochamber/deploy/self-hosting.html>
+- Apps & browser: <https://giggleliu.github.io/cryochamber/deploy/apps.html>
+- 中文文档: <https://giggleliu.github.io/cryochamber/zh/>
 
-```bash
-cryohub setup
-```
+## What you get
 
-*(Or run `cryohub start` directly to install the service without prompts. See [worker & voice agent setup](https://giggleliu.github.io/cryochamber/guide/getting-started.html#set-up-an-agent-runner) for details.)*
+- **Live voice front desk.** Call any project from your browser or phone to talk through code, plots, and results without interrupting running jobs, queue work for the coding agent, and get a call summary when you hang up.
+- **Agent-initiated calls.** When a coding agent hits a blocker or needs a decision, it rings your browser, phone, or macOS app directly and leaves a missed-call summary if you cannot pick up.
+- **Scoped project sharing.** Share one chamber and revoke access anytime. Discuss links give guests a private voice Q&A and feedback room without internal dev chat. Collaborator links join the shared chat, voice calls, TODOs, and task queue.
+- **Hibernating coding agents.** Works with Pi, Claude, Codex, OpenCode, Kimi Code, Antigravity, or any custom CLI agent. Workers sleep at zero token cost between runs, wake on schedule, messages, or watched folders, and retry crashed tasks automatically.
+- **Browser and native apps.** Open your hub from any browser, install it on your phone, or use the multi-hub native app (Android APK on [GitHub Releases](https://github.com/GiggleLiu/cryochamber/releases), plus macOS builds) with background call ringing on Android.
 
-Open the URL it shows (or scan the QR code when remote HTTPS is configured) — bearer auth is on by default. If you ever opt out with `--no-public`, remove the reverse-proxy route first (e.g. `tailscale serve --https=443 off`, or `tailscale serve reset` to clear all Serve routes) and remove remote `public_hosts` so an unauthenticated hub is never exposed remotely.
+## Contributing & license
 
-You can create and manage chambers from the Agent Console, or from the terminal with `cryohub ch` (`cryohub chamber`):
-
-```bash
-cryohub ch create my-chamber --attach ~/code/my-project --agent claude
-cryohub ch ls
-cryohub ch send my-chamber "Run the overnight benchmark suite"
-```
-
-Cryohub runs once per user as a single process with an embedded SQLite WAL database (`~/.cryo/cryohub.db`), supervises every chamber in-process, and serves the **Agent Console** — a voice-first mobile and desktop UI for live voice rooms, messages, attachments, TODOs, visitor feedback, standing instructions (`AGENTS.md`), diagnostics, and lifecycle controls. It is embedded in the `cryohub` binary; there is nothing else to install.
-
-→ **Documentation:** <https://giggleliu.github.io/cryochamber/>  
-→ **CLI reference:** <https://giggleliu.github.io/cryochamber/reference/cli.html>  
-→ **中文文档:** <https://giggleliu.github.io/cryochamber/zh/>
-
-## Agent Console, Voice Rooms & Native App
-
-The Agent Console is what `cryohub` serves — usable directly in a browser, installed as a phone PWA (Android + iOS), or wrapped in the native **Cryochamber app** (Android APK on [GitHub Releases](https://github.com/GiggleLiu/cryochamber/releases), plus macOS builds).
-
-- **Voice-first rooms**: switch between live 1-on-1 voice calls (Doubao-Seed-Realtime or Qwen-Omni-Realtime via `cryohub-voice.toml`) and text chat from a single bottom dock. The voice assistant acts as a live front desk with read-only access to the chamber, linked `project_dirs`, Git status, and web search, can record follow-up TODOs (`add_todo`) or hand heavy engineering tasks to the chamber agent (`delegate_to_agent`), and posts a shared call summary with **New TODOs** back to the room stream (or tap **No summary** mid-call for an off-the-record discussion).
-- **Agent-initiated calls (`cryo-agent call`)**: when a chamber agent gets blocked or needs a fast decision, it can ring you directly. Receive rings in an open browser, via **Web Push** in a browser/iOS PWA, or via native **background call ringing** in the Android app (even while minimized or locked), with automatic missed-call text summaries if you cannot pick up.
-- **Scoped invites**: share a single chamber with a **Discuss** (read-only voice/chat) or **Collaborate** (voice + agent actions) invite link, and revoke access instantly.
-- **Multi-hub native app**: hold multiple owner and invite links across hubs, pin self-signed TLS certificates, store tokens in OS-protected storage (Android Keystore / macOS Keychain), and receive native background call rings on Android — see [Apps & browser](https://giggleliu.github.io/cryochamber/deploy/apps.html).
-
-To reach your hub beyond loopback, put a TLS reverse proxy (such as Caddy) in front — auth is already enforced:
-
-```bash
-cryohub start           # on first run, prints the owner token only in an interactive terminal
-cryohub token owner     # displays it any time (required when stdout is redirected/piped)
-```
-
-Public mode puts every `/api` route behind a bearer token; the console's own pages stay public because they are the login screen. Sign-in, Voice Rooms, agent-initiated calls, invites, PWA install, and Tailscale / Caddy deployment are covered in the [documentation](https://giggleliu.github.io/cryochamber/deploy/self-hosting.html); developer notes live in [`console/README.md`](console/README.md).
-
-## Features
-
-- **Agent-guided hibernation**: the agent decides when to wake next instead of running on a fixed cron schedule.
-- **Voice Rooms & agent-initiated calls**: talk live to your chamber with a voice-first mobile dock, let agents ring you with `cryo-agent call`, and get background ringing plus missed-call summaries.
-- **Single-process SQLite hub & crash recovery**: `cryohub start` installs one global launchd/systemd user service that supervises all chambers in-process, stores messages/TODOs/feedback/calls/tokens atomically in `~/.cryo/cryohub.db` (WAL), automatically migrates stopped v0.4 chambers on first boot (stop legacy daemons with `cryo cancel` before upgrading binaries), and reschedules failed TODO sessions with exponential backoff.
-- **External folder watching**: optionally attach `--watch <dir>` (`watch_dirs`) to wake a chamber when an external directory changes.
-- **Configurable agents**: `pi`, `claude`, `opencode`, `codex`, `kimi`, and `agy` (Antigravity CLI) are supported out of the box, or pass any custom command. Create chambers locally or by cloning a Git repository straight from the Console.
-- **Remote access**: manage chambers from the embedded Agent Console or the native Android/macOS app.
-
-## Development
-
-For source changes, run `make check` for Rust and Console checks, then `cd console && npm run e2e` for browser tests (requires `npx playwright install chromium` once). Native shell checks use `make app-check` and the platform dependencies described in [app/README.md](app/README.md).
-
-## License
-
-[MIT](LICENSE)
+For development and release checks, see [CONTRIBUTING.md](CONTRIBUTING.md). Licensed under [MIT](LICENSE).
