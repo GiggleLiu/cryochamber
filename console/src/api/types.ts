@@ -1,10 +1,19 @@
 export type InviteAccess = 'visitor' | 'collaborator'
 export type AccessLevel = 'owner' | InviteAccess
 
+export interface VoiceAgentInfo {
+  id: string
+  name: string
+  provider: string
+  languages: string[]
+  default?: boolean
+}
+
 export interface HubCapabilities {
   visitor_isolated?: boolean
   collaborator_todos?: boolean
   visitor_call_history?: boolean
+  voice_agent_switching?: boolean
 }
 
 export interface CallSummaryMeta {
@@ -119,6 +128,8 @@ export class ApiError extends Error {
     message: string,
     /** True only when the hub's response body carried the words in `message`. */
     public readonly hubSaid: boolean = false,
+    /** Parsed JSON error payload when the hub returned structured metadata (e.g. `voice_agents`). */
+    public readonly body?: unknown,
   ) {
     super(message)
     this.name = 'ApiError'

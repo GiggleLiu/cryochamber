@@ -46,7 +46,7 @@ use crate::hub::v2::{
     stage_git_clone, todo_record_to_wire, write_instructions_file, V2Runtime,
 };
 use crate::hub::voice::push::validate_push_endpoint;
-use crate::hub::voice::{MintTicketError, VOICE_TICKET_TTL};
+use crate::hub::voice::{MintTicketError, ResolveVoiceError, VOICE_TICKET_TTL};
 use crate::supervisor::format::unanswered_call_notice_body;
 use crate::supervisor::{CreateChamberInput, HubEvent, V2_ATTACHMENTS_DIR};
 
@@ -1290,6 +1290,8 @@ struct VoiceTicketBody {
     call_request_id: Option<String>,
     #[serde(default)]
     callback: bool,
+    #[serde(default)]
+    agent_id: Option<String>,
 }
 
 /// `POST /api/chambers/{id}/voice/ticket`
@@ -1336,12 +1338,37 @@ pub async fn post_voice_ticket(
             .unwrap_or_else(|| "human".into()),
     };
     let bearer_str = bearer.map(|Extension(BearerToken(t))| t);
-    let max_secs = app
-        .voice
-        .load_config()
-        .ok()
-        .flatten()
-        .and_then(|cfg| cfg.max_call_secs_for_role(&resolved_role));
+    let requested_agent_id = parsed_body
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let selection = match app.voice.resolve_selection(requested_agent_id) {
+        Ok(sel) => sel,
+        Err(ResolveVoiceError::UnknownAgent {
+            requested,
+            available,
+        }) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": format!("Unknown voice agent '{requested}'."),
+                    "voice_agents": available,
+                })),
+            )
+                .into_response();
+        }
+        Err(ResolveVoiceError::NotConfigured(err)) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "error": format!("Voice is not configured on this hub: {err}"),
+                })),
+            )
+                .into_response();
+        }
+    };
+    let max_secs = selection.config.max_call_secs_for_role(&resolved_role);
 
     if let Err(err) = app.voice.check_can_mint(&resolved_role, auth_role.as_ref()) {
         return mint_err_response(err);
@@ -1384,7 +1411,7 @@ pub async fn post_voice_ticket(
     };
 
     let gen_str = chamber.generation.to_string();
-    let minted = app.voice.mint_ticket_with_leased_request(
+    let minted = app.voice.mint_ticket_with_leased_request_and_agent(
         chamber.id.clone(),
         chamber.dir_path.clone(),
         None,
@@ -1395,6 +1422,7 @@ pub async fn post_voice_ticket(
         bearer_str,
         reserved_request.clone(),
         None,
+        Some(selection.agent.id.clone()),
     );
     match minted {
         Ok(ticket) => {
@@ -1484,6 +1512,8 @@ pub async fn post_voice_ticket(
                     "access": access,
                     "can_act": resolved_role.can_act(),
                     "max_secs": max_secs,
+                    "agent": selection.agent,
+                    "voice_agents": selection.all_agents,
                 })),
             )
                 .into_response()

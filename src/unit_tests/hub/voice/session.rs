@@ -22,28 +22,33 @@ fn sample_record() -> CallRecord {
 
 #[test]
 fn voice_instructions_and_greeting_differentiate_owner_and_guest() {
-    let owner_inst = build_voice_instructions("fugu", "human", true, true, "BRIEF", None);
+    let owner_inst =
+        build_voice_instructions("fugu", "human", true, true, "BRIEF", None, &[], None);
     assert!(owner_inst.contains("add_todo"));
     assert!(owner_inst.contains("cryo-agent call"));
     assert!(owner_inst.contains("Front Desk vs Background Engineer"));
     assert!(owner_inst.contains("NEVER say you queued"));
     assert!(owner_inst.contains("never search a bare short project name like \"fugu\""));
 
-    let collab_inst = build_voice_instructions("fugu", "alice", false, true, "BRIEF", None);
+    let collab_inst =
+        build_voice_instructions("fugu", "alice", false, true, "BRIEF", None, &[], None);
     assert!(collab_inst.contains("add_todo"));
     assert!(collab_inst.contains("NEVER say you queued"));
     assert!(!collab_inst.contains("cryo-agent call"));
     assert!(collab_inst.contains("never search a bare short project name like \"fugu\""));
 
-    let visitor_inst = build_voice_instructions("fugu", "bob", false, false, "BRIEF", None);
+    let visitor_inst =
+        build_voice_instructions("fugu", "bob", false, false, "BRIEF", None, &[], None);
     assert!(visitor_inst.contains("read-only discuss link"));
     assert!(!visitor_inst.contains("cryo-agent call"));
 
-    let owner_greeting = build_voice_greeting(&Default::default(), "fugu", true, None).unwrap();
+    let owner_greeting =
+        build_voice_greeting(&Default::default(), &[], "fugu", true, None).unwrap();
     assert!(owner_greeting.contains("fugu 房间"));
     assert!(!owner_greeting.contains("想了解哪部分技术细节"));
 
-    let guest_greeting = build_voice_greeting(&Default::default(), "fugu", false, None).unwrap();
+    let guest_greeting =
+        build_voice_greeting(&Default::default(), &[], "fugu", false, None).unwrap();
     assert!(guest_greeting.contains("想了解哪部分技术细节"));
 }
 
@@ -59,9 +64,9 @@ fn opening_templates_keep_call_scopes_separate_and_do_not_expand_data() {
     )
     .unwrap();
     let opening = &cfg.opening;
-    assert_eq!(build_voice_greeting(opening, "fugu", true, None), None);
+    assert_eq!(build_voice_greeting(opening, &[], "fugu", true, None), None);
     assert_eq!(
-        build_voice_greeting(opening, "fugu", false, None).unwrap(),
+        build_voice_greeting(opening, &[], "fugu", false, None).unwrap(),
         "Welcome to fugu!"
     );
     let req = serde_json::from_value(serde_json::json!({
@@ -70,7 +75,7 @@ fn opening_templates_keep_call_scopes_separate_and_do_not_expand_data() {
     }))
     .unwrap();
     assert_eq!(
-        build_voice_greeting(opening, "{subject}", true, Some(&req)).unwrap(),
+        build_voice_greeting(opening, &[], "{subject}", true, Some(&req)).unwrap(),
         "{subject} / {brief} / 你好 {chamber}"
     );
 
@@ -79,17 +84,118 @@ fn opening_templates_keep_call_scopes_separate_and_do_not_expand_data() {
     overrides.guest = Some("Hello {chamber} {unknown}!".into());
     overrides.outbound = Some(String::new());
     assert_eq!(
-        build_voice_greeting(&overrides, "fugu", true, None).unwrap(),
+        build_voice_greeting(&overrides, &[], "fugu", true, None).unwrap(),
         "Welcome to fugu!"
     );
     assert_eq!(
-        build_voice_greeting(&overrides, "fugu", false, None).unwrap(),
+        build_voice_greeting(&overrides, &[], "fugu", false, None).unwrap(),
         "Hello fugu {unknown}!"
     );
     assert_eq!(
-        build_voice_greeting(&overrides, "fugu", true, Some(&req)),
+        build_voice_greeting(&overrides, &[], "fugu", true, Some(&req)),
         None
     );
+}
+
+#[test]
+fn language_aware_greetings_and_mid_call_switch_instructions() {
+    let en_langs = vec!["en".to_string()];
+    let zh_en_langs = vec!["zh".to_string(), "en".to_string()];
+
+    // English voice agent uses natural English default openings when unconfigured.
+    let en_owner = build_voice_greeting(&Default::default(), &en_langs, "alpha", true, None)
+        .expect("english owner greeting");
+    assert!(en_owner.contains("alpha room"));
+    assert!(!en_owner.contains("你好"));
+
+    let en_guest = build_voice_greeting(&Default::default(), &en_langs, "alpha", false, None)
+        .expect("english guest greeting");
+    assert!(en_guest.contains("voice assistant for alpha"));
+
+    // Chinese-primary bilingual agent preserves Chinese default opening.
+    let zh_owner = build_voice_greeting(&Default::default(), &zh_en_langs, "alpha", true, None)
+        .expect("chinese owner greeting");
+    assert!(zh_owner.contains("你好"));
+
+    // Per-agent opening overrides top-level opening while inheriting unset slots.
+    let base = crate::hub::voice::config::OpeningConfig {
+        inbound: Some("Base inbound {chamber}".into()),
+        outbound: Some("Base outbound {subject}".into()),
+        ..Default::default()
+    };
+    let agent = crate::hub::voice::config::OpeningConfig {
+        owner: Some("".into()),
+        ..Default::default()
+    };
+    let merged = agent.merged_over(&base);
+    assert_eq!(
+        build_voice_greeting(&merged, &en_langs, "alpha", true, None),
+        None
+    );
+    assert_eq!(
+        build_voice_greeting(&merged, &en_langs, "alpha", false, None).as_deref(),
+        Some("Base inbound alpha")
+    );
+
+    // Instructions include configured language guidance and prior mid-call turns.
+    let switched_inst = build_voice_instructions(
+        "alpha",
+        "human",
+        true,
+        true,
+        "BRIEF",
+        None,
+        &en_langs,
+        Some("human: Let's discuss tests\nAgent: Sure, checking Cargo.toml."),
+    );
+    assert!(switched_inst.contains("Configured voice agent language(s): en"));
+    assert!(switched_inst.contains("EARLIER IN THIS CALL (VOICE AGENT SWITCHED)"));
+    assert!(switched_inst.contains("Let's discuss tests"));
+}
+
+#[test]
+fn format_prior_call_context_retains_newest_turns_and_committed_actions() {
+    let now = Local::now().naive_local();
+    let mut turns = Vec::new();
+    for i in 0..12 {
+        turns.push(TranscriptTurn {
+            speaker: if i % 2 == 0 {
+                "human".into()
+            } else {
+                "Agent".into()
+            },
+            text: format!("turn-{i:02}: {}", "x".repeat(480)),
+            timestamp: now,
+        });
+    }
+    turns.push(TranscriptTurn {
+        speaker: "human".into(),
+        text: "LATEST_CALLER_QUESTION_BEFORE_SWITCH".into(),
+        timestamp: now,
+    });
+    let actions =
+        vec!["[add_todo]: TODO #7 (now) — Added TODO #7 and woke the chamber agent.".to_string()];
+
+    let ctx = format_prior_call_context(&turns, &actions).expect("context");
+    assert!(ctx.chars().count() <= MAX_SWITCH_CONTEXT_CHARS);
+    assert!(
+        ctx.contains("LATEST_CALLER_QUESTION_BEFORE_SWITCH"),
+        "truncation must retain the newest turn right before switching"
+    );
+    assert!(
+        !ctx.contains("turn-00:"),
+        "oldest turns must be dropped first when exceeding budget"
+    );
+    assert!(
+        ctx.contains("TODO #7"),
+        "committed mutating actions must be preserved in handoff context"
+    );
+    // Remaining turns stay in chronological order (older retained turn precedes newest turn).
+    let idx_prev = ctx.find("turn-11:").expect("turn-11 retained");
+    let idx_latest = ctx
+        .find("LATEST_CALLER_QUESTION_BEFORE_SWITCH")
+        .expect("latest retained");
+    assert!(idx_prev < idx_latest);
 }
 
 #[test]

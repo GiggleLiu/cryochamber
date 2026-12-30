@@ -35,20 +35,56 @@ pub(super) fn build_outbound_call_brief(
     out
 }
 
+pub(super) fn prefers_english_defaults(languages: &[String]) -> bool {
+    for tag in languages {
+        let primary = tag
+            .split(['-', '_'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if primary == "en" {
+            return true;
+        }
+        if primary == "zh" {
+            return false;
+        }
+    }
+    false
+}
+
 pub(super) fn build_voice_greeting(
     opening: &crate::hub::voice::config::OpeningConfig,
+    languages: &[String],
     chamber_name: &str,
     is_owner: bool,
     call_request: Option<&crate::call_request::CallRequest>,
 ) -> Option<String> {
+    let english = prefers_english_defaults(languages);
     let template = match call_request {
-        Some(_) => opening.outbound.as_deref().unwrap_or(
+        Some(_) => opening.outbound.as_deref().unwrap_or(if english {
+            "Hi, I'm the voice assistant for {chamber}, calling to sync with you on \"{subject}\": {brief}"
+        } else {
             "你好，我是 {chamber} 项目的语音助手，这次主动致电是想和你同步一下「{subject}」：{brief}"
-        ),
-        None if is_owner => opening.owner.as_deref().or(opening.inbound.as_deref())
-            .unwrap_or("你好，这里是 {chamber} 房间，有什么想聊或者需要后台处理的？"),
-        None => opening.guest.as_deref().or(opening.inbound.as_deref())
-            .unwrap_or("你好，我是 {chamber} 项目的语音助手，想了解哪部分技术细节可以直接问我。"),
+        }),
+        None if is_owner => opening
+            .owner
+            .as_deref()
+            .or(opening.inbound.as_deref())
+            .unwrap_or(if english {
+                "Hi, this is the {chamber} room. What would you like to discuss or hand off?"
+            } else {
+                "你好，这里是 {chamber} 房间，有什么想聊或者需要后台处理的？"
+            }),
+        None => opening
+            .guest
+            .as_deref()
+            .or(opening.inbound.as_deref())
+            .unwrap_or(if english {
+                "Hi, I'm the voice assistant for {chamber}. Feel free to ask about any technical details."
+            } else {
+                "你好，我是 {chamber} 项目的语音助手，想了解哪部分技术细节可以直接问我。"
+            }),
     };
 
     // Substitute only in the configured template. Braces in names and call
@@ -74,6 +110,7 @@ pub(super) fn build_voice_greeting(
     (!line.trim().is_empty()).then_some(line)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_voice_instructions(
     chamber_name: &str,
     caller_name: &str,
@@ -81,6 +118,8 @@ pub(super) fn build_voice_instructions(
     can_act: bool,
     hot_brief: &str,
     outbound_brief: Option<&str>,
+    languages: &[String],
+    prior_call_turns: Option<&str>,
 ) -> String {
     let role_line = if is_owner {
         format!(
@@ -89,6 +128,16 @@ pub(super) fn build_voice_instructions(
     } else {
         format!(
             "You are the live technical voice engineer for the \"{chamber_name}\" project room, speaking on a voice call with {caller_name}."
+        )
+    };
+
+    let language_rule = if languages.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n- Configured voice agent language(s): {}. Default to speaking in {} unless the caller speaks another language.",
+            languages.join(", "),
+            languages[0]
         )
     };
 
@@ -117,6 +166,15 @@ pub(super) fn build_voice_instructions(
         None => String::new(),
     };
 
+    let prior_section = match prior_call_turns.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(turns) => format!(
+            "\n\n--- EARLIER IN THIS CALL (VOICE AGENT SWITCHED) ---\n\
+             The caller switched to you mid-call. Continue the conversation seamlessly without repeating an opening greeting:\n\
+             {turns}"
+        ),
+        None => String::new(),
+    };
+
     let local_tools_hint = if can_act {
         "(`read_chamber_context`, `list_project_files`, `search_project`, `read_project_file` — which also reads chat attachments and chamber-generated files listed under Chamber Workspace & Chat Files or linked via `/api/chambers/.../files/...`)"
     } else {
@@ -126,13 +184,13 @@ pub(super) fn build_voice_instructions(
     format!(
         "{role_line}\n\
          Style:\n\
-         - Speak naturally, concisely, and conversationally — like a sharp teammate on a real phone call. Match the caller's language (Chinese, English, or mixed).\n\
+         - Speak naturally, concisely, and conversationally — like a sharp teammate on a real phone call. Match the caller's language (Chinese, English, or mixed).{language_rule}\n\
          - Answer architecture, repository status, and high-level questions immediately from the Project Brief below (including its Git Snapshot) without wasting time on unnecessary tool calls.\n\
          - For questions about THIS project's code, symbols, git status, or chamber state, ALWAYS check the Project Brief and local tools {local_tools_hint} first rather than guessing or searching the web.\n\
          - Only call `web_search` for external libraries, papers, benchmarks, recent external releases, or facts genuinely outside the local repository. If you ever search the web about this project, ALWAYS disambiguate the query with its repository or domain from the Project Brief — never search a bare short project name like \"{chamber_name}\" alone, which can collide with unrelated projects.\n\
          - When explaining a non-trivial code flow, file excerpt, or comparison, use `show_card` so the caller can see the exact snippet or diagram on their phone screen while you talk.\n\
          {action_rule}\n\
-         - Never read long code blocks verbatim aloud; summarize the key logic verbally and put the snippet on screen with `show_card` or `read_project_file`.{outbound_section}\n\n\
+         - Never read long code blocks verbatim aloud; summarize the key logic verbally and put the snippet on screen with `show_card` or `read_project_file`.{outbound_section}{prior_section}\n\n\
          --- PROJECT BRIEF ---\n\
          {hot_brief}"
     )

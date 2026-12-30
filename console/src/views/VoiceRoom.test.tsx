@@ -19,7 +19,7 @@ import { enableWebPush, getActiveWebPushSubscription } from '../lib/webPush'
 import { makeHubAccount, MemoryHubsBackend } from '../store/hubs'
 import { HubClient, type ChamberStatus } from '../api/hubClient'
 import { useAppStore, resetAppStore } from '../store/appStore'
-import type { Chamber, ChamberMessage, Credentials } from '../api/types'
+import { ApiError, type Chamber, type ChamberMessage, type Credentials } from '../api/types'
 
 vi.mock('qrcode', () => ({ default: { toCanvas: vi.fn(async () => {}) } }))
 
@@ -2884,5 +2884,398 @@ describe('CallOverlay audio output switching', () => {
     expect(await screen.findByRole('button', { name: 'Switch to speaker' })).toHaveAttribute('aria-pressed', 'false')
     expect(invoke).toHaveBeenCalledWith('list_audio_outputs', { requestBluetoothPermission: false })
     expect(invoke.mock.calls.filter(([cmd]) => cmd === 'set_audio_output')).toHaveLength(1)
+  })
+})
+
+describe('Multi-voice-agent language matching & switching', () => {
+  const polyglotAgents = [
+    {
+      id: 'doubao-zh',
+      name: 'Doubao',
+      provider: 'doubao-seed-realtime',
+      languages: ['zh'],
+      default: true,
+    },
+    {
+      id: 'qwen-en',
+      name: 'Jennifer',
+      provider: 'qwen-omni-realtime',
+      languages: ['en'],
+      default: false,
+    },
+  ]
+
+  test('ConversationView auto-picks language-matched voice agent and lets caller switch before calling', async () => {
+    const langSpy = vi.spyOn(navigator, 'languages', 'get').mockReturnValue(['en-US'])
+    try {
+      const client = fakeClient({
+        getMessages: vi.fn(async () => []),
+        getMessagePage: vi.fn(async () => ({ messages: [], next: null })),
+      })
+      useAppStore.setState({
+        creds: ownerCreds,
+        selfName: ownerCreds.name,
+        hubRole: 'owner',
+        hubAccess: 'owner',
+        voiceEnabled: true,
+        voiceAgents: polyglotAgents,
+        client,
+        chambers: [makeChamber()],
+        messagesByChamber: { 'cham-a': [] },
+        loadedChambers: ['cham-a'],
+      })
+
+      render(<ConversationView chamberId="cham-a" />)
+
+      // Browser is en-US so the voice dock automatically displays Jennifer.
+      const dockAgentBtn = screen.getByRole('button', { name: 'Voice agent: Jennifer' })
+      expect(dockAgentBtn).toHaveTextContent('Jennifer')
+
+      await userEvent.click(dockAgentBtn)
+      const sheet = screen.getByRole('dialog', { name: 'Voice agent' })
+      expect(within(sheet).getByRole('radio', { name: /Auto \(match language\)/ })).toHaveAttribute(
+        'aria-checked',
+        'true',
+      )
+
+      // Switch explicitly to Doubao before dialing.
+      await userEvent.click(within(sheet).getByRole('radio', { name: /Doubao/ }))
+      expect(useAppStore.getState().voiceAgentPrefByHub['']).toBe('doubao-zh')
+      expect(screen.getByRole('button', { name: 'Voice agent: Doubao' })).toBeInTheDocument()
+    } finally {
+      langSpy.mockRestore()
+    }
+  })
+
+  test('CallOverlay passes language-matched agentId to createVoiceTicket and switches live mid-call without resetting timer', async () => {
+    const langSpy = vi.spyOn(navigator, 'languages', 'get').mockReturnValue(['en-US'])
+    let capturedCallbacks: ConstructorParameters<typeof VoiceSession>[0] | null = null
+    const startSpy = vi
+      .spyOn(VoiceSession.prototype, 'start')
+      .mockImplementation(async function (this: VoiceSession, resolveWsUrl) {
+        capturedCallbacks = (
+          this as unknown as { cb: ConstructorParameters<typeof VoiceSession>[0] }
+        ).cb
+        if (typeof resolveWsUrl === 'function') await resolveWsUrl()
+      })
+    const isConnectedSpy = vi.spyOn(VoiceSession.prototype, 'isConnected').mockReturnValue(true)
+    const switchAgentSpy = vi.spyOn(VoiceSession.prototype, 'switchAgent').mockReturnValue(true)
+    const disposeSpy = vi.spyOn(VoiceSession.prototype, 'dispose').mockImplementation(() => {})
+
+    try {
+      const createVoiceTicket = vi.fn(async () => ({
+        ticket: 't',
+        expires_in: 30,
+        ws_path: '/api/chambers/cham-a/voice?ticket=t',
+        access: 'owner' as const,
+        can_act: true,
+        max_secs: null,
+        agent: polyglotAgents[1],
+        voice_agents: polyglotAgents,
+      }))
+      const client = fakeClient({ createVoiceTicket })
+      useAppStore.setState({
+        creds: ownerCreds,
+        selfName: ownerCreds.name,
+        hubRole: 'owner',
+        hubAccess: 'owner',
+        voiceEnabled: true,
+        voiceAgents: polyglotAgents,
+        client,
+        chambers: [makeChamber()],
+      })
+
+      render(<CallOverlay chamberId="cham-a" />)
+
+      await waitFor(() =>
+        expect(createVoiceTicket).toHaveBeenCalledWith('cham-a', { agentId: 'qwen-en' }),
+      )
+
+      act(() => {
+        capturedCallbacks?.onReady({
+          callId: 'c1',
+          canAct: true,
+          recorded: true,
+          maxSecs: null,
+          provider: 'qwen-omni-realtime',
+          agent: polyglotAgents[1],
+          voiceAgents: polyglotAgents,
+        })
+        capturedCallbacks?.onPhase('listening')
+      })
+
+      // Open in-call voice agent switcher drawer and pick Doubao live mid-call.
+      const agentBtn = screen.getByRole('button', { name: 'Switch voice agent (current: Jennifer)' })
+      await userEvent.click(agentBtn)
+      const drawer = screen.getByRole('region', { name: 'Voice agents' })
+      await userEvent.click(within(drawer).getByRole('radio', { name: /Doubao/ }))
+
+      expect(switchAgentSpy).toHaveBeenCalledWith('doubao-zh')
+      expect(useAppStore.getState().voiceAgentPrefByHub['']).toBe('doubao-zh')
+      // Did NOT tear down and mint a second ticket for a live mid-call switch.
+      expect(createVoiceTicket).toHaveBeenCalledTimes(1)
+
+      // Replacement ready updates chip label while keeping the call active.
+      act(() => {
+        capturedCallbacks?.onReady({
+          callId: 'c1',
+          canAct: true,
+          recorded: true,
+          maxSecs: null,
+          provider: 'doubao-seed-realtime',
+          agent: polyglotAgents[0],
+          voiceAgents: polyglotAgents,
+        })
+      })
+      expect(
+        screen.getByRole('button', { name: 'Switch voice agent (current: Doubao)' }),
+      ).toBeInTheDocument()
+    } finally {
+      langSpy.mockRestore()
+      startSpy.mockRestore()
+      isConnectedSpy.mockRestore()
+      switchAgentSpy.mockRestore()
+      disposeSpy.mockRestore()
+    }
+  })
+
+  test('CallOverlay retries with newly selected voice agent when switching from an error state', async () => {
+    let callCount = 0
+    const startSpy = vi
+      .spyOn(VoiceSession.prototype, 'start')
+      .mockImplementation(async (resolveWsUrl) => {
+        if (typeof resolveWsUrl === 'function') await resolveWsUrl()
+        callCount += 1
+        if (callCount === 1) throw new Error('Doubao unavailable')
+      })
+    const disposeSpy = vi.spyOn(VoiceSession.prototype, 'dispose').mockImplementation(() => {})
+    const langSpy = vi.spyOn(navigator, 'languages', 'get').mockReturnValue(['zh-CN'])
+
+    try {
+      const createVoiceTicket = vi.fn(async () => ({
+        ticket: 't',
+        expires_in: 30,
+        ws_path: '/api/chambers/cham-a/voice?ticket=t',
+        access: 'owner' as const,
+        can_act: true,
+        max_secs: null,
+      }))
+      const client = fakeClient({ createVoiceTicket })
+      useAppStore.setState({
+        creds: ownerCreds,
+        selfName: ownerCreds.name,
+        hubRole: 'owner',
+        hubAccess: 'owner',
+        voiceEnabled: true,
+        voiceAgents: polyglotAgents,
+        client,
+        chambers: [makeChamber()],
+      })
+
+      render(<CallOverlay chamberId="cham-a" />)
+      expect(await screen.findByText('Doubao unavailable')).toBeInTheDocument()
+      expect(createVoiceTicket).toHaveBeenCalledWith('cham-a', { agentId: 'doubao-zh' })
+
+      // Switch to Jennifer on the error screen -> immediately retries with qwen-en.
+      await userEvent.click(
+        screen.getByRole('button', { name: 'Switch voice agent (current: Doubao)' }),
+      )
+      const drawer = screen.getByRole('region', { name: 'Voice agents' })
+      await userEvent.click(within(drawer).getByRole('radio', { name: /Jennifer/ }))
+
+      await waitFor(() =>
+        expect(createVoiceTicket).toHaveBeenNthCalledWith(2, 'cham-a', { agentId: 'qwen-en' }),
+      )
+    } finally {
+      langSpy.mockRestore()
+      startSpy.mockRestore()
+      disposeSpy.mockRestore()
+    }
+  })
+
+  test('CallOverlay refreshes stale agent catalog on 400 ticket rejection and retries automatically', async () => {
+    const startSpy = vi
+      .spyOn(VoiceSession.prototype, 'start')
+      .mockImplementation(async (resolveWsUrl) => {
+        if (typeof resolveWsUrl === 'function') await resolveWsUrl()
+      })
+    const disposeSpy = vi.spyOn(VoiceSession.prototype, 'dispose').mockImplementation(() => {})
+    const langSpy = vi.spyOn(navigator, 'languages', 'get').mockReturnValue(['en-US'])
+
+    try {
+      const replacementCatalog = [
+        {
+          id: 'qwen-global',
+          name: 'Chelsie',
+          provider: 'qwen-omni-realtime',
+          languages: ['en', 'zh'],
+          default: true,
+        },
+      ]
+      let attempts = 0
+      const createVoiceTicket = vi.fn(async () => {
+        attempts += 1
+        if (attempts === 1) {
+          throw new ApiError(400, "Unknown voice agent 'qwen-en'", true, {
+            error: "Unknown voice agent 'qwen-en'",
+            voice_agents: replacementCatalog,
+          })
+        }
+        return {
+          ticket: 't2',
+          expires_in: 30,
+          ws_path: '/api/chambers/cham-a/voice?ticket=t2',
+          access: 'owner' as const,
+          can_act: true,
+          max_secs: null,
+          agent: replacementCatalog[0],
+          voice_agents: replacementCatalog,
+        }
+      })
+      const client = fakeClient({ createVoiceTicket })
+      useAppStore.setState({
+        creds: ownerCreds,
+        selfName: ownerCreds.name,
+        hubRole: 'owner',
+        hubAccess: 'owner',
+        voiceEnabled: true,
+        voiceAgents: polyglotAgents,
+        voiceAgentPrefByHub: { '': 'qwen-en' },
+        client,
+        chambers: [makeChamber()],
+      })
+
+      render(<CallOverlay chamberId="cham-a" />)
+
+      await waitFor(() => expect(createVoiceTicket).toHaveBeenCalledTimes(2))
+      expect(createVoiceTicket).toHaveBeenNthCalledWith(1, 'cham-a', { agentId: 'qwen-en' })
+      // Stale preference was cleared and retry dialed the hub's fresh single agent without obsolete ID.
+      expect(createVoiceTicket).toHaveBeenNthCalledWith(2, 'cham-a', undefined)
+      expect(useAppStore.getState().voiceAgentPrefByHub['']).toBe('')
+      expect(useAppStore.getState().voiceAgents).toEqual(replacementCatalog)
+    } finally {
+      langSpy.mockRestore()
+      startSpy.mockRestore()
+      disposeSpy.mockRestore()
+    }
+  })
+
+  test('CallOverlay queues voice agent switch made while connecting and restores saved preference on warning rejection', async () => {
+    const langSpy = vi.spyOn(navigator, 'languages', 'get').mockReturnValue(['en-US'])
+    let capturedCallbacks: ConstructorParameters<typeof VoiceSession>[0] | null = null
+    let resolveTicket!: (v: {
+      ticket: string
+      expires_in: number
+      ws_path: string
+      access: 'owner'
+      can_act: boolean
+      max_secs: null
+      agent: (typeof polyglotAgents)[number]
+      voice_agents: typeof polyglotAgents
+    }) => void
+    let connected = false
+    const startSpy = vi
+      .spyOn(VoiceSession.prototype, 'start')
+      .mockImplementation(async function (this: VoiceSession, resolveWsUrl) {
+        capturedCallbacks = (
+          this as unknown as { cb: ConstructorParameters<typeof VoiceSession>[0] }
+        ).cb
+        if (typeof resolveWsUrl === 'function') await resolveWsUrl()
+        connected = true
+      })
+    const isConnectedSpy = vi
+      .spyOn(VoiceSession.prototype, 'isConnected')
+      .mockImplementation(() => connected)
+    const switchAgentSpy = vi.spyOn(VoiceSession.prototype, 'switchAgent').mockReturnValue(true)
+    const disposeSpy = vi.spyOn(VoiceSession.prototype, 'dispose').mockImplementation(() => {})
+
+    try {
+      const createVoiceTicket = vi.fn(
+        () =>
+          new Promise<{
+            ticket: string
+            expires_in: number
+            ws_path: string
+            access: 'owner'
+            can_act: boolean
+            max_secs: null
+            agent: (typeof polyglotAgents)[number]
+            voice_agents: typeof polyglotAgents
+          }>((resolve) => {
+            resolveTicket = resolve
+          }),
+      )
+      const client = fakeClient({ createVoiceTicket })
+      useAppStore.setState({
+        creds: ownerCreds,
+        selfName: ownerCreds.name,
+        hubRole: 'owner',
+        hubAccess: 'owner',
+        voiceEnabled: true,
+        voiceAgents: polyglotAgents,
+        voiceAgentPrefByHub: { '': '' },
+        client,
+        chambers: [makeChamber()],
+      })
+
+      render(<CallOverlay chamberId="cham-a" />)
+      await waitFor(() => expect(createVoiceTicket).toHaveBeenCalledTimes(1))
+
+      // User picks Doubao BEFORE the initial ticket finishes and BEFORE transport opens.
+      await userEvent.click(
+        screen.getByRole('button', { name: 'Switch voice agent (current: Jennifer)' }),
+      )
+      const drawer = screen.getByRole('region', { name: 'Voice agents' })
+      await userEvent.click(within(drawer).getByRole('radio', { name: /Doubao/ }))
+
+      expect(switchAgentSpy).not.toHaveBeenCalled()
+      expect(useAppStore.getState().voiceAgentPrefByHub['']).toBe('doubao-zh')
+
+      // Initial ticket returns Jennifer and transport opens -> queued switch dispatches immediately.
+      await act(async () => {
+        resolveTicket({
+          ticket: 't',
+          expires_in: 30,
+          ws_path: '/api/chambers/cham-a/voice?ticket=t',
+          access: 'owner',
+          can_act: true,
+          max_secs: null,
+          agent: polyglotAgents[1],
+          voice_agents: polyglotAgents,
+        })
+      })
+
+      await waitFor(() => expect(switchAgentSpy).toHaveBeenCalledWith('doubao-zh'))
+      // Even if a racing `ready` arrives for Jennifer first, the header keeps Doubao pending.
+      act(() => {
+        capturedCallbacks?.onReady({
+          callId: 'c1',
+          canAct: true,
+          recorded: true,
+          maxSecs: null,
+          provider: 'qwen-omni-realtime',
+          agent: polyglotAgents[1],
+          voiceAgents: polyglotAgents,
+        })
+      })
+      expect(
+        screen.getByRole('button', { name: 'Switch voice agent (current: Doubao)' }),
+      ).toBeInTheDocument()
+
+      // If the hub rejects the switch with a warning, BOTH active chip and saved Auto pref restore!
+      act(() => {
+        capturedCallbacks?.onWarning("Could not switch voice agent: Unknown voice agent 'doubao-zh'")
+      })
+      expect(
+        screen.getByRole('button', { name: 'Switch voice agent (current: Jennifer)' }),
+      ).toBeInTheDocument()
+      expect(useAppStore.getState().voiceAgentPrefByHub['']).toBe('')
+    } finally {
+      langSpy.mockRestore()
+      startSpy.mockRestore()
+      isConnectedSpy.mockRestore()
+      switchAgentSpy.mockRestore()
+      disposeSpy.mockRestore()
+    }
   })
 })

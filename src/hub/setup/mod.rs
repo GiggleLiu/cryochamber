@@ -245,7 +245,7 @@ fn collect_voice_agent_choice(
             writeln!(
                 output,
                 "Voice agent: configured ({}, {})",
-                cfg.provider,
+                cfg.summary_label(),
                 voice_path.display()
             )?;
             return Ok(VoicePromptOutcome::AlreadyConfigured);

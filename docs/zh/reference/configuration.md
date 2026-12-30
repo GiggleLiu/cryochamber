@@ -90,8 +90,10 @@ urgent_bypasses_quiet_hours = false
 
 | 配置段 / 字段 | 默认值 | 说明 |
 | --- | --- | --- |
-| `provider` | `"doubao"` | 可选 `doubao` 或 `qwen`。请配置对应提供方的 API Key。 |
-| `[opening].inbound`, `owner`, `guest`, `outbound` | 内置中文开场白 | 两个提供方共用的[开场白模板](/zh/guide/voice-and-calls#自定义开场白)。空字符串表示先听。 |
+| `provider` | `"doubao"` | 未配置 `[[agents]]` 时的单助手兼容提供方（`doubao` 或 `qwen`）。 |
+| `default_agent` | 首个 `[[agents]]`（或标记 `default = true` 者） | 配置 `[[agents]]` 且客户端语言未命中任何项时的默认回退语音助手 ID。 |
+| `[[agents]]` | *（可选；未配置时按 `provider` 自动合成单助手）* | 向客户端公开的命名语音助手列表，支持 `id`、可选 `name`、`provider`、BCP-47 `languages`（如 `["zh"]`、`["en"]`）、可选 `default = true`、`voice` / `model` / `ws_url` / `api_key`、`[agents.opening]` 以及 `[agents.doubao]` / `[agents.qwen]` 覆盖。未填写的密钥与参数自动继承顶层 `[doubao]` / `[qwen]` 与 `[opening]`；密钥永不下发给客户端。 |
+| `[opening].inbound`, `owner`, `guest`, `outbound` | 内置中文（`en` 助手内置英文）开场白 | 共用的[开场白模板](/zh/guide/voice-and-calls#自定义开场白)（可在 `[agents.opening]` 按助手单独覆盖）。空字符串表示先听。 |
 | `[qwen].api_key`, `ws_url` | 选择 Qwen 时需填写密钥 | DashScope API Key，默认端点为 `wss://dashscope.aliyuncs.com/api-ws/v1/realtime`。 |
 | `[qwen].model`, `voice`, `transcription_model` | `qwen3.5-omni-plus-realtime`, `Jennifer`, `qwen3-asr-flash-realtime` | 模型、音色与语音识别模型。 |
 | `[qwen].vad_type`, `vad_threshold`, `silence_duration_ms` | `semantic_vad`, `0.5`, `800` | 语音活动检测方式、阈值（−1 至 1）与静音时长（200 至 6000 毫秒）。 |

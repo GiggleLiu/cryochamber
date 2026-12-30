@@ -44,6 +44,7 @@ import { Sheet } from './components/Sheet'
 import { Logo } from './components/Icon'
 import { preloadMarkdown } from './components/MessageBody'
 import { hashForView, viewFromHash } from './lib/hashRoute'
+import { parseVoiceAgents } from './lib/voiceAgent'
 import { renderUiMessage, translateKnownNotice, useI18n, type UiMessage } from './lib/i18n'
 
 /** Returned by takeInviteToken for a `#invite=` fragment whose value is not a
@@ -229,6 +230,7 @@ export default function App() {
     s.setHubAccess(access)
     s.setHubCapabilities(who.capabilities ?? {})
     s.setVoiceEnabled(who.voice_enabled === true)
+    s.setVoiceAgents(parseVoiceAgents(who.voice_agents))
     s.setHubVersion(who.hub_version ?? null)
     if (!s.creds) return
     if (s.creds.role === who.role && (!who.name || s.creds.name === who.name)) {

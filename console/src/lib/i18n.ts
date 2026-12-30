@@ -197,6 +197,7 @@ const KNOWN_NOTICES = new Map<string, MessageKey>([
   ['Connecting to voice room…', 'voice.connectingRoom'],
   ['Starting voice session…', 'voice.startingSession'],
   ['Loading project context…', 'voice.loadingContext'],
+  ['Switching voice agent…', 'voice.switchingAgent'],
   ['Saving call summary…', 'call.phase.ending'],
   ['Reading project file…', 'voice.tool.readingFile'],
   ['Searching project…', 'voice.tool.searchingProject'],

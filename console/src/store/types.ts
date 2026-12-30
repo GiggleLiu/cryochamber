@@ -7,6 +7,7 @@ import type {
   Credentials,
   HubCapabilities,
   IncomingCall,
+  VoiceAgentInfo,
 } from '../api/types'
 import type { HubAccount, HubsBackend } from './hubs'
 
@@ -88,6 +89,10 @@ export interface AppState {
   accessPendingHubs: string[]
   capabilitiesByHub: Record<string, HubCapabilities>
   voiceEnabledByHub: Record<string, boolean>
+  voiceAgentsByHub: Record<string, VoiceAgentInfo[]>
+  /** Preferred voice agent ID per hub (`''` = Auto match client language).
+   * Browser mode uses the anonymous `''` hub key. */
+  voiceAgentPrefByHub: Record<string, string>
   identityStatusByHub: Record<string, HubIdentityStatus>
   selfNameByHub: Record<string, string>
   versionByHub: Record<string, string | null>
@@ -153,6 +158,7 @@ export interface AppState {
   hubAccessPending: boolean
   hubCapabilities: HubCapabilities | null
   voiceEnabled: boolean
+  voiceAgents: VoiceAgentInfo[]
   /** Chamber currently hosting an active live voice call overlay, if any. */
   activeCallChamberId: string | null
   /** Optional agent-initiated call request bound to the active voice call. */
@@ -218,6 +224,7 @@ export interface AppState {
     identity?: {
       access?: AccessLevel
       voiceEnabled?: boolean
+      voiceAgents?: VoiceAgentInfo[]
       version?: string | null
       capabilities?: HubCapabilities
     },
@@ -235,6 +242,7 @@ export interface AppState {
       role: HubRole
       access?: AccessLevel
       voiceEnabled?: boolean
+      voiceAgents?: VoiceAgentInfo[]
       name?: string
       version?: string | null
       capabilities?: HubCapabilities
@@ -294,6 +302,8 @@ export interface AppState {
   setHubAccess(access: AccessLevel | null): void
   setHubCapabilities(caps: HubCapabilities | null): void
   setVoiceEnabled(enabled: boolean): void
+  setVoiceAgents(agents: VoiceAgentInfo[]): void
+  setVoiceAgentPref(hubId: string, agentId: string): void
   setHubVersion(v: string | null): void
   /** Queue a send and return its client id; the caller drives the request. */
   enqueueOutbox(chamberId: string, body: string): number

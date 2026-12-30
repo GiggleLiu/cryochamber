@@ -41,11 +41,13 @@ pub async fn get_whoami(
     owner_name: Option<Extension<crate::hub::config::OwnerName>>,
 ) -> Json<Value> {
     let version = env!("CARGO_PKG_VERSION");
+    let voice_agents = app.voice.list_agents();
     let voice_enabled = app.voice_enabled();
     let capabilities = json!({
         "visitor_isolated": true,
         "collaborator_todos": true,
         "visitor_call_history": app.v2().is_some(),
+        "voice_agent_switching": true,
     });
     match role {
         Some(Extension(Role::Invite {
@@ -59,6 +61,7 @@ pub async fn get_whoami(
             "chambers": chambers,
             "hub_version": version,
             "voice_enabled": voice_enabled,
+            "voice_agents": voice_agents,
             "capabilities": capabilities,
         })),
         _ => {
@@ -71,6 +74,7 @@ pub async fn get_whoami(
                 "name": name,
                 "hub_version": version,
                 "voice_enabled": voice_enabled,
+                "voice_agents": voice_agents,
                 "capabilities": capabilities,
             }))
         }

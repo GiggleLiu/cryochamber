@@ -90,8 +90,10 @@ urgent_bypasses_quiet_hours = false
 
 | Section / Field | Default | Description |
 | --- | --- | --- |
-| `provider` | `"doubao"` | Select `doubao` or `qwen` and configure the matching API key. |
-| `[opening].inbound`, `owner`, `guest`, `outbound` | Built-in Chinese greetings | Shared [opening templates](/guide/voice-and-calls#customize-the-opening). Use an empty string to listen first. |
+| `provider` | `"doubao"` | Single-agent fallback provider (`doubao` or `qwen`) when `[[agents]]` is omitted. |
+| `default_agent` | First `[[agents]]` entry (or `default = true`) | Optional fallback agent ID when `[[agents]]` is configured and the caller's language does not match any entry. |
+| `[[agents]]` | *(optional — synthesizes one agent from `provider`)* | List of named voice agents exposed to clients (`id`, optional `name`, `provider`, BCP-47 `languages` such as `["zh"]` or `["en"]`, optional `default = true`, optional `voice` / `model` / `ws_url` / `api_key`, optional `[agents.opening]`, and optional `[agents.doubao]` / `[agents.qwen]` overrides). Inherits unset provider fields from top-level `[doubao]` / `[qwen]` and `[opening]`. API keys are never sent to clients. |
+| `[opening].inbound`, `owner`, `guest`, `outbound` | Built-in Chinese (or English for `en` agents) greetings | Shared [opening templates](/guide/voice-and-calls#customize-the-opening) (overrideable per agent under `[agents.opening]`). Use an empty string to listen first. |
 | `[qwen].api_key`, `ws_url` | Key required for Qwen | DashScope key and endpoint, defaulting to `wss://dashscope.aliyuncs.com/api-ws/v1/realtime`. |
 | `[qwen].model`, `voice`, `transcription_model` | `qwen3.5-omni-plus-realtime`, `Jennifer`, `qwen3-asr-flash-realtime` | Realtime model, speaker and transcription model. |
 | `[qwen].vad_type`, `vad_threshold`, `silence_duration_ms` | `semantic_vad`, `0.5`, `800` | Voice activity detection mode, sensitivity (−1 to 1), and silence duration (200 to 6000 ms). |

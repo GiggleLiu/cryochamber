@@ -3,7 +3,9 @@
  * streams to Cryohub's `/api/chambers/{id}/voice` WebSocket gateway.
  */
 
+import type { VoiceAgentInfo } from '../api/types'
 import type { HubAccount } from '../store/hubs'
+import { parseVoiceAgent, parseVoiceAgents } from './voiceAgent'
 import {
   EMPTY_AUDIO_OUTPUT_STATE,
   listNativeAudioOutputs,
@@ -76,6 +78,8 @@ export interface VoiceCallbacks {
     privateHistory?: boolean
     maxSecs: number | null
     provider: string
+    agent?: VoiceAgentInfo | null
+    voiceAgents?: VoiceAgentInfo[]
   }): void
   onCaption(
     speaker: 'user' | 'agent',
@@ -823,10 +827,13 @@ export class VoiceSession {
       return
     }
     switch (type) {
-      case 'ready':
+      case 'ready': {
         this.sessionReady = true
         this.readyAtMs = Date.now()
         this.serverSupportsAudioEnd = msg.audio_end_supported === true
+        this.audioStreamOpen = false
+        this.playbackActive = false
+        this.emitPlaybackState()
         this.captureGen += 1
         // Reset legacy cached worklet's partial capture frame before unmuting,
         // and explicitly activate updated worklets with the new generation token.
@@ -837,6 +844,9 @@ export class VoiceSession {
           active: true,
           gen: this.captureGen,
         })
+        const voiceAgents = Array.isArray(msg.voice_agents)
+          ? parseVoiceAgents(msg.voice_agents)
+          : undefined
         this.cb.onReady({
           callId: String(msg.call_id ?? ''),
           canAct: msg.can_act === true,
@@ -844,12 +854,26 @@ export class VoiceSession {
           privateHistory: msg.private_history === true,
           maxSecs: typeof msg.max_secs === 'number' ? msg.max_secs : null,
           provider: String(msg.provider ?? ''),
+          agent: parseVoiceAgent(msg.agent),
+          ...(voiceAgents !== undefined ? { voiceAgents } : {}),
         })
         break
+      }
       case 'state': {
         const st = String(msg.state ?? 'listening') as VoicePhase
         const detail = typeof msg.detail === 'string' ? msg.detail : undefined
         this.serverPhase = st
+        if (st === 'connecting' && this.sessionReady) {
+          // Server accepted a mid-call `switch_agent` and is dialing the
+          // replacement provider: pause mic uplink until the next `ready` frame.
+          this.sessionReady = false
+          this.captureGen += 1
+          this.captureNode?.port.postMessage({
+            type: 'activate',
+            active: false,
+            gen: this.captureGen,
+          })
+        }
         if (st === 'speaking') {
           const gen = typeof msg.gen === 'number' ? msg.gen : this.latestSpeakingGen + 1
           this.latestSpeakingGen = Math.max(this.latestSpeakingGen, gen)
@@ -965,6 +989,23 @@ export class VoiceSession {
       this.transport?.sendText(JSON.stringify({ type: 'interrupt' }))
     }
     this.emitPlaybackState()
+  }
+
+  switchAgent(agentId: string): boolean {
+    const trimmed = agentId.trim()
+    if (!trimmed || !this.transport || this.disposed || this.ending) return false
+    this.clearLegacyPlaybackTimer()
+    this.playbackNode?.port.postMessage({ type: 'clear' })
+    this.playbackActive = false
+    this.audioStreamOpen = false
+    this.suppressedAudioGen = Math.max(
+      this.suppressedAudioGen,
+      this.activeWireAudioGen,
+      this.latestSpeakingGen,
+    )
+    this.emitPlaybackState()
+    this.transport.sendText(JSON.stringify({ type: 'switch_agent', agent_id: trimmed }))
+    return true
   }
 
   async sendNote(text: string): Promise<boolean> {

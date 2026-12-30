@@ -10,6 +10,7 @@ import type {
   IncomingCall,
   InviteAccess,
   MissedCallSummary,
+  VoiceAgentInfo,
 } from './types'
 
 function parseMissedCallSummary(raw: unknown): MissedCallSummary | null {
@@ -166,6 +167,7 @@ export interface Invite {
 export interface VoiceTicketOptions {
   callRequestId?: string
   callback?: boolean
+  agentId?: string
 }
 
 export interface VoiceTicketResponse {
@@ -175,6 +177,8 @@ export interface VoiceTicketResponse {
   access: AccessLevel
   can_act: boolean
   max_secs: number | null
+  agent?: VoiceAgentInfo
+  voice_agents?: VoiceAgentInfo[]
 }
 
 export interface DailyDigest {
@@ -353,6 +357,7 @@ export interface WhoAmI {
   chambers?: string[]
   hub_version?: string
   voice_enabled?: boolean
+  voice_agents?: VoiceAgentInfo[]
   capabilities?: HubCapabilities
 }
 
@@ -459,14 +464,14 @@ export class HubClient {
       body = null
     }
     const said = apiMessage(body)
-    if (!res.ok) throw new ApiError(res.status, said ?? `HTTP ${res.status}`, said !== undefined)
+    if (!res.ok) throw new ApiError(res.status, said ?? `HTTP ${res.status}`, said !== undefined, body)
     if (!decodedOk) {
       // Never poison the ETag cache (or callers expecting JSON) with a null
       // placeholder from a truncated/corrupt 2xx body.
       throw new ApiError(res.status, 'Invalid response from hub')
     }
     if (isRefusal(body)) {
-      throw new ApiError(res.status, said ?? 'Request refused', said !== undefined)
+      throw new ApiError(res.status, said ?? 'Request refused', said !== undefined, body)
     }
     if (isGet && body !== null && body !== undefined) {
       const etag = res.headers?.get?.('etag')
@@ -533,17 +538,22 @@ export class HubClient {
     chamberId: string,
     opts?: VoiceTicketOptions,
   ): Promise<VoiceTicketResponse> {
-    const hasBody = Boolean(opts?.callRequestId)
+    const payload: Record<string, unknown> = {}
+    if (opts?.callRequestId) {
+      payload.call_request_id = opts.callRequestId
+      payload.callback = opts.callback === true
+    }
+    if (opts?.agentId) {
+      payload.agent_id = opts.agentId
+    }
+    const hasBody = Object.keys(payload).length > 0
     return this.request<VoiceTicketResponse>(
       `/api/chambers/${encodeURIComponent(chamberId)}/voice/ticket`,
       hasBody
         ? {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              call_request_id: opts!.callRequestId,
-              callback: opts?.callback === true,
-            }),
+            body: JSON.stringify(payload),
           }
         : { method: 'POST' },
     )

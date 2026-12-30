@@ -3,7 +3,7 @@ import { useAppStore, type VoiceUnavailableReason } from '../store/appStore'
 import { draftKey, sendViaOutbox } from '../lib/outbox'
 import { accountKey } from '../lib/account'
 import { IMAGE_EXT_RE } from '../lib/images'
-import { ArrowUp, Keyboard, Mic, Paperclip, Phone } from './Icon'
+import { ArrowUp, ChevronDown, Keyboard, Mic, Paperclip, Phone } from './Icon'
 import { attachmentMarkdown, fileSize } from '../lib/attachments'
 import { ApiError, isUnauthorized, type Credentials } from '../api/types'
 import { renderUiMessage, useI18n, type UiMessage } from '../lib/i18n'
@@ -52,6 +52,11 @@ export interface VoiceDockProps {
   canSwitchToKeyboard?: boolean
   warning?: VoiceUnavailableReason | null
   onDismissWarning?: () => void
+  voiceAgent?: {
+    label: string
+    ariaLabel: string
+    onClick: () => void
+  }
   onCall: () => void
   onModeChange: (voiceMode: boolean) => void
 }
@@ -399,6 +404,17 @@ function DraftComposer({
           )}
           <span className="voice-talk-label">{voiceDock.label}</span>
         </button>
+        {voiceDock.voiceAgent && (
+          <button
+            type="button"
+            className="voice-agent-dock-btn"
+            aria-label={voiceDock.voiceAgent.ariaLabel}
+            onClick={voiceDock.voiceAgent.onClick}
+          >
+            <span className="voice-agent-dock-label">{voiceDock.voiceAgent.label}</span>
+            <ChevronDown size={14} />
+          </button>
+        )}
         {allowAttachments && (
           <button
             type="button"

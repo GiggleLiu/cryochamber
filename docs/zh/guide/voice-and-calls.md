@@ -117,11 +117,43 @@ owner = ""
 outbound = "这里是 {chamber}，想跟你确认一下{subject}。{brief}"
 ```
 
+### 配置多个语音助手与按语言自动切换
+
+如果希望同时提供多个语音助手（例如中文使用 **豆包**、英文使用 **Qwen**，或同一提供方下的多种音色），可在 `cryohub-voice.toml` 中添加 `[[agents]]` 列表并声明各自的 BCP-47 `languages`。每个条目会自动继承顶层 `[doubao]` / `[qwen]` 与 `[opening]` 的默认配置，也可单独覆盖 `voice`、`model`、`[agents.opening]` 或提供方专属参数（`[agents.doubao]` / `[agents.qwen]`）：
+
+```toml
+default_agent = "doubao-zh"
+
+[doubao]
+api_key = "<your-doubao-seed-realtime-api-key>"
+
+[qwen]
+api_key = "<your-dashscope-api-key>"
+
+[[agents]]
+id = "doubao-zh"
+name = "Doubao"
+provider = "doubao"
+languages = ["zh"]
+
+[[agents]]
+id = "qwen-en"
+name = "Jennifer"
+provider = "qwen"
+languages = ["en"]
+voice = "Jennifer"
+
+[agents.opening]
+inbound = "Welcome to {chamber}. What would you like to discuss?"
+```
+
+当服务端配置了两个及以上语音助手时，Agent Console 默认采用 **自动（按语言匹配）** 模式，自动根据客户端或浏览器语言选择最合适的语音助手（未命中时回退到 `default_agent` 或首个条目）。通话前可在底部 **语音栏** 或 **设置 → 外观 → 语音助手** 中随时切换；通话中也可直接点按通话顶部栏的语音助手按钮**不停呼热切换**，上下文与通话摘要保持连续完整。
+
 ### 自定义开场白
 
-两个提供方共用 `[opening]`，保存后从下一通电话开始生效。上例中，协作者和访客会听到欢迎语，所有者主动拨入时助手会先听，智能体来电时助手会说出来电主题和简报。
+两个提供方共用 `[opening]`（每个 `[[agents]]` 条目也可通过 `[agents.opening]` 单独覆盖任意字段），保存后从下一通电话开始生效。上例中，协作者和访客会听到欢迎语，所有者主动拨入时助手会先听，智能体来电时助手会说出来电主题和简报。
 
-`owner` 和 `guest` 分别覆盖所有者和受邀用户的 `inbound`。智能体来电单独使用 `outbound`。省略设置时保留原有中文开场白，空字符串表示等待对方先说话。所有模板都支持 `{chamber}`，仅 `outbound` 支持 `{subject}` 和 `{brief}`（简报前 180 个字符）。Qwen 会按提示朗读，实际措辞可能略有变化。
+`owner` 和 `guest` 分别覆盖所有者和受邀用户的 `inbound`。智能体来电单独使用 `outbound`。省略设置时使用内置开场白（默认中文；若语音助手首要语言为 `en` 则默认英文），空字符串表示等待对方先说话。所有模板都支持 `{chamber}`，仅 `outbound` 支持 `{subject}` 和 `{brief}`（简报前 180 个字符）。Qwen 会按提示朗读，实际措辞可能略有变化。
 
 如果 `cryohub-voice.toml` 权限过宽（同组或其他用户可读），Cryohub 会在启动时给出警告。完整字段说明见 [配置参考 → `cryohub-voice.toml`](/zh/reference/configuration#cryohub-voice-toml)。
 
