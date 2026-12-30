@@ -7,9 +7,11 @@
   <img src="docs/logo/logo.svg" alt="cryochamber logo" width="500">
 </p>
 
-**Cryochamber** lets you share a project and call an agent. Attach a repository, and Cryochamber pairs a live voice front desk with a hibernating coding agent such as Pi, Claude, Codex, OpenCode, Kimi Code, or Antigravity.
+**Cryochamber** turns any repository into a project you can call from your phone and share with a link.
 
-Call your project from a phone or laptop to walk through code, logs, and recent results with the voice assistant while it pins follow-up tasks to the board. Your coding agent picks up those tasks, edits code, runs long jobs, and rings you when a decision cannot wait. Once a run finishes, the worker goes back into hibernation at zero token cost. It wakes when its next scheduled TODO comes due, a message arrives, or a watched folder changes, rather than polling on a fixed cron schedule. Send a scoped invite link to bring a colleague or reviewer into one project. They can ask questions by voice or collaborate on tasks while your other projects stay private.
+- **Check in away from your desk.** Call a voice front desk from any browser or phone to review code and results, queue tasks, and get a ring when a job needs your decision.
+- **Stop babysitting long-running work.** Your coding agent (Pi, Claude, Codex, OpenCode, Kimi Code, or Antigravity) sleeps at zero cost between runs and wakes on its own schedule, on new messages, or when files change.
+- **Share one project, not your whole machine.** Send a colleague a scoped browser link to ask the codebase questions by voice, leave feedback, or collaborate on tasks while everything else stays private.
 
 <p align="center">
   <img src="https://github.com/user-attachments/assets/0f07093f-4a54-443e-8886-7bcdde97a451" alt="Cryochamber illustration titled 'Share a project. Call an agent.' showing a guest sharing a project folder at the window, a developer on the phone with a voice assistant over an open blueprint, a hard-hat worker robot carrying a task clipboard to the workbench, and a hibernating robot asleep in a frosted cryochamber" width="900">
