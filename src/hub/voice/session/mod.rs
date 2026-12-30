@@ -32,14 +32,15 @@ use crate::hub::state::{AppState, SseEvent};
 use crate::hub::tokens::Role;
 use crate::hub::voice::context::{truncate_chars, ProjectContext};
 use crate::hub::voice::provider::{
-    ProviderCommand, ProviderEvent, ProviderToolCall, ProviderToolResult, VoiceSessionParams,
+    ProviderCommand, ProviderEvent, ProviderHandle, ProviderToolCall, ProviderToolResult,
+    VoiceSessionParams,
 };
-use crate::hub::voice::summary::{finalize_call, CallRecord};
+use crate::hub::voice::summary::{finalize_call, CallRecord, TranscriptTurn};
 use crate::hub::voice::tools::{
     execute_tool, tool_definitions, tool_status_label, ToolExecCtx, ToolOutcome,
     VoiceMutationTracker,
 };
-use crate::hub::voice::{VoiceSessionPermit, VoiceTicket};
+use crate::hub::voice::{ResolvedVoiceSelection, VoiceSessionPermit, VoiceTicket};
 
 #[cfg(test)]
 use asr::{is_likely_asr_revision, normalize_asr_chars};
@@ -61,6 +62,340 @@ const MAX_CLIENT_AUDIO_BYTES: usize = 32 * 1024;
 const MAX_NOTE_CHARS: usize = 1_000;
 const MAX_NOTES_PER_CALL: usize = 60;
 const MAX_PENDING_AGENT_BYTES: usize = 16_000;
+const MAX_SWITCH_CONTEXT_TURNS: usize = 20;
+const MAX_SWITCH_CONTEXT_CHARS: usize = 4_000;
+const SWITCH_MUTATION_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn parse_todo_card_id(title: &str) -> Option<u32> {
+    let rest = title.strip_prefix("TODO #")?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+fn push_committed_action(committed_call_actions: &mut Vec<String>, summary: String) {
+    if !committed_call_actions.contains(&summary) {
+        if committed_call_actions.len() >= 20 {
+            committed_call_actions.remove(0);
+        }
+        committed_call_actions.push(summary);
+    }
+}
+
+fn apply_tool_outcomes(
+    calls: Vec<ProviderToolCall>,
+    outcomes: Vec<ToolOutcome>,
+    record: &mut CallRecord,
+    client_out: &OutboundClient,
+    committed_call_actions: &mut Vec<String>,
+    emitted_todo_ids: &mut std::collections::HashSet<u32>,
+) -> Vec<ProviderToolResult> {
+    let mut results = Vec::with_capacity(calls.len());
+    for (call, outcome) in calls.into_iter().zip(outcomes) {
+        for f in outcome.cited_files {
+            if !record.cited_files.contains(&f) {
+                record.cited_files.push(f);
+            }
+        }
+        for (title, url) in outcome.cited_urls {
+            if !record.cited_urls.iter().any(|(_, u)| u == &url) {
+                record.cited_urls.push((title, url));
+            }
+        }
+        let first_card_title = outcome.cards.first().map(|c| c.title.clone());
+        for card in outcome.cards {
+            if call.name == "add_todo" && card.kind == "delegated" {
+                if let Some(id) = parse_todo_card_id(&card.title) {
+                    emitted_todo_ids.insert(id);
+                }
+            }
+            let _ = client_out.send_json(&json!({
+                "type": "card",
+                "id": card.id,
+                "kind": card.kind,
+                "title": card.title,
+                "body": card.body,
+                "source": card.source,
+            }));
+        }
+        if matches!(call.name.as_str(), "add_todo" | "submit_feedback") {
+            if let Some(title) = first_card_title {
+                let summary = format!(
+                    "[{}]: {} — {}",
+                    call.name,
+                    title,
+                    truncate_chars(outcome.output.trim(), 240)
+                );
+                push_committed_action(committed_call_actions, summary);
+            }
+        }
+        results.push(ProviderToolResult {
+            call_id: call.call_id,
+            output: outcome.output,
+        });
+    }
+    results
+}
+
+fn format_prior_call_context(
+    turns: &[TranscriptTurn],
+    committed_actions: &[String],
+) -> Option<String> {
+    const ACTIONS_HEADER: &str =
+        "Committed actions already completed in this call (do not duplicate):";
+
+    let mut remaining = MAX_SWITCH_CONTEXT_CHARS;
+
+    // Reserve budget for committed mutating actions first (newest to oldest) so
+    // the replacement agent always knows about persisted TODOs / feedback.
+    let mut action_lines: Vec<String> = Vec::new();
+    let non_empty_actions: Vec<&str> = committed_actions
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !non_empty_actions.is_empty() {
+        let header_cost = ACTIONS_HEADER.chars().count() + 2; // blank line + newline
+        let action_budget = (MAX_SWITCH_CONTEXT_CHARS / 2).min(remaining);
+        if action_budget > header_cost + 16 {
+            let mut left = action_budget - header_cost;
+            for action in non_empty_actions.iter().rev() {
+                let line = format!("- {action}");
+                let len = line.chars().count();
+                let sep = usize::from(!action_lines.is_empty());
+                if len + sep <= left {
+                    left -= len + sep;
+                    action_lines.push(line);
+                } else if action_lines.is_empty() && left > 0 {
+                    action_lines.push(truncate_chars(&line, left));
+                    left = 0;
+                    break;
+                } else {
+                    break;
+                }
+            }
+            if !action_lines.is_empty() {
+                action_lines.reverse();
+                let used = header_cost + (action_budget - header_cost - left);
+                remaining = remaining.saturating_sub(used);
+            }
+        }
+    }
+
+    // Walk recent turns from newest to oldest so truncation drops the oldest
+    // lines first and always keeps the caller's latest exchange right before switching.
+    let start = turns.len().saturating_sub(MAX_SWITCH_CONTEXT_TURNS);
+    let mut turn_lines: Vec<String> = Vec::new();
+    for turn in turns[start..].iter().rev() {
+        let text = turn.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let line = format!("{}: {}", turn.speaker, text);
+        let len = line.chars().count();
+        let sep = usize::from(!turn_lines.is_empty());
+        if len + sep <= remaining {
+            remaining -= len + sep;
+            turn_lines.push(line);
+        } else if turn_lines.is_empty() && remaining > 0 {
+            let prefix = format!("{}: ", turn.speaker);
+            let prefix_len = prefix.chars().count();
+            if remaining > prefix_len + 4 {
+                let tail_budget = remaining - prefix_len - 1;
+                let text_chars: Vec<char> = text.chars().collect();
+                let keep_from = text_chars.len().saturating_sub(tail_budget);
+                let tail: String = text_chars[keep_from..].iter().collect();
+                turn_lines.push(format!("{prefix}…{tail}"));
+            } else {
+                turn_lines.push(truncate_chars(&line, remaining));
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+    turn_lines.reverse();
+
+    let mut out_lines: Vec<String> = Vec::new();
+    if !turn_lines.is_empty() {
+        out_lines.extend(turn_lines);
+    }
+    if !action_lines.is_empty() {
+        if !out_lines.is_empty() {
+            out_lines.push(String::new());
+        }
+        out_lines.push(ACTIONS_HEADER.to_string());
+        out_lines.extend(action_lines);
+    }
+    if out_lines.is_empty() {
+        None
+    } else {
+        Some(out_lines.join("\n"))
+    }
+}
+
+enum ConnectOutcome {
+    Connected {
+        handle: ProviderHandle,
+        selection: Box<ResolvedVoiceSelection>,
+    },
+    ClientHangup,
+    ClientDisconnected,
+    TokenRevoked,
+    DurationLimitReached,
+    Failed {
+        reason: &'static str,
+        message: String,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_provider_cancellable(
+    app: &Arc<AppState>,
+    chamber_name: &str,
+    mut selection: ResolvedVoiceSelection,
+    client_rx: &mut futures_util::stream::SplitStream<WebSocket>,
+    client_out: &OutboundClient,
+    auth_ctx: Option<&Arc<AuthCtx>>,
+    bearer: Option<&str>,
+    max_secs: Option<u64>,
+    start_instant: Instant,
+    warned_cap: &mut bool,
+    watchdog: &mut tokio::time::Interval,
+    caller_muted: &mut bool,
+    build_params: impl Fn(&ResolvedVoiceSelection) -> VoiceSessionParams,
+) -> ConnectOutcome {
+    'connect: loop {
+        let connect_params = build_params(&selection);
+        let factory = Arc::clone(&selection.factory);
+        let connect_fut =
+            tokio::time::timeout(PROVIDER_CONNECT_TIMEOUT, factory.connect(connect_params));
+        tokio::pin!(connect_fut);
+        loop {
+            tokio::select! {
+                res = &mut connect_fut => {
+                    match res {
+                        Ok(Ok(handle)) => {
+                            return ConnectOutcome::Connected {
+                                handle,
+                                selection: Box::new(selection),
+                            };
+                        }
+                        Ok(Err(err)) => {
+                            eprintln!(
+                                "[voice:session] provider connect failed room={chamber_name} agent={}: {err:#}",
+                                selection.agent.id
+                            );
+                            return ConnectOutcome::Failed {
+                                reason: "provider connect failed",
+                                message: format!("Failed to connect to voice provider: {err:#}"),
+                            };
+                        }
+                        Err(_) => {
+                            eprintln!(
+                                "[voice:session] provider connect timed out room={chamber_name} agent={}",
+                                selection.agent.id
+                            );
+                            return ConnectOutcome::Failed {
+                                reason: "provider connect timed out",
+                                message: "Timed out connecting to voice provider.".to_string(),
+                            };
+                        }
+                    }
+                }
+                incoming = client_rx.next() => {
+                    match incoming {
+                        Some(Ok(AxumWsMessage::Ping(payload))) => {
+                            let _ = client_out.send_pong(payload);
+                        }
+                        Some(Ok(AxumWsMessage::Text(text))) => {
+                            if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                                match val.get("type").and_then(Value::as_str).unwrap_or("") {
+                                    "ping" => {
+                                        let _ = client_out.send_json(&json!({ "type": "pong" }));
+                                    }
+                                    "mute" => {
+                                        *caller_muted = true;
+                                    }
+                                    "unmute" => {
+                                        *caller_muted = false;
+                                    }
+                                    "switch_agent" => {
+                                        let target_id = val
+                                            .get("agent_id")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("")
+                                            .trim();
+                                        if !target_id.is_empty() && target_id != selection.agent.id {
+                                            match app.voice.resolve_selection(Some(target_id)) {
+                                                Ok(next_sel) => {
+                                                    selection = next_sel;
+                                                    let _ = client_out.send_json(&json!({
+                                                        "type": "state",
+                                                        "state": "connecting",
+                                                        "detail": "Switching voice agent…"
+                                                    }));
+                                                    continue 'connect;
+                                                }
+                                                Err(err) => {
+                                                    let _ = client_out.send_json(&json!({
+                                                        "type": "warning",
+                                                        "message": format!("Could not switch voice agent: {err}")
+                                                    }));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    "hangup" => {
+                                        return ConnectOutcome::ClientHangup;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Some(Ok(AxumWsMessage::Binary(_))) | Some(Ok(AxumWsMessage::Pong(_))) => {}
+                        Some(Ok(AxumWsMessage::Close(_))) | Some(Err(_)) | None => {
+                            eprintln!(
+                                "[voice:session] client disconnected during provider handshake room={chamber_name}"
+                            );
+                            return ConnectOutcome::ClientDisconnected;
+                        }
+                    }
+                }
+                _ = watchdog.tick() => {
+                    if let (Some(ctx), Some(token)) = (auth_ctx, bearer) {
+                        if ctx.resolve(token).is_none() {
+                            let _ = client_out.send_json(&json!({
+                                "type": "error",
+                                "message": "Access token revoked; ending call."
+                            }));
+                            return ConnectOutcome::TokenRevoked;
+                        }
+                    }
+                    if let Some(limit) = max_secs {
+                        let elapsed = start_instant.elapsed().as_secs();
+                        if elapsed >= limit {
+                            let _ = client_out.send_json(&json!({
+                                "type": "warning",
+                                "message": "Call duration limit reached; wrapping up."
+                            }));
+                            return ConnectOutcome::DurationLimitReached;
+                        }
+                        if !*warned_cap
+                            && limit > CAP_WARNING_LEAD_SECS
+                            && elapsed >= limit - CAP_WARNING_LEAD_SECS
+                        {
+                            *warned_cap = true;
+                            let _ = client_out.send_json(&json!({
+                                "type": "warning",
+                                "message": "1 minute remaining on this call."
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_voice_session(
@@ -318,8 +653,17 @@ pub async fn run_voice_session(
         }
     });
 
-    let (factory, voice_cfg) = match app.voice.resolve_factory() {
-        Ok(pair) => pair,
+    let initial_selection = match app
+        .voice
+        .resolve_selection(ticket.agent_id.as_deref())
+        .or_else(|err| {
+            if ticket.agent_id.is_some() {
+                Err(err)
+            } else {
+                app.voice.resolve_selection(None)
+            }
+        }) {
+        Ok(sel) => sel,
         Err(err) => {
             eprintln!("[voice:session] aborted room={chamber_name}: voice unavailable ({err})");
             if let Some(ref mut g) = outbound_guard {
@@ -346,7 +690,9 @@ pub async fn run_voice_session(
         None
     };
     let has_private_history = !can_act && visitor_token_id.is_some();
-    let max_secs = voice_cfg.max_call_secs_for_role(&ticket.role);
+    let max_secs = initial_selection
+        .config
+        .max_call_secs_for_role(&ticket.role);
     let started_at = Local::now().naive_local();
     let start_instant = Instant::now();
 
@@ -395,112 +741,83 @@ pub async fn run_voice_session(
             }
         };
 
-    let instructions = build_voice_instructions(
-        &chamber_name,
-        &ticket.caller_name,
-        is_owner,
-        can_act,
-        &hot_brief,
-        outbound_brief.as_deref(),
-    );
     let tools = tool_definitions(is_owner, can_act);
-    let greeting = build_voice_greeting(
-        &voice_cfg.opening,
-        &chamber_name,
-        is_owner,
-        ticket.call_request.as_ref(),
-    );
+    let mut watchdog = tokio::time::interval(Duration::from_secs(REAUTH_POLL_SECS));
+    watchdog.reset();
+    let mut warned_cap = false;
+    let mut caller_muted = false;
 
-    // Bound provider handshake by a hard deadline and cancel immediately if the
-    // caller disconnects before the provider finishes connecting, so a stalled
-    // handshake can never pin the credential's session permit indefinitely.
-    let connect_params = VoiceSessionParams {
-        instructions,
-        tools,
-        hotwords,
-        greeting,
-    };
-    let connect_fut =
-        tokio::time::timeout(PROVIDER_CONNECT_TIMEOUT, factory.connect(connect_params));
-    tokio::pin!(connect_fut);
-    let provider_handle = loop {
-        tokio::select! {
-            res = &mut connect_fut => {
-                match res {
-                    Ok(Ok(handle)) => break handle,
-                    Ok(Err(err)) => {
-                        eprintln!(
-                            "[voice:session] aborted room={chamber_name}: provider connect failed ({err:#})"
-                        );
-                        if let Some(ref mut g) = outbound_guard {
-                            g.finalize_now().await;
-                        }
-                        client_out
-                            .send_json_and_close(Some(&json!({
-                                "type": "error",
-                                "message": format!("Failed to connect to voice provider: {err:#}")
-                            })))
-                            .await;
-                        return;
-                    }
-                    Err(_) => {
-                        eprintln!(
-                            "[voice:session] aborted room={chamber_name}: provider connect timed out"
-                        );
-                        if let Some(ref mut g) = outbound_guard {
-                            g.finalize_now().await;
-                        }
-                        client_out
-                            .send_json_and_close(Some(&json!({
-                                "type": "error",
-                                "message": "Timed out connecting to voice provider."
-                            })))
-                            .await;
-                        return;
-                    }
-                }
+    let (provider_handle, active_selection) = match connect_provider_cancellable(
+        &app,
+        &chamber_name,
+        initial_selection,
+        &mut client_rx,
+        &client_out,
+        auth_ctx.as_ref(),
+        ticket.bearer.as_deref(),
+        max_secs,
+        start_instant,
+        &mut warned_cap,
+        &mut watchdog,
+        &mut caller_muted,
+        |sel| VoiceSessionParams {
+            instructions: build_voice_instructions(
+                &chamber_name,
+                &ticket.caller_name,
+                is_owner,
+                can_act,
+                &hot_brief,
+                outbound_brief.as_deref(),
+                &sel.agent.languages,
+                None,
+            ),
+            tools: tools.clone(),
+            hotwords: hotwords.clone(),
+            greeting: build_voice_greeting(
+                &sel.opening,
+                &sel.agent.languages,
+                &chamber_name,
+                is_owner,
+                ticket.call_request.as_ref(),
+            ),
+        },
+    )
+    .await
+    {
+        ConnectOutcome::Connected { handle, selection } => (handle, *selection),
+        ConnectOutcome::Failed { message, .. } => {
+            if let Some(ref mut g) = outbound_guard {
+                g.finalize_now().await;
             }
-            incoming = client_rx.next() => {
-                match incoming {
-                    Some(Ok(AxumWsMessage::Ping(payload))) => {
-                        let _ = client_out.send_pong(payload);
-                    }
-                    Some(Ok(AxumWsMessage::Text(text))) => {
-                        if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                            match val.get("type").and_then(Value::as_str).unwrap_or("") {
-                                "ping" => {
-                                    let _ = client_out.send_json(&json!({ "type": "pong" }));
-                                }
-                                "hangup" => {
-                                    if let Some(ref mut g) = outbound_guard {
-                                        g.finalize_now().await;
-                                    }
-                                    client_out.close().await;
-                                    return;
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    Some(Ok(AxumWsMessage::Binary(_))) | Some(Ok(AxumWsMessage::Pong(_))) => {}
-                    Some(Ok(AxumWsMessage::Close(_))) | Some(Err(_)) | None => {
-                        eprintln!(
-                            "[voice:session] aborted room={chamber_name}: client disconnected during provider handshake"
-                        );
-                        if let Some(ref mut g) = outbound_guard {
-                            g.finalize_now().await;
-                        }
-                        client_out.close().await;
-                        return;
-                    }
-                }
+            client_out
+                .send_json_and_close(Some(&json!({ "type": "error", "message": message })))
+                .await;
+            return;
+        }
+        ConnectOutcome::ClientHangup
+        | ConnectOutcome::ClientDisconnected
+        | ConnectOutcome::TokenRevoked
+        | ConnectOutcome::DurationLimitReached => {
+            if let Some(ref mut g) = outbound_guard {
+                g.finalize_now().await;
             }
+            client_out.close().await;
+            return;
         }
     };
 
-    let provider_cmd = provider_handle.cmd_tx;
+    let mut factory = active_selection.factory;
+    let mut voice_cfg = active_selection.config;
+    let mut current_agent = active_selection.agent;
+    let mut current_all_agents = active_selection.all_agents;
+    let mut provider_cmd = Some(provider_handle.cmd_tx);
     let mut provider_events = provider_handle.event_rx;
-    let provider_shutdown = provider_handle.shutdown;
+    let mut provider_shutdown = provider_handle.shutdown;
+    if caller_muted {
+        if let Some(ref tx) = provider_cmd {
+            send_provider_ctrl(tx, ProviderCommand::Mute).await;
+        }
+    }
 
     let created_todos_log = Arc::new(Mutex::new(Vec::new()));
     let mutation_tracker = Arc::new(VoiceMutationTracker::new());
@@ -546,8 +863,9 @@ pub async fn run_voice_session(
 
     let short_id = &call_id[..call_id.len().min(8)];
     eprintln!(
-        "[voice:{short_id}] started room={chamber_name} caller={} provider={} can_act={can_act}",
+        "[voice:{short_id}] started room={chamber_name} caller={} agent={} provider={} can_act={can_act}",
         ticket.caller_name,
+        current_agent.id,
         factory.name()
     );
 
@@ -555,31 +873,36 @@ pub async fn run_voice_session(
     // room broadcasts so background agent replies can neither appear as cards
     // nor be injected into the voice model's context.
     let mut hub_events = can_act.then(|| app.tx.subscribe());
-    let mut watchdog = tokio::time::interval(Duration::from_secs(REAUTH_POLL_SECS));
-    watchdog.reset();
 
-    // Own tool batches in a JoinSet bounded by per-call + global semaphores so
-    // teardown cancels and drains all pending tool work before snapshotting
-    // `created_todos_log` and finalizing the call summary.
+    // Own tool batches in JoinSets bounded by per-call + global semaphores so
+    // read-only tools cancel quickly on agent switch while mutating batches
+    // (`add_todo`, `submit_feedback`) finish and deliver their confirmation cards
+    // and handoff context cleanly without forwarding obsolete provider call IDs.
     let mut tool_tasks: JoinSet<(Vec<ProviderToolCall>, Vec<ToolOutcome>)> = JoinSet::new();
+    let mut mutating_tool_tasks: JoinSet<(Vec<ProviderToolCall>, Vec<ToolOutcome>)> =
+        JoinSet::new();
+    let mut committed_call_actions: Vec<String> = Vec::new();
+    let mut emitted_todo_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let call_tool_sem = Arc::new(Semaphore::new(MAX_CALL_CONCURRENT_TOOLS));
     let global_tool_sem = app.voice.tool_semaphore();
 
     let mut pending_agent_text = String::new();
     let mut pending_user = PendingUserTranscript::default();
     // Measure the answered-briefing duration threshold strictly from after
-    // successful provider connection (never including context loading or
-    // handshake setup time) and require actual writer-level PCM socket
-    // transmission for a completed unsuppressed greeting response generation
-    // (never merely queue admission) (Round 80 P2-11, Round 81 P2-12).
+    // successful provider connection (excluding mid-call switch downtime,
+    // context loading, and handshake setup time) and require actual writer-level
+    // PCM socket transmission for a completed unsuppressed greeting response
+    // generation (never merely queue admission) (Round 80 P2-11, Round 81 P2-12).
     let briefing_started_at = Instant::now();
+    let mut switch_downtime = Duration::ZERO;
+    let mut provider_epoch: u64 = 0;
     let mut current_speaking_gen: Option<u64> = None;
     let mut completed_greeting_gens: Vec<u64> = Vec::new();
     let mut retained_transcript_chars = 0usize;
     let mut notes_sent = 0usize;
-    let mut warned_cap = false;
     let record_call = can_act;
     let mut client_alive = true;
+    let mut initial_ready_emitted = false;
     let mut uplink_odd_byte: Option<u8> = None;
     let mut downlink_odd_byte: Option<u8> = None;
     let mut suppress_audio_until_next_speaking = false;
@@ -605,7 +928,9 @@ pub async fn run_voice_session(
                             };
                             let aligned = align_pcm16_stream(&mut uplink_odd_byte, bounded);
                             if !aligned.is_empty() {
-                                try_send_provider_audio(&provider_cmd, aligned);
+                                if let Some(ref tx) = provider_cmd {
+                                    try_send_provider_audio(tx, aligned);
+                                }
                             }
                         }
                     }
@@ -616,21 +941,270 @@ pub async fn run_voice_session(
                                     let _ = client_out.send_json(&json!({ "type": "pong" }));
                                 }
                                 "mute" => {
+                                    caller_muted = true;
                                     uplink_odd_byte = None;
-                                    send_provider_ctrl(&provider_cmd, ProviderCommand::Mute).await;
+                                    if let Some(ref tx) = provider_cmd {
+                                        send_provider_ctrl(tx, ProviderCommand::Mute).await;
+                                    }
                                 }
                                 "unmute" => {
-                                    send_provider_ctrl(&provider_cmd, ProviderCommand::Unmute).await;
+                                    caller_muted = false;
+                                    if let Some(ref tx) = provider_cmd {
+                                        send_provider_ctrl(tx, ProviderCommand::Unmute).await;
+                                    }
                                 }
                                 "interrupt" => {
                                     downlink_odd_byte = None;
                                     suppress_audio_until_next_speaking = true;
                                     client_out.flush_audio();
-                                    send_provider_ctrl(
-                                        &provider_cmd,
-                                        ProviderCommand::CancelResponse,
+                                    if let Some(ref tx) = provider_cmd {
+                                        send_provider_ctrl(tx, ProviderCommand::CancelResponse)
+                                            .await;
+                                    }
+                                }
+                                "switch_agent" => {
+                                    let target_id = val
+                                        .get("agent_id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .trim();
+                                    if target_id.is_empty() || target_id == current_agent.id {
+                                        continue;
+                                    }
+                                    let next_selection =
+                                        match app.voice.resolve_selection(Some(target_id)) {
+                                            Ok(sel) => sel,
+                                            Err(err) => {
+                                                let _ = client_out.send_json(&json!({
+                                                    "type": "warning",
+                                                    "message": format!("Could not switch voice agent: {err}")
+                                                }));
+                                                continue;
+                                            }
+                                        };
+
+                                    // Flush partial user & agent turns so nothing spoken prior
+                                    // to the switch is dropped from the unified transcript,
+                                    // then reset ASR revision state completely so the new
+                                    // provider's unidentified deltas or reused utterance IDs
+                                    // can never overwrite turns from the previous provider.
+                                    pending_user.flush_if_pending(
+                                        &mut record,
+                                        &mut retained_transcript_chars,
+                                        ticket.caller_name.clone(),
+                                    );
+                                    if !pending_agent_text.trim().is_empty() {
+                                        let text_out = if current_speaking_gen.is_some() {
+                                            format!("{} [interrupted]", pending_agent_text.trim())
+                                        } else {
+                                            pending_agent_text.trim().to_string()
+                                        };
+                                        push_turn(
+                                            &mut record,
+                                            &mut retained_transcript_chars,
+                                            "Agent".into(),
+                                            &text_out,
+                                        );
+                                        pending_agent_text.clear();
+                                    }
+                                    pending_user = PendingUserTranscript::default();
+
+                                    let switch_started_at = Instant::now();
+                                    let was_speaking = current_speaking_gen.take().is_some();
+                                    downlink_odd_byte = None;
+                                    uplink_odd_byte = None;
+                                    suppress_audio_until_next_speaking = false;
+                                    if was_speaking {
+                                        if !client_out.cancel_audio_and_send_barge_in() {
+                                            client_alive = false;
+                                            break "client control queue overflow";
+                                        }
+                                    } else {
+                                        client_out.flush_audio();
+                                    }
+                                    let _ = client_out.send_json(&json!({
+                                        "type": "state",
+                                        "state": "connecting",
+                                        "detail": "Switching voice agent…"
+                                    }));
+
+                                    // Drain any already-completed read-only tool batches for
+                                    // their cards/citations (without forwarding obsolete call IDs),
+                                    // abort remaining read-only tasks, close the old provider
+                                    // socket, and await in-flight mutating tool tasks (`add_todo`,
+                                    // `submit_feedback`) so committed confirmations and cards are
+                                    // preserved across the handoff.
+                                    while let Some(joined) = tool_tasks.try_join_next() {
+                                        if let Ok((calls, outcomes)) = joined {
+                                            let _ = apply_tool_outcomes(
+                                                calls,
+                                                outcomes,
+                                                &mut record,
+                                                &client_out,
+                                                &mut committed_call_actions,
+                                                &mut emitted_todo_ids,
+                                            );
+                                        }
+                                    }
+                                    tool_tasks.abort_all();
+                                    while tool_tasks.join_next().await.is_some() {}
+                                    if let Some(old_tx) = provider_cmd.take() {
+                                        send_provider_ctrl(&old_tx, ProviderCommand::Close).await;
+                                        drop(old_tx);
+                                    }
+                                    if let Some(shutdown) = provider_shutdown.take() {
+                                        shutdown.shutdown_and_wait(PROVIDER_SHUTDOWN_TIMEOUT).await;
+                                    }
+                                    let drain_deadline =
+                                        tokio::time::Instant::now() + SWITCH_MUTATION_DRAIN_TIMEOUT;
+                                    while !mutating_tool_tasks.is_empty() {
+                                        match tokio::time::timeout_at(
+                                            drain_deadline,
+                                            mutating_tool_tasks.join_next(),
+                                        )
+                                        .await
+                                        {
+                                            Ok(Some(Ok((calls, outcomes)))) => {
+                                                let _ = apply_tool_outcomes(
+                                                    calls,
+                                                    outcomes,
+                                                    &mut record,
+                                                    &client_out,
+                                                    &mut committed_call_actions,
+                                                    &mut emitted_todo_ids,
+                                                );
+                                            }
+                                            Ok(Some(Err(_))) => {}
+                                            Ok(None) => break,
+                                            Err(_) => {
+                                                mutating_tool_tasks.abort_all();
+                                                while mutating_tool_tasks.join_next().await.is_some()
+                                                {}
+                                                mutation_tracker.drain().await;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    // Reconcile any committed TODOs whose blocking worker finished
+                                    // after a drain timeout so neither caller nor replacement agent
+                                    // misses a committed mutation.
+                                    let committed_todos_snapshot = created_todos_log
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .clone();
+                                    for todo in committed_todos_snapshot {
+                                        if emitted_todo_ids.insert(todo.id) {
+                                            let title = format!("TODO #{} ({})", todo.id, todo.at);
+                                            let _ = client_out.send_json(&json!({
+                                                "type": "card",
+                                                "id": uuid::Uuid::new_v4().to_string(),
+                                                "kind": "delegated",
+                                                "title": title,
+                                                "body": todo.text,
+                                                "source": Value::Null,
+                                            }));
+                                            let summary = format!(
+                                                "[add_todo]: TODO #{} ({}) — {}",
+                                                todo.id,
+                                                todo.at,
+                                                truncate_chars(&todo.text, 240)
+                                            );
+                                            push_committed_action(
+                                                &mut committed_call_actions,
+                                                summary,
+                                            );
+                                        }
+                                    }
+
+                                    let prior_context = format_prior_call_context(
+                                        &record.turns,
+                                        &committed_call_actions,
+                                    );
+                                    let allow_greeting =
+                                        !initial_ready_emitted && record.turns.is_empty();
+                                    let connect_res = connect_provider_cancellable(
+                                        &app,
+                                        &chamber_name,
+                                        next_selection,
+                                        &mut client_rx,
+                                        &client_out,
+                                        auth_ctx.as_ref(),
+                                        ticket.bearer.as_deref(),
+                                        max_secs,
+                                        start_instant,
+                                        &mut warned_cap,
+                                        &mut watchdog,
+                                        &mut caller_muted,
+                                        |sel| VoiceSessionParams {
+                                            instructions: build_voice_instructions(
+                                                &chamber_name,
+                                                &ticket.caller_name,
+                                                is_owner,
+                                                can_act,
+                                                &hot_brief,
+                                                outbound_brief.as_deref(),
+                                                &sel.agent.languages,
+                                                prior_context.as_deref(),
+                                            ),
+                                            tools: tools.clone(),
+                                            hotwords: hotwords.clone(),
+                                            greeting: if allow_greeting {
+                                                build_voice_greeting(
+                                                    &sel.opening,
+                                                    &sel.agent.languages,
+                                                    &chamber_name,
+                                                    is_owner,
+                                                    ticket.call_request.as_ref(),
+                                                )
+                                            } else {
+                                                None
+                                            },
+                                        },
                                     )
                                     .await;
+                                    // Exclude provider teardown & replacement handshake time
+                                    // from the outbound answered-briefing duration threshold.
+                                    switch_downtime += switch_started_at.elapsed();
+                                    match connect_res {
+                                        ConnectOutcome::Connected { handle, selection } => {
+                                            let sel = *selection;
+                                            provider_epoch = provider_epoch.wrapping_add(1);
+                                            factory = sel.factory;
+                                            voice_cfg = sel.config;
+                                            current_agent = sel.agent;
+                                            current_all_agents = sel.all_agents;
+                                            provider_cmd = Some(handle.cmd_tx);
+                                            provider_events = handle.event_rx;
+                                            provider_shutdown = handle.shutdown;
+                                            if caller_muted {
+                                                if let Some(ref tx) = provider_cmd {
+                                                    send_provider_ctrl(tx, ProviderCommand::Mute)
+                                                        .await;
+                                                }
+                                            }
+                                            eprintln!(
+                                                "[voice:{short_id}] switched room={chamber_name} agent={} provider={}",
+                                                current_agent.id,
+                                                factory.name()
+                                            );
+                                        }
+                                        ConnectOutcome::Failed { reason, message } => {
+                                            let _ = client_out.send_json(&json!({
+                                                "type": "error",
+                                                "message": message
+                                            }));
+                                            break reason;
+                                        }
+                                        ConnectOutcome::ClientHangup => break "client hangup",
+                                        ConnectOutcome::ClientDisconnected => {
+                                            client_alive = false;
+                                            break "client ws close";
+                                        }
+                                        ConnectOutcome::TokenRevoked => break "token revoked",
+                                        ConnectOutcome::DurationLimitReached => {
+                                            break "duration limit reached";
+                                        }
+                                    }
                                 }
                                 "note" => {
                                     let raw_note = val
@@ -663,13 +1237,15 @@ pub async fn run_voice_session(
                                                 format!("{} (note)", ticket.caller_name),
                                                 &note,
                                             );
-                                            send_provider_ctrl(
-                                                &provider_cmd,
-                                                ProviderCommand::InjectContext(format!(
-                                                    "[Caller pasted note]: {note}"
-                                                )),
-                                            )
-                                            .await;
+                                            if let Some(ref tx) = provider_cmd {
+                                                send_provider_ctrl(
+                                                    tx,
+                                                    ProviderCommand::InjectContext(format!(
+                                                        "[Caller pasted note]: {note}"
+                                                    )),
+                                                )
+                                                .await;
+                                            }
                                             let _ = client_out.send_json(&json!({
                                                 "type": "caption",
                                                 "speaker": "user",
@@ -719,6 +1295,8 @@ pub async fn run_voice_session(
                             "type": "ready",
                             "call_id": call_id,
                             "provider": factory.name(),
+                            "agent": current_agent,
+                            "voice_agents": current_all_agents,
                             "access": ticket.role.access_label(),
                             "can_act": can_act,
                             "recorded": can_act || has_private_history,
@@ -731,25 +1309,28 @@ pub async fn run_voice_session(
                             client_alive = false;
                             break "client control queue overflow";
                         }
-                        if let Some(ref req) = ticket.call_request {
-                            let mut card_body = req.brief.clone();
-                            if !req.files.is_empty() {
-                                card_body.push_str("\n\n**Referenced files:** ");
-                                card_body.push_str(
-                                    &req.files
-                                        .iter()
-                                        .map(|f| format!("`{f}`"))
-                                        .collect::<Vec<_>>()
-                                        .join(", "),
-                                );
+                        if !initial_ready_emitted {
+                            initial_ready_emitted = true;
+                            if let Some(ref req) = ticket.call_request {
+                                let mut card_body = req.brief.clone();
+                                if !req.files.is_empty() {
+                                    card_body.push_str("\n\n**Referenced files:** ");
+                                    card_body.push_str(
+                                        &req.files
+                                            .iter()
+                                            .map(|f| format!("`{f}`"))
+                                            .collect::<Vec<_>>()
+                                            .join(", "),
+                                    );
+                                }
+                                let _ = client_out.send_json(&json!({
+                                    "type": "card",
+                                    "id": uuid::Uuid::new_v4().to_string(),
+                                    "kind": "markdown",
+                                    "title": format!("Call brief: {}", req.subject),
+                                    "body": truncate_chars(&card_body, 3_000),
+                                }));
                             }
-                            let _ = client_out.send_json(&json!({
-                                "type": "card",
-                                "id": uuid::Uuid::new_v4().to_string(),
-                                "kind": "markdown",
-                                "title": format!("Call brief: {}", req.subject),
-                                "body": truncate_chars(&card_body, 3_000),
-                            }));
                         }
                     }
                     ProviderEvent::SpeakingStarted => {
@@ -847,7 +1428,11 @@ pub async fn run_voice_session(
                             "final": is_final,
                         });
                         if let Some(ref uid) = utterance_id {
-                            payload["utterance_id"] = json!(uid);
+                            if provider_epoch > 0 {
+                                payload["utterance_id"] = json!(format!("p{provider_epoch}:{uid}"));
+                            } else {
+                                payload["utterance_id"] = json!(uid);
+                            }
                         }
                         let _ = client_out.send_json(&payload);
                     }
@@ -900,7 +1485,8 @@ pub async fn run_voice_session(
                         }
                         // Bound total in-flight tool batches per call to prevent
                         // unbounded detached task accumulation.
-                        if tool_tasks.len() >= MAX_CALL_CONCURRENT_TOOLS {
+                        if tool_tasks.len() + mutating_tool_tasks.len() >= MAX_CALL_CONCURRENT_TOOLS
+                        {
                             let busy_results: Vec<ProviderToolResult> = calls
                                 .into_iter()
                                 .map(|c| ProviderToolResult {
@@ -908,17 +1494,27 @@ pub async fn run_voice_session(
                                     output: "Error: too many concurrent tool calls in flight; try again shortly.".into(),
                                 })
                                 .collect();
-                            send_provider_ctrl(
-                                &provider_cmd,
-                                ProviderCommand::SendToolResults(busy_results),
-                            )
-                            .await;
+                            if let Some(ref tx) = provider_cmd {
+                                send_provider_ctrl(
+                                    tx,
+                                    ProviderCommand::SendToolResults(busy_results),
+                                )
+                                .await;
+                            }
                             continue;
                         }
+                        let has_mutation = calls
+                            .iter()
+                            .any(|c| matches!(c.name.as_str(), "add_todo" | "submit_feedback"));
                         let ctx = Arc::clone(&tool_ctx);
                         let call_sem = Arc::clone(&call_tool_sem);
                         let global_sem = Arc::clone(&global_tool_sem);
-                        tool_tasks.spawn(async move {
+                        let target_set = if has_mutation {
+                            &mut mutating_tool_tasks
+                        } else {
+                            &mut tool_tasks
+                        };
+                        target_set.spawn(async move {
                             let outcomes = join_all(calls.iter().map(|c| {
                                 let ctx = Arc::clone(&ctx);
                                 let call_sem = Arc::clone(&call_sem);
@@ -962,38 +1558,34 @@ pub async fn run_voice_session(
             // 2b. Completed background tool batches
             Some(joined) = tool_tasks.join_next(), if !tool_tasks.is_empty() => {
                 if let Ok((calls, outcomes)) = joined {
-                    let mut results = Vec::with_capacity(calls.len());
-                    for (call, outcome) in calls.into_iter().zip(outcomes.into_iter()) {
-                        for f in outcome.cited_files {
-                            if !record.cited_files.contains(&f) {
-                                record.cited_files.push(f);
-                            }
-                        }
-                        for (title, url) in outcome.cited_urls {
-                            if !record.cited_urls.iter().any(|(_, u)| u == &url) {
-                                record.cited_urls.push((title, url));
-                            }
-                        }
-                        for card in outcome.cards {
-                            let _ = client_out.send_json(&json!({
-                                "type": "card",
-                                "id": card.id,
-                                "kind": card.kind,
-                                "title": card.title,
-                                "body": card.body,
-                                "source": card.source,
-                            }));
-                        }
-                        results.push(ProviderToolResult {
-                            call_id: call.call_id,
-                            output: outcome.output,
-                        });
+                    let results = apply_tool_outcomes(
+                        calls,
+                        outcomes,
+                        &mut record,
+                        &client_out,
+                        &mut committed_call_actions,
+                        &mut emitted_todo_ids,
+                    );
+                    if let Some(ref tx) = provider_cmd {
+                        send_provider_ctrl(tx, ProviderCommand::SendToolResults(results)).await;
                     }
-                    send_provider_ctrl(
-                        &provider_cmd,
-                        ProviderCommand::SendToolResults(results),
-                    )
-                    .await;
+                }
+            }
+
+            // 2c. Completed mutating tool batches (`add_todo`, `submit_feedback`)
+            Some(joined) = mutating_tool_tasks.join_next(), if !mutating_tool_tasks.is_empty() => {
+                if let Ok((calls, outcomes)) = joined {
+                    let results = apply_tool_outcomes(
+                        calls,
+                        outcomes,
+                        &mut record,
+                        &client_out,
+                        &mut committed_call_actions,
+                        &mut emitted_todo_ids,
+                    );
+                    if let Some(ref tx) = provider_cmd {
+                        send_provider_ctrl(tx, ProviderCommand::SendToolResults(results)).await;
+                    }
                 }
             }
 
@@ -1035,14 +1627,16 @@ pub async fn run_voice_session(
                             "title": title,
                             "body": truncate_chars(&body, 3_000),
                         }));
-                        send_provider_ctrl(
-                            &provider_cmd,
-                            ProviderCommand::InjectContext(format!(
-                                "[Background chamber agent update from {from}]: {}",
-                                truncate_chars(&body, 1_200)
-                            )),
-                        )
-                        .await;
+                        if let Some(ref tx) = provider_cmd {
+                            send_provider_ctrl(
+                                tx,
+                                ProviderCommand::InjectContext(format!(
+                                    "[Background chamber agent update from {from}]: {}",
+                                    truncate_chars(&body, 1_200)
+                                )),
+                            )
+                            .await;
+                        }
                     }
                 }
             }
@@ -1085,7 +1679,10 @@ pub async fn run_voice_session(
     // satisfy the 5-second answered-briefing threshold (Round 79 P2-10,
     // Round 80 P2-11, Round 81 P2-12).
     let ended_duration_secs = start_instant.elapsed().as_secs();
-    let briefing_elapsed_secs = briefing_started_at.elapsed().as_secs();
+    let briefing_elapsed_secs = briefing_started_at
+        .elapsed()
+        .saturating_sub(switch_downtime)
+        .as_secs();
     let greeting_delivered = completed_greeting_gens
         .iter()
         .any(|&gen| client_out.has_delivered_pcm_for_gen(gen));
@@ -1101,6 +1698,8 @@ pub async fn run_voice_session(
     mutation_tracker.cancel();
     tool_tasks.abort_all();
     while tool_tasks.join_next().await.is_some() {}
+    mutating_tool_tasks.abort_all();
+    while mutating_tool_tasks.join_next().await.is_some() {}
     mutation_tracker.drain().await;
 
     // Flush any partial user or agent turn still buffered at disconnect and
@@ -1126,9 +1725,11 @@ pub async fn run_voice_session(
     // Shut down the provider transport cleanly and await bounded exit BEFORE
     // releasing the concurrency permit so a replacement call never overlaps a
     // still-live upstream provider socket.
-    send_provider_ctrl(&provider_cmd, ProviderCommand::Close).await;
-    drop(provider_cmd);
-    if let Some(shutdown) = provider_shutdown {
+    if let Some(tx) = provider_cmd.take() {
+        send_provider_ctrl(&tx, ProviderCommand::Close).await;
+        drop(tx);
+    }
+    if let Some(shutdown) = provider_shutdown.take() {
         shutdown.shutdown_and_wait(PROVIDER_SHUTDOWN_TIMEOUT).await;
     }
     drop(permit);

@@ -786,6 +786,43 @@ export function applyVoicePhaseToCaptions(
 ): VoiceCaption[] {
   if (prev.length === 0) return prev
 
+  if (nextPhase === 'connecting') {
+    // Switching voice providers mid-call seals every caption from the previous
+    // provider session and isolates utterance IDs so the replacement provider's
+    // ASR deltas or reused provider-local IDs can never overwrite earlier turns.
+    let changed = false
+    const next = prev.map((c) => {
+      const needsSeal =
+        !c.final ||
+        c.closeOnListen ||
+        c.autoClosed ||
+        c.autoClosedAtMs !== undefined ||
+        c.strictBaseline !== undefined ||
+        (Boolean(c.utteranceId) && !c.utteranceId!.startsWith('sealed:'))
+      if (!needsSeal) return c
+      changed = true
+      const {
+        closeOnListen: _cl,
+        autoClosed: _ac,
+        autoClosedAtMs: _at,
+        strictBaseline: _sb,
+        ...rest
+      } = c
+      return {
+        ...rest,
+        final: true,
+        ...(rest.utteranceId
+          ? {
+              utteranceId: rest.utteranceId.startsWith('sealed:')
+                ? rest.utteranceId
+                : `sealed:${rest.utteranceId}`,
+            }
+          : {}),
+      }
+    })
+    return changed ? propagateEvicted(prev, next) : prev
+  }
+
   if (nextPhase === 'speaking') {
     let changed = false
     const next = prev.map((c) => {

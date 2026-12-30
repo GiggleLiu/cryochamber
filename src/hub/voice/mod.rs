@@ -21,10 +21,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 
 use crate::hub::tokens::Role;
-use crate::hub::voice::config::{ActiveProvider, VoiceConfig};
+use crate::hub::voice::config::{
+    OpeningConfig, ResolvedProviderConfig, VoiceAgentInfo, VoiceConfig,
+};
 use crate::hub::voice::doubao::DoubaoSeedRealtimeFactory;
 use crate::hub::voice::provider::VoiceProviderFactory;
 use crate::hub::voice::qwen::QwenRealtimeFactory;
@@ -66,7 +68,49 @@ pub struct VoiceTicket {
     /// transferred into `OutboundCallGuard` on WS upgrade and dropped only
     /// after reservation release or finalization completes (Round 79 P2-1..3).
     pub call_claim_lease: Option<crate::call_request::CallClaimLease>,
+    /// Selected voice agent ID pinned when this ticket was minted.
+    pub agent_id: Option<String>,
 }
+
+/// Injected mock/custom voice agent entry for tests and custom embeds.
+#[derive(Clone)]
+pub struct InjectedVoiceAgent {
+    pub info: VoiceAgentInfo,
+    pub factory: Arc<dyn VoiceProviderFactory>,
+    pub opening: OpeningConfig,
+}
+
+/// Resolved voice agent selection returned by [`VoiceHub::resolve_selection`].
+pub struct ResolvedVoiceSelection {
+    pub factory: Arc<dyn VoiceProviderFactory>,
+    pub config: VoiceConfig,
+    pub agent: VoiceAgentInfo,
+    pub opening: OpeningConfig,
+    pub all_agents: Vec<VoiceAgentInfo>,
+}
+
+/// Error returned when resolving a requested voice agent.
+#[derive(Debug)]
+pub enum ResolveVoiceError {
+    NotConfigured(anyhow::Error),
+    UnknownAgent {
+        requested: String,
+        available: Vec<VoiceAgentInfo>,
+    },
+}
+
+impl std::fmt::Display for ResolveVoiceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotConfigured(err) => write!(f, "{err}"),
+            Self::UnknownAgent { requested, .. } => {
+                write!(f, "unknown voice agent '{requested}'")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ResolveVoiceError {}
 
 #[derive(Debug)]
 pub enum MintTicketError {
@@ -121,8 +165,8 @@ pub const MAX_GLOBAL_VOICE_TOOLS: usize = 16;
 pub struct VoiceHub {
     /// Optional explicit config path (defaults to `~/.config/cryo/cryohub-voice.toml`).
     config_path: Option<PathBuf>,
-    /// Optional injected factory + static config (used in tests and custom embeds).
-    injected: Option<(Arc<dyn VoiceProviderFactory>, VoiceConfig)>,
+    /// Optional injected voice agent list + static config (used in tests and custom embeds).
+    injected: Option<(Vec<InjectedVoiceAgent>, VoiceConfig)>,
     /// Short-lived, single-use WS upgrade tickets so bearer secrets never travel
     /// in WebSocket query strings or reverse-proxy access logs.
     tickets: Mutex<HashMap<String, VoiceTicket>>,
@@ -168,9 +212,32 @@ impl VoiceHub {
 
     /// Test / embedded voice hub backed by an explicit [`VoiceProviderFactory`].
     pub fn with_factory(factory: Arc<dyn VoiceProviderFactory>, config: VoiceConfig) -> Self {
+        let name = factory.name().to_string();
+        let opening = config.opening.clone();
+        Self::with_agents(
+            vec![InjectedVoiceAgent {
+                info: VoiceAgentInfo {
+                    id: name.clone(),
+                    name: name.clone(),
+                    provider: name,
+                    languages: Vec::new(),
+                    default: true,
+                },
+                factory,
+                opening,
+            }],
+            config,
+        )
+    }
+
+    /// Test / embedded voice hub backed by multiple named [`InjectedVoiceAgent`]s.
+    pub fn with_agents(mut agents: Vec<InjectedVoiceAgent>, config: VoiceConfig) -> Self {
+        if !agents.is_empty() && !agents.iter().any(|a| a.info.default) {
+            agents[0].info.default = true;
+        }
         Self {
             config_path: None,
-            injected: Some((factory, config)),
+            injected: Some((agents, config)),
             tickets: Mutex::new(HashMap::new()),
             active_sessions: Arc::new(Mutex::new(HashMap::new())),
             tool_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_VOICE_TOOLS)),
@@ -194,13 +261,25 @@ impl VoiceHub {
 
     /// True when a usable voice provider is configured.
     pub fn is_enabled(&self) -> bool {
-        if self.injected.is_some() {
-            return true;
+        if let Some((ref agents, _)) = self.injected {
+            return !agents.is_empty();
         }
         self.load_config()
             .ok()
             .flatten()
             .is_some_and(|cfg| cfg.is_configured())
+    }
+
+    /// Non-secret list of configured voice agents for discovery.
+    pub fn list_agents(&self) -> Vec<VoiceAgentInfo> {
+        if let Some((ref agents, _)) = self.injected {
+            return agents.iter().map(|a| a.info.clone()).collect();
+        }
+        self.load_config()
+            .ok()
+            .flatten()
+            .map(|cfg| cfg.list_agent_infos())
+            .unwrap_or_default()
     }
 
     /// Load the current [`VoiceConfig`] (re-read from disk so host config edits
@@ -215,22 +294,101 @@ impl VoiceHub {
         }
     }
 
-    /// Resolve the active provider factory and effective config for a new call.
-    pub fn resolve_factory(&self) -> Result<(Arc<dyn VoiceProviderFactory>, VoiceConfig)> {
-        if let Some((ref factory, ref cfg)) = self.injected {
-            return Ok((factory.clone(), cfg.clone()));
+    /// Resolve a specific voice agent (or the default agent when `agent_id` is
+    /// `None` / empty) along with its factory, effective opening, and full
+    /// configured agent catalog.
+    pub fn resolve_selection(
+        &self,
+        agent_id: Option<&str>,
+    ) -> std::result::Result<ResolvedVoiceSelection, ResolveVoiceError> {
+        let requested = agent_id.map(str::trim).filter(|s| !s.is_empty());
+
+        if let Some((ref agents, ref cfg)) = self.injected {
+            if agents.is_empty() {
+                return Err(ResolveVoiceError::NotConfigured(anyhow::anyhow!(
+                    "no voice agents configured"
+                )));
+            }
+            let all_agents: Vec<VoiceAgentInfo> = agents.iter().map(|a| a.info.clone()).collect();
+            let chosen = match requested {
+                None => agents
+                    .iter()
+                    .find(|a| a.info.default)
+                    .or_else(|| agents.first()),
+                Some(req) => agents.iter().find(|a| a.info.id == req).or_else(|| {
+                    (agents.len() == 1 && agents[0].info.provider == req).then_some(&agents[0])
+                }),
+            };
+            let Some(chosen) = chosen else {
+                return Err(ResolveVoiceError::UnknownAgent {
+                    requested: requested.unwrap_or_default().to_string(),
+                    available: all_agents,
+                });
+            };
+            return Ok(ResolvedVoiceSelection {
+                factory: Arc::clone(&chosen.factory),
+                config: cfg.clone(),
+                agent: chosen.info.clone(),
+                opening: chosen.opening.clone(),
+                all_agents,
+            });
         }
-        let Some(cfg) = self.load_config()? else {
-            bail!(
-                "voice is not configured (create {})",
-                crate::hub::paths::hub_voice_config_path().display()
-            );
+
+        let cfg = self
+            .load_config()
+            .map_err(ResolveVoiceError::NotConfigured)?
+            .ok_or_else(|| {
+                ResolveVoiceError::NotConfigured(anyhow::anyhow!(
+                    "voice is not configured (create {})",
+                    crate::hub::paths::hub_voice_config_path().display()
+                ))
+            })?;
+        let resolved = cfg
+            .resolved_agents()
+            .map_err(ResolveVoiceError::NotConfigured)?;
+        if resolved.is_empty() {
+            return Err(ResolveVoiceError::NotConfigured(anyhow::anyhow!(
+                "no voice agents configured in cryohub-voice.toml"
+            )));
+        }
+        let all_agents: Vec<VoiceAgentInfo> = resolved.iter().map(|a| a.info.clone()).collect();
+        let chosen = match requested {
+            None => resolved
+                .iter()
+                .find(|a| a.info.default)
+                .or_else(|| resolved.first()),
+            Some(req) => resolved.iter().find(|a| a.info.id == req).or_else(|| {
+                (cfg.agents.is_empty() && resolved.len() == 1 && resolved[0].info.provider == req)
+                    .then_some(&resolved[0])
+            }),
         };
-        let factory: Arc<dyn VoiceProviderFactory> = match cfg.active_provider()? {
-            ActiveProvider::Doubao(c) => Arc::new(DoubaoSeedRealtimeFactory::new(c.clone())),
-            ActiveProvider::Qwen(c) => Arc::new(QwenRealtimeFactory::new(c.clone())),
+        let Some(chosen) = chosen else {
+            return Err(ResolveVoiceError::UnknownAgent {
+                requested: requested.unwrap_or_default().to_string(),
+                available: all_agents,
+            });
         };
-        Ok((factory, cfg))
+        let factory: Arc<dyn VoiceProviderFactory> = match &chosen.provider {
+            ResolvedProviderConfig::Doubao(c) => {
+                Arc::new(DoubaoSeedRealtimeFactory::new(c.clone()))
+            }
+            ResolvedProviderConfig::Qwen(c) => Arc::new(QwenRealtimeFactory::new(c.clone())),
+        };
+        Ok(ResolvedVoiceSelection {
+            factory,
+            config: cfg,
+            agent: chosen.info.clone(),
+            opening: chosen.opening.clone(),
+            all_agents,
+        })
+    }
+
+    /// Resolve the default active provider factory and effective config for a new call.
+    pub fn resolve_factory(&self) -> Result<(Arc<dyn VoiceProviderFactory>, VoiceConfig)> {
+        let sel = self
+            .resolve_selection(None)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok((sel.factory, sel.config))
     }
 
     /// Pre-check admission limits before reserving an external call request so
@@ -337,6 +495,38 @@ impl VoiceHub {
         call_request: Option<crate::call_request::CallRequest>,
         call_claim_lease: Option<crate::call_request::CallClaimLease>,
     ) -> std::result::Result<String, MintTicketError> {
+        self.mint_ticket_with_leased_request_and_agent(
+            chamber_id,
+            chamber_path,
+            chamber_dir_pin,
+            chamber_generation,
+            role,
+            auth_role,
+            caller_name,
+            bearer,
+            call_request,
+            call_claim_lease,
+            None,
+        )
+    }
+
+    /// Mint a single-use WebSocket ticket carrying an optional reserved call
+    /// request, its claim lease, and a pinned voice `agent_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mint_ticket_with_leased_request_and_agent(
+        &self,
+        chamber_id: String,
+        chamber_path: PathBuf,
+        chamber_dir_pin: Option<crate::lifecycle::ChamberDirPin>,
+        chamber_generation: Option<String>,
+        role: Role,
+        auth_role: Option<Role>,
+        caller_name: String,
+        bearer: Option<String>,
+        call_request: Option<crate::call_request::CallRequest>,
+        call_claim_lease: Option<crate::call_request::CallClaimLease>,
+        agent_id: Option<String>,
+    ) -> std::result::Result<String, MintTicketError> {
         let cred_key = credential_key(auth_role.as_ref());
         let max_active = max_active_sessions_for(&role);
         {
@@ -372,6 +562,7 @@ impl VoiceHub {
                             expires_at: now + VOICE_TICKET_TTL,
                             call_request,
                             call_claim_lease,
+                            agent_id,
                         };
                         guard.insert(token.clone(), ticket);
                         (Ok(token), expired)

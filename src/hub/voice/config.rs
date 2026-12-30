@@ -4,6 +4,7 @@
 //! `cryohub.toml` so API keys stay owner-only and never appear in any HTTP
 //! payload or chamber config.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -26,10 +27,26 @@ pub const DEFAULT_SUMMARIZER_TIMEOUT_SECS: u64 = 15;
 pub const DEFAULT_OUTBOUND_RING_TIMEOUT_SECS: u64 = 90;
 pub const DEFAULT_OUTBOUND_MIN_INTERVAL_SECS: u64 = 300;
 
+/// Non-secret metadata for a configured voice agent exposed to clients over
+/// `/api/whoami`, `POST .../voice/ticket`, and voice WebSocket `ready` frames.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceAgentInfo {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    #[serde(default)]
+    pub languages: Vec<String>,
+    #[serde(default)]
+    pub default: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoiceConfig {
     #[serde(default = "default_provider")]
     pub provider: String,
+    /// Optional default voice agent ID when `[[agents]]` is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_agent: Option<String>,
     #[serde(default, skip_serializing_if = "OpeningConfig::is_empty")]
     pub opening: OpeningConfig,
     /// Maximum call duration in seconds for `visitor` invite links (0 = no cap).
@@ -42,6 +59,11 @@ pub struct VoiceConfig {
     pub doubao: Option<DoubaoVoiceConfig>,
     #[serde(default)]
     pub qwen: Option<QwenVoiceConfig>,
+    /// Optional list of named voice agents and their supported languages.
+    /// When empty, Cryohub synthesizes a single agent from `provider` plus
+    /// `[doubao]` or `[qwen]` for backwards compatibility.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<VoiceAgentConfig>,
     #[serde(default)]
     pub search: SearchConfig,
     #[serde(default)]
@@ -54,11 +76,13 @@ impl Default for VoiceConfig {
     fn default() -> Self {
         Self {
             provider: default_provider(),
+            default_agent: None,
             opening: OpeningConfig::default(),
             max_visitor_call_secs: default_visitor_call_secs(),
             max_collaborator_call_secs: default_collaborator_call_secs(),
             doubao: None,
             qwen: None,
+            agents: Vec::new(),
             search: SearchConfig::default(),
             summarizer: None,
             outbound_calls: OutboundCallConfig::default(),
@@ -66,7 +90,7 @@ impl Default for VoiceConfig {
     }
 }
 
-/// Optional host-wide opening lines. An explicitly blank line means listen first.
+/// Optional host-wide or per-agent opening lines. An explicitly blank line means listen first.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpeningConfig {
     pub inbound: Option<String>,
@@ -79,6 +103,94 @@ impl OpeningConfig {
     fn is_empty(&self) -> bool {
         self == &Self::default()
     }
+
+    /// Overlay this opening config on top of `base`: fields explicitly set on
+    /// `self` win (including `Some("")` to listen first), while `None` fields
+    /// inherit from `base`.
+    pub fn merged_over(&self, base: &OpeningConfig) -> OpeningConfig {
+        OpeningConfig {
+            inbound: self.inbound.clone().or_else(|| base.inbound.clone()),
+            owner: self.owner.clone().or_else(|| base.owner.clone()),
+            guest: self.guest.clone().or_else(|| base.guest.clone()),
+            outbound: self.outbound.clone().or_else(|| base.outbound.clone()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoubaoAgentOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loudness: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_websearch: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volc_websearch_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volc_websearch_api_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QwenAgentOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcription_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vad_type: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_opt_threshold"
+    )]
+    pub vad_threshold: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silence_duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceAgentConfig {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub default: bool,
+    #[serde(default, skip_serializing_if = "OpeningConfig::is_empty")]
+    pub opening: OpeningConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doubao: Option<DoubaoAgentOverrides>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qwen: Option<QwenAgentOverrides>,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 pub(super) enum ActiveProvider<'a> {
@@ -86,9 +198,45 @@ pub(super) enum ActiveProvider<'a> {
     Qwen(&'a QwenVoiceConfig),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ResolvedProviderConfig {
+    Doubao(DoubaoVoiceConfig),
+    Qwen(QwenVoiceConfig),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ResolvedVoiceAgent {
+    pub info: VoiceAgentInfo,
+    pub provider: ResolvedProviderConfig,
+    pub opening: OpeningConfig,
+}
+
 impl VoiceConfig {
     pub fn is_configured(&self) -> bool {
+        if !self.agents.is_empty() {
+            return self.resolved_agents().is_ok_and(|list| !list.is_empty());
+        }
         self.active_provider().is_ok()
+    }
+
+    /// Human-readable summary used by `cryohub setup`.
+    pub fn summary_label(&self) -> String {
+        if self.agents.is_empty() {
+            return self.provider.clone();
+        }
+        self.agents
+            .iter()
+            .map(|a| a.id.trim())
+            .filter(|id| !id.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Non-secret list of configured voice agents for client discovery.
+    pub fn list_agent_infos(&self) -> Vec<VoiceAgentInfo> {
+        self.resolved_agents()
+            .map(|list| list.into_iter().map(|a| a.info).collect())
+            .unwrap_or_default()
     }
 
     /// Use the same aliases and credential checks for discovery and dialing.
@@ -108,6 +256,255 @@ impl VoiceConfig {
                 .ok_or_else(|| anyhow::anyhow!("missing [qwen].api_key in cryohub-voice.toml")),
             _ => anyhow::bail!("unsupported voice provider in cryohub-voice.toml"),
         }
+    }
+
+    /// Resolve all configured voice agents (either explicit `[[agents]]` or the
+    /// synthesized single legacy provider entry when `[[agents]]` is omitted).
+    pub(super) fn resolved_agents(&self) -> Result<Vec<ResolvedVoiceAgent>> {
+        if self.agents.is_empty() {
+            let (id, name, provider_name, provider_cfg) = match self.active_provider()? {
+                ActiveProvider::Doubao(c) => (
+                    "doubao",
+                    "Doubao",
+                    "doubao-seed-realtime",
+                    ResolvedProviderConfig::Doubao(c.clone()),
+                ),
+                ActiveProvider::Qwen(c) => (
+                    "qwen",
+                    "Qwen",
+                    "qwen-omni-realtime",
+                    ResolvedProviderConfig::Qwen(c.clone()),
+                ),
+            };
+            if let Some(ref def) = self.default_agent {
+                let target = def.trim();
+                if !target.is_empty() && target != id && target != provider_name {
+                    anyhow::bail!(
+                        "default_agent in cryohub-voice.toml does not match any configured voice agent"
+                    );
+                }
+            }
+            return Ok(vec![ResolvedVoiceAgent {
+                info: VoiceAgentInfo {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    provider: provider_name.to_string(),
+                    languages: Vec::new(),
+                    default: true,
+                },
+                provider: provider_cfg,
+                opening: self.opening.clone(),
+            }]);
+        }
+
+        let mut seen_ids = HashSet::with_capacity(self.agents.len());
+        let mut explicit_default_idx: Option<usize> = None;
+        let mut resolved = Vec::with_capacity(self.agents.len());
+
+        for (index, agent) in self.agents.iter().enumerate() {
+            let id = validate_agent_id(&agent.id, index)?;
+            if !seen_ids.insert(id.clone()) {
+                anyhow::bail!("duplicate [[agents]].id at index {index} in cryohub-voice.toml");
+            }
+            let name = match agent.name.as_deref() {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty()
+                        || trimmed.chars().count() > 80
+                        || trimmed.chars().any(|c| c.is_control())
+                    {
+                        anyhow::bail!(
+                            "invalid [[agents]].name at index {index} in cryohub-voice.toml"
+                        );
+                    }
+                    trimmed.to_string()
+                }
+                None => id.clone(),
+            };
+            let mut languages = Vec::with_capacity(agent.languages.len());
+            for raw_lang in &agent.languages {
+                let normalized = normalize_language_tag(raw_lang, index)?;
+                if !languages
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(&normalized))
+                {
+                    languages.push(normalized);
+                }
+            }
+            if agent.default {
+                if explicit_default_idx.is_some() {
+                    anyhow::bail!(
+                        "multiple [[agents]] entries set default = true in cryohub-voice.toml"
+                    );
+                }
+                explicit_default_idx = Some(index);
+            }
+
+            let (provider_name, provider_cfg) = match agent
+                .provider
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "doubao" | "doubao-seed-realtime" => {
+                    let mut merged = self
+                        .doubao
+                        .clone()
+                        .unwrap_or_else(|| DoubaoVoiceConfig::with_api_key(String::new()));
+                    if let Some(ref ov) = agent.doubao {
+                        if let Some(ref v) = ov.api_key {
+                            merged.api_key = v.clone();
+                        }
+                        if let Some(ref v) = ov.ws_url {
+                            merged.ws_url = v.clone();
+                        }
+                        if let Some(ref v) = ov.model {
+                            merged.model = v.clone();
+                        }
+                        if let Some(ref v) = ov.voice {
+                            merged.voice = v.clone();
+                        }
+                        if let Some(v) = ov.speed {
+                            merged.speed = v;
+                        }
+                        if let Some(v) = ov.loudness {
+                            merged.loudness = v;
+                        }
+                        if let Some(v) = ov.enable_websearch {
+                            merged.enable_websearch = v;
+                        }
+                        if let Some(ref v) = ov.volc_websearch_type {
+                            merged.volc_websearch_type = Some(v.clone());
+                        }
+                        if let Some(ref v) = ov.volc_websearch_api_key {
+                            merged.volc_websearch_api_key = Some(v.clone());
+                        }
+                    }
+                    if let Some(ref v) = agent.api_key {
+                        merged.api_key = v.clone();
+                    }
+                    if let Some(ref v) = agent.ws_url {
+                        merged.ws_url = v.clone();
+                    }
+                    if let Some(ref v) = agent.model {
+                        merged.model = v.clone();
+                    }
+                    if let Some(ref v) = agent.voice {
+                        merged.voice = v.clone();
+                    }
+                    if merged.api_key.trim().is_empty() {
+                        anyhow::bail!(
+                            "missing api_key for [[agents]] entry at index {index} in cryohub-voice.toml"
+                        );
+                    }
+                    (
+                        "doubao-seed-realtime",
+                        ResolvedProviderConfig::Doubao(merged),
+                    )
+                }
+                "qwen" | "qwen-omni-realtime" | "qwen-realtime" | "dashscope" => {
+                    let mut merged = self
+                        .qwen
+                        .clone()
+                        .unwrap_or_else(|| QwenVoiceConfig::with_api_key(String::new()));
+                    if let Some(ref ov) = agent.qwen {
+                        if let Some(ref v) = ov.api_key {
+                            merged.api_key = v.clone();
+                        }
+                        if let Some(ref v) = ov.ws_url {
+                            merged.ws_url = v.clone();
+                        }
+                        if let Some(ref v) = ov.model {
+                            merged.model = v.clone();
+                        }
+                        if let Some(ref v) = ov.voice {
+                            merged.voice = v.clone();
+                        }
+                        if let Some(ref v) = ov.transcription_model {
+                            merged.transcription_model = v.clone();
+                        }
+                        if let Some(ref v) = ov.vad_type {
+                            merged.vad_type = v.clone();
+                        }
+                        if let Some(ref v) = ov.vad_threshold {
+                            merged.vad_threshold = v.clone();
+                        }
+                        if let Some(v) = ov.silence_duration_ms {
+                            merged.silence_duration_ms = v;
+                        }
+                    }
+                    if let Some(ref v) = agent.api_key {
+                        merged.api_key = v.clone();
+                    }
+                    if let Some(ref v) = agent.ws_url {
+                        merged.ws_url = v.clone();
+                    }
+                    if let Some(ref v) = agent.model {
+                        merged.model = v.clone();
+                    }
+                    if let Some(ref v) = agent.voice {
+                        merged.voice = v.clone();
+                    }
+                    if merged.api_key.trim().is_empty() {
+                        anyhow::bail!(
+                            "missing api_key for [[agents]] entry at index {index} in cryohub-voice.toml"
+                        );
+                    }
+                    merged.validated_threshold().with_context(|| {
+                        format!("invalid Qwen VAD config for [[agents]] entry at index {index}")
+                    })?;
+                    ("qwen-omni-realtime", ResolvedProviderConfig::Qwen(merged))
+                }
+                _ => {
+                    anyhow::bail!(
+                        "unsupported provider for [[agents]] entry at index {index} in cryohub-voice.toml"
+                    );
+                }
+            };
+
+            let opening = agent.opening.merged_over(&self.opening);
+            resolved.push(ResolvedVoiceAgent {
+                info: VoiceAgentInfo {
+                    id,
+                    name,
+                    provider: provider_name.to_string(),
+                    languages,
+                    default: false,
+                },
+                provider: provider_cfg,
+                opening,
+            });
+        }
+
+        let default_idx = if let Some(ref def) = self.default_agent {
+            let target = def.trim();
+            if target.is_empty() {
+                explicit_default_idx.unwrap_or(0)
+            } else {
+                let matched = resolved
+                    .iter()
+                    .position(|a| a.info.id == target)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "default_agent in cryohub-voice.toml does not match any configured voice agent"
+                        )
+                    })?;
+                if let Some(explicit) = explicit_default_idx {
+                    if explicit != matched {
+                        anyhow::bail!(
+                            "default_agent in cryohub-voice.toml conflicts with [[agents]].default"
+                        );
+                    }
+                }
+                matched
+            }
+        } else {
+            explicit_default_idx.unwrap_or(0)
+        };
+        if let Some(entry) = resolved.get_mut(default_idx) {
+            entry.info.default = true;
+        }
+        Ok(resolved)
     }
 
     pub fn max_call_secs_for_role(&self, role: &crate::hub::tokens::Role) -> Option<u64> {
@@ -206,6 +603,60 @@ fn read_threshold<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<S
         Threshold::Number(n) => n.to_string(),
         Threshold::Text(s) => s,
     })
+}
+
+fn read_opt_threshold<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OptThreshold {
+        Number(f64),
+        Text(String),
+    }
+    Ok(
+        Option::<OptThreshold>::deserialize(deserializer)?.map(|v| match v {
+            OptThreshold::Number(n) => n.to_string(),
+            OptThreshold::Text(s) => s,
+        }),
+    )
+}
+
+fn validate_agent_id(raw: &str, index: usize) -> Result<String> {
+    let trimmed = raw.trim();
+    let valid = !trimmed.is_empty()
+        && trimmed.len() <= 64
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if !valid {
+        anyhow::bail!(
+            "invalid [[agents]].id at index {index} in cryohub-voice.toml (must be 1..=64 ASCII alphanumeric, '-', '_', or '.' characters)"
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+fn normalize_language_tag(raw: &str, index: usize) -> Result<String> {
+    let normalized = raw.trim().replace('_', "-");
+    let valid = !normalized.is_empty()
+        && normalized.len() <= 35
+        && normalized.is_ascii()
+        && normalized.split('-').enumerate().all(|(pos, subtag)| {
+            !subtag.is_empty()
+                && if pos == 0 {
+                    (2..=8).contains(&subtag.len())
+                        && subtag.bytes().all(|b| b.is_ascii_alphabetic())
+                } else {
+                    subtag.len() <= 8 && subtag.bytes().all(|b| b.is_ascii_alphanumeric())
+                }
+        });
+    if !valid {
+        anyhow::bail!(
+            "invalid [[agents]].languages tag at index {index} in cryohub-voice.toml (expected BCP-47 tag such as \"zh\", \"en\", or \"zh-CN\")"
+        );
+    }
+    Ok(normalized)
 }
 
 impl QwenVoiceConfig {
@@ -518,6 +969,18 @@ fn validate_voice_config(path: &Path, cfg: &VoiceConfig) -> Result<()> {
     if let Some(qwen) = &cfg.qwen {
         qwen.validated_threshold()?;
     }
+    if !cfg.agents.is_empty() {
+        cfg.resolved_agents()
+            .with_context(|| format!("invalid [[agents]] in {}", path.display()))?;
+    } else if cfg
+        .default_agent
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        && cfg.active_provider().is_ok()
+    {
+        cfg.resolved_agents()
+            .with_context(|| format!("invalid default_agent in {}", path.display()))?;
+    }
     if let Some(ref window) = cfg.outbound_calls.quiet_hours {
         let trimmed = window.trim();
         if !trimmed.is_empty() {
@@ -584,6 +1047,171 @@ vad_threshold = -0.25
             let message = load_voice_config_at(&path).unwrap_err().to_string();
             assert!(message.contains("[qwen]"));
             assert!(!message.contains("test-secret"));
+        }
+    }
+
+    #[test]
+    fn multi_agent_config_inherits_provider_defaults_and_resolves_languages_and_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("voice.toml");
+        let raw = r#"
+default_agent = "qwen-en"
+
+[opening]
+outbound = "Base outbound {chamber}: {subject}"
+
+[doubao]
+api_key = "doubao-secret-1"
+voice = "zh_female_vv_jupiter_bigtts"
+
+[qwen]
+api_key = "qwen-secret-2"
+vad_threshold = 0.4
+
+[[agents]]
+id = "doubao-zh"
+name = "Doubao (中文)"
+provider = "doubao"
+languages = ["zh_CN", "zh"]
+
+[[agents]]
+id = "qwen-en"
+name = "Jennifer"
+provider = "qwen"
+languages = ["en", "en-US"]
+voice = "Jennifer"
+
+[agents.opening]
+inbound = "Welcome to {chamber}!"
+
+[agents.qwen]
+vad_threshold = 0.6
+silence_duration_ms = 900
+"#;
+        std::fs::write(&path, raw).unwrap();
+        let cfg = load_voice_config_at(&path).unwrap().unwrap();
+        assert!(cfg.is_configured());
+        assert_eq!(cfg.summary_label(), "doubao-zh, qwen-en");
+
+        let resolved = cfg.resolved_agents().unwrap();
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].info.id, "doubao-zh");
+        assert_eq!(resolved[0].info.name, "Doubao (中文)");
+        assert_eq!(resolved[0].info.provider, "doubao-seed-realtime");
+        assert_eq!(resolved[0].info.languages, vec!["zh-CN", "zh"]);
+        assert!(!resolved[0].info.default);
+
+        assert_eq!(resolved[1].info.id, "qwen-en");
+        assert_eq!(resolved[1].info.name, "Jennifer");
+        assert_eq!(resolved[1].info.provider, "qwen-omni-realtime");
+        assert_eq!(resolved[1].info.languages, vec!["en", "en-US"]);
+        assert!(resolved[1].info.default);
+        assert_eq!(
+            resolved[1].opening.inbound.as_deref(),
+            Some("Welcome to {chamber}!")
+        );
+        assert_eq!(
+            resolved[1].opening.outbound.as_deref(),
+            Some("Base outbound {chamber}: {subject}")
+        );
+        match &resolved[1].provider {
+            ResolvedProviderConfig::Qwen(q) => {
+                assert_eq!(q.api_key, "qwen-secret-2");
+                assert_eq!(q.voice, "Jennifer");
+                assert_eq!(q.vad_threshold, "0.6");
+                assert_eq!(q.silence_duration_ms, 900);
+            }
+            _ => panic!("expected qwen provider"),
+        }
+
+        // Round-trip save/load preserves all agents and resolves cleanly via VoiceHub.
+        save_voice_config_at(&path, &cfg).unwrap();
+        let hub = crate::hub::voice::VoiceHub::with_config_path(path.clone());
+        let listed = hub.list_agents();
+        assert_eq!(listed.len(), 2);
+        assert!(listed[1].default);
+        let default_sel = hub.resolve_selection(None).unwrap();
+        assert_eq!(default_sel.agent.id, "qwen-en");
+        assert_eq!(default_sel.factory.name(), "qwen-omni-realtime");
+        let zh_sel = hub.resolve_selection(Some("doubao-zh")).unwrap();
+        assert_eq!(zh_sel.agent.id, "doubao-zh");
+        assert_eq!(zh_sel.factory.name(), "doubao-seed-realtime");
+        assert!(matches!(
+            hub.resolve_selection(Some("missing")),
+            Err(crate::hub::voice::ResolveVoiceError::UnknownAgent { .. })
+        ));
+    }
+
+    #[test]
+    fn multi_agent_validation_rejects_bad_entries_without_leaking_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("voice.toml");
+        let cases = [
+            // Invalid ID containing spaces/secret-looking payload must not echo raw ID
+            r#"
+[qwen]
+api_key = "top-secret-key"
+[[agents]]
+id = "bad id top-secret-key"
+provider = "qwen"
+"#,
+            // Duplicate IDs
+            r#"
+[qwen]
+api_key = "top-secret-key"
+[[agents]]
+id = "dup"
+provider = "qwen"
+[[agents]]
+id = "dup"
+provider = "qwen"
+"#,
+            // Invalid language tag
+            r#"
+[qwen]
+api_key = "top-secret-key"
+[[agents]]
+id = "q1"
+provider = "qwen"
+languages = ["not a tag!"]
+"#,
+            // Multiple defaults
+            r#"
+[qwen]
+api_key = "top-secret-key"
+[[agents]]
+id = "q1"
+provider = "qwen"
+default = true
+[[agents]]
+id = "q2"
+provider = "qwen"
+default = true
+"#,
+            // Missing API key
+            r#"
+[[agents]]
+id = "q1"
+provider = "qwen"
+"#,
+            // Unknown default_agent
+            r#"
+default_agent = "missing"
+[qwen]
+api_key = "top-secret-key"
+[[agents]]
+id = "q1"
+provider = "qwen"
+"#,
+        ];
+
+        for bad in cases {
+            std::fs::write(&path, bad).unwrap();
+            let err = format!("{:#}", load_voice_config_at(&path).unwrap_err());
+            assert!(
+                !err.contains("top-secret-key"),
+                "validation error must never leak secrets: {err}"
+            );
         }
     }
 }

@@ -21,6 +21,11 @@ import { appAccessLink } from '../lib/appBoot'
 import { isAndroidTauri, isMacosTauri, supportsNativeBgRing } from '../lib/env'
 import { normalizeHubUrl } from '../lib/hubKeys'
 import {
+  formatVoiceAgentOptionLabel,
+  pickSuitedVoiceAgent,
+  preferredClientLanguages,
+} from '../lib/voiceAgent'
+import {
   disableWebPush,
   enableWebPush,
   getActiveWebPushSubscription,
@@ -110,6 +115,10 @@ export function SettingsSheet() {
   const showCompletedArchived = useAppStore((s) => s.showCompletedArchived)
   const setShowCompletedArchived = useAppStore((s) => s.setShowCompletedArchived)
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen)
+  const voiceAgents = useAppStore((s) => s.voiceAgents)
+  const voiceAgentsByHub = useAppStore((s) => s.voiceAgentsByHub)
+  const voiceAgentPrefByHub = useAppStore((s) => s.voiceAgentPrefByHub)
+  const setVoiceAgentPref = useAppStore((s) => s.setVoiceAgentPref)
   const logout = useAppStore((s) => s.logout)
   const [theme, setTheme] = useState<Theme>(readTheme)
   const [refreshing, setRefreshing] = useState(false)
@@ -315,6 +324,14 @@ export function SettingsSheet() {
         : t('role.collaborator')
 
   const webPushSupport = !app ? getWebPushSupport() : 'ready'
+  const preferredLangs = preferredClientLanguages(languagePref)
+  const multiVoiceHubs = app
+    ? hubs
+        .filter((h) => (voiceAgentsByHub[h.id]?.length ?? 0) > 1)
+        .map((h) => ({ id: h.id, label: h.label, agents: voiceAgentsByHub[h.id] ?? [] }))
+    : voiceAgents.length > 1
+      ? [{ id: '', label: '', agents: voiceAgents }]
+      : []
 
   async function toggleBackgroundRing(next: boolean) {
     if (bgRingBusy) return
@@ -533,6 +550,37 @@ export function SettingsSheet() {
             ))}
           </div>
         </div>
+        {multiVoiceHubs.map((entry) => {
+          const savedPref = voiceAgentPrefByHub[entry.id] ?? ''
+          const effectiveValue = entry.agents.some((a) => a.id === savedPref) ? savedPref : ''
+          const autoPicked = pickSuitedVoiceAgent(entry.agents, preferredLangs)
+          const rowLabel =
+            multiVoiceHubs.length > 1 && entry.label
+              ? t('settings.voiceAgentForHub', { label: entry.label })
+              : t('settings.voiceAgent')
+          return (
+            <label className="row" key={`voice-agent-${entry.id || 'browser'}`}>
+              {rowLabel}
+              <select
+                className="row-input is-select"
+                aria-label={rowLabel}
+                value={effectiveValue}
+                onChange={(e) => setVoiceAgentPref(entry.id, e.target.value)}
+              >
+                <option value="">
+                  {autoPicked
+                    ? t('voice.agentAutoOption', { name: autoPicked.name })
+                    : t('voice.agentAuto')}
+                </option>
+                {entry.agents.map((agent) => (
+                  <option key={agent.id} value={agent.id}>
+                    {formatVoiceAgentOptionLabel(agent)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )
+        })}
       </div>
 
       {isOwner && (

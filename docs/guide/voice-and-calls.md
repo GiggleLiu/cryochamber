@@ -117,11 +117,43 @@ owner = ""
 outbound = "Calling from {chamber} about {subject}. {brief}"
 ```
 
+### Multiple voice agents & automatic language switching
+
+To offer multiple voice agents (for example **Doubao** for Chinese and **Qwen** for English, or multiple voices on the same provider), add `[[agents]]` entries with BCP-47 `languages`. Each entry inherits unset credentials and defaults from top-level `[doubao]` / `[qwen]` and `[opening]`, and can override `voice`, `model`, `[agents.opening]`, or provider-specific fields (`[agents.doubao]` / `[agents.qwen]`):
+
+```toml
+default_agent = "doubao-zh"
+
+[doubao]
+api_key = "<your-doubao-seed-realtime-api-key>"
+
+[qwen]
+api_key = "<your-dashscope-api-key>"
+
+[[agents]]
+id = "doubao-zh"
+name = "Doubao"
+provider = "doubao"
+languages = ["zh"]
+
+[[agents]]
+id = "qwen-en"
+name = "Jennifer"
+provider = "qwen"
+languages = ["en"]
+voice = "Jennifer"
+
+[agents.opening]
+inbound = "Welcome to {chamber}. What would you like to discuss?"
+```
+
+When two or more voice agents are configured, the Agent Console defaults to **Auto (match language)** — picking the agent whose `languages` best match the caller's Console or browser language (falling back to `default_agent` or the first entry). Callers can also switch voice agents before dialing from the **Voice Dock** or **Settings → Appearance → Voice agent**, or switch **live mid-call** from the call header without hanging up or splitting the call summary.
+
 ### Customize the opening
 
-Both providers use the same optional `[opening]` settings. Changes apply on the next call. In the example above, invited callers hear the welcome line, the assistant waits for the owner to speak on inbound calls, and agent-initiated calls start with the subject and brief.
+Both providers use the same optional `[opening]` settings (and each `[[agents]]` entry may override any slot via `[agents.opening]`). Changes apply on the next call. In the example above, invited callers hear the welcome line, the assistant waits for the owner to speak on inbound calls, and agent-initiated calls start with the subject and brief.
 
-`owner` and `guest` override `inbound` for the owner and invited callers respectively. Agent-initiated calls use only `outbound`. Omit the settings to keep the existing Chinese greetings. Set a line to `""` to listen first. All templates support `{chamber}`. Only `outbound` expands `{subject}` and `{brief}` (the first 180 characters of the brief). Qwen generates speech from a reading instruction, so its wording can vary.
+`owner` and `guest` override `inbound` for the owner and invited callers respectively. Agent-initiated calls use only `outbound`. Omit the settings to keep the built-in greetings (Chinese by default, or English for voice agents whose configured primary language is `en`). Set a line to `""` to listen first. All templates support `{chamber}`. Only `outbound` expands `{subject}` and `{brief}` (the first 180 characters of the brief). Qwen generates speech from a reading instruction, so its wording can vary.
 
 Cryohub warns on startup if `cryohub-voice.toml` is group- or world-readable. For the full field list, see [Configuration → `cryohub-voice.toml`](/reference/configuration#cryohub-voice-toml).
 

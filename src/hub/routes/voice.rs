@@ -30,7 +30,9 @@ use crate::hub::auth::{AuthCtx, BearerToken};
 use crate::hub::config::OwnerName;
 use crate::hub::state::{AppState, SseEvent};
 use crate::hub::tokens::Role;
-use crate::hub::voice::{release_ticket_reservation, MintTicketError, VOICE_TICKET_TTL};
+use crate::hub::voice::{
+    release_ticket_reservation, MintTicketError, ResolveVoiceError, VOICE_TICKET_TTL,
+};
 
 /// Maximum single WebSocket frame / message accepted from a voice client.
 /// Legitimate PCM frames are 3.2 KiB (100 ms @ 16 kHz) and control JSON frames
@@ -43,6 +45,8 @@ struct VoiceTicketBody {
     call_request_id: Option<String>,
     #[serde(default)]
     callback: bool,
+    #[serde(default)]
+    agent_id: Option<String>,
 }
 
 /// Mint a single-use WebSocket upgrade ticket for a voice call in chamber `{id}`.
@@ -177,12 +181,37 @@ pub(crate) async fn post_voice_ticket(
             .unwrap_or_else(|| "human".into()),
     };
     let bearer_str = bearer.map(|Extension(BearerToken(t))| t);
-    let max_secs = app
-        .voice
-        .load_config()
-        .ok()
-        .flatten()
-        .and_then(|cfg| cfg.max_call_secs_for_role(&resolved_role));
+    let requested_agent_id = parsed_body
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let selection = match app.voice.resolve_selection(requested_agent_id) {
+        Ok(sel) => sel,
+        Err(ResolveVoiceError::UnknownAgent {
+            requested,
+            available,
+        }) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": format!("Unknown voice agent '{requested}'."),
+                    "voice_agents": available,
+                })),
+            )
+                .into_response();
+        }
+        Err(ResolveVoiceError::NotConfigured(err)) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "error": format!("Voice is not configured on this hub: {err}"),
+                })),
+            )
+                .into_response();
+        }
+    };
+    let max_secs = selection.config.max_call_secs_for_role(&resolved_role);
 
     // Pre-check admission limits before reserving an outbound call request so a
     // 429 cap error never temporarily takes a ringing call off other devices.
@@ -347,7 +376,7 @@ pub(crate) async fn post_voice_ticket(
         (None, None)
     };
 
-    let ticket = match app.voice.mint_ticket_with_leased_request(
+    let ticket = match app.voice.mint_ticket_with_leased_request_and_agent(
         entry.id.clone(),
         chamber_path.clone(),
         Some(chamber_dir_pin.clone()),
@@ -358,6 +387,7 @@ pub(crate) async fn post_voice_ticket(
         bearer_str,
         reserved_request.clone(),
         reserved_lease.clone(),
+        Some(selection.agent.id.clone()),
     ) {
         Ok(t) => t,
         Err(err) => {
@@ -413,6 +443,8 @@ pub(crate) async fn post_voice_ticket(
             "access": resolved_role.access_label(),
             "can_act": resolved_role.can_act(),
             "max_secs": max_secs,
+            "agent": selection.agent,
+            "voice_agents": selection.all_agents,
         })),
     )
         .into_response()

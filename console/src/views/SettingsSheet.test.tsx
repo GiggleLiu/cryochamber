@@ -569,3 +569,50 @@ describe('macOS native background call ringing', () => {
     })
   })
 })
+
+describe('Voice agent preference in Settings', () => {
+  const agents = [
+    {
+      id: 'doubao-zh',
+      name: 'Doubao',
+      provider: 'doubao-seed-realtime',
+      languages: ['zh'],
+      default: true,
+    },
+    {
+      id: 'qwen-en',
+      name: 'Jennifer',
+      provider: 'qwen-omni-realtime',
+      languages: ['en'],
+      default: false,
+    },
+  ]
+
+  test('hides voice agent selector when <= 1 agent and persists selection when multiple agents exist', async () => {
+    const langSpy = vi.spyOn(navigator, 'languages', 'get').mockReturnValue(['en-US'])
+    try {
+      useAppStore.setState({
+        creds: { token: 'guest-tok', name: 'Guest', role: 'invite' },
+        hubRole: 'invite',
+        voiceEnabled: true,
+        voiceAgents: [agents[0]],
+      })
+      const { rerender } = render(<SettingsSheet />)
+      expect(screen.queryByLabelText('Voice agent')).toBeNull()
+
+      useAppStore.setState({ voiceAgents: agents })
+      rerender(<SettingsSheet />)
+      const select = screen.getByLabelText('Voice agent') as HTMLSelectElement
+      expect(select.value).toBe('')
+      expect(screen.getByRole('option', { name: 'Auto (Jennifer)' })).toBeInTheDocument()
+      expect(screen.getByRole('option', { name: 'Doubao (中文)' })).toBeInTheDocument()
+      expect(screen.getByRole('option', { name: 'Jennifer (English)' })).toBeInTheDocument()
+
+      await userEvent.selectOptions(select, 'doubao-zh')
+      expect(useAppStore.getState().voiceAgentPrefByHub['']).toBe('doubao-zh')
+      expect(localStorage.getItem('agent-console.voice-agent.browser')).toBe('doubao-zh')
+    } finally {
+      langSpy.mockRestore()
+    }
+  })
+})

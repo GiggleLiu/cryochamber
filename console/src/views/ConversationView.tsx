@@ -14,6 +14,8 @@ import {
   useAccessState,
   useAppStore,
   useIsOwner,
+  useVoiceAgentPref,
+  useVoiceAgents,
   useVoiceEnabled,
   useVoiceUnavailableReason,
   type VoiceUnavailableReason,
@@ -35,6 +37,7 @@ import { NoticeBanner } from '../components/NoticeBanner'
 import { TranscriptSheet, type TranscriptState } from '../components/TranscriptSheet'
 import {
   ArrowDown,
+  Check,
   ChevronDown,
   ChevronLeft,
   Dots,
@@ -42,13 +45,19 @@ import {
   Refresh,
   UserPlus,
 } from '../components/Icon'
+import { Sheet } from '../components/Sheet'
 import { MAX_VISITOR_FEEDBACK_CHARS, useVisitorStream } from '../hooks/useVisitorStream'
 import { StatusDot } from '../components/StatusDot'
 import { exactTimestamp, initial, messageSeconds, separatorLabel, tileColor } from '../lib/format'
 import { retryOutboxItem } from '../lib/outbox'
 import { InviteSheet, inviteScopeFor } from './InviteSheet'
 import { ChamberSettingsSheet, ChamberStatusSheet } from './ControlsSheet'
-import { renderUiMessage, useI18n, type UiMessage } from '../lib/i18n'
+import { renderUiMessage, useI18n, useLanguagePref, type UiMessage } from '../lib/i18n'
+import {
+  formatVoiceAgentLanguages,
+  preferredClientLanguages,
+  resolveVoiceAgent,
+} from '../lib/voiceAgent'
 
 /** Messages this far apart start a new time-stamped block. */
 const GAP_SECONDS = 300
@@ -240,6 +249,15 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
   const canAct = accessState === 'owner' || accessState === 'collaborator'
   const voiceEnabled = useVoiceEnabled(chamberId)
   const voiceUnavailableReason = useVoiceUnavailableReason(chamberId)
+  const voiceAgents = useVoiceAgents(chamberId)
+  const voiceAgentPref = useVoiceAgentPref(chamberId)
+  const setVoiceAgentPref = useAppStore((s) => s.setVoiceAgentPref)
+  const languagePref = useLanguagePref()
+  const resolvedVoiceAgent = useMemo(
+    () =>
+      resolveVoiceAgent(voiceAgents, voiceAgentPref, preferredClientLanguages(languagePref)),
+    [voiceAgents, voiceAgentPref, languagePref],
+  )
   const [voiceWarning, setVoiceWarning] = useState<VoiceUnavailableReason | null>(null)
   const [composerOpen, setComposerOpen] = useState(() =>
     accessState === 'visitor' ? false : hasSavedDraft(creds, chamberId),
@@ -248,7 +266,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
     null,
   )
   const draftInsertSeqRef = useRef(0)
-  const [sheet, setSheet] = useState<'invite' | 'status' | 'settings' | null>(null)
+  const [sheet, setSheet] = useState<'invite' | 'status' | 'settings' | 'voice-agent' | null>(null)
   const [transcriptSheet, setTranscriptSheet] = useState<TranscriptState | null>(null)
 
   const fetchBlob = useMemo(
@@ -906,6 +924,15 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
     canSwitchToKeyboard: isVisitor ? visitorStream.canSubmitFeedback : true,
     warning: voiceWarning,
     onDismissWarning: () => setVoiceWarning(null),
+    ...(voiceAgents.length > 1 && resolvedVoiceAgent.agent
+      ? {
+          voiceAgent: {
+            label: resolvedVoiceAgent.agent.name,
+            ariaLabel: t('voice.agentPickerAria', { name: resolvedVoiceAgent.agent.name }),
+            onClick: () => setSheet('voice-agent'),
+          },
+        }
+      : {}),
     onCall: handlePrimaryTalk,
     onModeChange: handleDockModeChange,
   }
@@ -1254,6 +1281,61 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
           archived={chamber.archived}
           onClose={() => setSheet(null)}
         />
+      )}
+
+      {sheet === 'voice-agent' && voiceAgents.length > 1 && (
+        <Sheet
+          title={t('voice.agentTitle')}
+          label={t('voice.agentTitle')}
+          onClose={() => setSheet(null)}
+        >
+          <div className="group" role="radiogroup" aria-label={t('voice.agentTitle')}>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={resolvedVoiceAgent.isAuto}
+              className={`row voice-agent-sheet-row${resolvedVoiceAgent.isAuto ? ' is-selected' : ''}`}
+              onClick={() => {
+                setVoiceAgentPref(hubId, '')
+                setSheet(null)
+              }}
+            >
+              <span className="voice-agent-sheet-meta">
+                <strong>{t('voice.agentAuto')}</strong>
+                {resolvedVoiceAgent.autoAgent && (
+                  <span className="voice-agent-sheet-sub">
+                    {resolvedVoiceAgent.autoAgent.name}
+                  </span>
+                )}
+              </span>
+              {resolvedVoiceAgent.isAuto && <Check size={18} />}
+            </button>
+            {voiceAgents.map((agent) => {
+              const selected = !resolvedVoiceAgent.isAuto && voiceAgentPref === agent.id
+              const langs = formatVoiceAgentLanguages(agent.languages)
+              return (
+                <button
+                  key={agent.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  className={`row voice-agent-sheet-row${selected ? ' is-selected' : ''}`}
+                  onClick={() => {
+                    setVoiceAgentPref(hubId, agent.id)
+                    setSheet(null)
+                  }}
+                >
+                  <span className="voice-agent-sheet-meta">
+                    <strong>{agent.name}</strong>
+                    {langs && <span className="voice-agent-sheet-sub">{langs}</span>}
+                  </span>
+                  {selected && <Check size={18} />}
+                </button>
+              )
+            })}
+          </div>
+          <p className="group-hint">{t('voice.agentAutoHint')}</p>
+        </Sheet>
       )}
     </div>
   )

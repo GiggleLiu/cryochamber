@@ -271,6 +271,54 @@
 .composer-dock.is-drop .voice-call-pill {
   box-shadow: var(--shadow-1), var(--focus-ring);
 }
+.voice-agent-dock-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: var(--tap);
+  max-width: 132px;
+  padding: 0 var(--sp-3);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--ink-2);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-full);
+  transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+.voice-agent-dock-btn:hover { background: var(--surface-press); color: var(--ink); }
+.voice-agent-dock-btn:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+.voice-agent-dock-label {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.voice-agent-sheet-row {
+  justify-content: space-between;
+  gap: var(--sp-3);
+  text-align: left;
+}
+.voice-agent-sheet-row.is-selected {
+  color: var(--brand-ink);
+}
+.voice-agent-sheet-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.voice-agent-sheet-meta strong {
+  font-weight: 600;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.voice-agent-sheet-sub {
+  font-size: var(--fs-xs);
+  color: var(--ink-3);
+}
 
 /* Pulsing live call indicator dot (compositor-only transform/opacity ring) */
 .voice-live-dot {
@@ -819,6 +867,24 @@
   background: rgba(7, 193, 96, 0.22);
   border-radius: var(--r-full);
 }
+.call-header-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex: none;
+}
+.call-agent-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 136px;
+}
+.call-agent-chip-label {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
 .call-chip-btn {
   min-height: 36px;
   padding: 0 var(--sp-3);
@@ -1112,9 +1178,24 @@
   flex: none;
   color: inherit;
 }
+.call-output-option-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
 .call-output-option-label {
   flex: 1 1 auto;
   min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.call-output-option-langs {
+  font-size: var(--fs-xs);
+  font-weight: 400;
+  color: var(--ink-3);
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;

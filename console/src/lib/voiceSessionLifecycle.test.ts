@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
-import { VoiceSession, type VoicePhase } from './voiceSession'
+import { VoiceSession, type VoiceCaption, type VoicePhase } from './voiceSession'
+import { applyVoiceCaption, applyVoicePhaseToCaptions } from './voiceCaptions'
 
 interface StubPort {
   onmessage: ((ev: { data: unknown }) => void) | null
@@ -210,6 +211,97 @@ describe('VoiceSession audio lifecycle and interruption guarantees', () => {
 
     s.handleServerText(JSON.stringify({ type: 'state', state: 'listening' }))
     expect(phases[phases.length - 1]?.phase).toBe('ending')
+  })
+
+  it('switches voice agent mid-call: flushes playback, pauses capture on connecting, and resumes on replacement ready', () => {
+    const readyInfos: Array<{ provider: string; agentId?: string }> = []
+    const phases: Array<{ phase: VoicePhase; detail?: string }> = []
+    const sentBin: ArrayBuffer[] = []
+    const sentText: string[] = []
+    const capturePort = makeStubPort()
+    const playbackPort = makeStubPort()
+
+    const session = new VoiceSession({
+      onPhase: (phase, detail) => phases.push({ phase, detail }),
+      onReady: (info) => readyInfos.push({ provider: info.provider, agentId: info.agent?.id }),
+      onCaption: () => {},
+      onCard: () => {},
+      onLevel: () => {},
+      onWarning: () => {},
+      onError: () => {},
+      onSummaryReady: () => {},
+      onClosed: () => {},
+    })
+
+    const s = session as unknown as {
+      transport: {
+        sendBinary(buf: ArrayBuffer): void
+        sendText(text: string): void
+        close(): void
+      }
+      captureNode: { port: StubPort; disconnect(): void }
+      playbackNode: { port: StubPort; disconnect(): void }
+      stream: { getTracks(): Array<{ stop(): void }> }
+      handleServerText(raw: string): void
+      handleCaptureMessage(data: unknown): void
+    }
+    s.transport = {
+      sendBinary: (buf) => sentBin.push(buf),
+      sendText: (text) => sentText.push(text),
+      close: () => {},
+    }
+    s.captureNode = { port: capturePort, disconnect: () => {} }
+    s.playbackNode = { port: playbackPort, disconnect: () => {} }
+    s.stream = { getTracks: () => [{ stop: vi.fn() }] }
+    capturePort.onmessage = (event) => s.handleCaptureMessage(event.data)
+
+    // Initial ready on doubao-zh (gen=1)
+    s.handleServerText(
+      JSON.stringify({
+        type: 'ready',
+        call_id: 'c-switch',
+        provider: 'doubao-seed-realtime',
+        can_act: true,
+        agent: { id: 'doubao-zh', name: 'Doubao', provider: 'doubao-seed-realtime', languages: ['zh'], default: true },
+      }),
+    )
+    expect(readyInfos[0]).toEqual({ provider: 'doubao-seed-realtime', agentId: 'doubao-zh' })
+    capturePort.onmessage?.({ data: { type: 'pcm', buffer: new ArrayBuffer(640), gen: 1 } })
+    expect(sentBin).toHaveLength(1)
+
+    // Request switch to invalid agent: server warns without `state: connecting`, so capture stays active.
+    expect(session.switchAgent('bad-id')).toBe(true)
+    expect(sentText).toContain(JSON.stringify({ type: 'switch_agent', agent_id: 'bad-id' }))
+    expect(playbackPort.posted).toContainEqual({ type: 'clear' })
+    s.handleServerText(JSON.stringify({ type: 'warning', message: 'Could not switch voice agent' }))
+    capturePort.onmessage?.({ data: { type: 'pcm', buffer: new ArrayBuffer(640), gen: 1 } })
+    expect(sentBin).toHaveLength(2)
+
+    // Request valid switch: server sends `state: connecting` (pausing capture), then `ready` (gen=3).
+    expect(session.switchAgent('qwen-en')).toBe(true)
+    s.handleServerText(
+      JSON.stringify({ type: 'state', state: 'connecting', detail: 'Switching voice agent…' }),
+    )
+    expect(phases[phases.length - 1]).toEqual({
+      phase: 'connecting',
+      detail: 'Switching voice agent…',
+    })
+    capturePort.onmessage?.({ data: { type: 'pcm', buffer: new ArrayBuffer(640), gen: 1 } })
+    expect(sentBin).toHaveLength(2)
+
+    s.handleServerText(
+      JSON.stringify({
+        type: 'ready',
+        call_id: 'c-switch',
+        provider: 'qwen-omni-realtime',
+        can_act: true,
+        agent: { id: 'qwen-en', name: 'Jennifer', provider: 'qwen-omni-realtime', languages: ['en'], default: false },
+      }),
+    )
+    expect(readyInfos[1]).toEqual({ provider: 'qwen-omni-realtime', agentId: 'qwen-en' })
+    expect(capturePort.posted).toContainEqual({ type: 'activate', active: true, gen: 3 })
+    capturePort.onmessage?.({ data: { type: 'pcm', buffer: new ArrayBuffer(640), gen: 3 } })
+    expect(sentBin).toHaveLength(3)
   })
 })
 
@@ -475,5 +567,36 @@ describe('VoiceSession audio output routing', () => {
 
     session.dispose()
     await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith('reset_audio_output', undefined))
+  })
+
+  it('seals pre-switch captions and isolates utterance IDs when entering connecting phase', () => {
+    let captions: VoiceCaption[] = []
+    captions = applyVoiceCaption(captions, 'user', 'First identified', true, undefined, false, 'u1')
+    captions = applyVoiceCaption(captions, 'user', 'Unfinished partial', false)
+
+    // Mid-call agent switch transitions to `connecting`.
+    captions = applyVoicePhaseToCaptions(captions, 'connecting')
+    expect(captions).toHaveLength(2)
+    expect(captions[1].final).toBe(true)
+
+    // Replacement provider emits unidentified delta AND reuses utterance_id "u1":
+    // neither may overwrite the sealed pre-switch captions.
+    captions = applyVoiceCaption(captions, 'user', 'Brand new after switch', true)
+    captions = applyVoiceCaption(
+      captions,
+      'user',
+      'Replacement reused u1',
+      true,
+      undefined,
+      false,
+      'u1',
+    )
+
+    expect(captions.map((c) => c.text)).toEqual([
+      'First identified',
+      'Unfinished partial',
+      'Brand new after switch',
+      'Replacement reused u1',
+    ])
   })
 })

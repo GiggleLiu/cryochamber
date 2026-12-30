@@ -4472,3 +4472,787 @@ async fn round81_p2_3_cancelled_voice_mutation_exits_promptly_with_pending_reset
         .is_empty());
     assert!(cryochamber::chamber_status::todos(&ch).is_empty());
 }
+
+#[tokio::test]
+async fn multi_voice_agents_discovery_selection_and_mid_call_switch() {
+    use cryochamber::hub::voice::config::{OpeningConfig, VoiceAgentInfo};
+    use cryochamber::hub::voice::InjectedVoiceAgent;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct SwitchableMockFactory {
+        provider_name: &'static str,
+        recorded: Arc<MockRecorded>,
+        closed: Arc<AtomicBool>,
+        reply_text: &'static str,
+    }
+
+    impl VoiceProviderFactory for SwitchableMockFactory {
+        fn name(&self) -> &'static str {
+            self.provider_name
+        }
+
+        fn connect(
+            &self,
+            params: VoiceSessionParams,
+        ) -> BoxFuture<'_, anyhow::Result<ProviderHandle>> {
+            let recorded = self.recorded.clone();
+            let closed = self.closed.clone();
+            let reply_text = self.reply_text;
+            Box::pin(async move {
+                recorded.params.lock().unwrap().push(params);
+                let (cmd_tx, mut cmd_rx) = mpsc::channel::<ProviderCommand>(32);
+                let (event_tx, event_rx) = mpsc::channel::<ProviderEvent>(32);
+                tokio::spawn(async move {
+                    let _ = event_tx
+                        .send(ProviderEvent::Ready {
+                            session_id: Some("sess".into()),
+                        })
+                        .await;
+                    while let Some(cmd) = cmd_rx.recv().await {
+                        match cmd {
+                            ProviderCommand::InjectContext(ctx) => {
+                                recorded.injected_contexts.lock().unwrap().push(ctx);
+                                let _ = event_tx.send(ProviderEvent::SpeakingStarted).await;
+                                let _ = event_tx
+                                    .send(ProviderEvent::AgentTranscript {
+                                        text: reply_text.into(),
+                                        is_final: true,
+                                    })
+                                    .await;
+                                let _ = event_tx.send(ProviderEvent::SpeakingDone).await;
+                            }
+                            ProviderCommand::Close => {
+                                closed.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    closed.store(true, Ordering::SeqCst);
+                });
+                Ok(ProviderHandle {
+                    cmd_tx,
+                    event_rx,
+                    shutdown: None,
+                })
+            })
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let chamber_id = make_chamber(&ws, "polyglot", vec![]);
+
+    let mut tf = TokenFile::default();
+    let owner_tok = tf.ensure_owner().unwrap();
+    let visitor = tf
+        .create_invite_with_access("Guest", vec![chamber_id.clone()], InviteAccess::Visitor)
+        .unwrap();
+    let tokens_path = tmp.path().join("tokens.json");
+    save_tokens(&tokens_path, &tf).unwrap();
+    let ctx = AuthCtx::load(&tokens_path).unwrap();
+
+    let zh_rec = Arc::new(MockRecorded::default());
+    let en_rec = Arc::new(MockRecorded::default());
+    let zh_closed = Arc::new(AtomicBool::new(false));
+    let en_closed = Arc::new(AtomicBool::new(false));
+
+    let voice_hub = Arc::new(VoiceHub::with_agents(
+        vec![
+            InjectedVoiceAgent {
+                info: VoiceAgentInfo {
+                    id: "doubao-zh".into(),
+                    name: "Doubao (中文)".into(),
+                    provider: "doubao-seed-realtime".into(),
+                    languages: vec!["zh".into()],
+                    default: true,
+                },
+                factory: Arc::new(SwitchableMockFactory {
+                    provider_name: "doubao-seed-realtime",
+                    recorded: zh_rec.clone(),
+                    closed: zh_closed.clone(),
+                    reply_text: "已切换到中文语音助手。",
+                }),
+                opening: OpeningConfig::default(),
+            },
+            InjectedVoiceAgent {
+                info: VoiceAgentInfo {
+                    id: "qwen-en".into(),
+                    name: "Jennifer".into(),
+                    provider: "qwen-omni-realtime".into(),
+                    languages: vec!["en".into()],
+                    default: false,
+                },
+                factory: Arc::new(SwitchableMockFactory {
+                    provider_name: "qwen-omni-realtime",
+                    recorded: en_rec.clone(),
+                    closed: en_closed.clone(),
+                    reply_text: "Jennifer answering in English.",
+                }),
+                opening: OpeningConfig::default(),
+            },
+        ],
+        VoiceConfig::default(),
+    ));
+
+    let app = Arc::new(AppState::local_only(ws.clone()).with_voice(voice_hub));
+    app.refresh();
+    let router = cryochamber::hub::build_router_public_with_config(
+        app.clone(),
+        ctx,
+        HubConfig {
+            public: true,
+            ..HubConfig::default()
+        },
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serve_router = router.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, serve_router).await.unwrap();
+    });
+
+    // 1. Both Owner and Discuss Visitor discover voice_agents without any secret fields.
+    for tok in [&owner_tok, &visitor.token] {
+        let (status, v) = http_req(&router, "GET", "/api/whoami", Some(tok), None).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["voice_enabled"], true);
+        assert_eq!(v["capabilities"]["voice_agent_switching"], true);
+        let agents = v["voice_agents"].as_array().expect("voice_agents array");
+        assert_eq!(agents.len(), 2);
+        assert_eq!(agents[0]["id"], "doubao-zh");
+        assert_eq!(agents[0]["languages"], json!(["zh"]));
+        assert_eq!(agents[0]["default"], true);
+        assert_eq!(agents[1]["id"], "qwen-en");
+        assert_eq!(agents[1]["languages"], json!(["en"]));
+        assert_eq!(agents[1]["default"], false);
+        assert!(!v.to_string().contains("api_key"));
+    }
+
+    // 2. Unknown agent_id fails closed with 400 Bad Request and does NOT claim a ringing call request.
+    let now = chrono::Local::now().naive_local();
+    let outbound_cfg = cryochamber::hub::voice::config::OutboundCallConfig {
+        min_interval_secs: 0,
+        ring_timeout_secs: 120,
+        ..Default::default()
+    };
+    let ringing_req = cryochamber::call_request::create_call_request(
+        &ws.join("polyglot"),
+        "Confirm rollout",
+        "Ready to ship?",
+        &[],
+        cryochamber::call_request::CallUrgency::Normal,
+        now,
+        &outbound_cfg,
+    )
+    .unwrap();
+    let (status, err_v) = http_req(
+        &router,
+        "POST",
+        &format!("/api/chambers/{chamber_id}/voice/ticket"),
+        Some(&owner_tok),
+        Some(json!({
+            "agent_id": "nonexistent",
+            "call_request_id": ringing_req.id,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err_v}");
+    assert_eq!(err_v["voice_agents"].as_array().unwrap().len(), 2);
+    let still_ringing = cryochamber::call_request::peek_call_request(
+        &ws.join("polyglot"),
+        &ringing_req.id,
+        chrono::Local::now().naive_local(),
+    )
+    .expect("ringing call request must remain on disk");
+    assert_eq!(
+        still_ringing.status,
+        cryochamber::call_request::CallRequestStatus::Ringing
+    );
+    assert!(still_ringing.reservation_id.is_none());
+
+    // 3. Mint ticket explicitly selecting `qwen-en`, connect WS, verify English greeting & ready payload.
+    let (status, tv) = http_req(
+        &router,
+        "POST",
+        &format!("/api/chambers/{chamber_id}/voice/ticket"),
+        Some(&owner_tok),
+        Some(json!({"agent_id": "qwen-en"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{tv}");
+    assert_eq!(tv["agent"]["id"], "qwen-en");
+    let ws_path = tv["ws_path"].as_str().unwrap();
+
+    let (mut ws_stream, _) = tokio_tungstenite::connect_async(format!("ws://{addr}{ws_path}"))
+        .await
+        .unwrap();
+
+    // Expect ready with qwen-en
+    let mut saw_en_ready = false;
+    for _ in 0..8 {
+        let Some(Ok(WsMsg::Text(txt))) =
+            tokio::time::timeout(Duration::from_secs(3), ws_stream.next())
+                .await
+                .unwrap()
+        else {
+            continue;
+        };
+        let v: Value = serde_json::from_str(&txt).unwrap();
+        if v["type"] == "ready" {
+            assert_eq!(v["provider"], "qwen-omni-realtime");
+            assert_eq!(v["agent"]["id"], "qwen-en");
+            assert_eq!(v["voice_agents"].as_array().unwrap().len(), 2);
+            saw_en_ready = true;
+            break;
+        }
+    }
+    assert!(saw_en_ready, "expected ready event for qwen-en");
+
+    {
+        let params = en_rec.params.lock().unwrap();
+        assert_eq!(params.len(), 1);
+        assert!(
+            params[0]
+                .greeting
+                .as_deref()
+                .unwrap_or("")
+                .contains("polyglot room"),
+            "expected English default greeting, got: {:?}",
+            params[0].greeting
+        );
+        assert!(params[0]
+            .instructions
+            .contains("Configured voice agent language(s): en"));
+    }
+
+    // Send a caller note on qwen-en so there is conversation history before switching.
+    ws_stream
+        .send(WsMsg::Text(
+            json!({"type": "note", "text": "First turn in English"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+
+    let mut saw_en_reply = false;
+    for _ in 0..10 {
+        let Some(Ok(WsMsg::Text(txt))) =
+            tokio::time::timeout(Duration::from_secs(3), ws_stream.next())
+                .await
+                .unwrap()
+        else {
+            continue;
+        };
+        let v: Value = serde_json::from_str(&txt).unwrap();
+        if v["type"] == "caption"
+            && v["speaker"] == "agent"
+            && v["text"] == "Jennifer answering in English."
+        {
+            saw_en_reply = true;
+            break;
+        }
+    }
+    assert!(saw_en_reply, "expected Jennifer reply before switch");
+
+    // 4. Invalid mid-call switch emits warning without closing active session.
+    ws_stream
+        .send(WsMsg::Text(
+            json!({"type": "switch_agent", "agent_id": "does-not-exist"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let mut saw_warn = false;
+    for _ in 0..8 {
+        let Some(Ok(WsMsg::Text(txt))) =
+            tokio::time::timeout(Duration::from_secs(3), ws_stream.next())
+                .await
+                .unwrap()
+        else {
+            continue;
+        };
+        let v: Value = serde_json::from_str(&txt).unwrap();
+        if v["type"] == "warning" {
+            saw_warn = true;
+            break;
+        }
+    }
+    assert!(saw_warn, "expected warning on unknown mid-call switch");
+    assert!(!en_closed.load(Ordering::SeqCst));
+
+    // 5. Valid mid-call switch to `doubao-zh` closes `qwen-en`, passes prior turns into `doubao-zh`,
+    //    and emits updated `ready` for `doubao-zh`.
+    ws_stream
+        .send(WsMsg::Text(
+            json!({"type": "switch_agent", "agent_id": "doubao-zh"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let mut saw_zh_ready = false;
+    for _ in 0..12 {
+        let Some(Ok(WsMsg::Text(txt))) =
+            tokio::time::timeout(Duration::from_secs(3), ws_stream.next())
+                .await
+                .unwrap()
+        else {
+            continue;
+        };
+        let v: Value = serde_json::from_str(&txt).unwrap();
+        if v["type"] == "ready" {
+            assert_eq!(v["provider"], "doubao-seed-realtime");
+            assert_eq!(v["agent"]["id"], "doubao-zh");
+            saw_zh_ready = true;
+            break;
+        }
+    }
+    assert!(saw_zh_ready, "expected ready event for doubao-zh");
+    assert!(
+        en_closed.load(Ordering::SeqCst),
+        "old qwen-en provider must be closed on switch"
+    );
+
+    {
+        let params = zh_rec.params.lock().unwrap();
+        assert_eq!(params.len(), 1);
+        assert!(
+            params[0].greeting.is_none(),
+            "mid-call switch should not replay opening greeting"
+        );
+        assert!(params[0]
+            .instructions
+            .contains("EARLIER IN THIS CALL (VOICE AGENT SWITCHED)"));
+        assert!(params[0].instructions.contains("First turn in English"));
+        assert!(params[0]
+            .instructions
+            .contains("Jennifer answering in English."));
+    }
+
+    // Exchange one turn on doubao-zh, then hang up and confirm ONE combined transcript + summary.
+    ws_stream
+        .send(WsMsg::Text(
+            json!({"type": "note", "text": "第二轮改用中文"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let mut saw_zh_reply = false;
+    for _ in 0..10 {
+        let Some(Ok(WsMsg::Text(txt))) =
+            tokio::time::timeout(Duration::from_secs(3), ws_stream.next())
+                .await
+                .unwrap()
+        else {
+            continue;
+        };
+        let v: Value = serde_json::from_str(&txt).unwrap();
+        if v["type"] == "caption"
+            && v["speaker"] == "agent"
+            && v["text"] == "已切换到中文语音助手。"
+        {
+            saw_zh_reply = true;
+            break;
+        }
+    }
+    assert!(saw_zh_reply, "expected doubao-zh reply after switch");
+
+    ws_stream
+        .send(WsMsg::Text(json!({"type": "hangup"}).to_string().into()))
+        .await
+        .unwrap();
+    let mut summary_id = String::new();
+    for _ in 0..12 {
+        let Some(Ok(WsMsg::Text(txt))) =
+            tokio::time::timeout(Duration::from_secs(5), ws_stream.next())
+                .await
+                .unwrap()
+        else {
+            break;
+        };
+        let v: Value = serde_json::from_str(&txt).unwrap();
+        if v["type"] == "summary_ready" {
+            summary_id = v["message_id"].as_str().unwrap_or("").to_string();
+            break;
+        }
+    }
+    assert!(
+        !summary_id.is_empty(),
+        "expected unified call summary_ready"
+    );
+
+    // Verify a single archived transcript contains turns from both voice agents.
+    let calls_dir = ws.join("polyglot").join("calls");
+    let transcripts: Vec<_> = std::fs::read_dir(&calls_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("md"))
+        .collect();
+    assert_eq!(
+        transcripts.len(),
+        1,
+        "mid-call voice switch must produce a single archived transcript"
+    );
+    let transcript_text = std::fs::read_to_string(transcripts[0].path()).unwrap();
+    assert!(transcript_text.contains("First turn in English"));
+    assert!(transcript_text.contains("Jennifer answering in English."));
+    assert!(transcript_text.contains("第二轮改用中文"));
+    assert!(transcript_text.contains("已切换到中文语音助手。"));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn mid_call_voice_switch_isolates_asr_and_preserves_inflight_mutations() {
+    use cryochamber::hub::voice::config::{OpeningConfig, VoiceAgentInfo};
+    use cryochamber::hub::voice::InjectedVoiceAgent;
+    use tokio::sync::Notify;
+
+    struct ProviderAFactory {
+        recorded: Arc<MockRecorded>,
+        trigger_events: Arc<Notify>,
+    }
+
+    impl VoiceProviderFactory for ProviderAFactory {
+        fn name(&self) -> &'static str {
+            "qwen-omni-realtime"
+        }
+
+        fn connect(
+            &self,
+            params: VoiceSessionParams,
+        ) -> BoxFuture<'_, anyhow::Result<ProviderHandle>> {
+            let recorded = self.recorded.clone();
+            let trigger = self.trigger_events.clone();
+            Box::pin(async move {
+                recorded.params.lock().unwrap().push(params);
+                let (cmd_tx, mut cmd_rx) = mpsc::channel::<ProviderCommand>(32);
+                let (event_tx, event_rx) = mpsc::channel::<ProviderEvent>(32);
+                tokio::spawn(async move {
+                    let _ = event_tx
+                        .send(ProviderEvent::Ready {
+                            session_id: Some("sess-a".into()),
+                        })
+                        .await;
+                    trigger.notified().await;
+                    // Emit an identified user turn ("u1"), an unfinished unidentified
+                    // partial delta, AND kick off an `add_todo` mutation right before switch.
+                    let _ = event_tx
+                        .send(ProviderEvent::UserTranscript {
+                            text: "First identified turn".into(),
+                            is_final: true,
+                            utterance_id: Some("u1".into()),
+                        })
+                        .await;
+                    let _ = event_tx
+                        .send(ProviderEvent::ToolCalls(vec![ProviderToolCall {
+                            call_id: "old-call-1".into(),
+                            name: "add_todo".into(),
+                            arguments: r#"{"text":"Ship polyglot switch","at":"now"}"#.into(),
+                        }]))
+                        .await;
+                    // Follow with an unfinished, unidentified partial delta right before switch.
+                    let _ = event_tx
+                        .send(ProviderEvent::UserTranscript {
+                            text: "Unfinished pre-switch phrase".into(),
+                            is_final: false,
+                            utterance_id: None,
+                        })
+                        .await;
+                    while let Some(cmd) = cmd_rx.recv().await {
+                        if matches!(cmd, ProviderCommand::Close) {
+                            break;
+                        }
+                    }
+                });
+                Ok(ProviderHandle {
+                    cmd_tx,
+                    event_rx,
+                    shutdown: None,
+                })
+            })
+        }
+    }
+
+    struct ProviderBFactory {
+        recorded: Arc<MockRecorded>,
+        received_stale_tool_results: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl VoiceProviderFactory for ProviderBFactory {
+        fn name(&self) -> &'static str {
+            "doubao-seed-realtime"
+        }
+
+        fn connect(
+            &self,
+            params: VoiceSessionParams,
+        ) -> BoxFuture<'_, anyhow::Result<ProviderHandle>> {
+            let recorded = self.recorded.clone();
+            let stale_flag = self.received_stale_tool_results.clone();
+            Box::pin(async move {
+                recorded.params.lock().unwrap().push(params);
+                let (cmd_tx, mut cmd_rx) = mpsc::channel::<ProviderCommand>(32);
+                let (event_tx, event_rx) = mpsc::channel::<ProviderEvent>(32);
+                tokio::spawn(async move {
+                    let _ = event_tx
+                        .send(ProviderEvent::Ready {
+                            session_id: Some("sess-b".into()),
+                        })
+                        .await;
+                    // Emit an unidentified delta AND reuse `utterance_id: "u1"` —
+                    // neither may overwrite Provider A's turns.
+                    let _ = event_tx
+                        .send(ProviderEvent::UserTranscript {
+                            text: "Fresh unidentified turn after switch".into(),
+                            is_final: true,
+                            utterance_id: None,
+                        })
+                        .await;
+                    let _ = event_tx
+                        .send(ProviderEvent::UserTranscript {
+                            text: "Second provider reused id u1".into(),
+                            is_final: true,
+                            utterance_id: Some("u1".into()),
+                        })
+                        .await;
+                    while let Some(cmd) = cmd_rx.recv().await {
+                        match cmd {
+                            ProviderCommand::SendToolResults(_) => {
+                                stale_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            ProviderCommand::Close => break,
+                            _ => {}
+                        }
+                    }
+                });
+                Ok(ProviderHandle {
+                    cmd_tx,
+                    event_rx,
+                    shutdown: None,
+                })
+            })
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let chamber_id = make_chamber(&ws, "handoff", vec![]);
+
+    let mut tf = TokenFile::default();
+    let owner_tok = tf.ensure_owner().unwrap();
+    let tokens_path = tmp.path().join("tokens.json");
+    save_tokens(&tokens_path, &tf).unwrap();
+    let ctx = AuthCtx::load(&tokens_path).unwrap();
+
+    let a_rec = Arc::new(MockRecorded::default());
+    let b_rec = Arc::new(MockRecorded::default());
+    let trigger = Arc::new(Notify::new());
+    let stale_tool_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let voice_hub = Arc::new(VoiceHub::with_agents(
+        vec![
+            InjectedVoiceAgent {
+                info: VoiceAgentInfo {
+                    id: "qwen-en".into(),
+                    name: "Jennifer".into(),
+                    provider: "qwen-omni-realtime".into(),
+                    languages: vec!["en".into()],
+                    default: true,
+                },
+                factory: Arc::new(ProviderAFactory {
+                    recorded: a_rec.clone(),
+                    trigger_events: trigger.clone(),
+                }),
+                opening: OpeningConfig::default(),
+            },
+            InjectedVoiceAgent {
+                info: VoiceAgentInfo {
+                    id: "doubao-zh".into(),
+                    name: "Doubao".into(),
+                    provider: "doubao-seed-realtime".into(),
+                    languages: vec!["zh".into()],
+                    default: false,
+                },
+                factory: Arc::new(ProviderBFactory {
+                    recorded: b_rec.clone(),
+                    received_stale_tool_results: stale_tool_flag.clone(),
+                }),
+                opening: OpeningConfig::default(),
+            },
+        ],
+        VoiceConfig::default(),
+    ));
+
+    let app = Arc::new(AppState::local_only(ws.clone()).with_voice(voice_hub));
+    app.refresh();
+    let router = cryochamber::hub::build_router_public_with_config(
+        app.clone(),
+        ctx,
+        HubConfig {
+            public: true,
+            ..HubConfig::default()
+        },
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serve_router = router.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, serve_router).await.unwrap();
+    });
+
+    let (status, tv) = http_req(
+        &router,
+        "POST",
+        &format!("/api/chambers/{chamber_id}/voice/ticket"),
+        Some(&owner_tok),
+        Some(json!({"agent_id": "qwen-en"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{tv}");
+    let ws_path = tv["ws_path"].as_str().unwrap();
+
+    let (mut ws_stream, _) = tokio_tungstenite::connect_async(format!("ws://{addr}{ws_path}"))
+        .await
+        .unwrap();
+
+    // Wait for initial ready, then trigger Provider A's turns + in-flight `add_todo`.
+    loop {
+        let Some(Ok(WsMsg::Text(txt))) =
+            tokio::time::timeout(Duration::from_secs(3), ws_stream.next())
+                .await
+                .unwrap()
+        else {
+            continue;
+        };
+        let v: Value = serde_json::from_str(&txt).unwrap();
+        if v["type"] == "ready" {
+            break;
+        }
+    }
+    trigger.notify_one();
+
+    // Wait until the pre-switch unidentified partial caption arrives, then immediately switch.
+    let mut saw_todo_card = false;
+    for _ in 0..16 {
+        let Some(Ok(WsMsg::Text(txt))) =
+            tokio::time::timeout(Duration::from_secs(3), ws_stream.next())
+                .await
+                .unwrap()
+        else {
+            continue;
+        };
+        let v: Value = serde_json::from_str(&txt).unwrap();
+        if v["type"] == "card" && v["kind"] == "delegated" {
+            saw_todo_card = true;
+        }
+        if v["type"] == "caption" && v["text"] == "Unfinished pre-switch phrase" {
+            break;
+        }
+    }
+
+    ws_stream
+        .send(WsMsg::Text(
+            json!({"type": "switch_agent", "agent_id": "doubao-zh"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+
+    let mut saw_b_ready = false;
+    let mut saw_namespaced_u1 = false;
+    for _ in 0..24 {
+        let Some(Ok(WsMsg::Text(txt))) =
+            tokio::time::timeout(Duration::from_secs(3), ws_stream.next())
+                .await
+                .unwrap()
+        else {
+            continue;
+        };
+        let v: Value = serde_json::from_str(&txt).unwrap();
+        if v["type"] == "card" && v["kind"] == "delegated" {
+            saw_todo_card = true;
+        }
+        if v["type"] == "ready" && v["agent"]["id"] == "doubao-zh" {
+            saw_b_ready = true;
+        }
+        if v["type"] == "caption" && v["text"] == "Second provider reused id u1" {
+            assert_eq!(v["utterance_id"], "p1:u1");
+            saw_namespaced_u1 = true;
+            break;
+        }
+    }
+    assert!(saw_b_ready, "expected ready for doubao-zh");
+    assert!(
+        saw_todo_card,
+        "committed add_todo confirmation card must reach caller across switch"
+    );
+    assert!(
+        saw_namespaced_u1,
+        "replacement provider utterance_id must be namespaced by provider epoch"
+    );
+    assert!(
+        !stale_tool_flag.load(std::sync::atomic::Ordering::SeqCst),
+        "replacement provider must never receive stale SendToolResults from old provider"
+    );
+
+    {
+        let params = b_rec.params.lock().unwrap();
+        assert_eq!(params.len(), 1);
+        assert!(params[0].instructions.contains("First identified turn"));
+        assert!(params[0]
+            .instructions
+            .contains("Unfinished pre-switch phrase"));
+        assert!(
+            params[0].instructions.contains("TODO #1"),
+            "replacement agent instructions must include committed TODO confirmation: {}",
+            params[0].instructions
+        );
+    }
+
+    ws_stream
+        .send(WsMsg::Text(json!({"type": "hangup"}).to_string().into()))
+        .await
+        .unwrap();
+    for _ in 0..12 {
+        let Some(Ok(WsMsg::Text(txt))) =
+            tokio::time::timeout(Duration::from_secs(5), ws_stream.next())
+                .await
+                .unwrap()
+        else {
+            break;
+        };
+        let v: Value = serde_json::from_str(&txt).unwrap();
+        if v["type"] == "summary_ready" {
+            break;
+        }
+    }
+
+    let todos = cryochamber::chamber_status::todos(&ws.join("handoff"));
+    assert_eq!(todos.len(), 1);
+    assert_eq!(todos[0].text, "Ship polyglot switch");
+
+    let calls_dir = ws.join("handoff").join("calls");
+    let transcripts: Vec<_> = std::fs::read_dir(&calls_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("md"))
+        .collect();
+    assert_eq!(transcripts.len(), 1);
+    let text = std::fs::read_to_string(transcripts[0].path()).unwrap();
+    assert!(text.contains("First identified turn"));
+    assert!(text.contains("Unfinished pre-switch phrase"));
+    assert!(text.contains("Fresh unidentified turn after switch"));
+    assert!(text.contains("Second provider reused id u1"));
+
+    server.abort();
+}
