@@ -837,6 +837,7 @@ async fn serve_inner(
         Arc::clone(&supervisor),
         &config,
     ));
+    app.set_default_agent_explicit(prepared_app.is_default_agent_explicit());
     if let Some(dir_id) = prepared_app.pinned_config_dir_id() {
         app.set_pinned_config_dir_id(dir_id);
     }

@@ -65,6 +65,10 @@ impl PendingExternalSources {
         self.overflow = self.overflow.saturating_add(batch.overflow);
     }
 
+    pub fn has_pending(&self) -> bool {
+        !self.paths.is_empty() || self.overflow > 0
+    }
+
     pub fn drain(&mut self) -> ExternalWakeBatch {
         let paths = std::mem::take(&mut self.paths).into_iter().collect();
         let overflow = std::mem::take(&mut self.overflow);

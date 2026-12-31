@@ -1315,6 +1315,7 @@ async fn supervisor_provider_env_reserved_keys_v2_prompt_and_preflight() {
             watch_dirs: vec![],
             provider: Some(ProviderConfig {
                 name: "test-provider".into(),
+                model: None,
                 env: env_map,
             }),
             instructions: Some("# Standing Goal\nMeasure Sr88 clock shift.".into()),

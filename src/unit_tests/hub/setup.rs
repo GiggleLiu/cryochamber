@@ -113,6 +113,7 @@ struct FakeEnv {
     voice_config: RefCell<Option<VoiceConfig>>,
     voice_raw_bytes: RefCell<Option<Vec<u8>>>,
     voice_load_err: RefCell<Option<String>>,
+    worker_agents_config: RefCell<Option<crate::hub::agents::WorkerAgentsConfig>>,
     installed_agents: Vec<String>,
     agent_search_path: Option<std::ffi::OsString>,
     cryo_bin_dir: Option<PathBuf>,
@@ -211,6 +212,7 @@ impl FakeEnv {
             voice_config: RefCell::new(None),
             voice_raw_bytes: RefCell::new(None),
             voice_load_err: RefCell::new(None),
+            worker_agents_config: RefCell::new(None),
             installed_agents: vec!["agy".into(), "codex".into()],
             agent_search_path: None,
             cryo_bin_dir: None,
@@ -509,6 +511,10 @@ impl SetupEnv for FakeEnv {
             return Ok(shell_words::join(rebuilt));
         }
         Ok(trimmed.to_string())
+    }
+
+    fn load_worker_agents_config(&self) -> Result<Option<crate::hub::agents::WorkerAgentsConfig>> {
+        Ok(self.worker_agents_config.borrow().clone())
     }
 
     fn snapshot_service(&self) -> Result<Option<crate::service::ServiceSnapshot>> {
@@ -13684,4 +13690,62 @@ fn round70_setup_delayed_pid_and_refreshed_serve_profile_switch() {
             );
         }
     }
+}
+
+#[test]
+fn run_setup_resolves_and_preserves_configured_worker_profiles() {
+    let worker_cfg: crate::hub::agents::WorkerAgentsConfig = toml::from_str(
+        r#"
+default_agent = "codex-fast"
+
+[[agents]]
+id = "codex-fast"
+name = "Codex Fast"
+command = "codex -m gpt-5.5"
+"#,
+    )
+    .unwrap();
+
+    // 1. Explicit `--default-agent codex-fast` resolves profile and saves canonical `profile:codex-fast`.
+    let env = FakeEnv::new();
+    *env.worker_agents_config.borrow_mut() = Some(worker_cfg.clone());
+    let mut input = std::io::Cursor::new(Vec::<u8>::new());
+    let mut output = Vec::new();
+    let outcome = run_setup(
+        &SetupOptions {
+            default_agent: Some("codex-fast".into()),
+            no_tailscale: true,
+            yes: true,
+            ..Default::default()
+        },
+        &env,
+        &mut input,
+        &mut output,
+        TerminalCaps {
+            stdin_tty: false,
+            stdout_tty: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(outcome.config.default_agent, "profile:codex-fast");
+
+    // 2. Re-running `setup --yes` preserves saved `profile:codex-fast` instead of replacing with `agy`.
+    let mut input2 = std::io::Cursor::new(Vec::<u8>::new());
+    let mut output2 = Vec::new();
+    let outcome2 = run_setup(
+        &SetupOptions {
+            no_tailscale: true,
+            yes: true,
+            ..Default::default()
+        },
+        &env,
+        &mut input2,
+        &mut output2,
+        TerminalCaps {
+            stdin_tty: false,
+            stdout_tty: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(outcome2.config.default_agent, "profile:codex-fast");
 }

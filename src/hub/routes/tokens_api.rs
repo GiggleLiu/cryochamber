@@ -70,12 +70,6 @@ pub async fn get_whoami(
             let name = owner_name
                 .map(|Extension(crate::hub::config::OwnerName(n))| n)
                 .unwrap_or_else(|| "human".into());
-            let raw_default = app
-                .default_agent
-                .read()
-                .map(|agent| agent.clone())
-                .unwrap_or_else(|_| crate::config::default_agent());
-            let default_agent = app.worker_agents.effective_default_agent(&raw_default);
             let extra_bin = app
                 .v2()
                 .and_then(|v2| {
@@ -84,9 +78,7 @@ pub async fn get_whoami(
                         .map(std::path::Path::to_path_buf)
                 })
                 .or_else(crate::hub::lifecycle::cryo_bin_dir);
-            let worker_agents = app
-                .worker_agents
-                .list_infos(&default_agent, extra_bin.as_deref());
+            let catalog = app.discover_worker_agents(extra_bin.as_deref());
             let capabilities = json!({
                 "visitor_isolated": true,
                 "collaborator_todos": true,
@@ -94,16 +86,20 @@ pub async fn get_whoami(
                 "voice_agent_switching": true,
                 "worker_agent_profiles": true,
             });
-            Json(json!({
+            let mut body = json!({
                 "role": "owner",
                 "access": "owner",
                 "name": name,
                 "hub_version": version,
                 "voice_enabled": voice_enabled,
                 "voice_agents": voice_agents,
-                "worker_agents": worker_agents,
+                "worker_agents": catalog.agents,
                 "capabilities": capabilities,
-            }))
+            });
+            if let Some(err) = catalog.error {
+                body["worker_agents_error"] = json!(err);
+            }
+            Json(body)
         }
     }
 }

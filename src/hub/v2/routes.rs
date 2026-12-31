@@ -186,23 +186,30 @@ pub async fn post_new(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let mut chosen_agent = explicit_agent.clone().unwrap_or_else(|| {
-        let raw_default = app
-            .default_agent
-            .read()
-            .map(|a| a.clone())
-            .unwrap_or_else(|_| crate::config::default_agent());
-        app.worker_agents.effective_default_agent(&raw_default)
-    });
-    let resolved_worker = match app.worker_agents.resolve_spec(&chosen_agent) {
-        Ok(r) => r,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("invalid agent command: {err:#}") })),
-            );
+    let resolved_worker = match explicit_agent {
+        Some(ref raw) => match app.worker_agents.resolve_input_spec(raw) {
+            Ok(r) => r,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("invalid agent command: {err:#}") })),
+                );
+            }
+        },
+        None => {
+            let default_spec = app.effective_default_agent();
+            match app.worker_agents.resolve_persisted_spec(&default_spec) {
+                Ok(r) => r,
+                Err(err) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": format!("invalid agent command: {err:#}") })),
+                    );
+                }
+            }
         }
     };
+    let mut chosen_agent = resolved_worker.canonical_spec.clone();
     if provider_input.as_ref().is_some_and(|p| p.model.is_some()) {
         if let Some(err) = model_refusal(&resolved_worker.command) {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": err })));
@@ -211,7 +218,11 @@ pub async fn post_new(
     let (validate_cmd, provider) = match provider_input {
         Some(ref pi) => match pi.apply_to_agent_and_provider(&resolved_worker.command) {
             Ok((updated_agent, cfg)) => {
-                if updated_agent != resolved_worker.command {
+                // Keep `profile:<id>` intact in SQLite for named profiles so
+                // wake-time resolution retains `[agents.env]` and applies
+                // per-chamber provider/model flags dynamically.
+                if resolved_worker.profile_id.is_none() && updated_agent != resolved_worker.command
+                {
                     chosen_agent = updated_agent.clone();
                 }
                 (updated_agent, Some(cfg))
@@ -226,10 +237,21 @@ pub async fn post_new(
         None => (resolved_worker.command.clone(), None),
     };
     if payload.start || explicit_agent.is_some() {
-        if let Err(err) = crate::lifecycle::validate_agent_command(
-            &validate_cmd,
-            v2.supervisor.effective_extra_bin_dir(),
-        ) {
+        let path_env = std::env::var_os("PATH");
+        let check_res = if resolved_worker.profile_id.is_some() {
+            crate::hub::agents::validate_resolved_executable(
+                &resolved_worker,
+                None,
+                v2.supervisor.effective_extra_bin_dir(),
+                path_env.as_deref(),
+            )
+        } else {
+            crate::lifecycle::validate_agent_command(
+                &validate_cmd,
+                v2.supervisor.effective_extra_bin_dir(),
+            )
+        };
+        if let Err(err) = check_res {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": format!("cannot start chamber: {err:#}") })),
@@ -552,14 +574,18 @@ pub async fn post_agent(v2: Arc<V2Runtime>, id: String, req: AgentRequest) -> Re
     if agent.is_empty() {
         return HubError::bad_request("agent command is empty").into_response();
     }
-    if let Err(err) = v2
+    let resolved = match v2
         .supervisor
-        .validate_worker_agent_in_dir(&chamber.dir_path, agent)
+        .resolve_and_validate_input_worker_agent_in_dir(&chamber.dir_path, agent)
     {
-        return HubError::bad_request(format!("invalid agent command: {err:#}")).into_response();
-    }
+        Ok(r) => r,
+        Err(err) => {
+            return HubError::bad_request(format!("invalid agent command: {err:#}"))
+                .into_response();
+        }
+    };
     let cid = chamber.id.clone();
-    let agent_owned = agent.to_string();
+    let agent_owned = resolved.canonical_spec;
     let updated = v2
         .db
         .run_blocking(move |db| db.update_chamber_agent_cmd(&cid, &agent_owned))

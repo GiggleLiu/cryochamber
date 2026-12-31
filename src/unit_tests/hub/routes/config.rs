@@ -574,7 +574,7 @@ async fn worker_agent_profiles_appear_in_config_and_save_by_profile_id() {
     let workspace = tempfile::tempdir().unwrap();
     let agents_path = config_home.path().join("cryo").join("cryohub-agents.toml");
     std::fs::create_dir_all(agents_path.parent().unwrap()).unwrap();
-    std::fs::write(
+    crate::persistence::write_durable(
         &agents_path,
         r#"
 default_agent = "codex-fast"
@@ -603,9 +603,10 @@ command = "/bin/echo ok"
     );
 
     let initial = get_config(State(app.clone())).await.0;
-    assert_eq!(initial.default_agent, "codex-fast");
+    assert_eq!(initial.default_agent, "profile:codex-fast");
+    assert_eq!(initial.worker_agents_error, None);
     assert_eq!(initial.worker_agents.len(), 2);
-    assert_eq!(initial.worker_agents[0].id, "codex-fast");
+    assert_eq!(initial.worker_agents[0].id, "profile:codex-fast");
     assert_eq!(initial.worker_agents[0].name, "Codex Fast");
     assert!(initial.worker_agents[0].default);
     assert!(initial.worker_agents[0].configured);
@@ -621,13 +622,35 @@ command = "/bin/echo ok"
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::OK, "body={body}");
-    assert_eq!(body["default_agent"], "sh-echo");
+    assert_eq!(body["default_agent"], "profile:sh-echo");
     let body_str = body.to_string();
     assert!(!body_str.contains("sk-top-secret-999"));
     assert!(!body_str.contains("OPENAI_API_KEY"));
-    assert_eq!(get_config(State(app)).await.0.default_agent, "sh-echo");
+    assert_eq!(
+        get_config(State(app.clone())).await.0.default_agent,
+        "profile:sh-echo"
+    );
     assert_eq!(
         crate::hub::config::load_config().unwrap().default_agent,
-        "sh-echo"
+        "profile:sh-echo"
     );
+
+    // Explicitly saving a raw command outside configured profiles persists it
+    // without being shadowed back to the profile default, and marks only that
+    // raw command as default in `worker_agents`.
+    let (status, Json(raw_body)) = post_config(
+        State(app.clone()),
+        Json(UpdateHostConfig {
+            default_agent: "/bin/sh -c raw".to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "raw_body={raw_body}");
+    assert_eq!(raw_body["default_agent"], "/bin/sh -c raw");
+    let after_raw = get_config(State(app)).await.0;
+    assert_eq!(after_raw.default_agent, "/bin/sh -c raw");
+    assert_eq!(after_raw.worker_agents[0].id, "/bin/sh -c raw");
+    assert!(after_raw.worker_agents[0].default);
+    assert!(!after_raw.worker_agents[0].configured);
+    assert!(after_raw.worker_agents[1..].iter().all(|a| !a.default));
 }

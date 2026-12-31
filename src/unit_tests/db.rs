@@ -277,6 +277,7 @@ fn messages_incremental_claim_extension_thread_guards_and_watermarks() {
     env.insert("ANTHROPIC_API_KEY".into(), "sk-secret-must-not-leak".into());
     spec.provider = Some(ProviderConfig {
         name: "anthropic".into(),
+        model: None,
         env,
     });
     let cid = db.create_chamber(&spec).unwrap().id;

@@ -262,26 +262,38 @@ test('a launch failure opens the created chamber with a persistent warning', asy
 test('server-advertised worker profiles show display names and submit the profile id', async () => {
   const hub = useAppStore.getState().client as HubClient
   vi.mocked(hub.hostConfig).mockResolvedValue({
-    default_agent: 'codex-fast',
+    default_agent: 'profile:codex-fast',
     worker_agents: [
-      { id: 'codex-fast', name: 'Codex (GPT-5.5)', runner: 'codex', default: true, configured: true },
-      { id: 'pi-deep', name: 'Pi Deep', runner: 'pi', default: false, configured: true },
+      { id: 'profile:codex-fast', name: 'Codex (GPT-5.5)', runner: 'codex', default: true, configured: true },
+      { id: 'profile:pi-deep', name: 'Pi Deep', runner: 'pi', default: false, configured: true },
     ],
   })
   render(<NewChamberSheet onClose={() => {}} />)
 
   const select = screen.getByRole('combobox', { name: 'Agent' })
-  await waitFor(() => expect(select).toHaveValue('codex-fast'))
-  expect(screen.getByRole('option', { name: 'Codex (GPT-5.5)' })).toHaveValue('codex-fast')
-  expect(screen.getByRole('option', { name: 'Pi Deep' })).toHaveValue('pi-deep')
+  await waitFor(() => expect(select).toHaveValue('profile:codex-fast'))
+  expect(screen.getByRole('option', { name: 'Codex (GPT-5.5)' })).toHaveValue('profile:codex-fast')
+  expect(screen.getByRole('option', { name: 'Pi Deep' })).toHaveValue('profile:pi-deep')
 
-  await userEvent.selectOptions(select, 'pi-deep')
+  await userEvent.selectOptions(select, 'profile:pi-deep')
   await userEvent.type(screen.getByLabelText('Name'), 'gamma')
   await userEvent.click(screen.getByRole('button', { name: 'Create and start' }))
 
   expect(hub.createChamber).toHaveBeenCalledWith({
     name: 'gamma',
     start: true,
-    agent: 'pi-deep',
+    agent: 'profile:pi-deep',
   })
+})
+
+test('invalid worker profile catalog shows the sanitized server error', async () => {
+  const hub = useAppStore.getState().client as HubClient
+  vi.mocked(hub.hostConfig).mockResolvedValue({
+    default_agent: 'pi',
+    worker_agents: [],
+    worker_agents_error: 'invalid TOML syntax or field type in cryohub-agents.toml near line 4',
+  })
+  render(<NewChamberSheet onClose={() => {}} />)
+
+  expect(await screen.findByRole('alert')).toHaveTextContent('cryohub-agents.toml near line 4')
 })

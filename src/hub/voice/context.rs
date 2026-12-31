@@ -1863,6 +1863,7 @@ pub fn is_secret_path(rel: &Path) -> bool {
         || lower.starts_with("id_ed25519")
         || lower.contains("cryohub-tokens")
         || lower.contains("cryohub-voice")
+        || lower.contains("cryohub-agents")
         || lower.contains("cryohub-push")
     {
         return true;
@@ -2401,5 +2402,12 @@ mod tests {
             .read_file("chamber/src/lib.rs", None, None)
             .unwrap();
         assert!(shadowed.content.contains("project_chamber_mod"));
+    }
+
+    #[test]
+    fn secret_path_filter_blocks_worker_agent_profile_configs() {
+        assert!(is_secret_path(Path::new("cryohub-agents.toml")));
+        assert!(is_secret_path(Path::new("configs/cryohub-agents.toml.bak")));
+        assert!(is_secret_path(Path::new(".cryohub-agents.toml.tmp-1")));
     }
 }

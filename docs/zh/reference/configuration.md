@@ -49,7 +49,7 @@ public_hosts = ["agents.example.com"]
 
 ## `cryohub-agents.toml` {#cryohub-agents-toml}
 
-路径为 `${XDG_CONFIG_HOME:-$HOME/.config}/cryo/cryohub-agents.toml`（请设置 `chmod 600`）。该文件可选：未配置时，Cryohub 会自动探测 `PATH` 中已安装的内置运行器（`pi`、`agy`、`opencode`、`codex`、`kimi`）。
+路径为 `${XDG_CONFIG_HOME:-$HOME/.config}/cryo/cryohub-agents.toml`（请设置 `chmod 600`，拒绝加载同组或其他用户可写的文件）。该文件可选：未配置时，Cryohub 会自动探测 `PATH` 中已安装的内置运行器（`pi`、`agy`、`opencode`、`codex`、`kimi`）。
 
 ```toml
 default_agent = "codex-fast"
@@ -78,9 +78,9 @@ command = "agy"
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
 | `default_agent` | 首个 `[[agents]]`（或标记 `default = true` 者） | 未在 `cryohub.toml` 显式覆盖 `default_agent` 时，新建休眠舱使用的默认配置 ID。 |
-| `[[agents]].id` | *（必填）* | 稳定的配置标识（`[A-Za-z0-9._-]`，最多 64 字符），保存在休眠舱记录中（可用于 `--agent <id>` 与控制台下拉菜单）。 |
+| `[[agents]].id` | *（必填）* | 稳定的配置标识（`[A-Za-z0-9._-]`，最多 64 字符）。休眠舱以 `profile:<id>` 形式持久化保存引用（CLI 参数兼容 `<id>` 与 `profile:<id>`），删除配置时安全失败而不回退执行同名二进制。 |
 | `[[agents]].name` | `id` | 在所有者控制台下拉菜单中展示的名称。 |
-| `[[agents]].command` | *（必填）* | 每次休眠舱唤醒时执行的完整 CLI 命令与参数；创建、修改或启动休眠舱前会自动校验 `PATH`。 |
+| `[[agents]].command` | *（必填）* | 每次休眠舱唤醒时执行的完整 CLI 命令与参数；必须为绝对路径或与工作目录无关的 `PATH` 命令（拒绝 `./worker` 等相对路径）。 |
 | `[[agents]].default` | `false` | 可替代顶层 `default_agent`（最多只能有一项设为 `true`）。 |
 | `[agents.env]` | `{}` | 派生后台智能体进程时注入的服务端环境变量（如 API Key 或自定义端点）。严格保存在此 `0600` 文件中，永不下发给 `/api` 客户端或写入 `cryohub.db`。禁止覆盖保留变量（`PATH`、`CRYO_CHAMBER_DIR`、`CRYO_HUB_SOCK`、`CRYO_SESSION_TOKEN`）。 |
 

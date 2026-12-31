@@ -704,7 +704,7 @@ async fn post_agent_with_target(
         )
             .into_response();
     }
-    let resolved = match app.worker_agents.resolve_spec(agent) {
+    let resolved = match app.worker_agents.resolve_input_spec(agent) {
         Ok(r) => r,
         Err(error) => {
             return (
@@ -714,11 +714,28 @@ async fn post_agent_with_target(
                 .into_response();
         }
     };
+    if let Some(ref pid) = resolved.profile_id {
+        if !resolved.env.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": format!(
+                        "invalid agent command: worker agent profile '{pid}' defines server-only [agents.env] which requires the v2 Supervisor runtime"
+                    )
+                })),
+            )
+                .into_response();
+        }
+    }
     // `{error:#}` preserves the shell parser's specific reason (for example an
     // unbalanced quote) as well as the missing-executable preflight.
-    if let Err(error) =
-        crate::hub::lifecycle::validate_agent_command_in_dir(&target.path, &resolved.command)
-    {
+    let path_env = std::env::var_os("PATH");
+    if let Err(error) = crate::hub::agents::validate_resolved_executable(
+        &resolved,
+        Some(&target.path),
+        crate::hub::lifecycle::cryo_bin_dir().as_deref(),
+        path_env.as_deref(),
+    ) {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": format!("invalid agent command: {error:#}") })),
@@ -726,7 +743,7 @@ async fn post_agent_with_target(
             .into_response();
     }
 
-    let agent_owned = agent.to_string();
+    let agent_owned = resolved.command;
     let dir_pin = target.dir_pin;
     let expected_gen = target.generation;
     let updated = tokio::task::spawn_blocking(move || {

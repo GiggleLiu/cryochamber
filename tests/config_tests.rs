@@ -302,6 +302,7 @@ fn test_save_config_canonicalizes_legacy_providers() {
     let config = CryoConfig {
         providers: vec![ProviderConfig {
             name: "openai".to_string(),
+            model: None,
             env,
         }],
         ..CryoConfig::default()

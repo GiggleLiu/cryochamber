@@ -111,6 +111,18 @@ impl SupervisorConfig {
             .saturating_mul(factor)
             .min(self.retry_max_delay)
     }
+
+    fn watch_retry_backoff(&self, consecutive_failures: u32) -> Duration {
+        let base = if self.retry_base_delay.is_zero() {
+            Duration::from_millis(200)
+        } else {
+            self.retry_base_delay
+        };
+        let shift = consecutive_failures.saturating_sub(1).min(20);
+        let factor = 1_u32.checked_shl(shift).unwrap_or(u32::MAX);
+        base.saturating_mul(factor)
+            .min(self.retry_max_delay.max(base))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -330,6 +342,8 @@ impl ChamberRuntime {
         let mut consecutive_inbox_failures: u32 = 0;
         let mut inbox_retry_wake: Option<NaiveDateTime> = None;
         let mut failed_inbox_watermark: Option<i64> = None;
+        let mut consecutive_watch_failures: u32 = 0;
+        let mut watch_retry_at: Option<Instant> = None;
 
         // Sweep any overdue outbound calls right at startup so missed calls
         // immediately queue an inbox notice.
@@ -405,6 +419,8 @@ impl ChamberRuntime {
                         consecutive_inbox_failures = 0;
                         inbox_retry_wake = None;
                         failed_inbox_watermark = None;
+                        consecutive_watch_failures = 0;
+                        watch_retry_at = None;
                     }
                     Ok(SessionRunDisposition::Crashed) => {
                         previous_session_crashed = true;
@@ -420,6 +436,19 @@ impl ChamberRuntime {
                             consecutive_inbox_failures = 0;
                             inbox_retry_wake = None;
                             failed_inbox_watermark = None;
+                        }
+                        let has_pending_watch = external_sources
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner())
+                            .has_pending();
+                        if has_pending_watch {
+                            consecutive_watch_failures =
+                                consecutive_watch_failures.saturating_add(1);
+                            let delay = self.config.watch_retry_backoff(consecutive_watch_failures);
+                            watch_retry_at = Some(Instant::now() + delay);
+                        } else {
+                            consecutive_watch_failures = 0;
+                            watch_retry_at = None;
                         }
                     }
                     Err(err) => {
@@ -449,6 +478,7 @@ impl ChamberRuntime {
             if let Some(trig) = self
                 .evaluate_idle_demand(
                     &external_sources,
+                    &mut watch_retry_at,
                     &mut inbox_retry_wake,
                     &mut failed_inbox_watermark,
                     now,
@@ -475,6 +505,9 @@ impl ChamberRuntime {
                     .min(MAX_SCHEDULE_RECHECK),
                 None => MAX_SCHEDULE_RECHECK,
             };
+            if let Some(retry_inst) = watch_retry_at {
+                sleep_dur = sleep_dur.min(retry_inst.saturating_duration_since(Instant::now()));
+            }
             if let Some(retry_inst) = call_notify_retry_at {
                 sleep_dur = sleep_dur.min(retry_inst.saturating_duration_since(Instant::now()));
             }
@@ -546,13 +579,19 @@ impl ChamberRuntime {
     async fn evaluate_idle_demand(
         &self,
         external_sources: &Arc<Mutex<PendingExternalSources>>,
+        watch_retry_at: &mut Option<Instant>,
         inbox_retry_wake: &mut Option<NaiveDateTime>,
         failed_inbox_watermark: &mut Option<i64>,
         now: NaiveDateTime,
     ) -> Option<(TriggerKind, Option<NaiveDateTime>, ExternalWakeBatch)> {
-        let ext_batch = drain_external_sources(external_sources);
-        if !ext_batch.is_empty() {
-            return Some((TriggerKind::WatchDir, None, ext_batch));
+        let watch_ready = watch_retry_at.is_none_or(|retry_at| Instant::now() >= retry_at);
+        if watch_ready {
+            let ext_batch = drain_external_sources(external_sources);
+            if !ext_batch.is_empty() {
+                *watch_retry_at = None;
+                return Some((TriggerKind::WatchDir, None, ext_batch));
+            }
+            *watch_retry_at = None;
         }
 
         let latest_rowid = self.latest_pending_inbox_rowid().await.ok().flatten();
@@ -819,7 +858,11 @@ impl ChamberRuntime {
             }
         };
 
-        let resolved_worker = match self.config.worker_agents.resolve_spec(&chamber.agent_cmd) {
+        let resolved_worker = match self
+            .config
+            .worker_agents
+            .resolve_persisted_spec(&chamber.agent_cmd)
+        {
             Ok(r) => r,
             Err(err) => {
                 token_guard.revoke_now();
@@ -832,13 +875,39 @@ impl ChamberRuntime {
             }
         };
 
+        let launch_command = if resolved_worker.profile_id.is_some() {
+            if let Some(ref p) = chamber.provider {
+                match crate::hub::agents::apply_provider_cli_args_to_command(
+                    &resolved_worker.command,
+                    p,
+                ) {
+                    Ok(cmd) => cmd,
+                    Err(err) => {
+                        token_guard.revoke_now();
+                        return AttemptOutcome::TerminalCrash {
+                            status: SessionStatus::Crashed,
+                            exit_code: None,
+                            summary: Some(format!(
+                                "Failed applying chamber provider overrides: {err:#}"
+                            )),
+                            reason: "failed applying chamber provider overrides".into(),
+                        };
+                    }
+                }
+            } else {
+                resolved_worker.command
+            }
+        } else {
+            resolved_worker.command
+        };
+
         let mut provider_env: HashMap<String, String> = resolved_worker.env;
         if let Some(ref p) = chamber.provider {
             provider_env.extend(p.env.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
 
         let mut cmd = match build_v2_tokio_command(
-            &resolved_worker.command,
+            &launch_command,
             &prompt,
             Some(agent_log),
             &provider_env,

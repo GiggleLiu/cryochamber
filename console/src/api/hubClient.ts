@@ -229,6 +229,7 @@ export interface PromoteFeedbackResult {
 export interface HostConfig {
   default_agent: string
   worker_agents?: WorkerAgentInfo[]
+  worker_agents_error?: string | null
 }
 
 /** `POST /api/chambers/{id}/agent`. */
@@ -361,6 +362,7 @@ export interface WhoAmI {
   voice_enabled?: boolean
   voice_agents?: VoiceAgentInfo[]
   worker_agents?: WorkerAgentInfo[]
+  worker_agents_error?: string | null
   capabilities?: HubCapabilities
 }
 

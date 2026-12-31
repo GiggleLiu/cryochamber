@@ -340,7 +340,7 @@ async fn token_lifecycle_via_api() {
 async fn whoami_exposes_worker_agents_to_owner_only() {
     let tmp = tempfile::tempdir().unwrap();
     let agents_path = tmp.path().join("cryohub-agents.toml");
-    std::fs::write(
+    crate::persistence::write_durable(
         &agents_path,
         r#"
 default_agent = "codex-fast"
@@ -363,7 +363,7 @@ OPENAI_API_KEY = "sk-never-leak"
     save_tokens(&path, &tf).unwrap();
     let ctx = AuthCtx::load(&path).unwrap();
     let worker_agents = Arc::new(crate::hub::agents::WorkerAgentHub::with_config_path(
-        agents_path,
+        agents_path.clone(),
     ));
     let app =
         Arc::new(AppState::local_only(tmp.path().to_path_buf()).with_worker_agents(worker_agents));
@@ -380,11 +380,12 @@ OPENAI_API_KEY = "sk-never-leak"
     assert!(!owner_body.contains("OPENAI_API_KEY"));
     let owner_json = json_of(&owner_body);
     assert_eq!(owner_json["capabilities"]["worker_agent_profiles"], true);
+    assert!(owner_json.get("worker_agents_error").is_none());
     let list = owner_json["worker_agents"]
         .as_array()
         .expect("worker_agents array");
     assert_eq!(list.len(), 1);
-    assert_eq!(list[0]["id"], "codex-fast");
+    assert_eq!(list[0]["id"], "profile:codex-fast");
     assert_eq!(list[0]["name"], "Codex Fast");
     assert_eq!(list[0]["default"], true);
     assert_eq!(list[0]["configured"], true);
@@ -395,7 +396,35 @@ OPENAI_API_KEY = "sk-never-leak"
     assert!(!alice_body.contains("sk-never-leak"));
     let alice_json = json_of(&alice_body);
     assert!(alice_json.get("worker_agents").is_none());
+    assert!(alice_json.get("worker_agents_error").is_none());
     assert!(alice_json["capabilities"]
         .get("worker_agent_profiles")
+        .is_none());
+
+    // Invalid catalog surfaces sanitized worker_agents_error to Owner and hides
+    // misleading fallback runners, while remaining hidden from Invite tokens.
+    crate::persistence::write_durable(
+        &agents_path,
+        "[[agents]]\nid = \"bad\"\ncommand = \"/bin/sh\"\n[agents.env]\nOPENAI_API_KEY = 4242424242\n",
+    )
+    .unwrap();
+    let (status, bad_owner_body) = send(&router, "GET", "/api/whoami", Some(&owner), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!bad_owner_body.contains("4242424242"));
+    let bad_owner_json = json_of(&bad_owner_body);
+    assert!(bad_owner_json["worker_agents"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(bad_owner_json["worker_agents_error"]
+        .as_str()
+        .unwrap()
+        .contains("invalid TOML"));
+
+    let (status, bad_alice_body) =
+        send(&router, "GET", "/api/whoami", Some(&alice.token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(json_of(&bad_alice_body)
+        .get("worker_agents_error")
         .is_none());
 }

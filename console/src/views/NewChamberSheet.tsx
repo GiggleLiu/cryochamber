@@ -114,6 +114,7 @@ export function NewChamberSheet({
   const [name, setName] = useState('')
   const [agent, setAgent] = useState('')
   const [loadedWorkerAgents, setLoadedWorkerAgents] = useState<WorkerAgentInfo[] | null>(null)
+  const [workerCatalogError, setWorkerCatalogError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<UiMessage | null>(null)
   const lastAutoNameRef = useRef('')
@@ -126,6 +127,7 @@ export function NewChamberSheet({
     userPickedAgentRef.current = false
     setAgent('')
     setLoadedWorkerAgents(null)
+    setWorkerCatalogError(null)
     if (typeof hub.hostConfig !== 'function') return
     void hub
       .hostConfig()
@@ -133,10 +135,20 @@ export function NewChamberSheet({
         if (cancelled || useAppStore.getState().client !== client) {
           return
         }
-        const parsed = parseWorkerAgents(cfg.worker_agents)
-        if (parsed.length > 0) {
-          setLoadedWorkerAgents(parsed)
-          setWorkerAgents(parsed, ownerHubId)
+        const catalogErr =
+          typeof cfg.worker_agents_error === 'string' && cfg.worker_agents_error.trim()
+            ? cfg.worker_agents_error.trim()
+            : null
+        setWorkerCatalogError(catalogErr)
+        if (catalogErr) {
+          setLoadedWorkerAgents([])
+          setWorkerAgents([], ownerHubId)
+        } else {
+          const parsed = parseWorkerAgents(cfg.worker_agents)
+          if (parsed.length > 0) {
+            setLoadedWorkerAgents(parsed)
+            setWorkerAgents(parsed, ownerHubId)
+          }
         }
         if (!userPickedAgentRef.current && typeof cfg.default_agent === 'string') {
           setAgent(cfg.default_agent)
@@ -258,7 +270,7 @@ export function NewChamberSheet({
         <AgentSelect
           label={t('newChamber.agent')}
           value={agent}
-          agents={loadedWorkerAgents ?? storeWorkerAgents}
+          agents={workerCatalogError ? [] : (loadedWorkerAgents ?? storeWorkerAgents)}
           disabled={busy}
           onChange={(next) => {
             userPickedAgentRef.current = true
@@ -266,6 +278,11 @@ export function NewChamberSheet({
           }}
         />
       </div>
+      {workerCatalogError && (
+        <p className="group-hint" role="alert">
+          {workerCatalogError}
+        </p>
+      )}
       <p className="group-hint">{t('newChamber.gitHint')}</p>
 
       <div className="sheet-action">

@@ -1806,10 +1806,36 @@ async fn worker_agent_profiles_resolve_at_wake_and_inject_server_only_env() {
     let cfg_tmp = TempDir::new().expect("cfg tempdir");
     let agents_path = cfg_tmp.path().join("cryohub-agents.toml");
     let mock_cmd = mock_agent_cmd();
+
+    // Fake `pi` wrapper script so we can verify Pi profile + per-chamber provider
+    // overrides keep `profile:pi-mock` in SQLite and pass both CLI flags and
+    // server-side `[agents.env]` at wake time.
+    let bin_dir = cfg_tmp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let fake_pi = bin_dir.join("pi");
     std::fs::write(
-        &agents_path,
-        format!(
-            r#"
+        &fake_pi,
+        "#!/bin/sh\nprintf '%s|%s|%s' \"$*\" \"$WORKER_PROFILE_SECRET\" \"$OPENROUTER_API_KEY\" > pi-seen.txt\nexec cryo-agent hibernate --complete --summary \"pi ok\"\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_pi, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let fake_pi_cmd = format!("\"{}\"", fake_pi.display());
+
+    let write_agents = |content: &str| {
+        std::fs::write(&agents_path, content).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&agents_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    };
+
+    write_agents(&format!(
+        r#"
 default_agent = "mock-fast"
 
 [[agents]]
@@ -1827,18 +1853,24 @@ command = {mock_cmd}
 
 [agents.env]
 WORKER_PROFILE_SECRET = "alt-secret-99"
+
+[[agents]]
+id = "pi-mock"
+name = "Pi Mock"
+command = {fake_pi_cmd}
+
+[agents.env]
+WORKER_PROFILE_SECRET = "pi-profile-secret-77"
 "#
-        ),
-    )
-    .unwrap();
+    ));
 
     let worker_agents = Arc::new(cryochamber::hub::agents::WorkerAgentHub::with_config_path(
-        agents_path,
+        agents_path.clone(),
     ));
     let mut h = V2TestHarness::new_with_worker_agents(false, worker_agents);
     h.start_ipc();
 
-    // 1. Owner discovery exposes non-secret profiles via /api/whoami and /api/config.
+    // 1. Owner discovery exposes non-secret canonical `profile:<id>` entries via /api/whoami and /api/config.
     let (st, who) = h
         .req_json(Method::GET, "/api/whoami", &h.owner_token, None)
         .await;
@@ -1847,8 +1879,16 @@ WORKER_PROFILE_SECRET = "alt-secret-99"
     let who_str = who.to_string();
     assert!(!who_str.contains("top-secret-42"));
     assert!(!who_str.contains("alt-secret-99"));
-    assert_eq!(who["worker_agents"][0]["id"], "mock-fast");
-    assert_eq!(who["worker_agents"][1]["id"], "mock-alt");
+    assert!(who["worker_agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["id"] == "profile:mock-fast"));
+    assert!(who["worker_agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["id"] == "profile:mock-alt"));
 
     let (st, cfg_json) = h
         .req_json(Method::GET, "/api/config", &h.owner_token, None)
@@ -1857,9 +1897,8 @@ WORKER_PROFILE_SECRET = "alt-secret-99"
     let cfg_str = cfg_json.to_string();
     assert!(!cfg_str.contains("top-secret-42"));
     assert!(!cfg_str.contains("alt-secret-99"));
-    assert_eq!(cfg_json["worker_agents"].as_array().unwrap().len(), 2);
 
-    // 2. Create chamber with profile ID "mock-fast"; SQLite stores profile ID, never secrets.
+    // 2. Create chamber with profile ID "mock-fast"; SQLite stores canonical "profile:mock-fast", never secrets.
     let (st, created) = h
         .req_json(
             Method::POST,
@@ -1870,25 +1909,25 @@ WORKER_PROFILE_SECRET = "alt-secret-99"
         .await;
     assert_eq!(st, StatusCode::CREATED, "created={created}");
     let ch = h.db.resolve_chamber("prof-room").unwrap().unwrap();
-    assert_eq!(ch.agent_cmd, "mock-fast");
+    assert_eq!(ch.agent_cmd, "profile:mock-fast");
     assert!(ch.provider.is_none());
 
-    // 3. Switch chamber to profile ID "mock-alt" via POST /api/chambers/{id}/agent.
+    // 3. Switch chamber to profile ID "profile:mock-alt" via POST /api/chambers/{id}/agent.
     let (st, updated) = h
         .req_json(
             Method::POST,
             "/api/chambers/prof-room/agent",
             &h.owner_token,
-            Some(json!({ "agent": "mock-alt" })),
+            Some(json!({ "agent": "profile:mock-alt" })),
         )
         .await;
     assert_eq!(st, StatusCode::OK, "updated={updated}");
-    assert_eq!(updated["agent"], "mock-alt");
+    assert_eq!(updated["agent"], "profile:mock-alt");
     let ch = h.db.resolve_chamber("prof-room").unwrap().unwrap();
-    assert_eq!(ch.agent_cmd, "mock-alt");
+    assert_eq!(ch.agent_cmd, "profile:mock-alt");
     assert!(ch.provider.is_none());
 
-    // 4. Wake the chamber and verify cryo-mock receives WORKER_PROFILE_SECRET from "mock-alt".
+    // 4. Wake the chamber and verify cryo-mock receives WORKER_PROFILE_SECRET from "profile:mock-alt".
     write_mock_scenario(
         &ch.dir_path,
         r#"
@@ -1899,8 +1938,8 @@ content = "$WORKER_PROFILE_SECRET"
 
 [[actions]]
 kind = "hibernate"
+complete = true
 summary = "checked profile env"
-linger = 0
 "#,
     );
     let (st, started) = h
@@ -1942,6 +1981,124 @@ linger = 0
     let status_str = status_json.to_string();
     assert!(!status_str.contains("alt-secret-99"));
     assert!(!status_str.contains("top-secret-42"));
+
+    // 6. Pi profile + per-chamber provider override preserves `profile:pi-mock`
+    //    in SQLite and applies `--provider` / `--model` + both env layers at wake!
+    let (st, pi_created) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/new",
+            &h.owner_token,
+            Some(json!({
+                "name": "pi-prof",
+                "agent": "profile:pi-mock",
+                "api_key_provider": "openrouter",
+                "model": "qwen/qwen3-coder",
+                "api_key": "sk-or-chamber-key",
+                "start": true
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "pi_created={pi_created}");
+    let pi_ch = h.db.resolve_chamber("pi-prof").unwrap().unwrap();
+    assert_eq!(pi_ch.agent_cmd, "profile:pi-mock");
+    let pi_marker = pi_ch.dir_path.join("pi-seen.txt");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Ok(content) = std::fs::read_to_string(&pi_marker) {
+            if !content.is_empty() {
+                assert!(content.contains("--provider openrouter"), "got: {content}");
+                assert!(
+                    content.contains("--model qwen/qwen3-coder"),
+                    "got: {content}"
+                );
+                assert!(content.contains("pi-profile-secret-77"), "got: {content}");
+                assert!(content.contains("sk-or-chamber-key"), "got: {content}");
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for pi-mock to write pi-seen.txt"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 7. Watch delivery while a referenced profile becomes invalid must back off
+    //    instead of spinning an unbounded crash loop (P1 #1).
+    let watch_dir = cfg_tmp.path().join("ext-watch");
+    std::fs::create_dir_all(&watch_dir).unwrap();
+    let watch_ch = h
+        .supervisor
+        .create_chamber(cryochamber::supervisor::CreateChamberInput {
+            slug: "watch-prof".into(),
+            name: Some("watch-prof".into()),
+            agent_cmd: Some("profile:mock-fast".into()),
+            max_session_duration: Some(30),
+            project_dirs: vec![],
+            watch_dirs: vec![watch_dir.clone()],
+            provider: None,
+            instructions: None,
+            start: false,
+        })
+        .await
+        .unwrap();
+    write_mock_scenario(
+        &watch_ch.dir_path,
+        r#"
+[[actions]]
+kind = "send"
+message = "bootstrapped"
+
+[[actions]]
+kind = "todo_add"
+text = "Later check"
+at = "+1h"
+
+[[actions]]
+kind = "hibernate"
+summary = "bootstrapped"
+linger = 0
+"#,
+    );
+    h.supervisor.start_chamber("watch-prof").await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(sess) = h.db.latest_session(&watch_ch.id).unwrap() {
+            if sess.status == cryochamber::db::sessions::SessionStatus::Completed {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for watch-prof bootstrap"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Break cryohub-agents.toml while watch-prof is running, then emit one watch event.
+    write_agents("[[agents]]\nid = \"bad\"\ncommand = \"/bin/sh\"\n[agents.env]\nOPENAI_API_KEY = 999888777\n");
+    std::fs::write(watch_dir.join("trigger.txt"), "ping").unwrap();
+    tokio::time::sleep(Duration::from_millis(450)).await;
+
+    let sessions = h.db.list_recent_sessions(&watch_ch.id, 50).unwrap();
+    let crashed_sessions: Vec<_> = sessions
+        .iter()
+        .filter(|s| s.status == cryochamber::db::sessions::SessionStatus::Crashed)
+        .collect();
+    assert!(
+        !crashed_sessions.is_empty() && crashed_sessions.len() <= 2,
+        "watch crash must back off instead of tight-looping; saw {} crashed sessions in 450ms",
+        crashed_sessions.len()
+    );
+    // Crash summary must never leak the unquoted numeric secret!
+    for s in &crashed_sessions {
+        assert!(
+            !s.summary.as_deref().unwrap_or("").contains("999888777"),
+            "session summary leaked secret: {:?}",
+            s.summary
+        );
+    }
 
     h.shutdown().await;
 }

@@ -202,22 +202,35 @@ describe('owner-only rows', () => {
   test('server-advertised worker profiles render display names and save by profile id', async () => {
     const client = ownerHub()
     vi.mocked(client.hostConfig).mockResolvedValue({
-      default_agent: 'pi-deep',
+      default_agent: 'profile:pi-deep',
       worker_agents: [
-        { id: 'pi-deep', name: 'Pi Deep', runner: 'pi', default: true, configured: true },
-        { id: 'codex-fast', name: 'Codex (GPT-5.5)', runner: 'codex', default: false, configured: true },
+        { id: 'profile:pi-deep', name: 'Pi Deep', runner: 'pi', default: true, configured: true },
+        { id: 'profile:codex-fast', name: 'Codex (GPT-5.5)', runner: 'codex', default: false, configured: true },
       ],
     })
     useAppStore.setState({ hubRole: 'owner', client })
     render(<SettingsSheet />)
 
     const select = await screen.findByRole('combobox', { name: 'Default agent' })
-    expect(select).toHaveValue('pi-deep')
-    expect(screen.getByRole('option', { name: 'Codex (GPT-5.5)' })).toHaveValue('codex-fast')
+    expect(select).toHaveValue('profile:pi-deep')
+    expect(screen.getByRole('option', { name: 'Codex (GPT-5.5)' })).toHaveValue('profile:codex-fast')
 
-    await userEvent.selectOptions(select, 'codex-fast')
-    expect(client.updateHostConfig).toHaveBeenCalledWith('codex-fast')
-    await waitFor(() => expect(select).toHaveValue('codex-fast'))
+    await userEvent.selectOptions(select, 'profile:codex-fast')
+    expect(client.updateHostConfig).toHaveBeenCalledWith('profile:codex-fast')
+    await waitFor(() => expect(select).toHaveValue('profile:codex-fast'))
+  })
+
+  test('invalid worker profile catalog shows the sanitized server error', async () => {
+    const client = ownerHub()
+    vi.mocked(client.hostConfig).mockResolvedValue({
+      default_agent: 'pi',
+      worker_agents: [],
+      worker_agents_error: 'refusing to load cryohub-agents.toml: group/world-writable',
+    })
+    useAppStore.setState({ hubRole: 'owner', client })
+    render(<SettingsSheet />)
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('group/world-writable')
   })
 
   test('shows the hub error when the default agent cannot be saved', async () => {

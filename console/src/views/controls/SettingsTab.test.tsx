@@ -195,19 +195,19 @@ test('configured worker profiles render display names, keep custom commands, and
   const client = ownerHub()
   useAppStore.setState({
     workerAgents: [
-      { id: 'codex-fast', name: 'Codex (GPT-5.5)', runner: 'codex', default: true, configured: true },
-      { id: 'pi-deep', name: 'Pi Deep', runner: 'pi', default: false, configured: true },
+      { id: 'profile:codex-fast', name: 'Codex (GPT-5.5)', runner: 'codex', default: true, configured: true },
+      { id: 'profile:pi-deep', name: 'Pi Deep', runner: 'pi', default: false, configured: true },
     ],
   })
   try {
     renderTab({ has_config: true, agent: 'pi --thinking high', config_agent: 'pi --thinking high' })
     const select = screen.getByRole('combobox', { name: 'Agent' })
     expect(select).toHaveValue('pi --thinking high')
-    expect(screen.getByRole('option', { name: 'Codex (GPT-5.5)' })).toHaveValue('codex-fast')
-    expect(screen.getByRole('option', { name: 'Pi Deep' })).toHaveValue('pi-deep')
+    expect(screen.getByRole('option', { name: 'Codex (GPT-5.5)' })).toHaveValue('profile:codex-fast')
+    expect(screen.getByRole('option', { name: 'Pi Deep' })).toHaveValue('profile:pi-deep')
 
-    await userEvent.selectOptions(select, 'codex-fast')
-    expect(client.setChamberAgent).toHaveBeenCalledWith('cham-a', 'codex-fast')
+    await userEvent.selectOptions(select, 'profile:codex-fast')
+    expect(client.setChamberAgent).toHaveBeenCalledWith('cham-a', 'profile:codex-fast')
   } finally {
     useAppStore.setState({ workerAgents: [] })
   }

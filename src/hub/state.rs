@@ -97,6 +97,10 @@ fn apply_overview_to_entry(
 pub struct AppState {
     pub workspace_dir: PathBuf,
     pub default_agent: RwLock<String>,
+    /// True when `default_agent` was explicitly configured in `cryohub.toml` or
+    /// updated via `/api/config`, so an explicit `default_agent = "pi"` is not
+    /// silently overridden by `cryohub-agents.toml`'s default profile.
+    pub default_agent_explicit: std::sync::atomic::AtomicBool,
     pub discovery_options: DiscoveryOptions,
     pub chambers: Arc<RwLock<ChamberIndex>>,
     pub tx: tokio::sync::broadcast::Sender<SseEvent>,
@@ -183,11 +187,17 @@ impl AppState {
     /// Construct global hub state directly from a pre-validated [`HubConfig`]
     /// snapshot so `serve()` never rereads a diverging config file.
     pub fn from_config(config: &crate::hub::config::HubConfig) -> Self {
-        Self::with_discovery_options_and_agent(
+        let state = Self::with_discovery_options_and_agent(
             config.chamber_root.clone(),
             DiscoveryOptions::all_chambers(),
             config.default_agent.clone(),
-        )
+        );
+        if crate::hub::config::config_file_has_explicit_default_agent(
+            &crate::hub::paths::hub_config_path(),
+        ) {
+            state.set_default_agent_explicit(true);
+        }
+        state
     }
 
     pub fn new(workspace_dir: PathBuf) -> Self {
@@ -216,9 +226,12 @@ impl AppState {
     ) -> Self {
         let (tx, _rx) = tokio::sync::broadcast::channel::<SseEvent>(256);
         let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+        let explicit = !default_agent.trim().is_empty()
+            && default_agent.trim() != crate::config::DEFAULT_AGENT;
         Self {
             workspace_dir,
             default_agent: RwLock::new(default_agent),
+            default_agent_explicit: std::sync::atomic::AtomicBool::new(explicit),
             discovery_options,
             chambers: Arc::new(RwLock::new(ChamberIndex::new())),
             tx,
@@ -280,6 +293,39 @@ impl AppState {
     ) -> Self {
         self.worker_agents = worker_agents;
         self
+    }
+
+    pub fn set_default_agent_explicit(&self, explicit: bool) {
+        self.default_agent_explicit
+            .store(explicit, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn is_default_agent_explicit(&self) -> bool {
+        self.default_agent_explicit
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn effective_default_agent(&self) -> String {
+        let raw_default = self
+            .default_agent
+            .read()
+            .map(|a| a.clone())
+            .unwrap_or_else(|_| crate::config::default_agent());
+        self.worker_agents
+            .effective_default_agent(&raw_default, self.is_default_agent_explicit())
+    }
+
+    pub fn discover_worker_agents(
+        &self,
+        extra_bin: Option<&std::path::Path>,
+    ) -> crate::hub::agents::WorkerAgentCatalog {
+        let raw_default = self
+            .default_agent
+            .read()
+            .map(|a| a.clone())
+            .unwrap_or_else(|_| crate::config::default_agent());
+        self.worker_agents
+            .discover(&raw_default, self.is_default_agent_explicit(), extra_bin)
     }
 
     pub fn auth_ctx(&self) -> Option<Arc<crate::hub::auth::AuthCtx>> {
