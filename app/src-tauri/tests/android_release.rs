@@ -122,9 +122,13 @@ fn android_supports_share_in_and_callstyle_foreground_hidden_monitor() {
     assert!(CALL_MONITOR_SERVICE.contains("MONITOR_CHANNEL_ID = \"cryo_bg_monitor_v3\""));
     assert!(CALL_MONITOR_SERVICE.contains("NotificationManager.IMPORTANCE_MIN"));
     assert!(CALL_MONITOR_SERVICE.contains("FOREGROUND_SERVICE_DEFERRED"));
+    assert!(
+        CALL_MONITOR_SERVICE.contains("!isTest && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S")
+    );
     assert!(CALL_MONITOR_SERVICE.contains("CallStyle.forIncomingCall"));
     assert!(CALL_MONITOR_SERVICE.contains("fun onAppForegrounded("));
     assert!(CALL_MONITOR_SERVICE.contains("fun onAppBackgrounded("));
+    assert!(SHELL_PLUGIN.contains("EXTRA_EXCLUDE_COMPONENTS"));
     assert!(MAIN_ACTIVITY.contains("CallMonitorService.onAppForegrounded(applicationContext)"));
     assert!(MAIN_ACTIVITY.contains("CallMonitorService.onAppBackgrounded(applicationContext)"));
 }

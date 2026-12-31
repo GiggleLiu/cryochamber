@@ -1099,10 +1099,17 @@ pub(super) fn unhandled_missed_call_where_sql(chamber_expr: &str, now_param: &st
                SELECT 1 FROM messages hum
                WHERE hum.chamber_id = cr.chamber_id
                  AND (
-                     (hum.direction = 'in' AND hum.from_name NOT IN ('operator', 'cryochamber', 'agent'))
-                     OR (hum.kind = 'call_summary' AND hum.delivery_failed = 0)
+                     (hum.direction = 'in'
+                      AND hum.from_name NOT IN ('operator', 'cryochamber', 'agent')
+                      AND hum.created_at > COALESCE(cr.ended_at, cr.expires_at, cr.created_at))
+                     OR (hum.kind = 'call_summary'
+                         AND hum.delivery_failed = 0
+                         AND COALESCE(
+                             json_extract(hum.metadata_json, '$.ended_at'),
+                             json_extract(hum.metadata_json, '$.started_at'),
+                             hum.created_at
+                         ) > COALESCE(cr.ended_at, cr.expires_at, cr.created_at))
                  )
-                 AND hum.created_at > COALESCE(cr.ended_at, cr.expires_at, cr.created_at)
            )"
     )
 }

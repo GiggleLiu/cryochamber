@@ -6,8 +6,9 @@ export interface AgentSelectOption {
 }
 
 /**
- * Parse a hub's `worker_agents` discovery list safely, dropping malformed or
- * duplicate entries.
+ * Parse a hub's `worker_agents` discovery list safely, keeping ONLY explicitly
+ * server-configured profiles (`configured === true`) so older hubs' auto-scanned
+ * PATH runners never leak into the switcher dropdown.
  */
 export function parseWorkerAgents(raw: unknown): WorkerAgentInfo[] {
   if (!Array.isArray(raw)) return []
@@ -16,6 +17,7 @@ export function parseWorkerAgents(raw: unknown): WorkerAgentInfo[] {
   for (const item of raw) {
     if (!item || typeof item !== 'object') continue
     const obj = item as Record<string, unknown>
+    if (obj.configured !== true) continue
     const id = typeof obj.id === 'string' ? obj.id.trim() : ''
     if (!id || seen.has(id)) continue
     seen.add(id)
@@ -26,10 +28,15 @@ export function parseWorkerAgents(raw: unknown): WorkerAgentInfo[] {
       name,
       runner,
       default: obj.default === true,
-      configured: obj.configured === true,
+      configured: true,
     })
   }
   return out
+}
+
+/** Return only explicitly server-configured worker profiles. */
+export function configuredWorkerAgents(profiles?: WorkerAgentInfo[]): WorkerAgentInfo[] {
+  return (profiles ?? []).filter((p) => p.configured)
 }
 
 /** Human-readable display label for a saved chamber worker agent spec or
@@ -37,7 +44,7 @@ export function parseWorkerAgents(raw: unknown): WorkerAgentInfo[] {
 export function formatWorkerAgentLabel(value: string, profiles?: WorkerAgentInfo[]): string {
   const trimmed = value.trim()
   if (!trimmed) return '—'
-  const match = profiles?.find((p) => p.id === trimmed)
+  const match = configuredWorkerAgents(profiles).find((p) => p.id === trimmed)
   if (match) return match.name && match.name !== match.id ? match.name : match.id
   if (trimmed.startsWith('profile:')) return trimmed.slice('profile:'.length) || trimmed
   return trimmed
@@ -53,11 +60,12 @@ export function workerAgentSelectOptions(
   profiles?: WorkerAgentInfo[],
 ): AgentSelectOption[] {
   const value = current.trim()
-  const base: AgentSelectOption[] = (profiles ?? []).map((p) => ({
+  const configured = configuredWorkerAgents(profiles)
+  const base: AgentSelectOption[] = configured.map((p) => ({
     value: p.id,
     label: p.name && p.name !== p.id ? p.name : p.id,
   }))
 
   if (value === '' || base.some((opt) => opt.value === value)) return base
-  return [{ value, label: formatWorkerAgentLabel(value, profiles) }, ...base]
+  return [{ value, label: formatWorkerAgentLabel(value, configured) }, ...base]
 }

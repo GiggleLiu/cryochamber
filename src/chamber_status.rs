@@ -718,10 +718,31 @@ fn scan_inbox_overview(
     (best_human_ts, best_preview)
 }
 
+fn call_summary_activity_timestamp(msg: &Message) -> chrono::NaiveDateTime {
+    let parse_ts = |raw: &str| {
+        chrono::NaiveDateTime::parse_from_str(raw.trim(), "%Y-%m-%dT%H:%M:%S")
+            .or_else(|_| chrono::NaiveDateTime::parse_from_str(raw.trim(), "%Y-%m-%d %H:%M:%S"))
+            .ok()
+    };
+    if let Some(ended) = msg.metadata.get("ended_at").and_then(|s| parse_ts(s)) {
+        return ended;
+    }
+    if let Some(started) = msg.metadata.get("started_at").and_then(|s| parse_ts(s)) {
+        let dur = msg
+            .metadata
+            .get("duration_secs")
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(0)
+            .max(0);
+        return started + chrono::Duration::seconds(dur);
+    }
+    msg.timestamp
+}
+
 /// Scan `outbox/` and `outbox/archive/` newest-first in a single pass to check
 /// for open questions newer than (or at the same second as) `last_human_reply`,
-/// optionally track the latest completed room `call_summary` timestamp, and
-/// refine `best_preview`.
+/// optionally track the latest completed room `call_summary` activity time,
+/// and refine `best_preview`.
 fn scan_outbox_overview(
     dir: &Path,
     last_human_reply: Option<chrono::NaiveDateTime>,
@@ -749,9 +770,10 @@ fn scan_outbox_overview(
         }
         if need_call_summary && msg.metadata.get("kind").map(String::as_str) == Some("call_summary")
         {
+            let activity_ts = call_summary_activity_timestamp(&msg);
             best_call_summary = Some(match best_call_summary {
-                Some(prev) => prev.max(msg.timestamp),
-                None => msg.timestamp,
+                Some(prev) => prev.max(activity_ts),
+                None => activity_ts,
             });
         }
         if need_preview {
@@ -762,8 +784,15 @@ fn scan_outbox_overview(
     for (file_ts, subdir, file) in standard {
         let question_settled =
             has_question || last_human_reply.is_some_and(|reply_ts| file_ts < reply_ts);
-        let summary_settled =
-            !need_call_summary || best_call_summary.is_some_and(|ts| file_ts < ts);
+        // Any outbox file written before `max(last_human_reply, best_call_summary)`
+        // cannot beat the clearing watermark (a summary's activity time is <= its
+        // publication timestamp `file_ts`), so the scan can stop early even on
+        // chambers that have never recorded a voice call.
+        let summary_floor = match (last_human_reply, best_call_summary) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let summary_settled = !need_call_summary || summary_floor.is_some_and(|ts| file_ts < ts);
         let preview_settled = !need_preview
             || best_preview
                 .as_ref()
@@ -782,9 +811,10 @@ fn scan_outbox_overview(
         }
         if need_call_summary && msg.metadata.get("kind").map(String::as_str) == Some("call_summary")
         {
+            let activity_ts = call_summary_activity_timestamp(&msg);
             best_call_summary = Some(match best_call_summary {
-                Some(prev) => prev.max(msg.timestamp),
-                None => msg.timestamp,
+                Some(prev) => prev.max(activity_ts),
+                None => activity_ts,
             });
         }
         if need_preview {

@@ -3,6 +3,7 @@ package com.cryochamber.console
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ClipData
+import android.content.ComponentName
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -247,12 +248,32 @@ class ShellPlugin(private val activity: Activity) : Plugin(activity) {
                 clipData = ClipData.newRawUri(safeName, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
+            val selfComponent = ComponentName(activity, MainActivity::class.java)
             val fallbackChooser = Intent.createChooser(shareIntent, safeName).apply {
+                putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, arrayOf(selfComponent))
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            // Exclude our own package (which declares a wildcard content:// VIEW
+            // filter for Share-in) so PDF preview never loops back into MainActivity.
+            val externalViewers = activity.packageManager
+                .queryIntentActivities(viewIntent, 0)
+                .filter { it.activityInfo.packageName != activity.packageName }
+            val dispatchIntent = when (externalViewers.size) {
+                0 -> fallbackChooser
+                1 -> viewIntent.apply {
+                    component = ComponentName(
+                        externalViewers[0].activityInfo.packageName,
+                        externalViewers[0].activityInfo.name
+                    )
+                }
+                else -> Intent.createChooser(viewIntent, safeName).apply {
+                    putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, arrayOf(selfComponent))
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
             }
             activity.runOnUiThread {
                 try {
-                    activity.startActivity(viewIntent)
+                    activity.startActivity(dispatchIntent)
                     invoke.resolve()
                 } catch (_: ActivityNotFoundException) {
                     try {

@@ -12,9 +12,11 @@ export interface AndroidSharedFileMeta {
 
 export interface AndroidSharedBatch {
   batchId: string
+  source?: 'send' | 'view' | string
   text: string
   files: AndroidSharedFileMeta[]
   oversizedFiles: string[]
+  failedFiles?: string[]
   truncatedCount: number
 }
 
@@ -51,8 +53,14 @@ export async function discardAndroidShareBatch(batchId: string): Promise<void> {
   }
 }
 
-/** Build a single warning banner if any files in a share batch were skipped. */
+/** Build a single warning banner if any files in a share batch were skipped or unreadable. */
 export function shareBatchWarning(batch: AndroidSharedBatch): UiMessage | null {
+  if ((batch.failedFiles?.length ?? 0) > 0) {
+    return {
+      key: 'share.failedFilesSkipped',
+      vars: { names: batch.failedFiles!.join(', ') },
+    }
+  }
   if (batch.oversizedFiles.length > 0) {
     return {
       key: 'share.oversizedSkipped',

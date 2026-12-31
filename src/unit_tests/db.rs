@@ -773,12 +773,40 @@ fn call_requests_card_atomicity_deadlines_contention_watermarks_and_lifecycle() 
         .unwrap()
         .is_some());
 
-    // A delivered room voice call summary (`kind = 'call_summary'`) newer than
-    // the missed call clears both `has_missed_call` and `latest_unhandled_missed_call`.
+    // A delayed call_summary published AFTER the missed call, whose actual call
+    // ended BEFORE the missed call (`metadata.ended_at <= cr4.ended_at`), MUST
+    // NOT clear the newer missed call.
+    let mut delayed_old_summary = NewMessage::outbound(&cid, "voice", "Earlier call summary");
+    delayed_old_summary.subject = "Voice call".into();
+    delayed_old_summary.kind = MessageKind::CallSummary;
+    delayed_old_summary
+        .metadata
+        .insert("started_at".into(), "2026-12-21T10:07:30".into());
+    delayed_old_summary
+        .metadata
+        .insert("ended_at".into(), "2026-12-21T10:08:05".into());
+    delayed_old_summary.created_at = Some("2026-12-21T10:08:22".into());
+    db.insert_message(&delayed_old_summary).unwrap();
+    assert!(
+        db.list_chamber_summaries_at(dt("2026-12-21T10:08:25"))
+            .unwrap()[0]
+            .has_missed_call,
+        "delayed summary of an earlier call must not clear a newer missed call"
+    );
+
+    // A delivered room voice call summary (`kind = 'call_summary'`) whose actual
+    // call ended AFTER the missed call clears both `has_missed_call` and
+    // `latest_unhandled_missed_call`.
     let mut ok_summary = NewMessage::outbound(&cid, "voice", "Discussed approval on call");
     ok_summary.subject = "Voice call".into();
     ok_summary.kind = MessageKind::CallSummary;
-    ok_summary.created_at = Some("2026-12-21T10:08:30".into());
+    ok_summary
+        .metadata
+        .insert("started_at".into(), "2026-12-21T10:08:20".into());
+    ok_summary
+        .metadata
+        .insert("ended_at".into(), "2026-12-21T10:08:30".into());
+    ok_summary.created_at = Some("2026-12-21T10:08:35".into());
     db.insert_message(&ok_summary).unwrap();
     assert!(
         !db.list_chamber_summaries_at(dt("2026-12-21T10:08:35"))

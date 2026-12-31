@@ -687,6 +687,7 @@ export const en = {
   'share.preparing': 'Preparing shared files…',
   'share.noWritableChamber': 'No writable chamber available for shared content.',
   'share.oversizedSkipped': 'Skipped files over 25 MB: {names}',
+  'share.failedFilesSkipped': 'Could not read shared files: {names}',
   'share.truncatedSkipped': 'Only the first 10 shared files were attached.',
   'share.failed': 'Could not import shared content.',
 
@@ -1351,6 +1352,7 @@ export const zh: Record<MessageKey, string> = {
   'share.preparing': '正在读取分享文件…',
   'share.noWritableChamber': '没有可写入的休眠舱可用于接收分享内容。',
   'share.oversizedSkipped': '已跳过超过 25 MB 的文件：{names}',
+  'share.failedFilesSkipped': '无法读取以下分享文件：{names}',
   'share.truncatedSkipped': '仅附加了前 10 个分享文件。',
   'share.failed': '无法导入分享内容。',
 

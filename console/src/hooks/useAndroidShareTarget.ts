@@ -6,6 +6,7 @@ import {
   discardAndroidShareBatch,
   drainPendingAndroidShares,
   materializeAndroidShareBatch,
+  shareBatchWarning,
   type AndroidSharedBatch,
 } from '../lib/androidShare'
 import { dedupeChambers } from '../views/ProjectsView'
@@ -17,6 +18,34 @@ export interface PendingShareDelivery {
   text: string
   files: File[]
   notice: UiMessage | null
+}
+
+/** True only once every reachable hub has completed its initial chamber index
+ * AND resolved its `/api/whoami` access tier, so cold-start Android shares are
+ * never prematurely discarded or auto-routed to the first responding hub. */
+export function areShareDestinationsReady(opts: {
+  mode: 'browser' | 'app'
+  chambersLoaded: boolean
+  hubAccessPending: boolean
+  hubs: Array<{ id: string }>
+  hubEpochByHub: Record<string, number>
+  accessPendingHubs: string[]
+  connectionByHub: Record<string, string>
+  authFailedHubs: string[]
+  pinFailedHubs: string[]
+}): boolean {
+  if (opts.mode !== 'app') {
+    return opts.chambersLoaded && !opts.hubAccessPending
+  }
+  if (opts.hubs.length === 0) return false
+  return opts.hubs.every((h) => {
+    const unreachable =
+      opts.authFailedHubs.includes(h.id) ||
+      opts.pinFailedHubs.includes(h.id) ||
+      opts.connectionByHub[h.id] === 'offline'
+    if (unreachable) return true
+    return (opts.hubEpochByHub[h.id] ?? 0) > 0 && !opts.accessPendingHubs.includes(h.id)
+  })
 }
 
 /** Writable chambers eligible to receive Android shared files/text, sorted
@@ -72,6 +101,10 @@ export function useAndroidShareTarget({
   const hubAccess = useAppStore((s) => s.hubAccess)
   const hubAccessPending = useAppStore((s) => s.hubAccessPending)
   const accessPendingHubs = useAppStore((s) => s.accessPendingHubs)
+  const hubEpochByHub = useAppStore((s) => s.hubEpochByHub)
+  const connectionByHub = useAppStore((s) => s.connectionByHub)
+  const authFailedHubs = useAppStore((s) => s.authFailedHubs)
+  const pinFailedHubs = useAppStore((s) => s.pinFailedHubs)
 
   const [pickerBatch, setPickerBatch] = useState<AndroidSharedBatch | null>(null)
   const [busy, setBusy] = useState(false)
@@ -79,6 +112,36 @@ export function useAndroidShareTarget({
   const shareSeqRef = useRef(0)
   const drainingRef = useRef(false)
   const activeBatchIdRef = useRef<string | null>(null)
+  const pendingShareRef = useRef<PendingShareDelivery | null>(null)
+  pendingShareRef.current = pendingShare
+
+  const destinationsReady = useMemo(
+    () =>
+      isAuthenticated &&
+      areShareDestinationsReady({
+        mode,
+        chambersLoaded,
+        hubAccessPending,
+        hubs,
+        hubEpochByHub,
+        accessPendingHubs,
+        connectionByHub,
+        authFailedHubs,
+        pinFailedHubs,
+      }),
+    [
+      isAuthenticated,
+      mode,
+      chambersLoaded,
+      hubAccessPending,
+      hubs,
+      hubEpochByHub,
+      accessPendingHubs,
+      connectionByHub,
+      authFailedHubs,
+      pinFailedHubs,
+    ],
+  )
 
   const activeChamberId = view.name === 'conversation' ? view.chamberId : null
   const targets = useMemo(
@@ -117,11 +180,13 @@ export function useAndroidShareTarget({
         const materialized = await materializeAndroidShareBatch(batch)
         setPickerBatch(null)
         activeBatchIdRef.current = null
-        setPendingShare({
+        const delivery: PendingShareDelivery = {
           id: ++shareSeqRef.current,
           chamberId,
           ...materialized,
-        })
+        }
+        pendingShareRef.current = delivery
+        setPendingShare(delivery)
         useAppStore.getState().navigate({ name: 'conversation', chamberId })
       } catch {
         setPickerBatch(null)
@@ -135,48 +200,61 @@ export function useAndroidShareTarget({
   )
 
   const drainNext = useCallback(async () => {
-    if (!isAuthenticated || !chambersLoaded || !isAndroidTauri()) return
-    if (drainingRef.current || activeBatchIdRef.current) return
+    if (!destinationsReady || !isAndroidTauri()) return
+    if (drainingRef.current || activeBatchIdRef.current || pendingShareRef.current) return
     drainingRef.current = true
+    let scheduleAnother = false
     try {
       const batches = await drainPendingAndroidShares()
       const batch = batches[0]
       if (!batch) return
+      // All-failed / all-oversized batch with no deliverable text or files:
+      // discard immediately and surface the warning directly instead of opening
+      // a pointless chamber picker.
+      if (batch.files.length === 0 && !batch.text.trim()) {
+        await discardAndroidShareBatch(batch.batchId)
+        onNotice(shareBatchWarning(batch) ?? { key: 'share.failed' })
+        scheduleAnother = batches.length > 1
+        return
+      }
       const candidates = targetsRef.current
       if (candidates.length === 0) {
         await discardAndroidShareBatch(batch.batchId)
         onNotice({ key: 'share.noWritableChamber' })
+        scheduleAnother = batches.length > 1
         return
       }
       activeBatchIdRef.current = batch.batchId
-      if (candidates.length === 1) {
+      // Require explicit user confirmation for ACTION_VIEW (`source === 'view'`)
+      // even when only 1 writable chamber exists, since staging immediately
+      // uploads files to the chosen hub.
+      if (candidates.length === 1 && batch.source !== 'view') {
         await deliverBatchToChamber(batch, candidates[0].id)
         return
       }
       setPickerBatch(batch)
     } finally {
       drainingRef.current = false
+      if (scheduleAnother) queueMicrotask(() => void drainNext())
     }
-  }, [isAuthenticated, chambersLoaded, deliverBatchToChamber, onNotice])
+  }, [destinationsReady, deliverBatchToChamber, onNotice])
 
   useEffect(() => {
-    if (!isAuthenticated || !chambersLoaded || !isAndroidTauri()) return
+    if (!destinationsReady || !isAndroidTauri()) return
     void drainNext()
     const onPending = () => {
       void drainNext()
     }
     window.addEventListener('cryo:shared-items-pending', onPending)
     return () => window.removeEventListener('cryo:shared-items-pending', onPending)
-  }, [isAuthenticated, chambersLoaded, drainNext])
+  }, [destinationsReady, drainNext])
 
   const chooseChamber = useCallback(
     (chamberId: string) => {
       if (!pickerBatch || busy) return
-      void deliverBatchToChamber(pickerBatch, chamberId).then(() => {
-        void drainNext()
-      })
+      void deliverBatchToChamber(pickerBatch, chamberId)
     },
-    [pickerBatch, busy, deliverBatchToChamber, drainNext],
+    [pickerBatch, busy, deliverBatchToChamber],
   )
 
   const cancelPicker = useCallback(() => {
@@ -189,9 +267,20 @@ export function useAndroidShareTarget({
     })
   }, [busy, pickerBatch, drainNext])
 
-  const consumeShare = useCallback((id: number) => {
-    setPendingShare((cur) => (cur?.id === id ? null : cur))
-  }, [])
+  const consumeShare = useCallback(
+    (id: number) => {
+      if (pendingShareRef.current?.id === id) {
+        pendingShareRef.current = null
+      }
+      setPendingShare((cur) => (cur?.id === id ? null : cur))
+      // Drain any subsequent queued share batches only AFTER ConversationView
+      // has accepted the current one so successive shares never overwrite each other.
+      queueMicrotask(() => {
+        void drainNext()
+      })
+    },
+    [drainNext],
+  )
 
   return {
     pickerBatch,

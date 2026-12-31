@@ -233,6 +233,9 @@ export function ConversationView({
   } | null>(null)
   const draftInsertSeqRef = useRef(0)
   const composerFilesSeqRef = useRef(0)
+  const clearPendingComposerFiles = useCallback((id: number) => {
+    setPendingComposerFiles((cur) => (cur?.id === id ? null : cur))
+  }, [])
   const [sheet, setSheet] = useState<'invite' | 'status' | 'settings' | null>(null)
   const [transcriptSheet, setTranscriptSheet] = useState<TranscriptState | null>(null)
 
@@ -1169,6 +1172,7 @@ export function ConversationView({
             allowAttachments={!isVisitor}
             pendingInsert={canAct ? pendingDraftInsert : null}
             pendingFiles={canAct ? pendingComposerFiles : null}
+            onPendingFilesConsumed={clearPendingComposerFiles}
             onUserActivity={
               isVisitor && !visitorStream.canSubmitFeedback
                 ? undefined

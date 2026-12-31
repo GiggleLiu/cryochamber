@@ -50,13 +50,16 @@ object SharedInboundQueue {
 
     data class SharedBatch(
         val batchId: String,
+        val source: String,
         val text: String,
         val files: MutableList<SharedFileMeta>,
         val oversizedFiles: List<String>,
+        val failedFiles: List<String>,
         val truncatedCount: Int
     ) {
         fun toJs(): JSObject = JSObject().apply {
             put("batchId", batchId)
+            put("source", source)
             put("text", text)
             val fileArr = JSArray()
             for (f in files) fileArr.put(f.toJs())
@@ -64,6 +67,9 @@ object SharedInboundQueue {
             val overArr = JSArray()
             for (name in oversizedFiles) overArr.put(name)
             put("oversizedFiles", overArr)
+            val failArr = JSArray()
+            for (name in failedFiles) failArr.put(name)
+            put("failedFiles", failArr)
             put("truncatedCount", truncatedCount)
         }
     }
@@ -166,9 +172,10 @@ object SharedInboundQueue {
         intent.removeExtra(Intent.EXTRA_TEXT)
         intent.removeExtra(Intent.EXTRA_SUBJECT)
 
+        val source = if (action == Intent.ACTION_VIEW) "view" else "send"
         val appCtx = activity.applicationContext
         ioExecutor.execute {
-            captureOffUiThread(appCtx, uris, sharedText, fallbackMime)
+            captureOffUiThread(appCtx, source, uris, sharedText, fallbackMime)
         }
     }
 
@@ -243,6 +250,7 @@ object SharedInboundQueue {
 
     private fun captureOffUiThread(
         context: Context,
+        source: String,
         uris: List<Uri>,
         sharedText: String,
         fallbackMime: String?
@@ -257,6 +265,7 @@ object SharedInboundQueue {
 
         val copiedFiles = mutableListOf<SharedFileMeta>()
         val oversizedFiles = mutableListOf<String>()
+        val failedFiles = mutableListOf<String>()
         val selfFileProvider = "${context.packageName.lowercase()}.fileprovider"
         val buf = ByteArray(COPY_BUF_BYTES)
 
@@ -264,10 +273,12 @@ object SharedInboundQueue {
             // Confetti / symlink / self-FileProvider defense: strictly allow
             // external `content://` URIs whose resolved FD lies outside our
             // own private app storage directories.
-            if (uri.scheme?.lowercase() != "content") continue
-            if (uri.authority?.lowercase() == selfFileProvider) continue
-
             val safeName = queryDisplayName(context, uri, index)
+            if (uri.scheme?.lowercase() != "content" || uri.authority?.lowercase() == selfFileProvider) {
+                failedFiles.add(safeName)
+                continue
+            }
+
             val mime = context.contentResolver.getType(uri)
                 ?.takeIf { it.isNotBlank() && it != "*/*" }
                 ?: fallbackMime
@@ -276,9 +287,14 @@ object SharedInboundQueue {
             val outFile = File(batchDir, fileId)
 
             try {
-                val afd = context.contentResolver.openAssetFileDescriptor(uri, "r") ?: continue
+                val afd = context.contentResolver.openAssetFileDescriptor(uri, "r")
+                if (afd == null) {
+                    failedFiles.add(safeName)
+                    continue
+                }
                 afd.use { descriptor ->
                     if (isInsidePrivateAppStorage(context, descriptor.parcelFileDescriptor.fd)) {
+                        failedFiles.add(safeName)
                         return@use
                     }
                     val declaredLen = descriptor.length
@@ -311,10 +327,11 @@ object SharedInboundQueue {
                 }
             } catch (_: Exception) {
                 outFile.delete()
+                failedFiles.add(safeName)
             }
         }
 
-        if (copiedFiles.isEmpty() && oversizedFiles.isEmpty() && sharedText.isBlank()) {
+        if (copiedFiles.isEmpty() && oversizedFiles.isEmpty() && failedFiles.isEmpty() && sharedText.isBlank()) {
             batchDir.deleteRecursively()
             return
         }
@@ -327,9 +344,11 @@ object SharedInboundQueue {
             batches.addLast(
                 SharedBatch(
                     batchId = batchId,
+                    source = source,
                     text = sharedText,
                     files = copiedFiles,
                     oversizedFiles = oversizedFiles,
+                    failedFiles = failedFiles,
                     truncatedCount = truncatedCount
                 )
             )

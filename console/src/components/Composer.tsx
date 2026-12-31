@@ -76,6 +76,7 @@ export function Composer({
   allowAttachments,
   pendingInsert,
   pendingFiles,
+  onPendingFilesConsumed,
   onUserActivity,
 }: {
   chamberId: string
@@ -84,6 +85,7 @@ export function Composer({
   allowAttachments?: boolean
   pendingInsert?: { id: number; text: string } | null
   pendingFiles?: { id: number; files: File[]; notice?: UiMessage | null } | null
+  onPendingFilesConsumed?: (id: number) => void
   onUserActivity?: () => void
 }) {
   const creds = useAppStore(s => s.creds)
@@ -99,6 +101,7 @@ export function Composer({
       allowAttachments={allowAttachments}
       pendingInsert={pendingInsert}
       pendingFiles={pendingFiles}
+      onPendingFilesConsumed={onPendingFilesConsumed}
       onUserActivity={onUserActivity}
     />
   )
@@ -112,6 +115,7 @@ function DraftComposer({
   allowAttachments: allowAttachmentsProp,
   pendingInsert,
   pendingFiles,
+  onPendingFilesConsumed,
   onUserActivity,
 }: {
   chamberId: string
@@ -121,6 +125,7 @@ function DraftComposer({
   allowAttachments?: boolean
   pendingInsert?: { id: number; text: string } | null
   pendingFiles?: { id: number; files: File[]; notice?: UiMessage | null } | null
+  onPendingFilesConsumed?: (id: number) => void
   onUserActivity?: () => void
 }) {
   const { locale, t } = useI18n()
@@ -167,7 +172,8 @@ function DraftComposer({
     if (pendingFiles.notice) {
       setNotice((cur) => cur ?? pendingFiles.notice!)
     }
-  }, [pendingFiles, allowAttachments])
+    onPendingFilesConsumed?.(pendingFiles.id)
+  }, [pendingFiles, allowAttachments, onPendingFilesConsumed])
 
   useEffect(() => {
     if (!pendingInsert || pendingInsert.id === lastInsertIdRef.current) return

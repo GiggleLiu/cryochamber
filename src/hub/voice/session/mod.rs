@@ -888,12 +888,6 @@ pub async fn run_voice_session(
 
     let mut pending_agent_text = String::new();
     let mut pending_user = PendingUserTranscript::default();
-    // Measure the answered-briefing duration threshold strictly from after
-    // successful provider connection (excluding mid-call switch downtime,
-    // context loading, and handshake setup time) and require actual writer-level
-    // PCM socket transmission for a completed unsuppressed greeting response
-    // generation (never merely queue admission) (Round 80 P2-11, Round 81 P2-12).
-    let briefing_started_at = Instant::now();
     let mut switch_downtime = Duration::ZERO;
     let mut provider_epoch: u64 = 0;
     let mut current_speaking_gen: Option<u64> = None;
@@ -1162,8 +1156,10 @@ pub async fn run_voice_session(
                                     )
                                     .await;
                                     // Exclude provider teardown & replacement handshake time
-                                    // from the outbound answered-briefing duration threshold.
-                                    switch_downtime += switch_started_at.elapsed();
+                                    // occurring after downlink PCM began.
+                                    if client_out.first_pcm_delivered_at().is_some() {
+                                        switch_downtime += switch_started_at.elapsed();
+                                    }
                                     match connect_res {
                                         ConnectOutcome::Connected { handle, selection } => {
                                             let sel = *selection;
@@ -1673,11 +1669,10 @@ pub async fn run_voice_session(
     // satisfy the 5-second answered-briefing threshold (Round 79 P2-10,
     // Round 80 P2-11, Round 81 P2-12).
     let ended_duration_secs = start_instant.elapsed().as_secs();
-    let briefing_elapsed_secs = briefing_started_at
-        .elapsed()
-        .saturating_sub(switch_downtime)
-        .as_secs();
-    let delivered_any_pcm = client_out.has_delivered_any_pcm();
+    let briefing_elapsed_secs = client_out
+        .first_pcm_delivered_at()
+        .map(|first| first.elapsed().saturating_sub(switch_downtime).as_secs())
+        .unwrap_or(0);
 
     // Immediately drop any queued downlink audio on loop exit so a client that
     // just hung up never keeps receiving buffered PCM during teardown/summary.
@@ -1739,10 +1734,10 @@ pub async fn run_voice_session(
     //
     // Count the call as answered/completed when the operator spoke (including a
     // partial streaming ASR turn flushed above), created a TODO, OR listened
-    // for at least 5 seconds after actual downlink briefing audio was delivered
-    // to the client socket (even if they hung up mid-paragraph).
+    // for at least 5 seconds AFTER the first downlink PCM audio frame actually
+    // reached the client socket (excluding any post-audio switch downtime).
     let operator_spoke = record.turns.iter().any(|t| t.speaker != "Agent");
-    let heard_briefing = delivered_any_pcm && briefing_elapsed_secs >= 5;
+    let heard_briefing = briefing_elapsed_secs >= 5;
     if operator_spoke || !record.created_todos.is_empty() || heard_briefing {
         if let Some(ref mut g) = outbound_guard {
             g.mark_operator_responded();

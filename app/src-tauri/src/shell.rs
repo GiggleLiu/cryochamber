@@ -728,9 +728,13 @@ pub struct SharedInboundFileMeta {
 #[serde(rename_all = "camelCase")]
 pub struct SharedInboundBatch {
     pub batch_id: String,
+    #[serde(default)]
+    pub source: String,
     pub text: String,
     pub files: Vec<SharedInboundFileMeta>,
     pub oversized_files: Vec<String>,
+    #[serde(default)]
+    pub failed_files: Vec<String>,
     pub truncated_count: usize,
 }
 

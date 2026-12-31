@@ -7,7 +7,10 @@ import {
   shareBatchWarning,
   type AndroidSharedBatch,
 } from './androidShare'
-import { selectWritableShareTargets } from '../hooks/useAndroidShareTarget'
+import {
+  areShareDestinationsReady,
+  selectWritableShareTargets,
+} from '../hooks/useAndroidShareTarget'
 
 const mockInvoke = vi.fn()
 const mockIsAndroidTauri = vi.fn()
@@ -118,7 +121,18 @@ describe('androidShare', () => {
     })
   })
 
-  test('shareBatchWarning reports truncation when no files were oversized', () => {
+  test('shareBatchWarning reports failed files, oversized files, and truncation in priority order', () => {
+    expect(
+      shareBatchWarning({
+        batchId: 'b',
+        source: 'view',
+        text: '',
+        files: [],
+        oversizedFiles: ['big.mp4'],
+        failedFiles: ['secret.pdf'],
+        truncatedCount: 3,
+      }),
+    ).toEqual({ key: 'share.failedFilesSkipped', vars: { names: 'secret.pdf' } })
     expect(
       shareBatchWarning({
         batchId: 'b',
@@ -137,6 +151,35 @@ describe('androidShare', () => {
         truncatedCount: 0,
       }),
     ).toBeNull()
+  })
+
+  test('areShareDestinationsReady waits until reachable hubs finish indexing and whoami', () => {
+    expect(
+      areShareDestinationsReady({
+        mode: 'app',
+        chambersLoaded: true,
+        hubAccessPending: false,
+        hubs: [{ id: 'h1' }, { id: 'h2' }],
+        hubEpochByHub: { h1: 1 },
+        accessPendingHubs: ['h2'],
+        connectionByHub: { h1: 'live', h2: 'connecting' },
+        authFailedHubs: [],
+        pinFailedHubs: [],
+      }),
+    ).toBe(false)
+    expect(
+      areShareDestinationsReady({
+        mode: 'app',
+        chambersLoaded: true,
+        hubAccessPending: false,
+        hubs: [{ id: 'h1' }, { id: 'h2' }],
+        hubEpochByHub: { h1: 1 },
+        accessPendingHubs: ['h2'],
+        connectionByHub: { h1: 'live', h2: 'offline' },
+        authFailedHubs: [],
+        pinFailedHubs: [],
+      }),
+    ).toBe(true)
   })
 
   test('discardAndroidShareBatch is a no-op off Android', async () => {

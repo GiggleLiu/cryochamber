@@ -586,7 +586,10 @@ object CallNotifier {
             .setVibrate(longArrayOf(0, 400, 300, 400, 300, 400))
             .setContentIntent(openPi)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        // Android 12-13 rejects CallStyle notifications that are neither FGS
+        // notifications nor equipped with a fullScreenIntent, so keep synthetic
+        // test rings (which intentionally skip fullScreenIntent) on BigTextStyle.
+        if (!isTest && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val callerLabel = if (urgency == "urgent") "$chamberName · Urgent" else chamberName
             val caller = Person.Builder()
                 .setName(callerLabel.ifBlank { "Cryochamber" })

@@ -127,6 +127,12 @@ pub async fn finalize_call_v2(
                 .format("%Y-%m-%dT%H:%M:%S")
                 .to_string(),
         );
+        let ended_at = rec_for_blocking.started_at
+            + chrono::Duration::seconds(rec_for_blocking.duration_secs.min(i64::MAX as u64) as i64);
+        metadata.insert(
+            "ended_at".into(),
+            ended_at.format("%Y-%m-%dT%H:%M:%S").to_string(),
+        );
         metadata.insert(
             "created_todos_count".into(),
             rec_for_blocking.created_todos.len().to_string(),
@@ -493,6 +499,14 @@ pub async fn finalize_call(
                     .started_at
                     .format("%Y-%m-%dT%H:%M:%S")
                     .to_string(),
+            );
+            let ended_at = rec_for_blocking.started_at
+                + chrono::Duration::seconds(
+                    rec_for_blocking.duration_secs.min(i64::MAX as u64) as i64,
+                );
+            metadata.insert(
+                "ended_at".into(),
+                ended_at.format("%Y-%m-%dT%H:%M:%S").to_string(),
             );
             metadata.insert(
                 "created_todos_count".into(),

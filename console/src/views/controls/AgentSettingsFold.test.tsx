@@ -61,6 +61,25 @@ test('Agent settings renders read-only Worker agent when 0 or 1 server profiles 
   expect(screen.getByText('Worker agent')).toBeInTheDocument()
   expect(screen.getByText('opencode')).toBeInTheDocument()
 
+  // Unconfigured PATH runners from older hubs (`configured: false`) stay read-only too.
+  useAppStore.setState({
+    workerAgents: [
+      { id: 'pi', name: 'pi', runner: 'pi', default: true, configured: false },
+      { id: 'codex', name: 'codex', runner: 'codex', default: false, configured: false },
+    ],
+  })
+  rerender(
+    <AgentSettingsFold
+      chamberId="cham-a"
+      isOwner
+      status={status({ has_config: true, config_agent: 'opencode' })}
+      onAgentChanged={vi.fn()}
+      onOpenDiagnostics={onOpenDiagnostics}
+    />,
+  )
+  expect(screen.queryByRole('combobox', { name: 'Worker agent' })).toBeNull()
+  expect(screen.getByText('opencode')).toBeInTheDocument()
+
   // Single configured server profile also renders as read-only display name (no hardcoded fallback choices).
   useAppStore.setState({
     workerAgents: [

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { formatWorkerAgentLabel } from '../../api/agents'
+import { configuredWorkerAgents, formatWorkerAgentLabel } from '../../api/agents'
 import { isV2ChamberStatus, type ChamberStatus } from '../../api/hubClient'
 import { AgentSelect } from '../../components/AgentSelect'
 import {
@@ -97,7 +97,7 @@ export function AgentSettingsFold({
 }) {
   const { locale, t } = useI18n()
   const client = useAppStore((s) => s.client)
-  const workerAgents = useWorkerAgents(chamberId)
+  const workerAgents = configuredWorkerAgents(useWorkerAgents(chamberId))
   const voiceAgents = useVoiceAgents(chamberId)
   const configAgent = status?.config_agent ?? ''
   const [agent, setAgent] = useState(configAgent)
