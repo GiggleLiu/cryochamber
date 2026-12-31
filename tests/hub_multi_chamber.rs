@@ -120,7 +120,7 @@ async fn start_chamber_via_api_starts_v2_supervisor_chamber() {
         .unwrap(),
     );
     let hub_config = HubConfig {
-        default_agent: "true".into(),
+        legacy_default_agent: Some("true".into()),
         public: false,
         ..Default::default()
     };
@@ -189,7 +189,7 @@ async fn create_and_start_chamber_via_api_starts_v2_supervisor_chamber() {
         .unwrap(),
     );
     let hub_config = HubConfig {
-        default_agent: "true".into(),
+        legacy_default_agent: Some("true".into()),
         public: false,
         ..Default::default()
     };

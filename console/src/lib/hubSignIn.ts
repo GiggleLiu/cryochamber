@@ -20,7 +20,6 @@ export function applyHubWhoami(token: string, who: WhoAmI): void {
   store.setHubRole(who.role)
   store.setHubAccess(access)
   store.setHubCapabilities(who.capabilities ?? {})
-  store.setVoiceEnabled(who.voice_enabled === true)
   store.setVoiceAgents(parseVoiceAgents(who.voice_agents))
   store.setWorkerAgents(parseWorkerAgents(who.worker_agents))
   store.setHubVersion(who.hub_version ?? null)

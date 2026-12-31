@@ -85,7 +85,6 @@ async function mockHub(page: Page, opts: HubOptions = {}): Promise<HubMock> {
         }),
   )
 
-  await page.route('**/api/config', (r) => r.fulfill({ json: { default_agent: 'pi' } }))
 
   // Scope is the hub's answer, per token: the owner's own chamber is simply not
   // in the invite's index, so "only the scoped project shows" is not vacuous.
@@ -315,7 +314,7 @@ test('an owner manages status/todos from top status and flat settings from ⋯',
   await page.goto(`/#invite=${OWNER_TOKEN}`)
   await page.locator('.stream-card', { hasText: 'autoresearch' }).click()
 
-  // Tapping top status opens the unified Status + Todos/Calls/Feedback sheet directly.
+  // Tapping top status opens the unified Status + Todos/Feedback sheet directly.
   await page.getByRole('button', { name: /autoresearch status/i }).click()
   const statusSheet = page.locator('.sheet[role="dialog"]').last()
   await expect(statusSheet).toContainText('Stopped')
@@ -326,13 +325,11 @@ test('an owner manages status/todos from top status and flat settings from ⋯',
   // The pill moves because the refetched status says so, not because we clicked.
   await expect(statusSheet).toContainText('Working')
 
-  await statusSheet.getByRole('tab', { name: 'Calls' }).click()
-  await expect(statusSheet).toContainText('No recorded calls yet.')
+  await expect(statusSheet.getByRole('tab', { name: 'Calls' })).toHaveCount(0)
   await statusSheet.getByRole('tab', { name: 'Feedback' }).click()
   await expect(statusSheet).toContainText('No visitor feedback yet.')
 
-  // Collapsible Agent settings fold holds Worker agent & Diagnostics (agent.log).
-  await statusSheet.getByText('Agent settings').click()
+  // Flat agent controls hold Worker agent & Diagnostics (agent.log) directly.
   await expect(statusSheet.getByRole('combobox', { name: 'Worker agent' })).toHaveValue('opencode')
   await statusSheet.getByRole('button', { name: /Diagnostics \(agent\.log\)/ }).click()
   // The session number heads the log now, above the raw tail.
@@ -362,8 +359,8 @@ test('an owner sees the owner-only affordances on the projects list and in Setti
   // finds the control for an owner.
   await expect(page.getByRole('button', { name: 'New chamber' })).toBeVisible()
   await page.getByRole('button', { name: /settings/i }).click()
-  await page.getByText('Advanced').click()
   await expect(page.getByRole('checkbox', { name: 'Show completed & archived' })).toBeVisible()
+  await page.locator('.account-row').click()
   await expect(page.getByRole('button', { name: 'Refresh chambers' })).toBeVisible()
 })
 
@@ -387,6 +384,7 @@ test('an invited user sees no owner controls anywhere', async ({ page }) => {
   await page.getByRole('button', { name: /settings/i }).click()
   await expect(page.getByRole('button', { name: /log out/i })).toBeVisible()
   await expect(page.getByRole('checkbox', { name: 'Show completed & archived' })).toHaveCount(0)
+  await page.locator('.account-row').click()
   await expect(page.getByRole('button', { name: 'Refresh chambers' })).toHaveCount(0)
 })
 

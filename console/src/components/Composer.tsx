@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { useAppStore, type VoiceUnavailableReason } from '../store/appStore'
+import { useAppStore } from '../store/appStore'
 import { draftKey, sendViaOutbox } from '../lib/outbox'
 import { accountKey } from '../lib/account'
 import { IMAGE_EXT_RE } from '../lib/images'
@@ -7,7 +7,7 @@ import { ArrowUp, Keyboard, Mic, Paperclip, Phone } from './Icon'
 import { attachmentMarkdown, fileSize } from '../lib/attachments'
 import { ApiError, isUnauthorized, type Credentials } from '../api/types'
 import { renderUiMessage, useI18n, type UiMessage } from '../lib/i18n'
-import { NoticeBanner, VoiceWarningBanner } from './NoticeBanner'
+import { NoticeBanner } from './NoticeBanner'
 
 /** True when this room already holds an unsent text draft or staged files so
  * the voice-first room dock can keep the text composer open without hiding it. */
@@ -50,8 +50,6 @@ export interface VoiceDockProps {
   disabled?: boolean
   /** Set false when keyboard input is unavailable (e.g. legacy visitor hub without feedback API). */
   canSwitchToKeyboard?: boolean
-  warning?: VoiceUnavailableReason | null
-  onDismissWarning?: () => void
   onCall: () => void
   onModeChange: (voiceMode: boolean) => void
 }
@@ -341,13 +339,6 @@ function DraftComposer({
       <NoticeBanner tone="success" compact className="composer-voice-warn" onDismiss={() => setStatusMessage(null)}>
         {renderUiMessage(statusMessage, locale)}
       </NoticeBanner>
-    )}
-    {voiceDock?.warning && voiceDock.onDismissWarning && (
-      <VoiceWarningBanner
-        reason={voiceDock.warning}
-        onDismiss={voiceDock.onDismissWarning}
-        className="composer-voice-warn"
-      />
     )}
     {allowAttachments && files.length > 0 && <ul className="staged-files" aria-label={t('composer.attachments')}>
       {files.map(file => <li key={file.id} className="staged-file">

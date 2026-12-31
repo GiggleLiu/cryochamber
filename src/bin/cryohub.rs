@@ -28,9 +28,6 @@ enum Commands {
         /// Port to listen on (overrides cryohub.toml)
         #[arg(long)]
         port: Option<u16>,
-        /// Agent command to use when creating chambers (saved to cryohub.toml)
-        #[arg(long)]
-        default_agent: Option<String>,
         /// Run in foreground instead of installing a service
         #[arg(long)]
         foreground: bool,
@@ -44,11 +41,8 @@ enum Commands {
         #[arg(long, conflicts_with = "public")]
         no_public: bool,
     },
-    /// Guided first-run setup: configure worker & optional voice agent, start Cryohub, set up HTTPS, and print link/QR
+    /// Guided first-run setup: inspect worker agents, configure optional voice agent, start Cryohub, set up HTTPS, and print link/QR
     Setup {
-        /// Default worker agent command (skips interactive runner prompt)
-        #[arg(long)]
-        default_agent: Option<String>,
         /// Port to listen on (overrides cryohub.toml)
         #[arg(long)]
         port: Option<u16>,
@@ -129,19 +123,11 @@ fn main() -> Result<()> {
         Commands::Start {
             host,
             port,
-            default_agent,
             foreground,
             public,
             no_public,
-        } => cmd_start(
-            host,
-            port,
-            default_agent,
-            foreground,
-            public_override(public, no_public),
-        ),
+        } => cmd_start(host, port, foreground, public_override(public, no_public)),
         Commands::Setup {
-            default_agent,
             port,
             public_url,
             tailscale,
@@ -150,7 +136,6 @@ fn main() -> Result<()> {
             print_token,
             yes,
         } => cmd_setup(cryochamber::hub::setup::SetupOptions {
-            default_agent,
             port,
             public_url,
             tailscale,
@@ -182,7 +167,6 @@ fn public_override(public: bool, no_public: bool) -> Option<bool> {
 fn cmd_start(
     host: Option<String>,
     port: Option<u16>,
-    default_agent: Option<String>,
     foreground: bool,
     public: Option<bool>,
 ) -> Result<()> {
@@ -191,34 +175,6 @@ fn cmd_start(
         // persisting CLI overrides, chamber directories, or owner tokens (Round 49 P3-5).
         cryochamber::service::preflight_service_env()?;
     }
-    let default_agent = match default_agent {
-        Some(raw) => {
-            let resolved = cryochamber::hub::agents::WorkerAgentHub::new()
-                .resolve_input_spec(&raw)
-                .context("Invalid --default-agent")?;
-            if resolved.profile_id.is_some() {
-                let path_env = std::env::var_os("PATH");
-                let extra_bin = std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
-                cryochamber::hub::agents::validate_resolved_executable(
-                    &resolved,
-                    None,
-                    extra_bin.as_deref(),
-                    path_env.as_deref(),
-                )
-                .context("Invalid --default-agent")?;
-                Some(resolved.canonical_spec)
-            } else {
-                let normalized = cryochamber::hub::lifecycle::normalize_host_default_agent_command(
-                    &resolved.command,
-                )
-                .context("Invalid --default-agent")?;
-                Some(normalized)
-            }
-        }
-        None => None,
-    };
     let hub_lock = cryochamber::hub::config::acquire_hub_lock()?;
     let _cancel_guard = if !foreground {
         Some(cryochamber::process::enter_mutation_cancel_guard()?)
@@ -243,13 +199,8 @@ fn cmd_start(
     // (Round 49 P3-5, Round 57 P2-3).
     let base_config = cryochamber::hub::config::load_config_at(&hub_lock.pinned_config_path())?;
     hub_lock.verify_config_dir_unchanged()?;
-    let preview_config = cryochamber::hub::config::overlay_config(
-        base_config,
-        host.clone(),
-        port,
-        public,
-        default_agent.clone(),
-    );
+    let preview_config =
+        cryochamber::hub::config::overlay_config(base_config, host.clone(), port, public);
     cryochamber::hub::config::validate_runtime_config(&preview_config)?;
     if !foreground && preview_config.port == 0 {
         anyhow::bail!(
@@ -289,12 +240,7 @@ fn cmd_start(
         err
     };
     let startup_cfg = cryochamber::hub::config::effective_config_locked_for_start_with_policy(
-        &hub_lock,
-        host,
-        port,
-        public,
-        default_agent,
-        foreground,
+        &hub_lock, host, port, public, foreground,
     )?;
     let config = startup_cfg.config;
     let prior_cfg_path = startup_cfg.config_path;
@@ -414,8 +360,7 @@ fn cmd_start(
                 cryochamber::hub::announce_owner_token(&token);
             }
         }
-        // Release the transaction lock before blocking in the HTTP server so
-        // in-daemon Console Settings updates (`POST /api/config`) can acquire it.
+        // Release the transaction lock before blocking in the HTTP server.
         drop(hub_lock);
         let rt = tokio::runtime::Runtime::new()?;
         return rt.block_on(cryochamber::hub::serve_with_paths_and_pin(
@@ -761,7 +706,6 @@ fn cmd_start(
         println!("Mode: PUBLIC (bearer auth enforced on every /api route)");
     }
     println!("Chamber root: {}", config.chamber_root.display());
-    println!("Default agent: {}", config.default_agent);
     println!("Console: {}", config.console_source().describe());
     println!("Config: {}", pinned_cfg_path.display());
     println!("Log: {}", actual_log.display());
@@ -889,7 +833,6 @@ fn cmd_restart() -> Result<()> {
             svc.host_override.clone(),
             svc.port_override,
             svc.public_override,
-            None,
         );
         if effective.port == 0 {
             anyhow::bail!(
@@ -971,7 +914,6 @@ fn cmd_status() -> Result<()> {
         }
     );
     println!("Chamber root: {}", config.chamber_root.display());
-    println!("Default agent: {}", config.default_agent);
     println!("Console: {}", config.console_source().describe());
     println!(
         "Config: {}",

@@ -16,8 +16,10 @@ import {
 } from '../../lib/voiceAgent'
 
 /**
- * Per-chamber Voice model picker row. Hidden when the hub configures <= 1
- * voice agent so single-model hubs stay completely uncluttered.
+ * Per-chamber Voice model row:
+ * - Hidden when the hub configures 0 voice agents.
+ * - Read-only active model label when the hub configures 1 voice agent.
+ * - Interactive `<select>` (`Auto` + models) when `>= 2` voice agents exist.
  */
 export function VoiceModelRow({ chamberId }: { chamberId: string }) {
   const { t } = useI18n()
@@ -26,7 +28,15 @@ export function VoiceModelRow({ chamberId }: { chamberId: string }) {
   const voiceAgentPref = useVoiceAgentPref(chamberId)
   const setVoiceAgentPref = useAppStore((s) => s.setVoiceAgentPref)
 
-  if (voiceAgents.length <= 1) return null
+  if (voiceAgents.length === 0) return null
+  if (voiceAgents.length === 1) {
+    return (
+      <div className="row">
+        {t('controls.voiceModel')}
+        <span className="row-value">{formatVoiceAgentOptionLabel(voiceAgents[0])}</span>
+      </div>
+    )
+  }
 
   const effectiveVoiceValue = voiceAgents.some((a) => a.id === voiceAgentPref)
     ? voiceAgentPref
@@ -56,12 +66,11 @@ export function VoiceModelRow({ chamberId }: { chamberId: string }) {
 }
 
 /**
- * Collapsible `Agent settings` disclosure inside the Top Status menu:
+ * Flat agent controls group inside the Top Status menu:
  * - Owners get `Worker agent` (when `status?.has_config`), `Voice model` (when
- *   `>= 2` voice agents exist — independent of `status` so it stays usable even
- *   when `GET /status` fails), and `Diagnostics (agent.log)` (when `status` is loaded).
- * - Collaborators get only `Voice model` when `>= 2` voice agents exist (hidden
- *   completely otherwise).
+ *   `>= 1` voice agent exists — read-only for 1, selector for `>= 2`), and
+ *   `Diagnostics (agent.log)` (when `status` is loaded).
+ * - Collaborators get only `Voice model` when `>= 1` voice agent exists.
  */
 export function AgentSettingsFold({
   chamberId,
@@ -142,17 +151,16 @@ export function AgentSettingsFold({
   }
 
   if (!isOwner) {
-    if (voiceAgents.length <= 1) return null
+    if (voiceAgents.length === 0) return null
     return (
-      <details className="group group-spaced settings-disclosure">
-        <summary className="row">{t('controls.agentSettings')}</summary>
+      <div className="group group-spaced">
         <VoiceModelRow chamberId={chamberId} />
-      </details>
+      </div>
     )
   }
 
   const showWorker = Boolean(status?.has_config)
-  const showVoice = voiceAgents.length > 1
+  const showVoice = voiceAgents.length > 0
   const showDiagnostics = Boolean(status && onOpenDiagnostics)
   if (!showWorker && !showVoice && !showDiagnostics) return null
 
@@ -160,8 +168,7 @@ export function AgentSettingsFold({
 
   return (
     <>
-      <details className="group group-spaced settings-disclosure">
-        <summary className="row">{t('controls.agentSettings')}</summary>
+      <div className="group group-spaced">
         {showWorker && (
           <AgentSelect
             label={t('controls.workerAgent')}
@@ -180,7 +187,7 @@ export function AgentSettingsFold({
             </span>
           </button>
         )}
-      </details>
+      </div>
       {error ? (
         <p className="group-hint" role="alert">
           {renderUiMessage(error, locale)}

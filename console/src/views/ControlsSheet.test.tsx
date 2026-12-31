@@ -105,7 +105,7 @@ test('state pill wording covers every state', () => {
   expect(statePillLabel(status({ running: true, agent_running: true }), true)).toBe('Archived')
 })
 
-describe('ChamberStatusSheet (Top Status — dynamic state + Todos/Calls/Feedback)', () => {
+describe('ChamberStatusSheet (Top Status — dynamic state + Todos/Feedback)', () => {
   test('shows live state, session, next wake, and opens directly on Todos tab for Owner', async () => {
     const hub = makeHub(
       status({ running: true, agent_running: true, session: 7, next_wake: 'in 2 h' }),
@@ -144,7 +144,7 @@ describe('ChamberStatusSheet (Top Status — dynamic state + Todos/Calls/Feedbac
     expect(await screen.findByText('No visitor feedback yet.')).toBeInTheDocument()
   })
 
-  test('Collaborator status sheet reads live state without GET /status and hides lifecycle/Feedback', async () => {
+  test('Collaborator status sheet reads live state without GET /status and renders Todos directly with no tab bar', async () => {
     const hub = makeHub()
     useAppStore.setState({
       creds: { token: 'c', name: 'Partner', role: 'invite' },
@@ -161,13 +161,14 @@ describe('ChamberStatusSheet (Top Status — dynamic state + Todos/Calls/Feedbac
     expect(screen.getByText('in 15 m')).toBeInTheDocument()
     expect(hub.chamberStatus).not.toHaveBeenCalled()
     expect(screen.queryByRole('button', { name: 'Stop' })).toBeNull()
+    expect(screen.queryByRole('tablist')).toBeNull()
     expect(screen.queryByRole('tab', { name: 'Feedback' })).toBeNull()
-    expect(screen.queryByText('Agent settings')).toBeNull()
-    expect(screen.getByRole('tab', { name: 'Todos' })).toBeInTheDocument()
-    expect(screen.getByRole('tab', { name: 'Calls' })).toBeInTheDocument()
+    expect(screen.queryByRole('tab', { name: 'Calls' })).toBeNull()
+    expect(screen.queryByText('Voice model')).toBeNull()
+    expect(await screen.findByText('No todos in this chamber.')).toBeInTheDocument()
   })
 
-  test('Owner sees collapsible Agent settings (Worker agent, Voice model, Diagnostics) inside Top Status', async () => {
+  test('Owner sees flat Worker agent, Voice model, and Diagnostics inside Top Status', async () => {
     const voiceAgents = [
       { id: 'doubao-zh', name: 'Doubao', provider: 'doubao-seed-realtime', languages: ['zh'], default: true },
       { id: 'qwen-en', name: 'Jennifer', provider: 'qwen-omni-realtime', languages: ['en'], default: false },
@@ -185,9 +186,8 @@ describe('ChamberStatusSheet (Top Status — dynamic state + Todos/Calls/Feedbac
     })
     renderStatusSheet()
     await screen.findByText('Stopped')
-    const fold = screen.getByText('Agent settings')
-    expect(fold.closest('details')).not.toHaveAttribute('open')
-    await userEvent.click(fold)
+    expect(screen.queryByText('Agent settings')).toBeNull()
+    expect(screen.queryByRole('tab', { name: 'Calls' })).toBeNull()
     expect(screen.getByRole('combobox', { name: 'Worker agent' })).toHaveValue('codex')
     expect(screen.getByRole('combobox', { name: 'Voice model' })).toHaveValue('')
     await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Voice model' }), 'doubao-zh')
@@ -198,7 +198,7 @@ describe('ChamberStatusSheet (Top Status — dynamic state + Todos/Calls/Feedbac
     expect(screen.getByText('Session #7')).toBeInTheDocument()
   })
 
-  test('Collaborator gets Agent settings with only Voice model when >= 2 voice agents exist', async () => {
+  test('Collaborator gets flat Voice model when >= 2 voice agents exist', async () => {
     const hub = makeHub()
     useAppStore.setState({
       creds: { token: 'c', name: 'Partner', role: 'invite' },
@@ -211,7 +211,6 @@ describe('ChamberStatusSheet (Top Status — dynamic state + Todos/Calls/Feedbac
       ],
     })
     renderStatusSheet({ isOwner: false })
-    await userEvent.click(screen.getByText('Agent settings'))
     expect(screen.getByRole('combobox', { name: 'Voice model' })).toBeInTheDocument()
     expect(screen.queryByRole('combobox', { name: 'Worker agent' })).toBeNull()
     expect(screen.queryByRole('button', { name: /Diagnostics/ })).toBeNull()
@@ -227,7 +226,6 @@ describe('ChamberStatusSheet (Top Status — dynamic state + Todos/Calls/Feedbac
 
     renderStatusSheet()
     await screen.findByText('Asleep')
-    await userEvent.click(screen.getByText('Agent settings'))
 
     const select = screen.getByRole('combobox', { name: 'Worker agent' })
     const restartBtn = screen.getByRole('button', { name: 'Restart' })
@@ -256,7 +254,6 @@ describe('ChamberStatusSheet (Top Status — dynamic state + Todos/Calls/Feedbac
     })
     renderStatusSheet()
     expect(await screen.findByRole('alert')).toHaveTextContent('Could not load alpha')
-    await userEvent.click(screen.getByText('Agent settings'))
     expect(screen.getByRole('combobox', { name: 'Voice model' })).toBeInTheDocument()
     expect(screen.queryByRole('combobox', { name: 'Worker agent' })).toBeNull()
     expect(screen.queryByRole('button', { name: /Diagnostics/ })).toBeNull()
@@ -503,7 +500,6 @@ describe('app mode', () => {
     expect(await screen.findByText('sweep the decoders')).toBeInTheDocument()
     await userEvent.click(screen.getByRole('button', { name: 'Start' }))
     expect(await screen.findByText('Started')).toBeInTheDocument()
-    await userEvent.click(screen.getByText('Agent settings'))
     await userEvent.selectOptions(await screen.findByRole('combobox', { name: 'Worker agent' }), 'pi')
     await waitFor(() => expect(calls).toContain('POST http://a.local:1/api/chambers/cham-a/agent'))
     expect(calls).toContain('GET http://a.local:1/api/chambers/cham-a/status')

@@ -78,6 +78,7 @@ export const HUB_LOAD_ERROR =
  */
 let nextIdentityProbeSeq = 0
 const latestIdentityProbeByFp = new Map<string, number>()
+const syncedIdentityFps = new Set<string>()
 
 /** Identity fingerprint for a remembered hub account so delayed `/api/whoami`
  * responses from a removed, re-pinned, or token-rotated entry are ignored. */
@@ -85,8 +86,21 @@ export function hubIdentityFingerprint(hub: HubAccount): string {
   return `${hub.id}\0${hub.url}\0${hub.token}\0${JSON.stringify(hub.trust)}`
 }
 
+export function isHubIdentitySynced(hub: HubAccount): boolean {
+  return syncedIdentityFps.has(hubIdentityFingerprint(hub))
+}
+
+export function isHubIdentityProbeInFlight(hub: HubAccount): boolean {
+  return latestIdentityProbeByFp.has(hubIdentityFingerprint(hub))
+}
+
+export function clearSyncedHubIdentities(): void {
+  latestIdentityProbeByFp.clear()
+  syncedIdentityFps.clear()
+}
+
 /** Refresh one app-mode hub's `/api/whoami` identity, capabilities, and
- * `voiceEnabled` flag. Tracks the latest probe generation per account so a
+ * voice/worker catalogs. Tracks the latest probe generation per account so a
  * superseded boot or pre-reconnect response can never overwrite newer state. */
 export async function refreshAppHubIdentity(
   hub: HubAccount,
@@ -111,12 +125,12 @@ export async function refreshAppHubIdentity(
       role: who.role,
       access: who.access ?? (who.role === 'owner' ? 'owner' : 'collaborator'),
       capabilities: who.capabilities ?? {},
-      voiceEnabled: who.voice_enabled === true,
       voiceAgents: parseVoiceAgents(who.voice_agents),
       workerAgents: parseWorkerAgents(who.worker_agents),
       name: who.name,
       version: who.hub_version ?? null,
     }
+    syncedIdentityFps.add(expectedFp)
     store.setHubIdentity(hub.id, identity)
     // Only a changed answer is written back: `addHub` rebuilds the router,
     // which restarts every hub's event loop — a needless cost on a boot
@@ -130,13 +144,7 @@ export async function refreshAppHubIdentity(
       return false
     }
     latestIdentityProbeByFp.delete(expectedFp)
-    // A refused token has already gone through the client's own hook; mark
-    // identity failed so reconnects can retry `whoami()` once the hub is back.
-    const store = useAppStore.getState()
-    const current = store.hubs.find((h) => h.id === hub.id)
-    if (current && hubIdentityFingerprint(current) === expectedFp) {
-      store.markHubIdentityFailed(hub.id)
-    }
+    syncedIdentityFps.delete(expectedFp)
     return false
   }
 }
@@ -156,7 +164,21 @@ export async function bootApp(rt: AppRuntime): Promise<void> {
   for (const hub of hubs) {
     const hubClient =
       router instanceof HubRouter ? (router.forHub(hub.id) ?? makeClient(hub)) : makeClient(hub)
-    void refreshAppHubIdentity(hub, hubClient)
+    void refreshAppHubIdentity(hub, hubClient).then((ok) => {
+      const s = useAppStore.getState()
+      const retryClient = s.client instanceof HubRouter ? s.client.forHub(hub.id) : undefined
+      if (
+        !ok &&
+        retryClient &&
+        s.connectionByHub[hub.id] === 'live' &&
+        !s.authFailedHubs.includes(hub.id) &&
+        !s.pinFailedHubs.includes(hub.id) &&
+        !isHubIdentitySynced(hub) &&
+        !isHubIdentityProbeInFlight(hub)
+      ) {
+        void refreshAppHubIdentity(hub, retryClient)
+      }
+    })
   }
 }
 

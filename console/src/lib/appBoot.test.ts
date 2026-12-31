@@ -2,6 +2,7 @@ import {
   appAccessLink,
   bootApp,
   HUB_LOAD_ERROR,
+  isHubIdentitySynced,
   makeClientFactory,
   parseInviteLink,
   type AppRuntime,
@@ -138,11 +139,11 @@ describe('bootApp', () => {
       expect(s.authFailedHubs).toContain(hub.id)
       // A revoked token must not leave the row pinned at "connecting".
       expect(s.connectionByHub[hub.id]).toBe('offline')
-      expect(s.identityStatusByHub[hub.id]).toBe('failed')
+      expect(isHubIdentitySynced(hub)).toBe(false)
     })
   })
 
-  it('marks identityStatusByHub failed when whoami fails transiently so reconnect can retry', async () => {
+  it('leaves hub identity unsynced when whoami fails transiently so reconnect can retry', async () => {
     const hub = makeHubAccount({
       url: 'http://a.local:1',
       token: 'ta',
@@ -159,7 +160,7 @@ describe('bootApp', () => {
     }
     await bootApp(rt)
     await vi.waitFor(() => {
-      expect(useAppStore.getState().identityStatusByHub[hub.id]).toBe('failed')
+      expect(isHubIdentitySynced(hub)).toBe(false)
     })
   })
 

@@ -248,7 +248,6 @@ export function AddHubView({
             {
               access: who.access ?? (who.role === 'owner' ? 'owner' : 'collaborator'),
               capabilities: who.capabilities ?? {},
-              voiceEnabled: who.voice_enabled === true,
               voiceAgents: parseVoiceAgents(who.voice_agents),
               workerAgents: parseWorkerAgents(who.worker_agents),
               version: who.hub_version ?? null,
@@ -297,7 +296,6 @@ export function AddHubView({
             {
               access: who.access ?? (who.role === 'owner' ? 'owner' : 'collaborator'),
               capabilities: who.capabilities ?? {},
-              voiceEnabled: who.voice_enabled === true,
               voiceAgents: parseVoiceAgents(who.voice_agents),
               workerAgents: parseWorkerAgents(who.worker_agents),
               version: who.hub_version ?? null,

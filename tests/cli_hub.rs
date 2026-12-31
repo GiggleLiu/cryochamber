@@ -486,7 +486,7 @@ fn round77_p2_8_failed_service_rollback_never_leaks_owner_token_on_redirected_st
         std::env::var("PATH").unwrap_or_default()
     );
     let out = std::process::Command::new(assert_cmd::cargo::cargo_bin!("cryohub"))
-        .args(["start", "--port", "9199", "--default-agent", "/bin/sh"])
+        .args(["start", "--port", "9199"])
         .env("PATH", &path_env)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &cfg_home)
@@ -509,83 +509,6 @@ fn round77_p2_8_failed_service_rollback_never_leaks_owner_token_on_redirected_st
         stdout.contains("suppressed because stdout is not a terminal")
             && stdout.contains("cryohub token owner"),
         "degraded rollback on non-TTY stdout should emit safe retrieval instructions:\n{stdout}"
-    );
-}
-
-#[test]
-fn start_rejects_a_missing_default_agent_without_persisting_it() {
-    let home = tempfile::tempdir().unwrap();
-    cryohub_in(
-        home.path(),
-        &[
-            "start",
-            "--default-agent",
-            "definitely-not-an-installed-cryo-agent",
-            "--foreground",
-        ],
-    )
-    .failure()
-    .stderr(contains("Invalid --default-agent"))
-    .stderr(contains("not found"));
-
-    assert!(
-        !home.path().join("config/cryo/cryohub.toml").exists(),
-        "an invalid override must be rejected before it is persisted"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn default_agent_accepts_runner_installed_beside_cryohub_without_cryo_binary() {
-    use std::os::unix::fs::PermissionsExt;
-
-    // Fresh 2-binary installation: `cryohub` + a sibling runner in an isolated
-    // directory that is NOT on PATH and has NO legacy `cryo` binary anywhere.
-    let bin_dir = tempfile::tempdir().unwrap();
-    let hub_copy = bin_dir.path().join("cryohub");
-    std::fs::copy(env!("CARGO_BIN_EXE_cryohub"), &hub_copy).unwrap();
-    std::fs::set_permissions(&hub_copy, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    let runner_path = bin_dir.path().join("cryo-sibling-runner");
-    std::fs::write(&runner_path, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&runner_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(!bin_dir.path().join("cryo").exists());
-
-    let home = tempfile::tempdir().unwrap();
-    let empty_path_dir = tempfile::tempdir().unwrap();
-    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = busy.local_addr().unwrap().port().to_string();
-
-    let out = std::process::Command::new(&hub_copy)
-        .args([
-            "start",
-            "--foreground",
-            "--no-public",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            &port,
-            "--default-agent",
-            "cryo-sibling-runner",
-        ])
-        .env("HOME", home.path())
-        .env("CRYO_HOME", home.path().join(".cryo"))
-        .env("XDG_CONFIG_HOME", home.path().join("config"))
-        .env("XDG_STATE_HOME", home.path().join("state"))
-        .env("CRYO_NO_SERVICE", "1")
-        .env("PATH", empty_path_dir.path())
-        .output()
-        .unwrap();
-
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !stderr.contains("Invalid --default-agent"),
-        "runner installed beside cryohub must validate without a legacy cryo binary, got:\n{stderr}"
-    );
-    let cfg = hub_config_text(home.path());
-    assert!(
-        cfg.contains("default_agent = \"cryo-sibling-runner\""),
-        "expected sibling runner to be persisted in cryohub.toml, got:\n{cfg}"
     );
 }
 
@@ -741,7 +664,6 @@ fn setup_help_and_flag_validation() {
 
     cryohub_in(home.path(), &["setup", "--help"])
         .success()
-        .stdout(contains("--default-agent"))
         .stdout(contains("--public-url"))
         .stdout(contains("--tailscale"))
         .stdout(contains("--no-tailscale"))
@@ -781,24 +703,6 @@ fn setup_help_and_flag_validation() {
     assert!(
         !cfg_path.exists(),
         "invalid --public-url must fail before writing config"
-    );
-
-    // Invalid --default-agent fails before writing cryohub.toml.
-    cryohub_in(
-        home.path(),
-        &[
-            "setup",
-            "--yes",
-            "--no-tailscale",
-            "--default-agent",
-            "definitely-missing-agent-binary-xyz",
-        ],
-    )
-    .failure()
-    .stderr(contains("Invalid --default-agent"));
-    assert!(
-        !cfg_path.exists(),
-        "invalid --default-agent must fail before writing config"
     );
 }
 
@@ -4710,7 +4614,7 @@ fn cryohub_setup_restores_pty_echo_on_signals_during_voice_secret_prompt() {
         #[allow(deprecated)]
         let bin = assert_cmd::cargo::cargo_bin("cryohub");
         let mut cmd = std::process::Command::new(bin);
-        cmd.args(["setup", "--default-agent", "sh", "--no-tailscale"])
+        cmd.args(["setup", "--no-tailscale"])
             .env("HOME", home.path())
             .env("XDG_CONFIG_HOME", &cfg_dir)
             .env("XDG_STATE_HOME", &state_dir)
@@ -6836,15 +6740,7 @@ fn round49_p3_5_cryohub_start_service_preflight_preserves_config_and_tokens() {
         //     reject excluded manager `UnitPath` BEFORE mutating cryohub.toml,
         //     creating chamber_root, or minting an owner token!
         let out_setup_excl = StdCommand::new(cryohub_bin)
-            .args([
-                "setup",
-                "--yes",
-                "--no-tailscale",
-                "--default-agent",
-                "/bin/sh",
-                "--port",
-                "9123",
-            ])
+            .args(["setup", "--yes", "--no-tailscale", "--port", "9123"])
             .env("PATH", &fake_bin)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", &cfg_home)
@@ -8087,7 +7983,7 @@ exit 0
             std::env::var("PATH").unwrap_or_default()
         );
         let out_r59_p24 = StdCommand::new(cryohub_bin)
-            .args(["start", "--port", "9124", "--default-agent", "/bin/sh"])
+            .args(["start", "--port", "9124"])
             .env("PATH", &r59_path)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", &r59_cfg_home)
@@ -8248,7 +8144,7 @@ exit 0
             std::env::var("PATH").unwrap_or_default()
         );
         let out_r60_p22 = StdCommand::new(cryohub_bin)
-            .args(["start", "--port", "9125", "--default-agent", "/bin/sh"])
+            .args(["start", "--port", "9125"])
             .env("PATH", &r60_path)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", &r60_cfg_home)
@@ -8386,7 +8282,7 @@ exit 0
             std::env::var("PATH").unwrap_or_default()
         );
         let out_r61_p29 = StdCommand::new(cryohub_bin)
-            .args(["start", "--port", "9126", "--default-agent", "/bin/sh"])
+            .args(["start", "--port", "9126"])
             .env("PATH", &r61_path)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", &r61_cfg_home)

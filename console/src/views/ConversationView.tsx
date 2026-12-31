@@ -15,9 +15,6 @@ import {
   useAppStore,
   useIsOwner,
   useVoiceAgents,
-  useVoiceEnabled,
-  useVoiceUnavailableReason,
-  type VoiceUnavailableReason,
 } from '../store/appStore'
 import { sortByKey } from '../api/hubClient'
 import { ApiError, isUnauthorized, messageKey, type ChamberMessage } from '../api/types'
@@ -242,10 +239,7 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
   const isVisitor = accessState === 'visitor'
   const canAct = accessState === 'owner' || accessState === 'collaborator'
   const voiceAgents = useVoiceAgents(chamberId)
-  const visitorCanPickVoice = isVisitor && voiceAgents.length > 1
-  const voiceEnabled = useVoiceEnabled(chamberId)
-  const voiceUnavailableReason = useVoiceUnavailableReason(chamberId)
-  const [voiceWarning, setVoiceWarning] = useState<VoiceUnavailableReason | null>(null)
+  const visitorCanPickVoice = isVisitor && voiceAgents.length > 0
   const [composerOpen, setComposerOpen] = useState(() =>
     accessState === 'visitor' ? false : hasSavedDraft(creds, chamberId),
   )
@@ -383,15 +377,9 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
 
   const handlePrimaryTalk = useCallback(() => {
     if (activeCallHere) {
-      setVoiceWarning(null)
       setCallMinimized(false)
       return
     }
-    if (voiceUnavailableReason) {
-      setVoiceWarning(voiceUnavailableReason)
-      return
-    }
-    setVoiceWarning(null)
     if (activeRingHere && isOwner) {
       startCall(chamberId, { callRequestId: activeRingHere.requestId, callback: false })
       return
@@ -409,7 +397,6 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
     latestMissedCall,
     setCallMinimized,
     startCall,
-    voiceUnavailableReason,
   ])
 
   const handleComposerUserActivity = useCallback(() => {
@@ -418,7 +405,6 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
 
   const handleDockModeChange = useCallback((voiceMode: boolean) => {
     setComposerOpen(!voiceMode)
-    if (!voiceMode) setVoiceWarning(null)
   }, [])
 
   const scrollToLatest = useCallback((behavior: ScrollBehavior = 'smooth') => {
@@ -584,15 +570,9 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
 
   const handleCallBack = useCallback(
     (requestId: string, callback: boolean) => {
-      if (voiceUnavailableReason) {
-        setSheet(null)
-        setVoiceWarning(voiceUnavailableReason)
-        return
-      }
-      setVoiceWarning(null)
       startCall(chamberId, { callRequestId: requestId, callback })
     },
-    [chamberId, startCall, voiceUnavailableReason],
+    [chamberId, startCall],
   )
 
   const handleDismissMissed = useCallback(
@@ -632,13 +612,8 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
     transcriptReqRef.current += 1
     setTranscriptSheet(null)
     setPendingDraftInsert(null)
-    setVoiceWarning(null)
     setComposerOpen(isVisitor ? false : hasSavedDraft(useAppStore.getState().creds, chamberId))
   }, [chamberId, isVisitor])
-
-  useEffect(() => {
-    if (voiceUnavailableReason === null) setVoiceWarning(null)
-  }, [voiceUnavailableReason])
 
   const copyMessage = useCallback((id: string, body: string) => {
     if (!navigator.clipboard) return
@@ -909,8 +884,6 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
         ? 'urgent'
         : 'default',
     canSwitchToKeyboard: isVisitor ? visitorStream.canSubmitFeedback : true,
-    warning: voiceWarning,
-    onDismissWarning: () => setVoiceWarning(null),
     onCall: handlePrimaryTalk,
     onModeChange: handleDockModeChange,
   }
@@ -926,31 +899,19 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
   const retryStream = isVisitor ? () => void visitorStream.refresh() : retryHistoryLoad
 
   const openFeedbackCount = isOwner ? (chamber.openFeedbackCount ?? 0) : 0
-  const topbarSubtext = !canAct
-    ? activeCallHere
-      ? t('conv.voiceInProgress')
-      : voiceUnavailableReason === 'offline'
-        ? t('conv.voiceOffline')
-        : !voiceEnabled
-          ? t('conv.voiceUnavailable')
-          : t('conv.voiceReady')
-    : activeCallHere
-      ? t('conv.voiceInProgress')
-      : voiceUnavailableReason === 'offline'
-        ? t('conv.voiceOffline')
-        : chamber.archived
-          ? t('controls.state.Archived')
-          : chamber.running === false
-            ? t('controls.state.Stopped')
-            : chamber.agentRunning
-              ? voiceEnabled
-                ? t('conv.voiceAgentWorking')
-                : t('controls.state.Working')
-              : voiceEnabled
-                ? t('conv.voiceReady')
-                : chamber.nextWakeDisplay
-                  ? `${t('controls.state.Asleep')} · ${chamber.nextWakeDisplay}`
-                  : t('controls.state.Asleep')
+  const topbarSubtext = activeCallHere
+    ? t('conv.voiceInProgress')
+    : !canAct
+      ? t('conv.voiceReady')
+      : chamber.archived
+        ? t('controls.state.Archived')
+        : chamber.running === false
+          ? t('controls.state.Stopped')
+          : chamber.agentRunning
+            ? t('controls.state.Working')
+            : chamber.nextWakeDisplay
+              ? `${t('controls.state.Asleep')} · ${chamber.nextWakeDisplay}`
+              : t('controls.state.Asleep')
 
   return (
     <div className="conversation">
@@ -1236,20 +1197,6 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
         <ChamberStatusSheet
           chamber={chamber}
           isOwner={isOwner}
-          hubChamberId={hubChamberId}
-          fetchBlob={fetchBlob}
-          canCallBack={isOwner}
-          latestMissedCallId={latestMissedCall?.requestId ?? null}
-          historyLoading={!loaded && !loadError}
-          historyError={loadError ? renderUiMessage(loadError, locale) : null}
-          onRetryHistory={retryHistoryLoad}
-          hasEarlier={nextPage !== null && fetchedCurrentEpoch}
-          loadingEarlier={loadingEarlier}
-          onLoadEarlier={() => void fetchEarlierPage()}
-          onOpenTranscript={handleOpenTranscript}
-          onFollowUp={handleFollowUpCall}
-          onCallBack={handleCallBack}
-          onDismissMissed={handleDismissMissed}
           onClose={() => setSheet(null)}
         />
       )}

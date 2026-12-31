@@ -1,12 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import { type NewChamberPayload } from '../api/hubClient'
 import { HubRouter } from '../api/hubRouter'
 import { useAppStore } from '../store/appStore'
 import { useOwnerHub } from '../hooks/useOwnerHub'
 import { chamberKey } from '../lib/hubKeys'
-import { isUnauthorized, type WorkerAgentInfo } from '../api/types'
-import { parseWorkerAgents } from '../api/agents'
-import { AgentSelect } from '../components/AgentSelect'
+import { isUnauthorized } from '../api/types'
 import { Sheet } from '../components/Sheet'
 import { NoticeBanner } from '../components/NoticeBanner'
 import { renderUiMessage, t as tr, useI18n, type MessageKey, type UiMessage } from '../lib/i18n'
@@ -65,11 +63,9 @@ export function validateGitUrlClient(raw: string): string | null {
 
 function validateNewChamberPayload(fields: {
   name: string
-  agent?: string
   gitUrl?: string
 }): NewChamberPayload | { key: MessageKey } {
   const name = fields.name.trim()
-  const agent = (fields.agent ?? '').trim()
   const gitUrl = (fields.gitUrl ?? '').trim()
   if (!name) return { key: 'newChamber.errNameEmpty' }
   const gitErrKey = validateGitUrlKey(gitUrl)
@@ -77,7 +73,6 @@ function validateNewChamberPayload(fields: {
   return {
     name,
     start: true,
-    ...(agent ? { agent } : {}),
     ...(gitUrl ? { git_url: gitUrl } : {}),
   }
 }
@@ -85,16 +80,15 @@ function validateNewChamberPayload(fields: {
 /** Validate the form and shape the request body, or return the message to show. */
 export function buildNewChamberPayload(fields: {
   name: string
-  agent?: string
   gitUrl?: string
 }): NewChamberPayload | string {
   const result = validateNewChamberPayload(fields)
   return 'key' in result ? tr(result.key) : result
 }
 
-/** Create a chamber from the phone: name, optional Git remote link to clone
- * into the chamber, and which agent runner to use (defaulting to the hub's
- * configured default agent). */
+/** Create a chamber from the phone: name and optional Git remote link to clone
+ * into the chamber. The hub assigns its first configured/detected worker agent
+ * automatically; operators can change it later from the chamber's status menu. */
 export function NewChamberSheet({
   onClose,
   initialHubId,
@@ -106,62 +100,12 @@ export function NewChamberSheet({
   const client = useAppStore((s) => s.client)
   const navigate = useAppStore((s) => s.navigate)
   const { ownedHubs, ownerHubId, ownerHub, chooseHub } = useOwnerHub(initialHubId)
-  const storeWorkerAgents = useAppStore((s) =>
-    ownerHubId !== '' ? s.workerAgentsByHub[ownerHubId] : s.workerAgents,
-  )
-  const setWorkerAgents = useAppStore((s) => s.setWorkerAgents)
   const [gitUrl, setGitUrl] = useState('')
   const [name, setName] = useState('')
-  const [agent, setAgent] = useState('')
-  const [loadedWorkerAgents, setLoadedWorkerAgents] = useState<WorkerAgentInfo[] | null>(null)
-  const [workerCatalogError, setWorkerCatalogError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<UiMessage | null>(null)
   const lastAutoNameRef = useRef('')
-  const userPickedAgentRef = useRef(false)
   const hub = ownerHub
-
-  useEffect(() => {
-    if (!hub) return
-    let cancelled = false
-    userPickedAgentRef.current = false
-    setAgent('')
-    setLoadedWorkerAgents(null)
-    setWorkerCatalogError(null)
-    if (typeof hub.hostConfig !== 'function') return
-    void hub
-      .hostConfig()
-      .then((cfg) => {
-        if (cancelled || useAppStore.getState().client !== client) {
-          return
-        }
-        const catalogErr =
-          typeof cfg.worker_agents_error === 'string' && cfg.worker_agents_error.trim()
-            ? cfg.worker_agents_error.trim()
-            : null
-        setWorkerCatalogError(catalogErr)
-        if (catalogErr) {
-          setLoadedWorkerAgents([])
-          setWorkerAgents([], ownerHubId)
-        } else {
-          const parsed = parseWorkerAgents(cfg.worker_agents)
-          if (parsed.length > 0) {
-            setLoadedWorkerAgents(parsed)
-            setWorkerAgents(parsed, ownerHubId)
-          }
-        }
-        if (!userPickedAgentRef.current && typeof cfg.default_agent === 'string') {
-          setAgent(cfg.default_agent)
-        }
-      })
-      .catch(() => {
-        // Optional hint: if hostConfig fails or is absent on an older hub, the
-        // server falls back to its default_agent when `agent` is omitted.
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [hub, ownerHubId, client, setWorkerAgents])
 
   // Dismissing mid-request would drop the outcome on the floor: a failure's
   // message would land on an unmounted sheet, and a success would still
@@ -182,7 +126,7 @@ export function NewChamberSheet({
 
   async function create() {
     if (!hub || busy) return
-    const payload = validateNewChamberPayload({ name, agent, gitUrl })
+    const payload = validateNewChamberPayload({ name, gitUrl })
     if ('key' in payload) {
       setError(payload)
       return
@@ -267,22 +211,7 @@ export function NewChamberSheet({
             onChange={(e) => setName(e.target.value)}
           />
         </label>
-        <AgentSelect
-          label={t('newChamber.agent')}
-          value={agent}
-          agents={workerCatalogError ? [] : (loadedWorkerAgents ?? storeWorkerAgents)}
-          disabled={busy}
-          onChange={(next) => {
-            userPickedAgentRef.current = true
-            setAgent(next)
-          }}
-        />
       </div>
-      {workerCatalogError && (
-        <p className="group-hint" role="alert">
-          {workerCatalogError}
-        </p>
-      )}
       <p className="group-hint">{t('newChamber.gitHint')}</p>
 
       <div className="sheet-action">

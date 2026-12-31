@@ -122,8 +122,6 @@ outbound = "Calling from {chamber} about {subject}. {brief}"
 To offer multiple voice agents (for example **Doubao** for Chinese and **Qwen** for English, or multiple voices on the same provider), add `[[agents]]` entries with BCP-47 `languages`. Each entry inherits unset credentials and defaults from top-level `[doubao]` / `[qwen]` and `[opening]`, and can override `voice`, `model`, `[agents.opening]`, or provider-specific fields (`[agents.doubao]` / `[agents.qwen]`):
 
 ```toml
-default_agent = "doubao-zh"
-
 [doubao]
 api_key = "<your-doubao-seed-realtime-api-key>"
 
@@ -147,7 +145,7 @@ voice = "Jennifer"
 inbound = "Welcome to {chamber}. What would you like to discuss?"
 ```
 
-When two or more voice agents are configured, the Agent Console defaults to **Auto (match language)** — picking the agent whose `languages` best match the caller's Console or browser language (falling back to `default_agent` or the first entry). Callers can override the **Voice model** per chamber by tapping the chamber's **top status header → Agent settings** (for Discuss Visitors, tapping the chamber header opens a minimal **Agent settings** sheet with only **Voice model**), keeping hub `⚙️` Settings, the Voice Dock, and the active call screen uncluttered.
+When two or more voice agents are configured, the Agent Console defaults to **Auto (match language)** — picking the agent whose `languages` best match the caller's Console or browser language (falling back to the first `[[agents]]` entry on ties or unmatched languages). Callers can view or override the **Voice model** per chamber directly inside the chamber's **top status header** (shown read-only when 1 voice agent is configured or as a selector when `>= 2`; for Discuss Visitors, tapping the chamber header opens a minimal **Agent settings** sheet with **Voice model**), keeping hub `⚙️` Settings, the Voice Dock, and the active call screen uncluttered.
 
 ### Customize the opening
 

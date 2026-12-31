@@ -8,14 +8,14 @@ Cryochamber 提供两个二进制程序：**`cryohub`**（全局中心服务 + �
 
 | 命令 | 说明 |
 | --- | --- |
-| `cryohub setup [--default-agent <cmd>] [--port <n>] [--public-url <url>] [--tailscale \| --no-tailscale] [--no-qr] [--print-token] [--yes]` | 首次引导配置：检测已安装的后台执行智能体、可选配置前台语音智能体（`cryohub-voice.toml`）、启用 Bearer 鉴权并启动用户服务（Linux 需同时具备 `systemd --user` 与 `busctl --json=short`，缺失时以失败闭合拒绝启动，可改用 `cryohub start --foreground` 并用 `cryohub token owner` 获取登录令牌）、校验就绪与鉴权、可选配置 Tailscale Serve HTTPS 与 `public_hosts`，并输出网页/原生应用管理员链接与终端二维码（仅在交互终端或传入 `--print-token` 时输出凭据）。 |
-| `cryohub start [--host <ip>] [--port <n>] [--default-agent <cmd>]` | 安装并启动全局中心服务（默认 `127.0.0.1:8765`，开启 Bearer 鉴权），首次运行仅在标准输出为交互终端时打印所有者令牌；当输出被重定向或通过管道捕获时，会抑制令牌并提示改用 `cryohub token owner` 获取。传入参数会持久化到 `cryohub.toml`。 |
+| `cryohub setup [--port <n>] [--public-url <url>] [--tailscale \| --no-tailscale] [--no-qr] [--print-token] [--yes]` | 首次引导配置：检测已安装的后台执行智能体、可选配置前台语音智能体（`cryohub-voice.toml`）、启用 Bearer 鉴权并启动用户服务（Linux 需同时具备 `systemd --user` 与 `busctl --json=short`，缺失时以失败闭合拒绝启动，可改用 `cryohub start --foreground` 并用 `cryohub token owner` 获取登录令牌）、校验就绪与鉴权、可选配置 Tailscale Serve HTTPS 与 `public_hosts`，并输出网页/原生应用管理员链接与终端二维码（仅在交互终端或传入 `--print-token` 时输出凭据）。 |
+| `cryohub start [--host <ip>] [--port <n>]` | 安装并启动全局中心服务（默认 `127.0.0.1:8765`，开启 Bearer 鉴权），首次运行仅在标准输出为交互终端时打印所有者令牌；当输出被重定向或通过管道捕获时，会抑制令牌并提示改用 `cryohub token owner` 获取。传入参数会持久化到 `cryohub.toml`。 |
 | `cryohub start --foreground` | 在当前终端前台运行，不安装系统服务。 |
 | `cryohub start --public` | 对 REST/SSE `/api` 路由启用 Bearer 令牌鉴权（浏览器语音 WebSocket 使用一次性票据；默认项，写入 `cryohub.toml`）。 |
 | `cryohub start --no-public` | 关闭鉴权（仅限回环绑定，禁止分享功能，写入 `cryohub.toml`）。 |
 | `cryohub stop` | 停止并卸载全局中心服务（优雅关闭所有托管中的休眠舱）。 |
 | `cryohub restart` | 重启已安装的全局中心服务。 |
-| `cryohub status` | 显示中心地址、鉴权模式、`chamber_root`、`default_agent`、配置与日志路径、控制台来源（`embedded` 或 `console_dir`）与服务状态。 |
+| `cryohub status` | 显示中心地址、鉴权模式、`chamber_root`、配置与日志路径、控制台来源（`embedded` 或 `console_dir`）与服务状态。 |
 | `cryohub token owner` | 打印所有者令牌（首次调用自动在 `cryohub.db` 中生成，幂等）。 |
 | `cryohub token create --name <name> --chambers <slug,...> [--access visitor\|collaborator]` | 按休眠舱名称/ID 生成命名邀请（默认 `collaborator`；`visitor` 对应只读讨论），密钥与 `#invite=` 片段仅打印**一次**。 |
 | `cryohub token list` | 列出所有邀请的权限级别、作用范围、创建时间与撤销状态（不打印密钥）。 |

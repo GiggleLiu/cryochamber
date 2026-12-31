@@ -25,7 +25,7 @@ use anyhow::{bail, Context, Result};
 use tokio::sync::{oneshot, watch as tokio_watch, Mutex, Notify};
 use tokio::task::JoinHandle;
 
-use crate::config::{ProviderConfig, DEFAULT_AGENT, DEFAULT_MAX_SESSION_DURATION_SECS};
+use crate::config::{ProviderConfig, DEFAULT_MAX_SESSION_DURATION_SECS};
 use crate::db::chambers::{
     validate_slug, ChamberRecord, ChamberStatus, ChamberSummary, NewChamber,
 };
@@ -399,13 +399,13 @@ impl Supervisor {
         let resolved = match input.agent_cmd.as_deref() {
             Some(raw) => self.config.worker_agents.resolve_input_spec(raw)?,
             None => {
-                let default_spec = self
+                let initial_spec = self
                     .config
                     .worker_agents
-                    .effective_default_agent(DEFAULT_AGENT, false);
+                    .initial_agent_spec(self.effective_extra_bin_dir(), None)?;
                 self.config
                     .worker_agents
-                    .resolve_persisted_spec(&default_spec)?
+                    .resolve_persisted_spec(&initial_spec)?
             }
         };
         let agent_cmd = resolved.canonical_spec.clone();

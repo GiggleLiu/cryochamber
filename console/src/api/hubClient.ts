@@ -226,12 +226,6 @@ export interface PromoteFeedbackResult {
   via_daemon: boolean
 }
 
-export interface HostConfig {
-  default_agent: string
-  worker_agents?: WorkerAgentInfo[]
-  worker_agents_error?: string | null
-}
-
 /** `POST /api/chambers/{id}/agent`. */
 export interface ChamberAgentUpdate {
   agent: string
@@ -906,18 +900,6 @@ export class HubClient {
    * what makes the app re-register; the returned list is not needed here. */
   async refreshIndex(): Promise<void> {
     await this.request('/api/chambers/refresh', { method: 'POST' })
-  }
-
-  async hostConfig(): Promise<HostConfig> {
-    return this.request<HostConfig>('/api/config')
-  }
-
-  async updateHostConfig(defaultAgent: string): Promise<HostConfig> {
-    return this.request<HostConfig>('/api/config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ default_agent: defaultAgent }),
-    })
   }
 
   async listInvites(): Promise<Invite[]> {

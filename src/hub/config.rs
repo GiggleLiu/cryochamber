@@ -18,11 +18,11 @@ pub struct HubConfig {
     pub port: u16,
     #[serde(default = "default_chamber_root")]
     pub chamber_root: PathBuf,
-    /// Agent command written into newly scaffolded chambers. Individual
-    /// chambers can still override it in their own `cryo.toml`, and
-    /// `cryo init --agent` overrides it for one scaffold operation.
-    #[serde(default = "crate::config::default_agent")]
-    pub default_agent: String,
+    /// Legacy `default_agent` key accepted on deserialize so existing
+    /// `cryohub.toml` files never fail `deny_unknown_fields` on upgrade;
+    /// ignored and never serialized back.
+    #[serde(default, skip_serializing, rename = "default_agent")]
+    pub legacy_default_agent: Option<String>,
     /// Sender name stamped on messages the owner sends in public mode. The
     /// owner's identity is the server's to decide, not the browser's.
     #[serde(default = "default_owner_name")]
@@ -125,7 +125,7 @@ impl Default for HubConfig {
             host: default_host(),
             port: default_port(),
             chamber_root: default_chamber_root(),
-            default_agent: crate::config::default_agent(),
+            legacy_default_agent: None,
             owner_name: default_owner_name(),
             public_hosts: Vec::new(),
             public: default_public(),
@@ -149,32 +149,6 @@ pub fn load_config() -> Result<HubConfig> {
 /// read (Round 49 P2-3).
 pub fn load_config_at(path: &Path) -> Result<HubConfig> {
     Ok(load_config_with_snapshot_at(path)?.0)
-}
-
-/// Returns `true` when raw `cryohub.toml` bytes explicitly define a
-/// `default_agent` key (distinguishing an explicit `default_agent = "pi"`
-/// override from an omitted key falling back to the built-in default).
-pub fn config_bytes_have_explicit_default_agent(bytes: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return false;
-    };
-    let Ok(table) = toml::from_str::<toml::Table>(text) else {
-        return false;
-    };
-    table.contains_key("default_agent")
-}
-
-/// Returns `true` when `path` exists as a regular `cryohub.toml` file and
-/// explicitly specifies `default_agent`.
-pub fn config_file_has_explicit_default_agent(path: &Path) -> bool {
-    let Ok(Some((bytes, _))) = crate::persistence::read_regular_file_bounded(
-        path,
-        "cryohub.toml",
-        crate::persistence::MAX_CONFIG_FILE_BYTES,
-    ) else {
-        return false;
-    };
-    config_bytes_have_explicit_default_agent(&bytes)
 }
 
 /// Load `cryohub.toml` together with its exact bounded raw bytes and Unix
@@ -363,7 +337,6 @@ pub fn overlay_config(
     host: Option<String>,
     port: Option<u16>,
     public: Option<bool>,
-    default_agent: Option<String>,
 ) -> HubConfig {
     if let Some(host) = host {
         config.host = host;
@@ -373,9 +346,6 @@ pub fn overlay_config(
     }
     if let Some(public) = public {
         config.public = public;
-    }
-    if let Some(default_agent) = default_agent {
-        config.default_agent = default_agent;
     }
     config
 }
@@ -855,9 +825,8 @@ pub fn effective_config_locked_for_start(
     host: Option<String>,
     port: Option<u16>,
     public: Option<bool>,
-    default_agent: Option<String>,
 ) -> Result<EffectiveConfigStartupResult> {
-    effective_config_locked_for_start_with_policy(lock, host, port, public, default_agent, true)
+    effective_config_locked_for_start_with_policy(lock, host, port, public, true)
 }
 
 /// Like [`effective_config_locked_for_start`], additionally enforcing
@@ -870,7 +839,6 @@ pub fn effective_config_locked_for_start_with_policy(
     host: Option<String>,
     port: Option<u16>,
     public: Option<bool>,
-    default_agent: Option<String>,
     allow_ephemeral_port: bool,
 ) -> Result<EffectiveConfigStartupResult> {
     crate::hub::paths::validate_xdg_env()?;
@@ -895,8 +863,7 @@ pub fn effective_config_locked_for_start_with_policy(
     // managed-service configuration (Round 64 P3-2).
     let ephemeral_port_override = allow_ephemeral_port && port == Some(0);
     let persisted_port = if ephemeral_port_override { None } else { port };
-    let persisted_config =
-        overlay_config(base.clone(), host, persisted_port, public, default_agent);
+    let persisted_config = overlay_config(base.clone(), host, persisted_port, public);
     let config = if ephemeral_port_override {
         let mut runtime = persisted_config.clone();
         runtime.port = 0;
@@ -984,9 +951,8 @@ pub fn effective_config_locked_with_receipt(
     host: Option<String>,
     port: Option<u16>,
     public: Option<bool>,
-    default_agent: Option<String>,
 ) -> Result<(HubConfig, Option<ConfigMutationReceipt>)> {
-    let res = effective_config_locked_for_start(lock, host, port, public, default_agent)?;
+    let res = effective_config_locked_for_start(lock, host, port, public)?;
     Ok((res.config, res.receipt))
 }
 
@@ -997,10 +963,8 @@ pub fn effective_config_locked(
     host: Option<String>,
     port: Option<u16>,
     public: Option<bool>,
-    default_agent: Option<String>,
 ) -> Result<HubConfig> {
-    effective_config_locked_with_receipt(lock, host, port, public, default_agent)
-        .map(|(cfg, _)| cfg)
+    effective_config_locked_with_receipt(lock, host, port, public).map(|(cfg, _)| cfg)
 }
 
 /// Load the hub config, apply any CLI overrides, and persist them under the
@@ -1011,10 +975,9 @@ pub fn effective_config(
     host: Option<String>,
     port: Option<u16>,
     public: Option<bool>,
-    default_agent: Option<String>,
 ) -> Result<HubConfig> {
     let lock = acquire_hub_lock()?;
-    effective_config_locked(&lock, host, port, public, default_agent)
+    effective_config_locked(&lock, host, port, public)
 }
 
 #[cfg(unix)]

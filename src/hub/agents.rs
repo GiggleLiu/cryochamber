@@ -48,10 +48,6 @@ const RESERVED_PROFILE_ENV_KEYS: &[&str] = &[
     crate::SESSION_TOKEN_ENV,
 ];
 
-fn is_false(v: &bool) -> bool {
-    !*v
-}
-
 /// Format a configured profile `id` into its canonical wire/storage spec (`profile:<id>`).
 pub fn format_profile_spec(id: &str) -> String {
     format!("{WORKER_PROFILE_PREFIX}{}", id.trim())
@@ -63,24 +59,21 @@ pub fn parse_profile_spec(spec: &str) -> Option<&str> {
 }
 
 /// Non-secret metadata for a worker agent profile exposed to Owner clients
-/// over `/api/config` and `/api/whoami`.
+/// over `/api/whoami`. List order defines priority.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerAgentInfo {
     /// Canonical selection value (`profile:<id>` for configured profiles; raw
-    /// executable/command for auto-discovered or explicit raw entries).
+    /// executable/command for auto-discovered runners).
     pub id: String,
     pub name: String,
     pub runner: String,
     #[serde(default)]
-    pub default: bool,
-    #[serde(default)]
     pub configured: bool,
 }
 
-/// Result of Owner-facing worker agent discovery (`/api/config`, `/api/whoami`).
+/// Result of Owner-facing worker agent discovery (`/api/whoami`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerAgentCatalog {
-    pub default_agent: String,
     pub agents: Vec<WorkerAgentInfo>,
     /// Sanitized error when `cryohub-agents.toml` exists on disk but could not
     /// be loaded or validated. When `Some`, `agents` is empty rather than
@@ -96,8 +89,9 @@ pub struct WorkerAgentProfileConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub command: String,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub default: bool,
+    /// Ignored legacy flag accepted on deserialize so existing configs stay valid.
+    #[serde(default, skip_serializing, rename = "default")]
+    pub legacy_default: bool,
     /// Optional server-side environment variables injected at worker spawn
     /// time (never exposed over HTTP/SSE or persisted into SQLite).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -108,8 +102,9 @@ pub struct WorkerAgentProfileConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerAgentsConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_agent: Option<String>,
+    /// Ignored legacy key accepted on deserialize so existing configs stay valid.
+    #[serde(default, skip_serializing, rename = "default_agent")]
+    pub legacy_default_agent: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agents: Vec<WorkerAgentProfileConfig>,
 }
@@ -232,7 +227,6 @@ pub fn apply_provider_cli_args_to_command(
 impl WorkerAgentsConfig {
     pub fn validate(&self) -> Result<()> {
         let mut seen_ids = HashSet::new();
-        let mut flagged_default: Option<String> = None;
 
         for entry in &self.agents {
             let id = validate_profile_id(&entry.id)?;
@@ -273,47 +267,9 @@ impl WorkerAgentsConfig {
                     );
                 }
             }
-            if entry.default {
-                if flagged_default.is_some() {
-                    bail!("multiple [[agents]] entries have default = true in cryohub-agents.toml");
-                }
-                flagged_default = Some(id);
-            }
-        }
-
-        if let Some(ref raw_default) = self.default_agent {
-            let def = raw_default.trim();
-            if def.is_empty() {
-                bail!("default_agent in cryohub-agents.toml cannot be empty");
-            }
-            if !seen_ids.contains(def) {
-                bail!(
-                    "default_agent '{def}' in cryohub-agents.toml does not match any configured [[agents]] id"
-                );
-            }
-            if let Some(ref flagged) = flagged_default {
-                if flagged != def {
-                    bail!(
-                        "default_agent '{def}' conflicts with [[agents]] entry '{flagged}' having default = true in cryohub-agents.toml"
-                    );
-                }
-            }
         }
 
         Ok(())
-    }
-
-    pub fn default_profile_id(&self) -> Option<&str> {
-        if let Some(ref def) = self.default_agent {
-            let trimmed = def.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed);
-            }
-        }
-        if let Some(flagged) = self.agents.iter().find(|a| a.default) {
-            return Some(flagged.id.trim());
-        }
-        self.agents.first().map(|a| a.id.trim())
     }
 
     pub fn find_profile(&self, id: &str) -> Option<&WorkerAgentProfileConfig> {
@@ -321,26 +277,12 @@ impl WorkerAgentsConfig {
         self.agents.iter().find(|a| a.id.trim() == trimmed)
     }
 
-    /// Build non-secret [`WorkerAgentInfo`] entries using canonical `profile:<id>`
-    /// values. When `active_default` is provided and does not match any configured
-    /// profile (for example, an explicit raw command like `"/bin/sh"` or `"pi"`),
-    /// configured profiles stay unmarked and the active raw default is prepended
-    /// as the sole `default: true` entry.
-    pub fn list_infos(&self, active_default: Option<&str>) -> Vec<WorkerAgentInfo> {
-        if self.agents.is_empty() {
-            return Vec::new();
-        }
-        let explicit_active = active_default.map(str::trim).filter(|s| !s.is_empty());
-        let fallback_default_spec = self.default_profile_id().map(format_profile_spec);
-        let target_default = explicit_active.or(fallback_default_spec.as_deref());
-
-        let mut matched_default = false;
-        let mut infos: Vec<WorkerAgentInfo> = self
-            .agents
+    /// Build non-secret [`WorkerAgentInfo`] entries in config list order.
+    pub fn list_infos(&self) -> Vec<WorkerAgentInfo> {
+        self.agents
             .iter()
             .map(|entry| {
                 let raw_id = entry.id.trim();
-                let spec = format_profile_spec(raw_id);
                 let name = entry
                     .name
                     .as_deref()
@@ -350,37 +292,14 @@ impl WorkerAgentsConfig {
                     .unwrap_or_else(|| raw_id.to_string());
                 let runner = runner_basename(entry.command.trim())
                     .unwrap_or_else(|_| entry.command.trim().to_string());
-                let is_default = target_default == Some(spec.as_str());
-                if is_default {
-                    matched_default = true;
-                }
                 WorkerAgentInfo {
-                    id: spec,
+                    id: format_profile_spec(raw_id),
                     name,
                     runner,
-                    default: is_default,
                     configured: true,
                 }
             })
-            .collect();
-
-        if !matched_default {
-            if let Some(active) = explicit_active {
-                let runner = runner_basename(active).unwrap_or_else(|_| active.to_string());
-                infos.insert(
-                    0,
-                    WorkerAgentInfo {
-                        id: active.to_string(),
-                        name: active.to_string(),
-                        runner,
-                        default: true,
-                        configured: false,
-                    },
-                );
-            }
-        }
-
-        infos
+            .collect()
     }
 }
 
@@ -588,66 +507,48 @@ impl WorkerAgentHub {
         })
     }
 
-    /// Effective default worker agent spec, honoring `cryohub-agents.toml`'s
-    /// configured default profile (`profile:<id>`) only when the host has NOT
-    /// explicitly persisted a `default_agent` override in `cryohub.toml`.
-    pub fn effective_default_agent(&self, hub_default_agent: &str, explicit: bool) -> String {
-        let trimmed = hub_default_agent.trim();
-        if !explicit {
-            if let Ok(Some(cfg)) = self.load_config() {
-                if let Some(def_id) = cfg.default_profile_id() {
-                    return format_profile_spec(def_id);
-                }
+    /// Initial worker agent spec for a newly created chamber when the caller
+    /// does not specify an agent: first entry in `cryohub-agents.toml`, else
+    /// optional test fallback override, else first installed runner on `PATH`
+    /// (`pi`, `agy`, `opencode`, `codex`, `kimi`), else `"pi"`. Fails closed
+    /// when `cryohub-agents.toml` exists on disk but fails to load/validate.
+    pub fn initial_agent_spec(
+        &self,
+        extra_bin_dir: Option<&Path>,
+        fallback_override: Option<&str>,
+    ) -> Result<String> {
+        if let Some(cfg) = self.load_config()? {
+            if let Some(first) = cfg.agents.first() {
+                return Ok(format_profile_spec(&first.id));
             }
         }
-        if trimmed.is_empty() {
-            crate::config::default_agent()
-        } else {
-            trimmed.to_string()
+        if let Some(fallback) = fallback_override.map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(fallback.to_string());
         }
+        if let Some(&runner) = AUTO_DISCOVER_RUNNERS
+            .iter()
+            .find(|runner| crate::lifecycle::validate_agent_command(runner, extra_bin_dir).is_ok())
+        {
+            return Ok(runner.to_string());
+        }
+        Ok(crate::config::default_agent())
     }
 
-    /// Non-secret worker agent discovery for Owner clients (`/api/config`,
-    /// `/api/whoami`).
+    /// Non-secret worker agent discovery for Owner clients (`/api/whoami`).
     ///
     /// - Configured `cryohub-agents.toml` with `[[agents]]`: returns configured
-    ///   profiles (`profile:<id>`) with `default: true` strictly matching the
-    ///   effective host default.
+    ///   profiles (`profile:<id>`) in list order.
     /// - Absent (or empty) `cryohub-agents.toml`: auto-discovers installed
     ///   runners on `PATH`.
     /// - Invalid `cryohub-agents.toml`: returns an empty list plus a sanitized
     ///   `error` instead of advertising misleading fallback runners.
-    pub fn discover(
-        &self,
-        hub_default_agent: &str,
-        explicit: bool,
-        extra_bin_dir: Option<&Path>,
-    ) -> WorkerAgentCatalog {
-        let trimmed_raw = hub_default_agent.trim();
-        let fallback_raw = if trimmed_raw.is_empty() {
-            crate::config::default_agent()
-        } else {
-            trimmed_raw.to_string()
-        };
-
+    pub fn discover(&self, extra_bin_dir: Option<&Path>) -> WorkerAgentCatalog {
         match self.load_config() {
-            Ok(Some(cfg)) if !cfg.agents.is_empty() => {
-                let effective_default = if !explicit {
-                    cfg.default_profile_id()
-                        .map(format_profile_spec)
-                        .unwrap_or(fallback_raw)
-                } else {
-                    fallback_raw
-                };
-                let agents = cfg.list_infos(Some(&effective_default));
-                WorkerAgentCatalog {
-                    default_agent: effective_default,
-                    agents,
-                    error: None,
-                }
-            }
+            Ok(Some(cfg)) if !cfg.agents.is_empty() => WorkerAgentCatalog {
+                agents: cfg.list_infos(),
+                error: None,
+            },
             Ok(_) => {
-                let effective_default = fallback_raw;
                 let installed: Vec<&str> = AUTO_DISCOVER_RUNNERS
                     .iter()
                     .copied()
@@ -660,45 +561,21 @@ impl WorkerAgentHub {
                 } else {
                     &installed
                 };
-
-                let mut infos: Vec<WorkerAgentInfo> = base_runners
+                let infos = base_runners
                     .iter()
                     .map(|&runner| WorkerAgentInfo {
                         id: runner.to_string(),
                         name: runner.to_string(),
                         runner: runner.to_string(),
-                        default: runner == effective_default,
                         configured: false,
                     })
                     .collect();
-
-                if !effective_default.is_empty() && !infos.iter().any(|a| a.id == effective_default)
-                {
-                    let runner = runner_basename(&effective_default)
-                        .unwrap_or_else(|_| effective_default.clone());
-                    infos.insert(
-                        0,
-                        WorkerAgentInfo {
-                            id: effective_default.clone(),
-                            name: effective_default.clone(),
-                            runner,
-                            default: true,
-                            configured: false,
-                        },
-                    );
-                }
-
-                if !infos.is_empty() && !infos.iter().any(|a| a.default) {
-                    infos[0].default = true;
-                }
                 WorkerAgentCatalog {
-                    default_agent: effective_default,
                     agents: infos,
                     error: None,
                 }
             }
             Err(err) => WorkerAgentCatalog {
-                default_agent: fallback_raw,
                 agents: Vec::new(),
                 error: Some(format!("{err:#}")),
             },
@@ -714,9 +591,10 @@ mod tests {
     fn worker_agents_config_parses_resolves_profiles_and_hides_secrets() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("cryohub-agents.toml");
+        // Legacy `default_agent` / `default` keys are tolerated on deserialize and never written back.
         let cfg: WorkerAgentsConfig = toml::from_str(
             r#"
-default_agent = "codex-fast"
+default_agent = "pi"
 
 [[agents]]
 id = "codex-fast"
@@ -729,12 +607,16 @@ OPENAI_API_KEY = "sk-super-secret-openai"
 id = "pi"
 name = "Pi Custom"
 command = "pi --provider dashscope --model qwen3-coder-plus"
+default = true
 [agents.env]
 DASHSCOPE_API_KEY = "sk-super-secret-qwen"
 "#,
         )
         .unwrap();
         save_worker_agents_config_at(&path, &cfg).unwrap();
+        let saved_text = std::fs::read_to_string(&path).unwrap();
+        assert!(!saved_text.contains("default_agent"));
+        assert!(!saved_text.contains("default ="));
 
         #[cfg(unix)]
         {
@@ -744,16 +626,10 @@ DASHSCOPE_API_KEY = "sk-super-secret-qwen"
         }
 
         let hub = WorkerAgentHub::with_config_path(path);
-        // Unexplicit fresh host picks configured default_agent even when a profile is named "pi".
+        // First configured entry wins by list order (ignores legacy default_agent/default).
         assert_eq!(
-            hub.effective_default_agent("pi", false),
+            hub.initial_agent_spec(None, None).unwrap(),
             "profile:codex-fast"
-        );
-        // Explicit host override "pi" is preserved verbatim instead of being shadowed.
-        assert_eq!(hub.effective_default_agent("pi", true), "pi");
-        assert_eq!(
-            hub.effective_default_agent("profile:pi", true),
-            "profile:pi"
         );
 
         // Input selection canonicalizes bare profile IDs to profile:<id>.
@@ -782,29 +658,17 @@ DASHSCOPE_API_KEY = "sk-super-secret-qwen"
         assert_eq!(raw_pi.command, "pi");
         assert!(raw_pi.env.is_empty());
 
-        // Discovery on unexplicit fresh host marks profile:codex-fast default.
-        let catalog = hub.discover("pi", false, None);
+        // Discovery preserves list order and never exposes secrets.
+        let catalog = hub.discover(None);
         assert_eq!(catalog.error, None);
-        assert_eq!(catalog.default_agent, "profile:codex-fast");
         assert_eq!(catalog.agents.len(), 2);
         assert_eq!(catalog.agents[0].id, "profile:codex-fast");
         assert_eq!(catalog.agents[0].name, "Codex (GPT-5.5)");
         assert_eq!(catalog.agents[0].runner, "codex");
-        assert!(catalog.agents[0].default);
         assert!(catalog.agents[0].configured);
         assert_eq!(catalog.agents[1].id, "profile:pi");
-        assert!(!catalog.agents[1].default);
         let serialized = serde_json::to_string(&catalog.agents).unwrap();
         assert!(!serialized.contains("sk-super-secret"));
-
-        // Discovery when host explicitly chose raw "/bin/sh" marks ONLY "/bin/sh" default.
-        let raw_catalog = hub.discover("/bin/sh", true, None);
-        assert_eq!(raw_catalog.error, None);
-        assert_eq!(raw_catalog.default_agent, "/bin/sh");
-        assert_eq!(raw_catalog.agents[0].id, "/bin/sh");
-        assert!(raw_catalog.agents[0].default);
-        assert!(!raw_catalog.agents[0].configured);
-        assert!(raw_catalog.agents[1..].iter().all(|a| !a.default));
     }
 
     #[test]
@@ -853,18 +717,6 @@ CRYO_SESSION_TOKEN = "forged"
         assert!(err.contains("CRYO_SESSION_TOKEN"));
         assert!(!err.contains("forged"));
 
-        // Unknown default_agent rejected
-        let bad_default: WorkerAgentsConfig = toml::from_str(
-            r#"
-default_agent = "missing"
-[[agents]]
-id = "pi-main"
-command = "pi"
-"#,
-        )
-        .unwrap();
-        assert!(bad_default.validate().is_err());
-
         // Unquoted numeric credential & multi-byte UTF-8 never leak or panic
         let tmp = tempfile::tempdir().unwrap();
         let bad_path = tmp.path().join("cryohub-agents.toml");
@@ -890,12 +742,14 @@ command = "pi"
 
         // Invalid catalog reports error instead of advertising fallback PATH runners
         let bad_hub = WorkerAgentHub::with_config_path(bad_path.clone());
-        let bad_catalog = bad_hub.discover("pi", false, None);
+        let bad_catalog = bad_hub.discover(None);
         assert!(bad_catalog.agents.is_empty());
         assert!(bad_catalog
             .error
             .as_deref()
             .is_some_and(|msg| msg.contains("invalid TOML") && !msg.contains("98765432101234")));
+        // initial_agent_spec also fails closed on invalid cryohub-agents.toml
+        assert!(bad_hub.initial_agent_spec(None, None).is_err());
 
         // Group/world-writable file rejected on Unix
         #[cfg(unix)]
@@ -935,11 +789,11 @@ command = "pi"
             std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let hub = WorkerAgentHub::disabled();
-        let catalog = hub.discover("codex", true, Some(tmp.path()));
+        let catalog = hub.discover(Some(tmp.path()));
         assert_eq!(catalog.error, None);
         assert!(catalog
             .agents
             .iter()
-            .any(|a| a.id == "codex" && a.default && !a.configured));
+            .any(|a| a.id == "codex" && !a.configured));
     }
 }

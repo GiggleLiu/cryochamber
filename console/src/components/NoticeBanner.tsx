@@ -1,14 +1,8 @@
 import type { ReactNode } from 'react'
 import { useI18n } from '../lib/i18n'
-import type { MessageKey } from '../lib/messages'
-import type { VoiceUnavailableReason } from '../store/appStore'
 import { AlertCircle } from './Icon'
 
 export type NoticeTone = 'danger' | 'warn' | 'info' | 'success'
-
-export function voiceUnavailableMessageKey(reason: VoiceUnavailableReason): MessageKey {
-  return reason === 'offline' ? 'voice.warnOffline' : 'voice.warnNotConfigured'
-}
 
 /**
  * Shared inline alert / warning / status banner primitive used across views,
@@ -64,23 +58,5 @@ export function NoticeBanner({
         </button>
       )}
     </div>
-  )
-}
-
-export function VoiceWarningBanner({
-  reason,
-  onDismiss,
-  className,
-}: {
-  reason: VoiceUnavailableReason | null
-  onDismiss: () => void
-  className?: string
-}) {
-  const { t } = useI18n()
-  if (!reason) return null
-  return (
-    <NoticeBanner tone="warn" compact onDismiss={onDismiss} className={className}>
-      {t(voiceUnavailableMessageKey(reason))}
-    </NoticeBanner>
   )
 }

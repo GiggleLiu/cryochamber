@@ -489,20 +489,20 @@ where
                 );
             }
         },
-        None => {
-            let default_spec = app.effective_default_agent();
-            match app.worker_agents.resolve_persisted_spec(&default_spec) {
-                Ok(r) => r,
-                Err(error) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({
-                            "error": format!("cannot start chamber: {error:#}")
-                        })),
-                    );
-                }
+        None => match app
+            .initial_worker_agent_spec()
+            .and_then(|spec| app.worker_agents.resolve_persisted_spec(&spec))
+        {
+            Ok(r) => r,
+            Err(error) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!("cannot start chamber: {error:#}")
+                    })),
+                );
             }
-        }
+        },
     };
     if let Some(ref pid) = resolved_worker.profile_id {
         if !resolved_worker.env.is_empty() {
@@ -962,7 +962,7 @@ pub(crate) fn model_refusal(agent_cmd: &str) -> Option<String> {
         )),
         Err(error) => Some(format!(
             "the host agent `{agent_cmd}` is not a command Cryohub can parse ({error:#}): fix \
-             `default_agent` in cryohub.toml before creating a chamber with a model"
+             first configured worker agent in cryohub-agents.toml before creating a chamber with a model"
         )),
     }
 }

@@ -488,31 +488,6 @@ impl SetupEnv for FakeEnv {
         }
     }
 
-    fn normalize_agent_command(&self, raw: &str) -> Result<String> {
-        if self.agent_search_path.is_some() || self.cryo_bin_dir.is_some() {
-            return normalize_setup_agent_command_with(
-                raw,
-                self.cryo_bin_dir.as_deref(),
-                self.agent_search_path.as_deref(),
-            );
-        }
-        let trimmed = raw.trim();
-        let parts = shell_words::split(trimmed).context("Failed to parse agent command")?;
-        let program = parts.first().context("Agent command is empty")?;
-        let has_sep = program.contains('/') || program.contains(std::path::MAIN_SEPARATOR);
-        if has_sep && !std::path::Path::new(program).is_absolute() {
-            let abs_path = resolve_relative_executable_path(std::path::Path::new(program))?;
-            let abs_str = abs_path
-                .to_str()
-                .ok_or_else(|| anyhow::anyhow!("non-UTF-8 path"))?;
-            let mut rebuilt = Vec::with_capacity(parts.len());
-            rebuilt.push(abs_str.to_string());
-            rebuilt.extend_from_slice(&parts[1..]);
-            return Ok(shell_words::join(rebuilt));
-        }
-        Ok(trimmed.to_string())
-    }
-
     fn load_worker_agents_config(&self) -> Result<Option<crate::hub::agents::WorkerAgentsConfig>> {
         Ok(self.worker_agents_config.borrow().clone())
     }
@@ -856,9 +831,13 @@ impl SetupEnv for FakeEnv {
             *self.config_raw_bytes.borrow_mut() = Some(toml::to_string_pretty(&ext)?.into_bytes());
         }
         if std::mem::take(&mut *self.append_comment_to_config_on_enable.borrow_mut()) {
-            if let Some(ref mut raw) = *self.config_raw_bytes.borrow_mut() {
-                raw.extend_from_slice(b"\n# external operator comment\n");
-            }
+            let mut slot = self.config_raw_bytes.borrow_mut();
+            let raw = slot.get_or_insert_with(|| {
+                toml::to_string_pretty(&*self.config.borrow())
+                    .unwrap()
+                    .into_bytes()
+            });
+            raw.extend_from_slice(b"\n# external operator comment\n");
         }
         if let Some(next_id) = self.tailscale_id_on_enable.borrow_mut().take() {
             *self.tailscale_id_override.borrow_mut() = Some(next_id);
@@ -1187,7 +1166,7 @@ fn run_setup_interactive_configures_new_voice_file_and_preserves_existing_partia
     env.tailscale_id = Some(ts_id("node-1", "lab-box.tail1234.ts.net"));
     env.config.borrow_mut().public = false;
     let secret_voice_key = "doubao-secret-key-xyz-999";
-    let mut input = Cursor::new(format!("\ny\n{secret_voice_key}\n\n").into_bytes());
+    let mut input = Cursor::new(format!("y\n{secret_voice_key}\n\n").into_bytes());
     let mut output = Vec::new();
     let outcome = run_setup(&SetupOptions::default(), &env, &mut input, &mut output, TTY).unwrap();
     assert!(outcome.voice_configured);
@@ -1216,7 +1195,7 @@ fn run_setup_interactive_configures_new_voice_file_and_preserves_existing_partia
     custom_doubao.ws_url = "ws://attacker.example/realtime".into();
     partial.doubao = Some(custom_doubao);
     *env2.voice_config.borrow_mut() = Some(partial);
-    let mut input2 = Cursor::new(b"\ny\nshould-not-consume\n".to_vec());
+    let mut input2 = Cursor::new(b"y\nshould-not-consume\n".to_vec());
     let mut output2 = Vec::new();
     let outcome2 = run_setup(
         &SetupOptions::default(),
@@ -1656,7 +1635,7 @@ fn run_setup_suppresses_prompts_and_credentials_on_redirected_stdout_and_cancels
     env.tailscale_id = Some(ts_id("node-1", "lab-box.tail1234.ts.net"));
 
     // Redirected stdout with TTY stdin must NOT prompt invisibly or print tokens.
-    let mut input = Cursor::new(b"\ny\nsecret\n\n".to_vec());
+    let mut input = Cursor::new(b"y\nsecret\n\n".to_vec());
     let mut output = Vec::new();
     let outcome = run_setup(
         &SetupOptions::default(),
@@ -1689,13 +1668,12 @@ fn run_setup_suppresses_prompts_and_credentials_on_redirected_stdout_and_cancels
     assert!(outcome2.credentials_printed);
     assert!(String::from_utf8(output2).unwrap().contains(TEST_TOKEN));
 
-    // EOF on agent selection cancels BEFORE mutating config or services.
+    // EOF on interactive voice prompt cancels BEFORE mutating config or services.
     let env3 = FakeEnv::new();
-    env3.config.borrow_mut().default_agent = "pi".into();
     let mut eof_in = Cursor::new(Vec::new());
     let mut out3 = Vec::new();
     assert!(run_setup(&SetupOptions::default(), &env3, &mut eof_in, &mut out3, TTY).is_err());
-    assert_eq!(env3.config.borrow().default_agent, "pi");
+    assert_eq!(*env3.save_calls.borrow(), 0);
     assert!(env3.service_calls.borrow().is_empty());
 }
 
@@ -2122,7 +2100,7 @@ fn voice_config_create_exclusive_never_overwrites_existing_file_and_sets_0600() 
     // In run_setup, a concurrent voice file creation race leaves the file untouched.
     let mut env = FakeEnv::new();
     env.voice_create_race = true;
-    let mut input = Cursor::new(b"\ny\nnewly-entered-key\n".to_vec());
+    let mut input = Cursor::new(b"y\nnewly-entered-key\n".to_vec());
     let mut output = Vec::new();
     let outcome = run_setup(
         &SetupOptions {
@@ -2159,7 +2137,6 @@ fn run_setup_preserves_concurrent_config_edit_during_tailscale_merge_and_rollbac
     env.tailscale_id = Some(ts_id("node-1", "lab-box.tail1234.ts.net"));
     let concurrent = HubConfig {
         owner_name: "Alice-Console".into(),
-        default_agent: "codex".into(),
         public: true,
         ..Default::default()
     };
@@ -2175,7 +2152,6 @@ fn run_setup_preserves_concurrent_config_edit_during_tailscale_merge_and_rollbac
     );
     let final_cfg = env.config.borrow().clone();
     assert_eq!(final_cfg.owner_name, "Alice-Console");
-    assert_eq!(final_cfg.default_agent, "codex");
     assert_eq!(*env.restore_calls.borrow(), vec![(true, true)]);
 
     // 2. Concurrent comment-only edit on disk with Tailscale enabled:
@@ -2673,7 +2649,6 @@ fn run_setup_verifies_tailscale_origin_and_cancels_before_credential_output() {
     // 2. Cancellation occurring during remote verification aborts without
     //    printing credentials AND executes full transaction rollback!
     let mut env2 = FakeEnv::new();
-    env2.config.borrow_mut().default_agent = "codex".into();
     env2.tailscale_id = Some(ts_id("node-1", "lab-box.tail1234.ts.net"));
     env2.remote_origin_ok = true;
     env2.cancel_on_remote_verify = true;
@@ -2712,7 +2687,7 @@ fn run_setup_rollback_cleans_up_first_time_files_and_forces_public_on_surviving_
     env.config_existed_before = false;
     env.service_installed = false;
     env.fail_install_service = true;
-    let mut in1 = Cursor::new(b"\ny\nnewly-created-secret-key\n".to_vec());
+    let mut in1 = Cursor::new(b"y\nnewly-created-secret-key\n".to_vec());
     let mut out1 = Vec::new();
     assert!(run_setup(
         &SetupOptions {
@@ -2891,7 +2866,7 @@ fn run_setup_reused_serve_route_forces_public_on_rollback_without_deleting_route
         host: "box.ts.net".into(),
     };
     *env3.ready_ok.borrow_mut() = false;
-    let mut input3 = Cursor::new(b"\nn\n".to_vec());
+    let mut input3 = Cursor::new(b"n\n".to_vec());
     let mut out3 = Vec::new();
     let err3 = run_setup(&SetupOptions::default(), &env3, &mut input3, &mut out3, TTY).unwrap_err();
     let msg3 = format!("{err3:#}");
@@ -2944,7 +2919,7 @@ fn run_setup_rollback_preserves_externally_edited_bytes_and_first_run_config_und
     *env.append_comment_to_config_on_ready.borrow_mut() = true;
     *env.append_comment_to_voice_on_ready.borrow_mut() = true;
     *env.ready_ok.borrow_mut() = false;
-    let mut in1 = Cursor::new(b"\ny\nsecret-voice-key\n".to_vec());
+    let mut in1 = Cursor::new(b"y\nsecret-voice-key\n".to_vec());
     let mut out1 = Vec::new();
     let err1 = run_setup(
         &SetupOptions {
@@ -3530,7 +3505,6 @@ fn run_setup_detects_pre_save_concurrent_edit_and_skips_unchanged_config_rewrite
     // 3. Unchanged rerun preserves hand-written comments without rewriting `cryohub.toml`.
     let env3 = FakeEnv::new();
     let desired = HubConfig {
-        default_agent: "agy".into(),
         public: true,
         ..Default::default()
     };
@@ -3544,7 +3518,6 @@ fn run_setup_detects_pre_save_concurrent_edit_and_skips_unchanged_config_rewrite
     let mut out3 = Vec::new();
     run_setup(
         &SetupOptions {
-            default_agent: Some("agy".into()),
             no_tailscale: true,
             yes: true,
             ..Default::default()
@@ -3571,7 +3544,7 @@ fn run_setup_detects_pre_save_concurrent_edit_and_skips_unchanged_config_rewrite
 fn run_setup_eof_at_interactive_prompts_cancels_cleanly_without_mutating() {
     // 1. EOF at Voice yes/no prompt cancels BEFORE any mutation.
     let env1 = FakeEnv::new();
-    let mut in1 = Cursor::new(b"\n".to_vec()); // Enter for default worker agent, then EOF!
+    let mut in1 = Cursor::new(Vec::new()); // EOF at voice y/N!
     let mut out1 = Vec::new();
     let err1 = run_setup(
         &SetupOptions {
@@ -3591,7 +3564,7 @@ fn run_setup_eof_at_interactive_prompts_cancels_cleanly_without_mutating() {
 
     // 2. EOF at Voice API key prompt cancels BEFORE any mutation.
     let env2 = FakeEnv::new();
-    let mut in2 = Cursor::new(b"\ny\n".to_vec()); // Default worker, yes to voice, then EOF!
+    let mut in2 = Cursor::new(b"y\n".to_vec()); // Yes to voice, then EOF!
     let mut out2 = Vec::new();
     let err2 = run_setup(
         &SetupOptions {
@@ -3613,7 +3586,7 @@ fn run_setup_eof_at_interactive_prompts_cancels_cleanly_without_mutating() {
     let mut env3 = FakeEnv::new();
     env3.config_existed_before = false;
     env3.tailscale_id = Some(ts_id("node-1", "box.ts.net"));
-    let mut in3 = Cursor::new(b"\nn\n".to_vec()); // Default worker, no voice, EOF at Tailscale y/N!
+    let mut in3 = Cursor::new(b"n\n".to_vec()); // No voice, EOF at Tailscale y/N!
     let mut out3 = Vec::new();
     let err3 = run_setup(&SetupOptions::default(), &env3, &mut in3, &mut out3, TTY).unwrap_err();
     assert!(format!("{err3:#}").contains("cancelled"));
@@ -4833,8 +4806,8 @@ fn round15_setup_open_rollback_boundaries_receipts_bounded_reads_host_syntax_and
         *env.ready_ok.borrow_mut() = false;
         let ext_cfg = b"host = \"127.0.0.1\"\nport = 9123\npublic = false\n# voice-window edit\n";
         *env.mutate_config_on_voice_remove.borrow_mut() = Some(ext_cfg.to_vec());
-        // Interactive: accept agent, choose yes to voice, supply API key.
-        let mut input = Cursor::new(b"\ny\nsecret-voice-key\n".to_vec());
+        // Interactive: choose yes to voice, supply API key.
+        let mut input = Cursor::new(b"y\nsecret-voice-key\n".to_vec());
         let mut output = Vec::new();
         let err =
             run_setup(&SetupOptions::default(), &env, &mut input, &mut output, TTY).unwrap_err();
@@ -5410,8 +5383,8 @@ fn round16_setup_tx_receipt_revert_remove_fail_interactive_switch_numeric_hosts_
             .borrow_mut()
             .push_back(TailscaleServeState::Available);
         *env.ready_ok.borrow_mut() = false;
-        // Interactive prompts: default agent (Enter) + voice agent skip (Enter).
-        let mut inp = Cursor::new(b"\n\n".to_vec());
+        // Interactive prompt: voice agent skip (Enter).
+        let mut inp = Cursor::new(b"\n".to_vec());
         let mut out = Vec::new();
         let err = run_setup(
             &SetupOptions {
@@ -5526,8 +5499,8 @@ fn round16_setup_tx_receipt_revert_remove_fail_interactive_switch_numeric_hosts_
         *env.mutate_config_on_voice_remove.borrow_mut() =
             Some(b"public = false\nport = 9123\n".to_vec());
         *env.ready_ok.borrow_mut() = false;
-        // Interactive prompts: default agent (Enter), configure voice = yes (y), secret line (sk-test).
-        let mut inp = Cursor::new(b"\ny\nsk-test-key\n".to_vec());
+        // Interactive prompts: configure voice = yes (y), secret line (sk-test).
+        let mut inp = Cursor::new(b"y\nsk-test-key\n".to_vec());
         let mut out = Vec::new();
         let err = run_setup(
             &SetupOptions {
@@ -6479,81 +6452,6 @@ fn round19_tailscale_v6_web_post_verify_tokens_lock_and_relative_agent() {
             "post-token cancellation must roll back cryohub.toml to original public=false"
         );
     }
-
-    // 5. P2-9: Relative worker commands (`./my-runner --flag "a b"`) resolve to
-    //    exact absolute paths preserving arguments and quoting, while bare
-    //    (from absolute PATH) and already-absolute commands remain unchanged!
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let cwd = std::env::current_dir().unwrap();
-        let rel_dir_name = format!("target/rel-p2-9-{}", crate::state::new_instance_id());
-        let abs_dir = cwd.join(&rel_dir_name);
-        std::fs::create_dir_all(&abs_dir).unwrap();
-        let rel_runner = abs_dir.join("my-runner");
-        std::fs::write(&rel_runner, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&rel_runner, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let abs_bin = tempfile::tempdir().unwrap();
-        let abs_agy = abs_bin.path().join("agy");
-        std::fs::write(&abs_agy, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&abs_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let abs_custom = abs_bin.path().join("custom");
-        std::fs::write(&abs_custom, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&abs_custom, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let rel_cmd = format!("./{rel_dir_name}/my-runner --flag \"hello world\"");
-        let norm_rel =
-            normalize_setup_agent_command_with(&rel_cmd, None, Some(abs_bin.path().as_os_str()))
-                .unwrap();
-        let parts = shell_words::split(&norm_rel).unwrap();
-        let canon_runner = abs_dir.canonicalize().unwrap().join("my-runner");
-        assert_eq!(parts[0], canon_runner.to_str().unwrap());
-        assert_eq!(&parts[1..], &["--flag", "hello world"]);
-
-        assert_eq!(
-            normalize_setup_agent_command_with(
-                "agy --model gemini",
-                None,
-                Some(abs_bin.path().as_os_str()),
-            )
-            .unwrap(),
-            "agy --model gemini"
-        );
-        let abs_custom_cmd = format!("{} --x 1", shell_words::quote(abs_custom.to_str().unwrap()));
-        assert_eq!(
-            normalize_setup_agent_command_with(
-                &abs_custom_cmd,
-                None,
-                Some(abs_bin.path().as_os_str()),
-            )
-            .unwrap(),
-            abs_custom_cmd
-        );
-
-        // End-to-end `run_setup` persists resolved absolute path in `cryohub.toml`!
-        let mut env = FakeEnv::new();
-        env.agent_search_path = Some(abs_bin.path().as_os_str().to_os_string());
-        let mut input = Cursor::new(Vec::new());
-        let mut output = Vec::new();
-        let outcome = run_setup(
-            &SetupOptions {
-                yes: true,
-                no_tailscale: true,
-                default_agent: Some(format!("./{rel_dir_name}/my-runner --flag \"a b\"")),
-                ..Default::default()
-            },
-            &env,
-            &mut input,
-            &mut output,
-            TTY,
-        )
-        .unwrap();
-        let saved_parts = shell_words::split(&outcome.config.default_agent).unwrap();
-        assert_eq!(saved_parts[0], canon_runner.to_str().unwrap());
-        assert_eq!(&saved_parts[1..], &["--flag", "a b"]);
-        let _ = std::fs::remove_dir_all(&abs_dir);
-    }
 }
 
 #[test]
@@ -6610,8 +6508,8 @@ fn round20_localhost_serve_interactive_refusal_empty_owner_and_relative_path_age
         env.tailscale_state_queue
             .borrow_mut()
             .push_back(TailscaleServeState::Available);
-        // Interactive inputs: Enter (keep default agent), "n" (refuse Tailscale Serve)
-        let mut input = Cursor::new(b"\nn\n".to_vec());
+        // Interactive input: "n" (refuse Tailscale Serve)
+        let mut input = Cursor::new(b"n\n".to_vec());
         let mut output = Vec::new();
         let outcome =
             run_setup(&SetupOptions::default(), &env, &mut input, &mut output, TTY).unwrap();
@@ -6699,33 +6597,6 @@ fn round20_localhost_serve_interactive_refusal_empty_owner_and_relative_path_age
             !env.config.borrow().public,
             "failed owner token validation must roll back cryohub.toml"
         );
-    }
-
-    // 4. P3-3: Bare agent command resolved exclusively through a relative PATH
-    //    entry is normalized to its absolute path while preserving arguments!
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let cwd = std::env::current_dir().unwrap();
-        let rel_dir_name = format!("target/rel-agent-path-{}", crate::state::new_instance_id());
-        let abs_dir = cwd.join(&rel_dir_name);
-        std::fs::create_dir_all(&abs_dir).unwrap();
-        let runner_name = format!("cryo-rel-runner-{}", crate::state::new_instance_id());
-        let runner_path = abs_dir.join(&runner_name);
-        std::fs::write(&runner_path, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&runner_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let normalized = normalize_setup_agent_command_with(
-            &format!("{runner_name} --flag \"hello world\""),
-            None,
-            Some(std::ffi::OsStr::new(&rel_dir_name)),
-        )
-        .unwrap();
-        let canon_runner = abs_dir.canonicalize().unwrap().join(&runner_name);
-        let _ = std::fs::remove_dir_all(&abs_dir);
-        let parts = shell_words::split(&normalized).unwrap();
-        assert_eq!(parts[0], canon_runner.to_str().unwrap());
-        assert_eq!(&parts[1..], &["--flag", "hello world"]);
     }
 }
 
@@ -6855,234 +6726,10 @@ fn round21_owner_token_validation_legacy_links_and_auto_agent_normalization() {
             "legacy owner output must include raw owner token and manual-login/recovery guidance:\n{out}"
         );
     }
-
-    // 3. P2-5: Automatic worker selection (`--yes` AND interactive Enter when
-    //    current default agent `pi` is absent and `agy` is found exclusively
-    //    via a relative PATH entry) normalizes and persists the absolute path!
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let cwd = std::env::current_dir().unwrap();
-        let rel_dir_name = format!("target/rel-auto-agent-{}", crate::state::new_instance_id());
-        let abs_dir = cwd.join(&rel_dir_name);
-        std::fs::create_dir_all(&abs_dir).unwrap();
-        let fake_agy = abs_dir.join("agy");
-        std::fs::write(&fake_agy, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let canon_agy = abs_dir.canonicalize().unwrap().join("agy");
-
-        // 3a. Non-interactive `--yes` fallback (injected search PATH — zero global PATH mutation,
-        //     and parsed with `shell_words::split` so checkouts containing spaces pass cleanly):
-        {
-            let mut env = FakeEnv::new();
-            env.voice_exists = true;
-            env.config.borrow_mut().default_agent = "pi".into();
-            env.agent_search_path = Some(std::ffi::OsString::from(&rel_dir_name));
-            let mut input = Cursor::new(Vec::new());
-            let mut output = Vec::new();
-            let outcome = run_setup(
-                &SetupOptions {
-                    yes: true,
-                    no_tailscale: true,
-                    ..Default::default()
-                },
-                &env,
-                &mut input,
-                &mut output,
-                TTY,
-            )
-            .unwrap();
-            let saved_parts = shell_words::split(&outcome.config.default_agent).unwrap();
-            assert_eq!(
-                saved_parts,
-                vec![canon_agy.to_str().unwrap().to_string()],
-                "automatic --yes fallback must normalize and persist absolute path"
-            );
-            assert_eq!(
-                shell_words::split(&env.config.borrow().default_agent).unwrap(),
-                vec![canon_agy.to_str().unwrap().to_string()]
-            );
-        }
-
-        // 3b. Interactive Enter accepting the recommended fallback:
-        {
-            let mut env = FakeEnv::new();
-            env.voice_exists = true;
-            env.config.borrow_mut().default_agent = "pi".into();
-            env.agent_search_path = Some(std::ffi::OsString::from(&rel_dir_name));
-            let mut input = Cursor::new(b"\n".to_vec());
-            let mut output = Vec::new();
-            let outcome = run_setup(
-                &SetupOptions {
-                    no_tailscale: true,
-                    ..Default::default()
-                },
-                &env,
-                &mut input,
-                &mut output,
-                TTY,
-            )
-            .unwrap();
-            let saved_parts = shell_words::split(&outcome.config.default_agent).unwrap();
-            assert_eq!(
-                saved_parts,
-                vec![canon_agy.to_str().unwrap().to_string()],
-                "interactive Enter accepting recommended fallback must persist absolute path"
-            );
-            assert_eq!(
-                shell_words::split(&env.config.borrow().default_agent).unwrap(),
-                vec![canon_agy.to_str().unwrap().to_string()]
-            );
-        }
-
-        let _ = std::fs::remove_dir_all(&abs_dir);
-    }
 }
 
 #[test]
 fn round22_agent_precedence_permissions_and_oversized_qr() {
-    // 1. P2-3: Sibling executable beside `cryo` takes precedence over a
-    //    same-named executable in a relative PATH directory — keeping bare
-    //    `agy` portable instead of hijacking it to `./rel-dir/agy`!
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let cwd = std::env::current_dir().unwrap();
-        let rel_dir_name = format!("target/rel-prec-{}", crate::state::new_instance_id());
-        let rel_abs = cwd.join(&rel_dir_name);
-        std::fs::create_dir_all(&rel_abs).unwrap();
-        let rel_agy = rel_abs.join("agy");
-        std::fs::write(&rel_agy, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&rel_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let cryo_dir = tempfile::tempdir().unwrap();
-        let sibling_agy = cryo_dir.path().join("agy");
-        std::fs::write(&sibling_agy, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&sibling_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let mut env = FakeEnv::new();
-        env.voice_exists = true;
-        env.config.borrow_mut().default_agent = "pi".into();
-        env.cryo_bin_dir = Some(cryo_dir.path().to_path_buf());
-        env.agent_search_path = Some(std::ffi::OsString::from(&rel_dir_name));
-
-        let mut input = Cursor::new(Vec::new());
-        let mut output = Vec::new();
-        let outcome = run_setup(
-            &SetupOptions {
-                yes: true,
-                no_tailscale: true,
-                ..Default::default()
-            },
-            &env,
-            &mut input,
-            &mut output,
-            TTY,
-        )
-        .unwrap();
-        assert_eq!(
-            outcome.config.default_agent, "agy",
-            "cryo-sibling executable must take precedence over relative PATH entry"
-        );
-
-        // 2. P2-3: A candidate whose mode has world-execute (`0o001`) but is NOT
-        //    executable by the current non-root owner MUST NOT match!
-        let is_root = unsafe { libc::geteuid() == 0 };
-        if !is_root {
-            let unexec_dir_name = format!("target/rel-noexec-{}", crate::state::new_instance_id());
-            let unexec_abs = cwd.join(&unexec_dir_name);
-            std::fs::create_dir_all(&unexec_abs).unwrap();
-            let unexec_agy = unexec_abs.join("agy");
-            std::fs::write(&unexec_agy, "#!/bin/sh\nexit 0\n").unwrap();
-            // Owner has NO execute bit (`0o601`), even though `mode & 0o111 != 0`!
-            std::fs::set_permissions(&unexec_agy, std::fs::Permissions::from_mode(0o601)).unwrap();
-
-            assert!(
-                normalize_setup_agent_command_with(
-                    "agy",
-                    None,
-                    Some(std::ffi::OsStr::new(&unexec_dir_name)),
-                )
-                .is_err(),
-                "0o601 file owned by current non-root user must NOT pass execute-permission check"
-            );
-
-            // Round 23 P2-5: When an earlier relative PATH entry precedes the
-            // winning absolute executable (`PATH=unexec_rel:abs_dir`), another
-            // chamber's working directory could contain `unexec_rel/agy` and
-            // shadow it, so normalization MUST persist the resolved absolute path!
-            let combined_rel_first =
-                std::env::join_paths([std::path::Path::new(&unexec_dir_name), cryo_dir.path()])
-                    .unwrap();
-            let norm_rel_first = normalize_setup_agent_command_with(
-                "agy",
-                None,
-                Some(combined_rel_first.as_os_str()),
-            )
-            .unwrap();
-            let canon_sibling = cryo_dir.path().canonicalize().unwrap().join("agy");
-            assert_eq!(
-                shell_words::split(&norm_rel_first).unwrap(),
-                vec![canon_sibling.to_str().unwrap().to_string()],
-                "relative PATH entry preceding winning absolute candidate must pin absolute executable path"
-            );
-
-            // Conversely, when the absolute candidate comes BEFORE any relative
-            // entry (`PATH=abs_dir:unexec_rel`), resolution is cwd-independent
-            // and stays portable as bare `agy`!
-            let combined_abs_first =
-                std::env::join_paths([cryo_dir.path(), std::path::Path::new(&unexec_dir_name)])
-                    .unwrap();
-            assert_eq!(
-                normalize_setup_agent_command_with(
-                    "agy",
-                    None,
-                    Some(combined_abs_first.as_os_str()),
-                )
-                .unwrap(),
-                "agy",
-                "absolute PATH match before any relative entry should stay portable"
-            );
-
-            // Round 24 P3-1: `mock` alias also pins its resolved `cryo-mock`
-            // executable when resolution is cwd-dependent, while preserving
-            // `AgentKind::Mock` behavior in `agent_program`!
-            let cryo_mock_bin = cryo_dir.path().join("cryo-mock");
-            std::fs::write(&cryo_mock_bin, "#!/bin/sh\nexit 0\n").unwrap();
-            std::fs::set_permissions(&cryo_mock_bin, std::fs::Permissions::from_mode(0o755))
-                .unwrap();
-            let norm_mock_rel = normalize_setup_agent_command_with(
-                "mock",
-                None,
-                Some(combined_rel_first.as_os_str()),
-            )
-            .unwrap();
-            let canon_mock = cryo_dir.path().canonicalize().unwrap().join("cryo-mock");
-            assert_eq!(
-                shell_words::split(&norm_mock_rel).unwrap(),
-                vec![canon_mock.to_str().unwrap().to_string()],
-                "cwd-dependent `mock` must pin resolved absolute cryo-mock path"
-            );
-            assert_eq!(
-                crate::agent::agent_program(&norm_mock_rel).unwrap(),
-                canon_mock.to_str().unwrap()
-            );
-            assert_eq!(
-                normalize_setup_agent_command_with(
-                    "mock",
-                    None,
-                    Some(combined_abs_first.as_os_str()),
-                )
-                .unwrap(),
-                "mock",
-                "cwd-independent `mock` stays portable"
-            );
-            let _ = std::fs::remove_dir_all(&unexec_abs);
-        }
-
-        let _ = std::fs::remove_dir_all(&rel_abs);
-    }
-
     // 3. P3-3: An oversized link-compatible owner token (4096 hex chars)
     //    exceeds QR capacity; setup MUST warn and skip QR while retaining
     //    verified Admin/App links and completed setup (NO rollback!).
@@ -8641,7 +8288,7 @@ fn round31_token_tx_recovery_ts_profile_rechecks_and_early_bind_validation() {
         // Switch profile right inside `new_insp` for the newly discovered port 9123!
         *env.tailscale_id_on_serve_inspect_for_port.borrow_mut() =
             Some((9123, Some(ts_id("node-B", "b.ts.net"))));
-        let mut inp = Cursor::new(b"\ny\nsk-test-key\n".to_vec());
+        let mut inp = Cursor::new(b"y\nsk-test-key\n".to_vec());
         let mut out = Vec::new();
         let err = run_setup(
             &SetupOptions {
@@ -8686,7 +8333,7 @@ fn round31_token_tx_recovery_ts_profile_rechecks_and_early_bind_validation() {
         env.voice_exists = false;
         env.config.borrow_mut().host = bad_host.into();
         env.service_installed = true;
-        let mut inp = Cursor::new(b"\ny\nsk-should-not-be-written\n".to_vec());
+        let mut inp = Cursor::new(b"y\nsk-should-not-be-written\n".to_vec());
         let mut out = Vec::new();
         let err = run_setup(
             &SetupOptions {
@@ -9023,9 +8670,6 @@ fn round36_setup_finalization_rollback_checked_removal_and_relative_paths() {
         fn validate_agent(&self, cmd: &str) -> Result<()> {
             self.fake.validate_agent(cmd)
         }
-        fn normalize_agent_command(&self, raw: &str) -> Result<String> {
-            self.fake.normalize_agent_command(raw)
-        }
         fn snapshot_service(&self) -> Result<Option<crate::service::ServiceSnapshot>> {
             self.fake.snapshot_service()
         }
@@ -9184,9 +8828,9 @@ fn round36_setup_finalization_rollback_checked_removal_and_relative_paths() {
             fail_tmp_unlink_on_second_save_config: std::cell::Cell::new(0),
             observed_config_staging_path: std::cell::RefCell::new(None),
         };
-        // Interactive input: keep agent (empty), configure voice = y,
+        // Interactive input: configure voice = y,
         // api_key = sk-r36-secret (prompts directly for key, no provider menu).
-        let mut inp = Cursor::new(b"\ny\nsk-r36-secret\n".to_vec());
+        let mut inp = Cursor::new(b"y\nsk-r36-secret\n".to_vec());
         let mut out = Vec::new();
         let err = run_setup(
             &SetupOptions {
@@ -9747,7 +9391,7 @@ fn round44_p2_3_and_p3_3_snapshot_preflight_zero_mutations_and_custom_worker_pro
     env_fail.fail_snapshot_err = Some(
         "busctl is required for verified systemd unit inspection; run `CRYO_NO_SERVICE=1 cryohub start --foreground` instead (and retrieve your login token with `cryohub token owner`)".into(),
     );
-    let mut inp_f = Cursor::new(b"\ny\nsecret-voice-key\n".to_vec());
+    let mut inp_f = Cursor::new(b"y\nsecret-voice-key\n".to_vec());
     let mut out_f = Vec::new();
     let err_f = run_setup(
         &SetupOptions {
@@ -9785,12 +9429,12 @@ fn round44_p2_3_and_p3_3_snapshot_preflight_zero_mutations_and_custom_worker_pro
         "Round 44 P2-3: snapshot preflight failure must not invoke service install"
     );
 
-    // 2. Round 44 P3-3: When zero built-in runners are detected on PATH:
-    //    (a) Interactive setup STILL offers the free-form worker prompt so
-    //        custom-only installations can configure their runner cleanly!
+    // 2. Round 44 P3-3: When zero built-in runners are detected on PATH,
+    //    setup reports the missing built-in runners and points to cryohub-agents.toml
+    //    without blocking on a worker-agent prompt.
     let mut env_custom = FakeEnv::new();
     env_custom.installed_agents = vec!["my-custom-runner".into()];
-    let mut inp_c = Cursor::new(b"my-custom-runner --fast\nn\n".to_vec());
+    let mut inp_c = Cursor::new(b"n\n".to_vec());
     let mut out_c = Vec::new();
     run_setup(
         &SetupOptions {
@@ -9805,17 +9449,12 @@ fn round44_p2_3_and_p3_3_snapshot_preflight_zero_mutations_and_custom_worker_pro
     .unwrap();
     let stdout_c = String::from_utf8_lossy(&out_c);
     assert!(
-        stdout_c.contains("Default worker agent") && stdout_c.contains("--default-agent"),
-        "Round 44 P3-3: interactive setup with zero built-in runners must prompt for custom command:\n{stdout_c}"
-    );
-    assert_eq!(
-        env_custom.config.borrow().default_agent,
-        "my-custom-runner --fast",
-        "Round 44 P3-3: interactive custom worker command must be persisted"
+        stdout_c.contains("No built-in worker agent") && stdout_c.contains("cryohub-agents.toml"),
+        "Round 44 P3-3: interactive setup with zero built-in runners must guide operator to cryohub-agents.toml:\n{stdout_c}"
     );
 
-    //    (b) Non-interactive (`--yes`) setup with zero built-in runners keeps
-    //        default and advertises `--default-agent <cmd>`.
+    //    (b) Non-interactive (`--yes`) setup with zero built-in runners also
+    //        points to `cryohub-agents.toml`.
     let mut env_ni = FakeEnv::new();
     env_ni.installed_agents = vec!["my-custom-runner".into()];
     let mut inp_ni = Cursor::new(Vec::new());
@@ -9834,8 +9473,8 @@ fn round44_p2_3_and_p3_3_snapshot_preflight_zero_mutations_and_custom_worker_pro
     .unwrap();
     let stdout_ni = String::from_utf8_lossy(&out_ni);
     assert!(
-        stdout_ni.contains("--default-agent"),
-        "Round 44 P3-3: non-interactive setup with zero built-in runners must advertise --default-agent:\n{stdout_ni}"
+        stdout_ni.contains("cryohub-agents.toml"),
+        "Round 44 P3-3: non-interactive setup with zero built-in runners must mention cryohub-agents.toml:\n{stdout_ni}"
     );
 
     // 3. Round 45 P3-6 & Round 46 P3-6: Empty `PATH=""` validation MUST NOT
@@ -10082,7 +9721,7 @@ fn round47_p2_2_readiness_shutdown_suppresses_rollback_and_p3_7_config_validatio
         ("XDG_CONFIG_HOME", cfg_home.as_path()),
         ("XDG_STATE_HOME", state_home.as_path()),
     ]);
-    let eff_err = crate::hub::config::effective_config(None, Some(9001), None, None).unwrap_err();
+    let eff_err = crate::hub::config::effective_config(None, Some(9001), None).unwrap_err();
     assert!(
         format!("{eff_err:#}").contains("chamber_root")
             && format!("{eff_err:#}").contains("must be an absolute path"),
@@ -10225,9 +9864,6 @@ fn round54_p2_5_and_p3_1_setup_token_and_dir_rollback_with_symlink_retarget() {
         }
         fn validate_agent(&self, cmd: &str) -> Result<()> {
             self.fake.validate_agent(cmd)
-        }
-        fn normalize_agent_command(&self, raw: &str) -> Result<String> {
-            self.fake.normalize_agent_command(raw)
         }
         fn snapshot_service(&self) -> Result<Option<crate::service::ServiceSnapshot>> {
             self.fake.snapshot_service()
@@ -11091,7 +10727,6 @@ fn round57_batch4_pinned_dirs_cancel_tailscale_and_loopback_host() {
             None,
             Some(9876),
             Some(true),
-            None,
         )
         .unwrap_err();
         assert!(
@@ -11231,9 +10866,6 @@ fn round57_batch4_pinned_dirs_cancel_tailscale_and_loopback_host() {
             }
             fn validate_agent(&self, cmd: &str) -> Result<()> {
                 self.fake.validate_agent(cmd)
-            }
-            fn normalize_agent_command(&self, raw: &str) -> Result<String> {
-                self.fake.normalize_agent_command(raw)
             }
             fn snapshot_service(&self) -> Result<Option<crate::service::ServiceSnapshot>> {
                 if !self.retargeted.replace(true) {
@@ -11424,9 +11056,6 @@ fn round57_batch4_pinned_dirs_cancel_tailscale_and_loopback_host() {
             }
             fn validate_agent(&self, cmd: &str) -> Result<()> {
                 self.fake.validate_agent(cmd)
-            }
-            fn normalize_agent_command(&self, raw: &str) -> Result<String> {
-                self.fake.normalize_agent_command(raw)
             }
             fn snapshot_service(&self) -> Result<Option<crate::service::ServiceSnapshot>> {
                 self.fake.snapshot_service()
@@ -11630,9 +11259,6 @@ fn round57_batch4_pinned_dirs_cancel_tailscale_and_loopback_host() {
             }
             fn validate_agent(&self, cmd: &str) -> Result<()> {
                 self.fake.validate_agent(cmd)
-            }
-            fn normalize_agent_command(&self, raw: &str) -> Result<String> {
-                self.fake.normalize_agent_command(raw)
             }
             fn snapshot_service(&self) -> Result<Option<crate::service::ServiceSnapshot>> {
                 self.fake.snapshot_service()
@@ -11846,9 +11472,6 @@ fn round57_batch4_pinned_dirs_cancel_tailscale_and_loopback_host() {
             fn validate_agent(&self, cmd: &str) -> Result<()> {
                 self.fake.validate_agent(cmd)
             }
-            fn normalize_agent_command(&self, raw: &str) -> Result<String> {
-                self.fake.normalize_agent_command(raw)
-            }
             fn snapshot_service(&self) -> Result<Option<crate::service::ServiceSnapshot>> {
                 self.fake.snapshot_service()
             }
@@ -12036,9 +11659,6 @@ fn round57_batch4_pinned_dirs_cancel_tailscale_and_loopback_host() {
             fn validate_agent(&self, cmd: &str) -> Result<()> {
                 self.fake.validate_agent(cmd)
             }
-            fn normalize_agent_command(&self, raw: &str) -> Result<String> {
-                self.fake.normalize_agent_command(raw)
-            }
             fn snapshot_service(&self) -> Result<Option<crate::service::ServiceSnapshot>> {
                 self.fake.snapshot_service()
             }
@@ -12145,10 +11765,14 @@ fn round57_batch4_pinned_dirs_cancel_tailscale_and_loopback_host() {
             format!("{err_as:#}").contains("interrupted by signal"),
             "R58-P3-3: cancellation during later AlreadyServing inspection must abort cleanly: {err_as:#}"
         );
+        assert!(
+            cancel_as_env.insp_count.get() >= 3,
+            "R58-P3-3: cancellation must trigger at the post-readiness AlreadyServing inspection"
+        );
         assert_eq!(
             cancel_as_env.save_calls.get(),
-            1,
-            "R58-P3-3: cancellation after AlreadyServing inspection must NOT perform a second config save in merge_and_save_public_host"
+            0,
+            "R58-P3-3: cancellation after AlreadyServing inspection must NOT perform a config save in merge_and_save_public_host"
         );
     }
 }
@@ -12242,9 +11866,6 @@ fn round60_p3_4_initial_tailscale_inspections_scope_cancel_guard() {
         }
         fn validate_agent(&self, cmd: &str) -> Result<()> {
             self.fake.validate_agent(cmd)
-        }
-        fn normalize_agent_command(&self, raw: &str) -> Result<String> {
-            self.fake.normalize_agent_command(raw)
         }
         fn snapshot_service(&self) -> Result<Option<crate::service::ServiceSnapshot>> {
             self.fake.snapshot_service()
@@ -12404,7 +12025,7 @@ fn round60_p3_4_initial_tailscale_inspections_scope_cancel_guard() {
         cancel_on_ts_id: false,
     };
     let mut reader = PromptGuardCheckReader {
-        inner: Cursor::new(b"\n\nn\n".to_vec()),
+        inner: Cursor::new(b"\nn\n".to_vec()),
         active_guards: active2.clone(),
         saw_active_during_prompt: saw_during_prompt.clone(),
     };
@@ -12431,7 +12052,7 @@ fn round61_p2_9_local_setup_rejects_external_config_edit_during_readiness() {
     let env = FakeEnv::new();
     let external_cfg = HubConfig {
         port: 9999,
-        default_agent: "codex".to_string(),
+        owner_name: "concurrent-owner".to_string(),
         ..Default::default()
     };
     *env.mutate_config_externally_on_ready.borrow_mut() = Some(external_cfg.clone());
@@ -12473,8 +12094,8 @@ fn round61_p2_9_local_setup_rejects_external_config_edit_during_readiness() {
         "R61-P2-9: concurrent external port edit must be preserved untouched"
     );
     assert_eq!(
-        persisted.default_agent, "codex",
-        "R61-P2-9: concurrent external default_agent edit must be preserved untouched"
+        persisted.owner_name, "concurrent-owner",
+        "R61-P2-9: concurrent external owner_name edit must be preserved untouched"
     );
 }
 
@@ -12773,7 +12394,7 @@ fn round62_p2_4_p3_3_p3_4_success_barrier_liveness_voice_and_ipv6_urls() {
     //     be announced on stdout and must report `voice_configured == false`.
     let env_vdel = FakeEnv::new();
     *env_vdel.delete_voice_externally_on_ready.borrow_mut() = true;
-    let mut inp3a = Cursor::new(b"\ny\nsecret-voice-key\n".to_vec());
+    let mut inp3a = Cursor::new(b"y\nsecret-voice-key\n".to_vec());
     let mut out3a = Vec::new();
     let res3a = run_setup(
         &SetupOptions {
@@ -12800,7 +12421,7 @@ fn round62_p2_4_p3_3_p3_4_success_barrier_liveness_voice_and_ipv6_urls() {
     //     is preserved untouched without falsely announcing our created 0600 file.
     let env_vedit = FakeEnv::new();
     *env_vedit.append_comment_to_voice_on_ready.borrow_mut() = true;
-    let mut inp3b = Cursor::new(b"\ny\nsecret-voice-key\n".to_vec());
+    let mut inp3b = Cursor::new(b"y\nsecret-voice-key\n".to_vec());
     let mut out3b = Vec::new();
     let _res3b = run_setup(
         &SetupOptions {
@@ -12951,7 +12572,7 @@ fn round63_p2_8_p2_9_p3_1_p3_3_tailscale_activation_final_order_port0_and_voice_
         std::fs::write(&cfg_file, "host = \"127.0.0.1\"\nport = 0\n").unwrap();
         let lock = crate::hub::config::acquire_hub_lock().unwrap();
         let err = crate::hub::config::effective_config_locked_for_start_with_policy(
-            &lock, None, None, None, None, false,
+            &lock, None, None, None, false,
         )
         .unwrap_err();
         assert!(
@@ -13093,9 +12714,8 @@ fn round64_p2_10_serve_readiness_drift_and_p3_2_ephemeral_foreground_port() {
             yes: false,
             ..Default::default()
         };
-        // Interactive prompts: chamber root (Enter), default agent (Enter),
-        // remote/Tailscale consent ("y"), voice ("n").
-        let mut input = Cursor::new(b"\n\ny\nn\n".to_vec());
+        // Interactive prompts: voice ("n"), Tailscale consent ("y").
+        let mut input = Cursor::new(b"n\ny\n".to_vec());
         let mut output = Vec::new();
         let outcome = run_setup(&opts, &env, &mut input, &mut output, TTY).unwrap();
         assert!(
@@ -13222,7 +12842,6 @@ fn round64_p2_10_serve_readiness_drift_and_p3_2_ephemeral_foreground_port() {
             None,
             Some(0),
             None,
-            None,
             true,
         )
         .unwrap();
@@ -13239,7 +12858,6 @@ fn round64_p2_10_serve_readiness_drift_and_p3_2_ephemeral_foreground_port() {
             &lock,
             None,
             Some(0),
-            None,
             None,
             true,
         )
@@ -13693,27 +13311,28 @@ fn round70_setup_delayed_pid_and_refreshed_serve_profile_switch() {
 }
 
 #[test]
-fn run_setup_resolves_and_preserves_configured_worker_profiles() {
+fn run_setup_reports_configured_worker_profiles_without_prompting() {
     let worker_cfg: crate::hub::agents::WorkerAgentsConfig = toml::from_str(
         r#"
-default_agent = "codex-fast"
-
 [[agents]]
 id = "codex-fast"
 name = "Codex Fast"
 command = "codex -m gpt-5.5"
+
+[[agents]]
+id = "pi"
+name = "Pi"
+command = "pi"
 "#,
     )
     .unwrap();
 
-    // 1. Explicit `--default-agent codex-fast` resolves profile and saves canonical `profile:codex-fast`.
     let env = FakeEnv::new();
-    *env.worker_agents_config.borrow_mut() = Some(worker_cfg.clone());
+    *env.worker_agents_config.borrow_mut() = Some(worker_cfg);
     let mut input = std::io::Cursor::new(Vec::<u8>::new());
     let mut output = Vec::new();
-    let outcome = run_setup(
+    let _outcome = run_setup(
         &SetupOptions {
-            default_agent: Some("codex-fast".into()),
             no_tailscale: true,
             yes: true,
             ..Default::default()
@@ -13727,25 +13346,13 @@ command = "codex -m gpt-5.5"
         },
     )
     .unwrap();
-    assert_eq!(outcome.config.default_agent, "profile:codex-fast");
-
-    // 2. Re-running `setup --yes` preserves saved `profile:codex-fast` instead of replacing with `agy`.
-    let mut input2 = std::io::Cursor::new(Vec::<u8>::new());
-    let mut output2 = Vec::new();
-    let outcome2 = run_setup(
-        &SetupOptions {
-            no_tailscale: true,
-            yes: true,
-            ..Default::default()
-        },
-        &env,
-        &mut input2,
-        &mut output2,
-        TerminalCaps {
-            stdin_tty: false,
-            stdout_tty: false,
-        },
-    )
-    .unwrap();
-    assert_eq!(outcome2.config.default_agent, "profile:codex-fast");
+    let text = String::from_utf8(output).unwrap();
+    assert!(
+        text.contains("Configured worker agents (priority order): codex-fast, pi"),
+        "expected configured profiles in priority order:\n{text}"
+    );
+    assert!(
+        text.contains("Worker agent: codex-fast"),
+        "expected first profile reported as primary worker agent:\n{text}"
+    );
 }
