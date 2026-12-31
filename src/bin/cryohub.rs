@@ -192,10 +192,31 @@ fn cmd_start(
         cryochamber::service::preflight_service_env()?;
     }
     let default_agent = match default_agent {
-        Some(raw) => Some(
-            cryochamber::hub::lifecycle::normalize_host_default_agent_command(&raw)
-                .context("Invalid --default-agent")?,
-        ),
+        Some(raw) => {
+            let resolved = cryochamber::hub::agents::WorkerAgentHub::new()
+                .resolve_input_spec(&raw)
+                .context("Invalid --default-agent")?;
+            if resolved.profile_id.is_some() {
+                let path_env = std::env::var_os("PATH");
+                let extra_bin = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+                cryochamber::hub::agents::validate_resolved_executable(
+                    &resolved,
+                    None,
+                    extra_bin.as_deref(),
+                    path_env.as_deref(),
+                )
+                .context("Invalid --default-agent")?;
+                Some(resolved.canonical_spec)
+            } else {
+                let normalized = cryochamber::hub::lifecycle::normalize_host_default_agent_command(
+                    &resolved.command,
+                )
+                .context("Invalid --default-agent")?;
+                Some(normalized)
+            }
+        }
         None => None,
     };
     let hub_lock = cryochamber::hub::config::acquire_hub_lock()?;

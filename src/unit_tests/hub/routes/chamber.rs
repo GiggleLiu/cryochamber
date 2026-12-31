@@ -854,6 +854,7 @@ async fn post_agent_keeps_the_provider_section_the_chamber_already_had() {
         agent: "/bin/sh -c true".to_string(),
         provider: Some(crate::config::ProviderConfig {
             name: "anthropic".to_string(),
+            model: None,
             env: std::collections::HashMap::from([(
                 "ANTHROPIC_API_KEY".to_string(),
                 "sk-test".to_string(),

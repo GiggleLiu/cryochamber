@@ -261,13 +261,13 @@ describe('ChamberSettingsSheet (⋯ — flat top-level static settings)', () => 
       client: makeHub(
         status({
           has_config: true,
-          config_agent: 'claude',
+          config_agent: 'codex',
           project_dirs: ['/home/user/repo'],
           log_tail: 'boot line one',
           instructions_content: '# standing',
           instructions_html: '<p>standing</p>',
           settings_rows: [
-            { key: 'agent', value: 'claude', kind: 'scalar' },
+            { key: 'agent', value: 'codex', kind: 'scalar' },
             { key: 'watch_dirs', value: '["messages/inbox"]', kind: 'scalar' },
             { key: 'provider', value: 'anthropic · env: ANTHROPIC_API_KEY', kind: 'section' },
           ],
@@ -275,7 +275,7 @@ describe('ChamberSettingsSheet (⋯ — flat top-level static settings)', () => 
       ),
     })
     renderSettingsSheet()
-    expect(await screen.findByRole('combobox', { name: 'Agent' })).toHaveValue('claude')
+    expect(await screen.findByRole('combobox', { name: 'Agent' })).toHaveValue('codex')
     expect(screen.getByText('/home/user/repo')).toBeInTheDocument()
     expect(screen.getByText('anthropic · env: ANTHROPIC_API_KEY')).toBeInTheDocument()
     expect(screen.queryByText('["messages/inbox"]')).toBeNull()
@@ -394,7 +394,7 @@ describe('app mode', () => {
       status({
         running: false,
         has_config: true,
-        config_agent: 'claude',
+        config_agent: 'codex',
         settings_rows: [{ key: 'watch_dirs', value: '["messages/inbox"]', kind: 'scalar' }],
       }),
     )

@@ -10,7 +10,7 @@
 
 ## 1. 安装并配置 Cryohub
 
-一行命令安装预编译二进制文件（支持 macOS 与 Linux，无需 Rust 或 Node.js，网页控制台已内嵌在 `cryohub` 中），先确认后台执行智能体 CLI（如 `pi`、`claude`、`codex`）已在 `PATH` 中，再运行交互式引导配置：
+一行命令安装预编译二进制文件（支持 macOS 与 Linux，无需 Rust 或 Node.js，网页控制台已内嵌在 `cryohub` 中），先确认后台执行智能体 CLI（如 `pi`、`codex` 或 `agy`）已在 `PATH` 中，再运行交互式引导配置：
 
 ```bash
 (set -o pipefail; curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -LsSf https://giggleliu.github.io/cryochamber/install.sh | sh) \
@@ -56,18 +56,17 @@ Cryochamber 由**两类协同智能体**分工配合：
 | 运行器 | 命令 | 说明 |
 | --- | --- | --- |
 | **Pi** *（默认）* | `pi` | `npm install -g @mariozechner/pi-coding-agent` |
-| **Claude Code** | `claude` | Anthropic CLI |
 | **Codex** | `codex` | OpenAI CLI |
 | **OpenCode** | `opencode` | OpenCode CLI |
 | **Kimi Code** | `kimi` | Moonshot CLI |
 | **Antigravity** | `agy` | Antigravity CLI |
 
-请在运行 `cryohub setup` **之前**确认所选命令在 `PATH` 中且无需交互式登录即可运行（例如 `which claude`、`which pi`）。Cryohub 在创建或启动休眠舱前会按系统服务的 `PATH` 校验命令是否存在；若之后才安装运行器或调整了 `PATH`，请重新运行 `cryohub setup`（或 `cryohub start`）更新服务环境。
+请在运行 `cryohub setup` **之前**确认所选命令在 `PATH` 中且无需交互式登录即可运行（例如 `which pi`、`which codex`）。Cryohub 在创建或启动休眠舱前会按系统服务的 `PATH` 校验命令是否存在；若之后才安装运行器或调整了 `PATH`，请重新运行 `cryohub setup`（或 `cryohub start`）更新服务环境。
 
-你可以通过 `cryohub setup`、控制台的 **Settings → Default agent**，或运行 `cryohub start --default-agent claude` 设置宿主机默认运行器，也可以为每个休眠舱单独指定。
+你可以通过 `cryohub setup`、控制台的 **Settings → Default agent**，或运行 `cryohub start --default-agent codex` 设置宿主机默认运行器，也可以为每个休眠舱单独指定。
 
-::: tip 环境变量与 API Key
-如果你的运行器通过环境变量读取模型 API Key，可以直接在 `cryohub` 服务环境中导出，或在控制台的 **+ 新建休眠舱 → Provider** 折叠区为单个休眠舱配置密钥（见 [配置参考](/zh/reference/configuration#provider)）。
+::: tip 命名智能体配置与 API Key
+你可以在 `~/.config/cryo/cryohub-agents.toml`（`0600` 权限）中定义可复用的命名后台执行智能体（自定义模型、参数及仅服务端可见的 API Key），控制台会自动在下拉列表中展示这些配置（见 [配置参考](/zh/reference/configuration#cryohub-agents-toml)）。未配置该文件时，Cryohub 会自动探测 `PATH` 中已安装的运行器，也支持在控制台的 **+ 新建休眠舱 → Provider** 折叠区为单个休眠舱配置密钥。
 :::
 
 ### 前台语音智能体（可选，语音房间与主动来电）
@@ -113,7 +112,7 @@ Cryochamber 由**两类协同智能体**分工配合：
 在任意目录下通过 `cryohub ch`（`cryohub chamber`）经由 `hub.sock` 创建并管理休眠舱：
 
 ```bash
-cryohub ch create my-chamber --attach ~/code/my-project --agent claude
+cryohub ch create my-chamber --attach ~/code/my-project --agent codex
 cryohub ch status my-chamber
 cryohub ch send my-chamber "开始检查夜间集群作业"
 ```

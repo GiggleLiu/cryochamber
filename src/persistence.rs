@@ -20,7 +20,7 @@ pub(crate) const MAX_CONFIG_FILE_BYTES: u64 = 1024 * 1024;
 /// Mandatory daemon transitions (`claim_due`, `complete_claimed`,
 /// `reschedule_claimed_after_crash`, `done`, `remove`) and all TODO readers
 /// validate regular-file non-blocking access without rejecting valid existing
-/// histories or boundary-crossing claim/retry transitions (CLAUDE.md invariant 3,
+/// histories or boundary-crossing claim/retry transitions (AGENTS.md invariant 3,
 /// Round 81 P1-3).
 pub(crate) const MAX_TODO_ADMIT_BYTES: u64 = 64 * 1024 * 1024;
 

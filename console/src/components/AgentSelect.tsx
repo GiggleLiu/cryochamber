@@ -1,19 +1,22 @@
-import { agentOptions } from '../api/agents'
+import { workerAgentSelectOptions } from '../api/agents'
+import type { WorkerAgentInfo } from '../api/types'
 
 /**
- * The runner dropdown, shared by the host-wide default in Settings and by one
- * chamber's own `cryo.toml` in its controls sheet. Both pick from the same
- * list, and both save on change — there is one field, so a separate Save
- * button would only add a state the operator can leave half-done.
+ * The runner dropdown, shared by the host-wide default in Settings, New
+ * Chamber, and one chamber's own settings. Uses server-advertised
+ * `worker_agents` profiles when provided (falling back to `AGENT_CHOICES` on
+ * older hubs), while preserving any custom saved command.
  */
 export function AgentSelect({
   label,
   value,
+  agents,
   disabled,
   onChange,
 }: {
   label: string
   value: string
+  agents?: WorkerAgentInfo[]
   disabled?: boolean
   onChange: (agent: string) => void
 }) {
@@ -28,9 +31,9 @@ export function AgentSelect({
         onChange={(event) => onChange(event.target.value)}
       >
         {value === '' && <option value="">—</option>}
-        {agentOptions(value).map((agent) => (
-          <option key={agent} value={agent}>
-            {agent}
+        {workerAgentSelectOptions(value, agents).map((opt) => (
+          <option key={opt.value} value={opt.value}>
+            {opt.label}
           </option>
         ))}
       </select>

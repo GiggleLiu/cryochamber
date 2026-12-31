@@ -277,6 +277,7 @@ fn messages_incremental_claim_extension_thread_guards_and_watermarks() {
     env.insert("ANTHROPIC_API_KEY".into(), "sk-secret-must-not-leak".into());
     spec.provider = Some(ProviderConfig {
         name: "anthropic".into(),
+        model: None,
         env,
     });
     let cid = db.create_chamber(&spec).unwrap().id;
@@ -1222,7 +1223,7 @@ fn v1_migrator_recovers_claimed_todos_concurrent_calls_unanswered_notices_and_pr
 
     fs::write(
         ext_repo.join("cryo.toml"),
-        "agent = \"claude\"\nwatch_dirs = [\"./messages/inbox\", \"data/in\"]\n",
+        "agent = \"codex\"\nwatch_dirs = [\"./messages/inbox\", \"data/in\"]\n",
     )
     .unwrap();
     fs::write(ext_repo.join("plan.md"), "# Ext Mission\n").unwrap();

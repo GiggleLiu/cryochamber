@@ -152,9 +152,17 @@ pub fn run_against_socket(sock: &Path, action: ChamberAction) -> Result<()> {
                 None => None,
             };
             let agent_cmd = agent.or_else(|| {
-                crate::hub::config::load_config()
+                let cfg_path = crate::hub::paths::hub_config_path();
+                let explicit =
+                    crate::hub::config::config_file_has_explicit_default_agent(&cfg_path);
+                let raw_default = crate::hub::config::load_config_at(&cfg_path)
                     .ok()
                     .map(|c| c.default_agent)
+                    .unwrap_or_else(crate::config::default_agent);
+                Some(
+                    crate::hub::agents::WorkerAgentHub::new()
+                        .effective_default_agent(&raw_default, explicit),
+                )
             });
             let resp = send_op(
                 sock,

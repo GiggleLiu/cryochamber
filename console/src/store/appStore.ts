@@ -11,6 +11,7 @@ import {
   type IncomingCall,
   type MissedCallSummary,
   type VoiceAgentInfo,
+  type WorkerAgentInfo,
 } from '../api/types'
 import {
   clearAllVoiceAgentPrefs,
@@ -107,6 +108,7 @@ const initialData = {
   capabilitiesByHub: {} as Record<string, HubCapabilities>,
   voiceEnabledByHub: {} as Record<string, boolean>,
   voiceAgentsByHub: {} as Record<string, VoiceAgentInfo[]>,
+  workerAgentsByHub: {} as Record<string, WorkerAgentInfo[]>,
   voiceAgentPrefByHub: {} as Record<string, string>,
   identityStatusByHub: {} as Record<string, HubIdentityStatus>,
   selfNameByHub: {} as Record<string, string>,
@@ -142,6 +144,7 @@ const initialData = {
   hubCapabilities: null as HubCapabilities | null,
   voiceEnabled: false,
   voiceAgents: [] as VoiceAgentInfo[],
+  workerAgents: [] as WorkerAgentInfo[],
   activeCallChamberId: null as string | null,
   activeCallRequestId: null as string | null,
   activeCallCallback: false,
@@ -344,6 +347,7 @@ export const useAppStore = create<AppState>()((set, get) => {
         capabilitiesByHub: {},
         voiceEnabledByHub: {},
         voiceAgentsByHub: {},
+        workerAgentsByHub: {},
         voiceAgentPrefByHub: Object.fromEntries(hubs.map((h) => [h.id, loadVoiceAgentPref(h.id)])),
         identityStatusByHub: Object.fromEntries(
           hubs.map((h) => [h.id, 'pending' as HubIdentityStatus]),
@@ -407,6 +411,14 @@ export const useAppStore = create<AppState>()((set, get) => {
                 Object.entries(state.voiceAgentsByHub).filter(([id]) => id !== hub.id),
               )
             : state.voiceAgentsByHub
+      const workerAgentsByHub =
+        identity?.workerAgents !== undefined
+          ? { ...state.workerAgentsByHub, [hub.id]: identity.workerAgents }
+          : identityChanged
+            ? Object.fromEntries(
+                Object.entries(state.workerAgentsByHub).filter(([id]) => id !== hub.id),
+              )
+            : state.workerAgentsByHub
       const voiceAgentPrefByHub =
         hub.id in state.voiceAgentPrefByHub
           ? state.voiceAgentPrefByHub
@@ -435,6 +447,7 @@ export const useAppStore = create<AppState>()((set, get) => {
         capabilitiesByHub,
         voiceEnabledByHub,
         voiceAgentsByHub,
+        workerAgentsByHub,
         voiceAgentPrefByHub,
         identityStatusByHub,
         selfNameByHub: { ...state.selfNameByHub, [hub.id]: hub.name },
@@ -484,6 +497,7 @@ export const useAppStore = create<AppState>()((set, get) => {
       const capabilitiesByHub = { ...state.capabilitiesByHub }
       const voiceEnabledByHub = { ...state.voiceEnabledByHub }
       const voiceAgentsByHub = { ...state.voiceAgentsByHub }
+      const workerAgentsByHub = { ...state.workerAgentsByHub }
       const voiceAgentPrefByHub = { ...state.voiceAgentPrefByHub }
       const identityStatusByHub = { ...state.identityStatusByHub }
       const selfNameByHub = { ...state.selfNameByHub }
@@ -494,6 +508,7 @@ export const useAppStore = create<AppState>()((set, get) => {
       delete capabilitiesByHub[hubId]
       delete voiceEnabledByHub[hubId]
       delete voiceAgentsByHub[hubId]
+      delete workerAgentsByHub[hubId]
       delete voiceAgentPrefByHub[hubId]
       clearVoiceAgentPref(hubId)
       delete identityStatusByHub[hubId]
@@ -544,6 +559,7 @@ export const useAppStore = create<AppState>()((set, get) => {
         capabilitiesByHub,
         voiceEnabledByHub,
         voiceAgentsByHub,
+        workerAgentsByHub,
         voiceAgentPrefByHub,
         identityStatusByHub,
         selfNameByHub,
@@ -603,6 +619,10 @@ export const useAppStore = create<AppState>()((set, get) => {
             who.voiceAgents === undefined
               ? state.voiceAgentsByHub
               : { ...state.voiceAgentsByHub, [hubId]: who.voiceAgents },
+          workerAgentsByHub:
+            who.workerAgents === undefined
+              ? state.workerAgentsByHub
+              : { ...state.workerAgentsByHub, [hubId]: who.workerAgents },
           identityStatusByHub: { ...state.identityStatusByHub, [hubId]: 'synced' },
           selfNameByHub:
             who.name === undefined
@@ -1401,6 +1421,15 @@ export const useAppStore = create<AppState>()((set, get) => {
     setHubCapabilities: (caps) => set({ hubCapabilities: caps }),
     setVoiceEnabled: (enabled) => set({ voiceEnabled: enabled }),
     setVoiceAgents: (agents) => set({ voiceAgents: agents }),
+    setWorkerAgents: (agents, hubId) => {
+      if (hubId && hubId !== '') {
+        set((state) => ({
+          workerAgentsByHub: { ...state.workerAgentsByHub, [hubId]: agents },
+        }))
+      } else {
+        set({ workerAgents: agents })
+      }
+    },
     setVoiceAgentPref: (hubId, agentId) => {
       const trimmed = agentId.trim()
       saveVoiceAgentPref(hubId, trimmed)
@@ -1613,6 +1642,22 @@ export function voiceAgentsFor(
 
 export function useVoiceAgents(scope?: string): VoiceAgentInfo[] {
   return useAppStore((s) => voiceAgentsFor(s, scope))
+}
+
+const EMPTY_WORKER_AGENTS: WorkerAgentInfo[] = []
+
+export function workerAgentsFor(
+  s: Pick<AppState, 'workerAgents' | 'workerAgentsByHub'>,
+  scope?: string,
+): WorkerAgentInfo[] {
+  if (scope === undefined) return s.workerAgents
+  const hubId = splitChamberKey(scope).hubId
+  if (hubId !== '') return s.workerAgentsByHub[hubId] ?? EMPTY_WORKER_AGENTS
+  return s.workerAgents
+}
+
+export function useWorkerAgents(scope?: string): WorkerAgentInfo[] {
+  return useAppStore((s) => workerAgentsFor(s, scope))
 }
 
 export function voiceAgentPrefFor(

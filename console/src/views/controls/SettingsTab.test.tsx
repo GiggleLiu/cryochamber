@@ -98,7 +98,7 @@ test('the dropdown offers the saved runner even when it is a hand-written comman
   expect(select).toHaveValue('pi --thinking high')
   expect(
     Array.from(select.querySelectorAll('option')).map((o) => o.value),
-  ).toEqual(['pi --thinking high', 'pi', 'agy', 'opencode', 'claude', 'codex', 'kimi'])
+  ).toEqual(['pi --thinking high', 'pi', 'agy', 'opencode', 'codex', 'kimi'])
 })
 
 test('choosing a runner writes it to this chamber and refetches the status', async () => {
@@ -106,23 +106,23 @@ test('choosing a runner writes it to this chamber and refetches the status', asy
   const onAgentChanged = vi.fn()
   renderTab({ has_config: true, agent: 'opencode', config_agent: 'opencode' }, onAgentChanged)
 
-  await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Agent' }), 'claude')
+  await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Agent' }), 'agy')
 
-  expect(client.setChamberAgent).toHaveBeenCalledWith('cham-a', 'claude')
+  expect(client.setChamberAgent).toHaveBeenCalledWith('cham-a', 'agy')
   await waitFor(() => expect(onAgentChanged).toHaveBeenCalled())
-  expect(screen.getByRole('combobox', { name: 'Agent' })).toHaveValue('claude')
+  expect(screen.getByRole('combobox', { name: 'Agent' })).toHaveValue('agy')
 })
 
 test('a running chamber is told the change needs a restart', async () => {
   const client = ownerHub()
   vi.mocked(client.setChamberAgent).mockResolvedValue({
-    agent: 'claude',
+    agent: 'agy',
     restart_required: true,
     override_active: false,
   })
   renderTab({ has_config: true, agent: 'opencode', running: true })
 
-  await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Agent' }), 'claude')
+  await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Agent' }), 'agy')
 
   expect(await screen.findByRole('status')).toHaveTextContent('Restart this chamber')
 })
@@ -134,7 +134,7 @@ test('a refused change shows the hub reason and restores the runner in force', a
   )
   renderTab({ has_config: true, agent: 'opencode' })
 
-  await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Agent' }), 'claude')
+  await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Agent' }), 'agy')
 
   expect(await screen.findByRole('alert')).toHaveTextContent('invalid agent command')
   expect(screen.getByRole('combobox', { name: 'Agent' })).toHaveValue('opencode')
@@ -143,7 +143,7 @@ test('a refused change shows the hub reason and restores the runner in force', a
 test('a CLI --agent override is named, because a restart will not shake it off', async () => {
   const client = ownerHub()
   vi.mocked(client.setChamberAgent).mockResolvedValue({
-    agent: 'claude',
+    agent: 'agy',
     restart_required: true,
     override_active: true,
   })
@@ -153,7 +153,7 @@ test('a CLI --agent override is named, because a restart will not shake it off',
 
   const select = screen.getByRole('combobox', { name: 'Agent' })
   expect(select).toHaveValue('opencode')
-  await userEvent.selectOptions(select, 'claude')
+  await userEvent.selectOptions(select, 'agy')
 
   const hint = await screen.findByRole('status')
   expect(hint).toHaveTextContent('cryo start --agent codex')
@@ -189,4 +189,26 @@ test('re-picking the runner already in force asks the hub for nothing', async ()
   await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Agent' }), 'opencode')
 
   expect(client.setChamberAgent).not.toHaveBeenCalled()
+})
+
+test('configured worker profiles render display names, keep custom commands, and submit profile ids', async () => {
+  const client = ownerHub()
+  useAppStore.setState({
+    workerAgents: [
+      { id: 'profile:codex-fast', name: 'Codex (GPT-5.5)', runner: 'codex', default: true, configured: true },
+      { id: 'profile:pi-deep', name: 'Pi Deep', runner: 'pi', default: false, configured: true },
+    ],
+  })
+  try {
+    renderTab({ has_config: true, agent: 'pi --thinking high', config_agent: 'pi --thinking high' })
+    const select = screen.getByRole('combobox', { name: 'Agent' })
+    expect(select).toHaveValue('pi --thinking high')
+    expect(screen.getByRole('option', { name: 'Codex (GPT-5.5)' })).toHaveValue('profile:codex-fast')
+    expect(screen.getByRole('option', { name: 'Pi Deep' })).toHaveValue('profile:pi-deep')
+
+    await userEvent.selectOptions(select, 'profile:codex-fast')
+    expect(client.setChamberAgent).toHaveBeenCalledWith('cham-a', 'profile:codex-fast')
+  } finally {
+    useAppStore.setState({ workerAgents: [] })
+  }
 })

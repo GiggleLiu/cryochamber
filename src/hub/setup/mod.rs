@@ -74,7 +74,7 @@ use tty::{prompt_line, prompt_yes_no};
 
 /// Built-in worker agent runners probed on `PATH` during `cryohub setup`.
 /// Mirrors `src/agent.rs` (`resolve_agent`) and `console/src/api/agents.ts`.
-pub const KNOWN_AGENT_RUNNERS: &[&str] = &["pi", "claude", "codex", "opencode", "kimi", "agy"];
+pub const KNOWN_AGENT_RUNNERS: &[&str] = &["pi", "codex", "opencode", "kimi", "agy"];
 
 /// Options for [`run_setup`], parsed from `cryohub setup` CLI flags.
 #[derive(Debug, Clone, Default)]
@@ -121,33 +121,91 @@ pub(crate) fn normalize_setup_agent_command_with(
     crate::hub::lifecycle::normalize_host_default_agent_command_with(raw, extra_bin_dir, path_env)
 }
 
+fn resolve_setup_agent_choice(
+    raw: &str,
+    persisted: bool,
+    worker_cfg: Option<&crate::hub::agents::WorkerAgentsConfig>,
+    worker_cfg_err: Option<&str>,
+    env: &dyn SetupEnv,
+) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("agent command is empty");
+    }
+    if let Some(id_part) = crate::hub::agents::parse_profile_spec(trimmed) {
+        if let Some(err) = worker_cfg_err {
+            bail!("{err}");
+        }
+        let id_trimmed = id_part.trim();
+        let Some(profile) = worker_cfg.and_then(|c| c.find_profile(id_trimmed)) else {
+            bail!("worker agent profile '{id_trimmed}' is not defined in cryohub-agents.toml");
+        };
+        env.validate_profile_agent(profile.command.trim())?;
+        return Ok(crate::hub::agents::format_profile_spec(&profile.id));
+    }
+    if !persisted {
+        if let Some(profile) = worker_cfg.and_then(|c| c.find_profile(trimmed)) {
+            env.validate_profile_agent(profile.command.trim())?;
+            return Ok(crate::hub::agents::format_profile_spec(&profile.id));
+        }
+    }
+    let normalized = env.normalize_agent_command(trimmed)?;
+    env.validate_agent(&normalized)?;
+    Ok(normalized)
+}
+
 /// Outcome of the interactive worker-agent prompt: `(agent_cmd, explicitly_chosen)`.
+#[allow(clippy::too_many_arguments)]
 fn choose_default_agent(
     opts: &SetupOptions,
     current_agent: &str,
+    has_explicit_default: bool,
     installed: &[String],
     env: &dyn SetupEnv,
     input: &mut dyn BufRead,
     output: &mut dyn Write,
     interactive: bool,
 ) -> Result<(String, bool)> {
+    let (worker_cfg, worker_cfg_err) = match env.load_worker_agents_config() {
+        Ok(cfg) => (cfg, None),
+        Err(err) => (None, Some(format!("{err:#}"))),
+    };
+
     if let Some(explicit) = opts.default_agent.as_deref() {
-        let normalized = env
-            .normalize_agent_command(explicit)
-            .context("Invalid --default-agent")?;
-        env.validate_agent(&normalized)
-            .context("Invalid --default-agent")?;
-        return Ok((normalized, true));
+        let resolved = resolve_setup_agent_choice(
+            explicit,
+            false,
+            worker_cfg.as_ref(),
+            worker_cfg_err.as_deref(),
+            env,
+        )
+        .context("Invalid --default-agent")?;
+        return Ok((resolved, true));
     }
 
-    let current_ok = env.validate_agent(current_agent).is_ok();
-    let recommended = if current_ok {
-        let normalized = env
-            .normalize_agent_command(current_agent)
-            .context("Failed to normalize configured default worker agent")?;
-        env.validate_agent(&normalized)
-            .context("Normalized default worker agent failed validation")?;
-        normalized
+    let recommended_from_catalog = if !has_explicit_default {
+        worker_cfg
+            .as_ref()
+            .and_then(|cfg| cfg.default_profile_id().and_then(|id| cfg.find_profile(id)))
+            .and_then(|profile| {
+                env.validate_profile_agent(profile.command.trim())
+                    .ok()
+                    .map(|()| crate::hub::agents::format_profile_spec(&profile.id))
+            })
+    } else {
+        None
+    };
+
+    let recommended = if let Some(profile_spec) = recommended_from_catalog {
+        profile_spec
+    } else if let Ok(validated_current) = resolve_setup_agent_choice(
+        current_agent,
+        true,
+        worker_cfg.as_ref(),
+        worker_cfg_err.as_deref(),
+        env,
+    ) {
+        validated_current
     } else if let Some(first) = installed.first() {
         let normalized = env
             .normalize_agent_command(first)
@@ -159,7 +217,7 @@ fn choose_default_agent(
         current_agent.to_string()
     };
 
-    if installed.is_empty() {
+    if installed.is_empty() && worker_cfg.as_ref().is_none_or(|c| c.agents.is_empty()) {
         writeln!(
             output,
             "No built-in worker agent ({}) found on PATH yet.",
@@ -177,7 +235,9 @@ fn choose_default_agent(
             "Enter a custom worker agent command (or pass `--default-agent <cmd>`), or press Enter to keep `{recommended}`."
         )?;
     } else {
-        writeln!(output, "Detected worker agents: {}", installed.join(", "))?;
+        if !installed.is_empty() {
+            writeln!(output, "Detected worker agents: {}", installed.join(", "))?;
+        }
         if !interactive {
             return Ok((recommended, false));
         }
@@ -195,11 +255,14 @@ fn choose_default_agent(
         if choice.is_empty() {
             return Ok((recommended, false));
         }
-        match env.normalize_agent_command(&choice).and_then(|normalized| {
-            env.validate_agent(&normalized)?;
-            Ok(normalized)
-        }) {
-            Ok(normalized) => return Ok((normalized, true)),
+        match resolve_setup_agent_choice(
+            &choice,
+            false,
+            worker_cfg.as_ref(),
+            worker_cfg_err.as_deref(),
+            env,
+        ) {
+            Ok(resolved) => return Ok((resolved, true)),
             Err(e) => {
                 writeln!(
                     output,
@@ -1804,10 +1867,17 @@ pub fn run_setup(
 
     // 1. Worker agent detection & selection.
     writeln!(output, "1. Worker agent (runs inside each chamber)")?;
+    let has_explicit_default = env
+        .read_config_bytes()
+        .ok()
+        .flatten()
+        .is_some_and(|b| crate::hub::config::config_bytes_have_explicit_default_agent(&b))
+        || initial_config.default_agent.trim() != crate::config::DEFAULT_AGENT;
     let installed_agents = detect_installed_agents_with(|cmd| env.validate_agent(cmd).is_ok());
     let (chosen_agent, agent_explicitly_set) = choose_default_agent(
         opts,
         &initial_config.default_agent,
+        has_explicit_default,
         &installed_agents,
         env,
         input,

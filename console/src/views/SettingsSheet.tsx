@@ -1,6 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { HubRouter } from '../api/hubRouter'
 import { AgentSelect } from '../components/AgentSelect'
+import { parseWorkerAgents } from '../api/agents'
+import type { WorkerAgentInfo } from '../api/types'
 import { useAppStore } from '../store/appStore'
 import { useOwnerHub } from '../hooks/useOwnerHub'
 import type { HubAccount } from '../store/hubs'
@@ -117,6 +119,10 @@ export function SettingsSheet() {
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen)
   const voiceAgents = useAppStore((s) => s.voiceAgents)
   const voiceAgentsByHub = useAppStore((s) => s.voiceAgentsByHub)
+  const workerAgentsStore = useAppStore((s) =>
+    ownerHubId !== '' ? s.workerAgentsByHub[ownerHubId] : s.workerAgents,
+  )
+  const setWorkerAgents = useAppStore((s) => s.setWorkerAgents)
   const voiceAgentPrefByHub = useAppStore((s) => s.voiceAgentPrefByHub)
   const setVoiceAgentPref = useAppStore((s) => s.setVoiceAgentPref)
   const logout = useAppStore((s) => s.logout)
@@ -124,6 +130,8 @@ export function SettingsSheet() {
   const [refreshing, setRefreshing] = useState(false)
   const [refreshError, setRefreshError] = useState<UiMessage | null>(null)
   const [defaultAgent, setDefaultAgent] = useState('')
+  const [loadedWorkerAgents, setLoadedWorkerAgents] = useState<WorkerAgentInfo[] | null>(null)
+  const [workerCatalogError, setWorkerCatalogError] = useState<string | null>(null)
   const [agentBusy, setAgentBusy] = useState(false)
   const [agentError, setAgentError] = useState<UiMessage | null>(null)
   const [copyNote, setCopyNote] = useState<UiMessage | null>(null)
@@ -151,12 +159,29 @@ export function SettingsSheet() {
     // blank until this one speaks, rather than showing another host's runner —
     // and the last hub's load failure is not this hub's failure either.
     setDefaultAgent('')
+    setLoadedWorkerAgents(null)
+    setWorkerCatalogError(null)
     setAgentError(null)
     let cancelled = false
     void ownerHub.hostConfig().then(
       (config) => {
         if (cancelled || useAppStore.getState().client !== client) return
         setDefaultAgent(typeof config.default_agent === 'string' ? config.default_agent : '')
+        const catalogErr =
+          typeof config.worker_agents_error === 'string' && config.worker_agents_error.trim()
+            ? config.worker_agents_error.trim()
+            : null
+        setWorkerCatalogError(catalogErr)
+        if (catalogErr) {
+          setLoadedWorkerAgents([])
+          setWorkerAgents([], ownerHubId)
+          return
+        }
+        const parsed = parseWorkerAgents(config.worker_agents)
+        if (parsed.length > 0) {
+          setLoadedWorkerAgents(parsed)
+          setWorkerAgents(parsed, ownerHubId)
+        }
       },
       (error) => {
         if (cancelled || useAppStore.getState().client !== client || isUnauthorized(error)) return
@@ -166,7 +191,7 @@ export function SettingsSheet() {
     return () => {
       cancelled = true
     }
-  }, [ownerHub, isOwner, client])
+  }, [ownerHub, ownerHubId, isOwner, client, setWorkerAgents])
 
   const showCallsSection = !app || supportsNativeBgRing()
 
@@ -278,6 +303,11 @@ export function SettingsSheet() {
       const config = await hub.updateHostConfig(next)
       if (stale(hubId)) return
       setDefaultAgent(config.default_agent)
+      const parsed = parseWorkerAgents(config.worker_agents)
+      if (parsed.length > 0) {
+        setLoadedWorkerAgents(parsed)
+        setWorkerAgents(parsed, hubId)
+      }
     } catch (error) {
       if (stale(hubId)) return
       setDefaultAgent(previous)
@@ -607,15 +637,20 @@ export function SettingsSheet() {
             <AgentSelect
               label={t('settings.defaultAgent')}
               value={defaultAgent}
+              agents={workerCatalogError ? [] : (loadedWorkerAgents ?? workerAgentsStore)}
               disabled={agentBusy}
               onChange={chooseDefaultAgent}
             />
           </div>
-          {agentError && (
+          {agentError ? (
             <p className="group-hint" role="alert">
               {renderUiMessage(agentError, locale)}
             </p>
-          )}
+          ) : workerCatalogError ? (
+            <p className="group-hint" role="alert">
+              {workerCatalogError}
+            </p>
+          ) : null}
 
           {showCallsSection && (
             <>

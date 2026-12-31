@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { isV2ChamberStatus, type ChamberStatus } from '../../api/hubClient'
 import { AgentSelect } from '../../components/AgentSelect'
-import { useAppStore } from '../../store/appStore'
+import { useAppStore, useWorkerAgents } from '../../store/appStore'
 import { isUnauthorized } from '../../api/types'
 import { renderUiMessage, useI18n, type UiMessage } from '../../lib/i18n'
 
@@ -38,6 +38,7 @@ export function SettingsTab({
 }) {
   const { locale, t } = useI18n()
   const client = useAppStore((s) => s.client)
+  const workerAgents = useWorkerAgents(chamberId)
   // What `cryo.toml` says, which is what this dropdown writes back — never
   // `status.agent`, which is the CLI override when one is in force.
   const [agent, setAgent] = useState(status.config_agent)
@@ -115,6 +116,7 @@ export function SettingsTab({
         <AgentSelect
           label={t('chamberSettings.agent')}
           value={agent}
+          agents={workerAgents}
           disabled={!client || busy}
           onChange={chooseAgent}
         />

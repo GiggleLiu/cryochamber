@@ -323,7 +323,13 @@ pub trait SetupEnv {
         crate::hub::auth::rollback_token_mutation(receipt)
     }
     fn validate_agent(&self, cmd: &str) -> Result<()>;
+    fn validate_profile_agent(&self, cmd: &str) -> Result<()> {
+        self.validate_agent(cmd)
+    }
     fn normalize_agent_command(&self, raw: &str) -> Result<String>;
+    fn load_worker_agents_config(&self) -> Result<Option<crate::hub::agents::WorkerAgentsConfig>> {
+        Ok(None)
+    }
     /// Capture the exact existing OS service definition and runtime state
     /// (`Ok(None)` if no service is installed) so rollback can restore the
     /// original binary, environment, permissions, enablement, and active state.
@@ -469,6 +475,16 @@ impl RealSetupEnv {
                 dir.join("cryohub-voice.toml")
             } else {
                 crate::hub::paths::hub_voice_config_path()
+            }
+        })
+    }
+
+    fn active_agents_config_path(&self) -> PathBuf {
+        ACTIVE_SETUP_PINNED_CFG_DIR.with(|cell| {
+            if let Some(ref dir) = *cell.borrow() {
+                dir.join("cryohub-agents.toml")
+            } else {
+                crate::hub::paths::hub_agents_config_path()
             }
         })
     }
@@ -797,8 +813,28 @@ impl SetupEnv for RealSetupEnv {
         crate::hub::lifecycle::validate_agent_command(cmd)
     }
 
+    fn validate_profile_agent(&self, cmd: &str) -> Result<()> {
+        let extra = crate::hub::lifecycle::cryo_bin_dir();
+        let path_env = std::env::var_os("PATH");
+        let exec = crate::lifecycle::resolve_agent_executable_in_path(
+            cmd,
+            extra.as_deref(),
+            path_env.as_deref(),
+        )?;
+        if exec.cwd_dependent {
+            bail!(
+                "worker agent profile command '{cmd}' resolves via a relative PATH or working directory; use an absolute path in cryohub-agents.toml"
+            );
+        }
+        Ok(())
+    }
+
     fn normalize_agent_command(&self, raw: &str) -> Result<String> {
         crate::hub::lifecycle::normalize_host_default_agent_command(raw)
+    }
+
+    fn load_worker_agents_config(&self) -> Result<Option<crate::hub::agents::WorkerAgentsConfig>> {
+        crate::hub::agents::load_worker_agents_config_at(&self.active_agents_config_path())
     }
 
     fn snapshot_service(&self) -> Result<Option<crate::service::ServiceSnapshot>> {

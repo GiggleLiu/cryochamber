@@ -18,8 +18,11 @@ pub fn default_watch_dirs() -> Vec<PathBuf> {
 /// A named provider profile with environment variables to inject.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderConfig {
-    /// Display name for logging (e.g. "anthropic", "openai")
+    /// Display name for logging (e.g. "openai", "openrouter")
     pub name: String,
+    /// Optional model override for runners that accept `--model` (e.g. `pi`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// Environment variables to set when spawning the agent
     #[serde(default)]
     pub env: HashMap<String, String>,
@@ -27,7 +30,7 @@ pub struct ProviderConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CryoConfig {
-    /// Agent command (e.g. "opencode", "claude", "codex", "pi", "kimi")
+    /// Agent command (e.g. "opencode", "codex", "pi", "kimi", "agy")
     #[serde(default = "default_agent")]
     pub agent: String,
 

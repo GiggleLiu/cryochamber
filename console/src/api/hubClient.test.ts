@@ -169,12 +169,12 @@ test('setChamberAgent posts to the chamber agent route and fills in absent flags
   const calls: Array<[string, RequestInit | undefined]> = []
   const fetchFn = mockFetch((url, init) => {
     calls.push([String(url), init])
-    return { agent: 'claude', restart_required: true, override_active: true }
+    return { agent: 'codex', restart_required: true, override_active: true }
   })
   const client = new HubClient({ ...OPTS, fetch: fetchFn })
 
-  await expect(client.setChamberAgent('cham a/b', 'claude')).resolves.toEqual({
-    agent: 'claude',
+  await expect(client.setChamberAgent('cham a/b', 'codex')).resolves.toEqual({
+    agent: 'codex',
     restart_required: true,
     override_active: true,
   })
@@ -182,7 +182,7 @@ test('setChamberAgent posts to the chamber agent route and fills in absent flags
   // different route.
   expect(calls[0][0]).toBe('/api/chambers/cham%20a%2Fb/agent')
   expect(calls[0][1]?.method).toBe('POST')
-  expect(calls[0][1]?.body).toBe(JSON.stringify({ agent: 'claude' }))
+  expect(calls[0][1]?.body).toBe(JSON.stringify({ agent: 'codex' }))
 
   // A hub that answers with nothing to say means "no, and no": the caller must
   // never read an absent flag as a warning it then shows the operator.

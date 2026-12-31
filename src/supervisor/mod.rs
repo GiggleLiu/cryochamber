@@ -175,6 +175,37 @@ impl Supervisor {
         &self.session_tokens
     }
 
+    pub fn worker_agents(&self) -> &Arc<crate::hub::agents::WorkerAgentHub> {
+        &self.config.worker_agents
+    }
+
+    pub fn validate_persisted_worker_agent_in_dir(&self, dir: &Path, saved: &str) -> Result<()> {
+        let resolved = self.config.worker_agents.resolve_persisted_spec(saved)?;
+        let path_env = std::env::var_os("PATH");
+        crate::hub::agents::validate_resolved_executable(
+            &resolved,
+            Some(dir),
+            self.effective_extra_bin_dir(),
+            path_env.as_deref(),
+        )
+    }
+
+    pub fn resolve_and_validate_input_worker_agent_in_dir(
+        &self,
+        dir: &Path,
+        input: &str,
+    ) -> Result<crate::hub::agents::ResolvedWorkerAgent> {
+        let resolved = self.config.worker_agents.resolve_input_spec(input)?;
+        let path_env = std::env::var_os("PATH");
+        crate::hub::agents::validate_resolved_executable(
+            &resolved,
+            Some(dir),
+            self.effective_extra_bin_dir(),
+            path_env.as_deref(),
+        )?;
+        Ok(resolved)
+    }
+
     fn ensure_not_shutting_down(&self) -> Result<()> {
         if self.shutting_down.load(Ordering::Acquire) {
             bail!("cryohub is shutting down");
@@ -193,7 +224,7 @@ impl Supervisor {
         )
     }
 
-    fn effective_extra_bin_dir(&self) -> Option<&Path> {
+    pub(crate) fn effective_extra_bin_dir(&self) -> Option<&Path> {
         self.config
             .extra_bin_dir
             .as_deref()
@@ -365,10 +396,28 @@ impl Supervisor {
     ) -> Result<ChamberRecord> {
         self.ensure_not_shutting_down()?;
         validate_slug(&input.slug).map_err(anyhow::Error::new)?;
-        let agent_cmd = input.agent_cmd.unwrap_or_else(|| DEFAULT_AGENT.to_string());
+        let resolved = match input.agent_cmd.as_deref() {
+            Some(raw) => self.config.worker_agents.resolve_input_spec(raw)?,
+            None => {
+                let default_spec = self
+                    .config
+                    .worker_agents
+                    .effective_default_agent(DEFAULT_AGENT, false);
+                self.config
+                    .worker_agents
+                    .resolve_persisted_spec(&default_spec)?
+            }
+        };
+        let agent_cmd = resolved.canonical_spec.clone();
 
         // Preflight runner executable BEFORE creating any directories (P2-15).
-        crate::lifecycle::validate_agent_command(&agent_cmd, self.effective_extra_bin_dir())?;
+        let path_env = std::env::var_os("PATH");
+        crate::hub::agents::validate_resolved_executable(
+            &resolved,
+            None,
+            self.effective_extra_bin_dir(),
+            path_env.as_deref(),
+        )?;
 
         for dir in &input.project_dirs {
             if !dir.is_absolute() {
@@ -500,11 +549,7 @@ impl Supervisor {
         self.ensure_not_shutting_down()?;
 
         let chamber = self.resolve_chamber(&initial.id).await?;
-        crate::lifecycle::validate_agent_command_in_dir(
-            &chamber.dir_path,
-            &chamber.agent_cmd,
-            self.effective_extra_bin_dir(),
-        )?;
+        self.validate_persisted_worker_agent_in_dir(&chamber.dir_path, &chamber.agent_cmd)?;
 
         let cid = chamber.id.clone();
         let updated = self
@@ -559,11 +604,7 @@ impl Supervisor {
         self.ensure_not_shutting_down()?;
 
         let chamber = self.resolve_chamber(&initial.id).await?;
-        crate::lifecycle::validate_agent_command_in_dir(
-            &chamber.dir_path,
-            &chamber.agent_cmd,
-            self.effective_extra_bin_dir(),
-        )?;
+        self.validate_persisted_worker_agent_in_dir(&chamber.dir_path, &chamber.agent_cmd)?;
 
         self.stop_chamber_task_locked(&chamber.id).await;
 

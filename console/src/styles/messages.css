@@ -47,7 +47,7 @@
 .msg-row.msg-has-next { margin-bottom: 6px; }
 .msg-row.msg-grouped { margin-top: 0; }
 
-/* Doubao / ChatGPT / Claude document-first layout for Agent & Collaborator
+/* Document-first layout for Agent & Collaborator
    turns: compact header row sits ABOVE open prose directly on --canvas so
    math, code, and tables get 100% width with zero card-in-card static. */
 .msg-other {

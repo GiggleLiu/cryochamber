@@ -9,7 +9,7 @@ fn test_event_log_full_cycle() {
     let log_path = dir.path().join("cryo.log");
 
     // Session 1
-    let mut logger = EventLogger::begin(&log_path, 1, "Start review", "claude -p", &[]).unwrap();
+    let mut logger = EventLogger::begin(&log_path, 1, "Start review", "pi -p", &[]).unwrap();
     logger.log_event("agent started (pid 1234)").unwrap();
     logger.log_event("note: \"Reviewed PRs\"").unwrap();
     logger
@@ -20,7 +20,7 @@ fn test_event_log_full_cycle() {
     assert_eq!(session_count(&log_path).unwrap(), 1);
 
     // Session 2
-    let mut logger2 = EventLogger::begin(&log_path, 2, "Follow up", "claude -p", &[]).unwrap();
+    let mut logger2 = EventLogger::begin(&log_path, 2, "Follow up", "pi -p", &[]).unwrap();
     logger2.log_event("agent started (pid 5678)").unwrap();
     logger2.log_event("hibernate: complete, exit=0").unwrap();
     logger2.finish("agent exited (code 0)").unwrap();

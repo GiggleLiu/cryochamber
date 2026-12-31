@@ -4,7 +4,8 @@ import { HubRouter } from '../api/hubRouter'
 import { useAppStore } from '../store/appStore'
 import { useOwnerHub } from '../hooks/useOwnerHub'
 import { chamberKey } from '../lib/hubKeys'
-import { isUnauthorized } from '../api/types'
+import { isUnauthorized, type WorkerAgentInfo } from '../api/types'
+import { parseWorkerAgents } from '../api/agents'
 import { AgentSelect } from '../components/AgentSelect'
 import { Sheet } from '../components/Sheet'
 import { NoticeBanner } from '../components/NoticeBanner'
@@ -105,9 +106,15 @@ export function NewChamberSheet({
   const client = useAppStore((s) => s.client)
   const navigate = useAppStore((s) => s.navigate)
   const { ownedHubs, ownerHubId, ownerHub, chooseHub } = useOwnerHub(initialHubId)
+  const storeWorkerAgents = useAppStore((s) =>
+    ownerHubId !== '' ? s.workerAgentsByHub[ownerHubId] : s.workerAgents,
+  )
+  const setWorkerAgents = useAppStore((s) => s.setWorkerAgents)
   const [gitUrl, setGitUrl] = useState('')
   const [name, setName] = useState('')
   const [agent, setAgent] = useState('')
+  const [loadedWorkerAgents, setLoadedWorkerAgents] = useState<WorkerAgentInfo[] | null>(null)
+  const [workerCatalogError, setWorkerCatalogError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<UiMessage | null>(null)
   const lastAutoNameRef = useRef('')
@@ -119,14 +126,33 @@ export function NewChamberSheet({
     let cancelled = false
     userPickedAgentRef.current = false
     setAgent('')
+    setLoadedWorkerAgents(null)
+    setWorkerCatalogError(null)
     if (typeof hub.hostConfig !== 'function') return
     void hub
       .hostConfig()
       .then((cfg) => {
-        if (cancelled || userPickedAgentRef.current || useAppStore.getState().client !== client) {
+        if (cancelled || useAppStore.getState().client !== client) {
           return
         }
-        if (typeof cfg.default_agent === 'string') setAgent(cfg.default_agent)
+        const catalogErr =
+          typeof cfg.worker_agents_error === 'string' && cfg.worker_agents_error.trim()
+            ? cfg.worker_agents_error.trim()
+            : null
+        setWorkerCatalogError(catalogErr)
+        if (catalogErr) {
+          setLoadedWorkerAgents([])
+          setWorkerAgents([], ownerHubId)
+        } else {
+          const parsed = parseWorkerAgents(cfg.worker_agents)
+          if (parsed.length > 0) {
+            setLoadedWorkerAgents(parsed)
+            setWorkerAgents(parsed, ownerHubId)
+          }
+        }
+        if (!userPickedAgentRef.current && typeof cfg.default_agent === 'string') {
+          setAgent(cfg.default_agent)
+        }
       })
       .catch(() => {
         // Optional hint: if hostConfig fails or is absent on an older hub, the
@@ -135,7 +161,7 @@ export function NewChamberSheet({
     return () => {
       cancelled = true
     }
-  }, [hub, client])
+  }, [hub, ownerHubId, client, setWorkerAgents])
 
   // Dismissing mid-request would drop the outcome on the floor: a failure's
   // message would land on an unmounted sheet, and a success would still
@@ -244,6 +270,7 @@ export function NewChamberSheet({
         <AgentSelect
           label={t('newChamber.agent')}
           value={agent}
+          agents={workerCatalogError ? [] : (loadedWorkerAgents ?? storeWorkerAgents)}
           disabled={busy}
           onChange={(next) => {
             userPickedAgentRef.current = true
@@ -251,6 +278,11 @@ export function NewChamberSheet({
           }}
         />
       </div>
+      {workerCatalogError && (
+        <p className="group-hint" role="alert">
+          {workerCatalogError}
+        </p>
+      )}
       <p className="group-hint">{t('newChamber.gitHint')}</p>
 
       <div className="sheet-action">

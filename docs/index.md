@@ -25,7 +25,7 @@ features:
   - title: Onboard a collaborator in 10 minutes
     details: Send a Collaborator link so a teammate can talk through the repo, see shared chat and TODOs, and queue tasks for the coding agent right away.
   - title: Hibernating coding agent
-    details: Your worker agent (Pi, Claude, Codex, OpenCode, Kimi Code, or Antigravity) sleeps at zero cost between runs, wakes on its own schedule, messages, or file changes, and restarts automatically after reboots.
+    details: Your worker agent (Pi, Codex, OpenCode, Kimi Code, or Antigravity) sleeps at zero cost between runs, wakes on its own schedule, messages, or file changes, and restarts automatically after reboots.
   - title: Agent-initiated calls & any browser
     details: When a job needs a decision, the agent rings your phone or macOS app directly and leaves a summary if you miss it. Any modern web browser can open the console on Windows, macOS, Linux, Android, or iOS.
 ---
@@ -34,7 +34,7 @@ features:
 
 ## How it fits together
 
-Cryochamber runs through **`cryohub`**, a single self-hosted background server on your Linux or macOS machine. Each project you add becomes a **chamber** with its own workspace, coding agent (Pi, Claude, Codex, OpenCode, Kimi Code, or Antigravity), task schedule, chat, and optional voice front desk. One `cryohub` process manages all your chambers and serves the built-in Agent Console to any modern web browser (Windows, macOS, Linux, Android, iOS) or the native macOS and Android apps.
+Cryochamber runs through **`cryohub`**, a single self-hosted background server on your Linux or macOS machine. Each project you add becomes a **chamber** with its own workspace, coding agent (Pi, Codex, OpenCode, Kimi Code, or Antigravity), task schedule, chat, and optional voice front desk. One `cryohub` process manages all your chambers and serves the built-in Agent Console to any modern web browser (Windows, macOS, Linux, Android, iOS) or the native macOS and Android apps.
 
 ![Cryochamber illustration titled 'Share a project. Call an agent.' showing a guest sharing a project folder at the window, a developer on the phone with a voice assistant over an open blueprint, a hard-hat worker robot carrying a task clipboard to the workbench, and a hibernating robot asleep in a frosted cryochamber](/images/cryochamber-concept.jpg)
 

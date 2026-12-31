@@ -86,6 +86,7 @@ impl TestHub {
             retry_max_delay: Duration::from_millis(200),
             quick_exit_threshold: Duration::from_secs(2),
             outbound_calls: OutboundCallPolicy::Static(None),
+            worker_agents: Arc::new(cryochamber::hub::agents::WorkerAgentHub::disabled()),
             extra_bin_dir: None,
         })
     }
@@ -97,6 +98,7 @@ impl TestHub {
             retry_max_delay: Duration::from_millis(200),
             quick_exit_threshold: Duration::from_secs(2),
             outbound_calls: OutboundCallPolicy::Static(Some(outbound_cfg)),
+            worker_agents: Arc::new(cryochamber::hub::agents::WorkerAgentHub::disabled()),
             extra_bin_dir: None,
         })
     }
@@ -1315,6 +1317,7 @@ async fn supervisor_provider_env_reserved_keys_v2_prompt_and_preflight() {
             watch_dirs: vec![],
             provider: Some(ProviderConfig {
                 name: "test-provider".into(),
+                model: None,
                 env: env_map,
             }),
             instructions: Some("# Standing Goal\nMeasure Sr88 clock shift.".into()),

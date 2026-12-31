@@ -6,11 +6,15 @@ use axum::{extract::State, http::StatusCode, response::Json};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::hub::agents::WorkerAgentInfo;
 use crate::hub::state::AppState;
 
 #[derive(Debug, Serialize)]
 pub struct HostConfigResponse {
     pub default_agent: String,
+    pub worker_agents: Vec<WorkerAgentInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_agents_error: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -19,12 +23,20 @@ pub struct UpdateHostConfig {
 }
 
 pub async fn get_config(State(app): State<Arc<AppState>>) -> Json<HostConfigResponse> {
-    let default_agent = app
-        .default_agent
-        .read()
-        .map(|agent| agent.clone())
-        .unwrap_or_else(|_| crate::config::default_agent());
-    Json(HostConfigResponse { default_agent })
+    let extra_bin = app
+        .v2()
+        .and_then(|v2| {
+            v2.supervisor
+                .effective_extra_bin_dir()
+                .map(std::path::Path::to_path_buf)
+        })
+        .or_else(crate::hub::lifecycle::cryo_bin_dir);
+    let catalog = app.discover_worker_agents(extra_bin.as_deref());
+    Json(HostConfigResponse {
+        default_agent: catalog.default_agent,
+        worker_agents: catalog.agents,
+        worker_agents_error: catalog.error,
+    })
 }
 
 pub async fn post_config(
@@ -46,8 +58,43 @@ async fn post_config_with_lock_timeout(
             Json(json!({ "error": "default agent is empty" })),
         );
     }
-    let desired_agent =
-        match crate::hub::lifecycle::normalize_host_default_agent_command(default_agent) {
+    let resolved = match app.worker_agents.resolve_input_spec(default_agent) {
+        Ok(r) => r,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid default agent: {error}") })),
+            );
+        }
+    };
+    let extra_bin = app
+        .v2()
+        .and_then(|v2| {
+            v2.supervisor
+                .effective_extra_bin_dir()
+                .map(std::path::Path::to_path_buf)
+        })
+        .or_else(crate::hub::lifecycle::cryo_bin_dir);
+    let path_env = std::env::var_os("PATH");
+    let desired_agent = if resolved.profile_id.is_some() {
+        if let Err(error) = crate::hub::agents::validate_resolved_executable(
+            &resolved,
+            None,
+            extra_bin.as_deref(),
+            path_env.as_deref(),
+        ) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid default agent: {error}") })),
+            );
+        }
+        resolved.canonical_spec
+    } else {
+        match crate::hub::lifecycle::normalize_host_default_agent_command_with(
+            &resolved.command,
+            extra_bin.as_deref(),
+            path_env.as_deref(),
+        ) {
             Ok(normalized) => normalized,
             Err(error) => {
                 return (
@@ -55,7 +102,8 @@ async fn post_config_with_lock_timeout(
                     Json(json!({ "error": format!("invalid default agent: {error}") })),
                 );
             }
-        };
+        }
+    };
     let app_for_tx = Arc::clone(&app);
     enum PostConfigOutcome {
         Saved(String),
@@ -100,6 +148,9 @@ async fn post_config_with_lock_timeout(
                 if let Ok(mut active) = app_for_tx.default_agent.write() {
                     *active = reloaded.default_agent;
                 }
+                app_for_tx.set_default_agent_explicit(
+                    crate::hub::config::config_file_has_explicit_default_agent(&cfg_path),
+                );
             }
             return Err(err);
         }
@@ -108,6 +159,7 @@ async fn post_config_with_lock_timeout(
         if let Ok(mut active) = app_for_tx.default_agent.write() {
             *active = config.default_agent.clone();
         }
+        app_for_tx.set_default_agent_explicit(true);
         Ok(PostConfigOutcome::Saved(config.default_agent))
     })
     .await;
@@ -139,10 +191,17 @@ async fn post_config_with_lock_timeout(
         }
     };
 
-    (
-        StatusCode::OK,
-        Json(json!({ "default_agent": saved_agent })),
-    )
+    let catalog = app
+        .worker_agents
+        .discover(&saved_agent, true, extra_bin.as_deref());
+    let mut payload = json!({
+        "default_agent": saved_agent,
+        "worker_agents": catalog.agents,
+    });
+    if let Some(err) = catalog.error {
+        payload["worker_agents_error"] = json!(err);
+    }
+    (StatusCode::OK, Json(payload))
 }
 
 #[cfg(test)]

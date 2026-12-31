@@ -9,11 +9,20 @@ export interface VoiceAgentInfo {
   default?: boolean
 }
 
+export interface WorkerAgentInfo {
+  id: string
+  name: string
+  runner: string
+  default?: boolean
+  configured?: boolean
+}
+
 export interface HubCapabilities {
   visitor_isolated?: boolean
   collaborator_todos?: boolean
   visitor_call_history?: boolean
   voice_agent_switching?: boolean
+  worker_agent_profiles?: boolean
 }
 
 export interface CallSummaryMeta {

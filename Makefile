@@ -3,7 +3,6 @@
 .PHONY: help build test fmt fmt-check clippy check clean example-clean coverage run-plan logo example example-start-all example-cancel example-hub time check-agent check-round-trip check-service check-mock cli console-build console-check app-dev app-macos app-android app-check docs docs-dev docs-preview copilot-review release
 
 RUNNER ?= codex
-CLAUDE_MODEL ?= opus
 CODEX_MODEL ?= gpt-5.5
 
 # Default target
@@ -20,9 +19,9 @@ help:
 	@echo "  clean        - Clean build artifacts (cargo clean)"
 	@echo "  example-clean - Remove auto-generated files from examples"
 	@echo "  logo         - Compile logo (requires typst)"
-	@echo "  run-plan     - Execute a plan with Codex or Claude"
+	@echo "  run-plan     - Execute a plan with Codex"
 	@echo "  example      - Run an example (DIR=examples/chambers/mr-lazy or .../chess-by-mail)"
-	@echo "  example-start-all - Start all example chambers (AGENT=pi|opencode|claude)"
+	@echo "  example-start-all - Start all example chambers (AGENT=pi|opencode|codex|kimi|agy)"
 	@echo "  example-cancel - Stop a running example (DIR=examples/...)"
 	@echo "  example-hub  - Start global cryohub in foreground (PORT=8765)"
 	@echo "  time         - Show current time or compute offset (OFFSET=\"+1 day\")"
@@ -42,8 +41,7 @@ help:
 	@echo "  copilot-review - Request Copilot code review on current PR"
 	@echo "  release V=x.y.z - Bump versions on a release branch (open PR, then tag vV on main)"
 	@echo ""
-	@echo "  Set RUNNER=claude to use Claude instead of Codex (default: codex)"
-	@echo "  Override CODEX_MODEL or CLAUDE_MODEL to pick a different model"
+	@echo "  Override CODEX_MODEL to pick a different model"
 
 # Build the project
 build:
@@ -97,12 +95,12 @@ example-clean:
 			"$(CURDIR)/target/debug/cryohub" ch delete "$$name" >/dev/null 2>&1 || true; \
 		fi; \
 	done
-	rm -f examples/chambers/*/CLAUDE.md examples/chambers/*/AGENTS.md
+	rm -f examples/chambers/*/AGENTS.md
 	rm -f examples/chambers/*/*.log examples/chambers/*/*.json
 	rm -rf examples/chambers/*/messages examples/chambers/*/.cryo
 
-# Run a plan with Codex or Claude
-# Usage: make run-plan [INSTRUCTIONS="..."] [OUTPUT=output.log] [AGENT_TYPE=<codex|claude>]
+# Run a plan with Codex
+# Usage: make run-plan [INSTRUCTIONS="..."] [OUTPUT=output.log]
 # PLAN_FILE defaults to the most recently modified file in docs/plans/
 INSTRUCTIONS ?=
 OUTPUT ?= run-plan-output.log
@@ -115,15 +113,8 @@ run-plan:
 	NL=$${NL%.}; \
 	BRANCH=$$(git branch --show-current); \
 	PLAN_FILE="$(PLAN_FILE)"; \
-	if [ "$(AGENT_TYPE)" = "claude" ]; then \
-		PROCESS="1. Read the plan file$${NL}2. Execute the plan; it specifies which skill(s) to use$${NL}3. Push: git push origin $$BRANCH$${NL}4. If a PR already exists for this branch, skip. Otherwise create one."; \
-	else \
-		PROCESS="1. Read the plan file$${NL}2. Treat slash-command references as workflow instructions rather than requiring Claude slash-command support.$${NL}3. Execute the tasks step by step. For each task, implement and test before moving on.$${NL}4. Push: git push origin $$BRANCH$${NL}5. If a PR already exists for this branch, skip. Otherwise create one."; \
-	fi; \
-	PROMPT="Execute the plan in '$$PLAN_FILE'."; \
-	if [ "$(AGENT_TYPE)" != "claude" ]; then \
-		PROMPT="$${PROMPT}$${NL}$${NL}Treat any slash-command references in the plan as workflow instructions; do not assume Claude slash-command support."; \
-	fi; \
+	PROCESS="1. Read the plan file$${NL}2. Treat slash-command references as workflow instructions.$${NL}3. Execute the tasks step by step. For each task, implement and test before moving on.$${NL}4. Push: git push origin $$BRANCH$${NL}5. If a PR already exists for this branch, skip. Otherwise create one."; \
+	PROMPT="Execute the plan in '$$PLAN_FILE'.$${NL}$${NL}Treat any slash-command references in the plan as workflow instructions."; \
 	if [ -n "$(INSTRUCTIONS)" ]; then \
 		PROMPT="$${PROMPT}$${NL}$${NL}## Additional Instructions$${NL}$(INSTRUCTIONS)"; \
 	fi; \
@@ -163,7 +154,7 @@ app-check:
 # Run an example chamber via cryohub (assumes cryohub is running, or start via `make example-hub`).
 # Example chambers are namespaced as `example-<basename>` so they never collide with user chambers.
 # Usage: make example DIR=examples/chambers/mr-lazy
-#        make example DIR=examples/chambers/chess-by-mail AGENT=claude
+#        make example DIR=examples/chambers/chess-by-mail AGENT=codex
 example: build
 	@if [ -z "$(DIR)" ]; then echo "Usage: make example DIR=examples/chambers/mr-lazy"; exit 1; fi
 	@set -e; \
@@ -176,14 +167,14 @@ example: build
 	$(CURDIR)/target/debug/cryohub ch create "$$NAME" --agent "$(AGENT)" --instructions "$$INSTR" --no-start; \
 	for f in "$(DIR)"/*; do \
 		base=$$(basename "$$f"); \
-		case "$$base" in plan.md|AGENTS.md|cryo.toml|CLAUDE.md) continue ;; esac; \
+		case "$$base" in plan.md|AGENTS.md|cryo.toml) continue ;; esac; \
 		[ -e "$$f" ] && cp -R "$$f" "$$CH_DIR/"; \
 	done; \
 	$(CURDIR)/target/debug/cryohub ch start "$$NAME"
 
 # Start all bundled examples inside the running Cryohub (namespaced as `example-<name>`).
 # Usage: make example-start-all
-#        make example-start-all AGENT=claude
+#        make example-start-all AGENT=codex
 example-start-all: build
 	@set -e; \
 	for dir in "$(CURDIR)"/examples/chambers/*/; do \
@@ -207,7 +198,7 @@ example-hub: build
 
 # Quick smoke test: run one agent wakeup cycle in a completely isolated temp environment
 # Usage: make check-agent                 # check default (pi)
-#        make check-agent AGENT=claude    # check claude
+#        make check-agent AGENT=codex    # check codex
 AGENT ?= pi
 CHECK_TIMEOUT ?= 120
 

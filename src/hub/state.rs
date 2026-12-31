@@ -97,6 +97,10 @@ fn apply_overview_to_entry(
 pub struct AppState {
     pub workspace_dir: PathBuf,
     pub default_agent: RwLock<String>,
+    /// True when `default_agent` was explicitly configured in `cryohub.toml` or
+    /// updated via `/api/config`, so an explicit `default_agent = "pi"` is not
+    /// silently overridden by `cryohub-agents.toml`'s default profile.
+    pub default_agent_explicit: std::sync::atomic::AtomicBool,
     pub discovery_options: DiscoveryOptions,
     pub chambers: Arc<RwLock<ChamberIndex>>,
     pub tx: tokio::sync::broadcast::Sender<SseEvent>,
@@ -107,6 +111,8 @@ pub struct AppState {
     pub write_limiter: crate::hub::ratelimit::RateLimiter,
     /// Voice gateway config, provider factory, and single-use WS ticket store.
     pub voice: Arc<crate::hub::voice::VoiceHub>,
+    /// Server-configured worker agent profiles (`~/.config/cryo/cryohub-agents.toml`).
+    pub worker_agents: Arc<crate::hub::agents::WorkerAgentHub>,
     /// Owner Web Push VAPID keys and subscriptions for background call rings.
     pub push: Arc<crate::hub::voice::push::PushHub>,
     /// Live public-mode auth context (when configured), used to bind Web Push
@@ -181,11 +187,17 @@ impl AppState {
     /// Construct global hub state directly from a pre-validated [`HubConfig`]
     /// snapshot so `serve()` never rereads a diverging config file.
     pub fn from_config(config: &crate::hub::config::HubConfig) -> Self {
-        Self::with_discovery_options_and_agent(
+        let state = Self::with_discovery_options_and_agent(
             config.chamber_root.clone(),
             DiscoveryOptions::all_chambers(),
             config.default_agent.clone(),
-        )
+        );
+        if crate::hub::config::config_file_has_explicit_default_agent(
+            &crate::hub::paths::hub_config_path(),
+        ) {
+            state.set_default_agent_explicit(true);
+        }
+        state
     }
 
     pub fn new(workspace_dir: PathBuf) -> Self {
@@ -214,9 +226,12 @@ impl AppState {
     ) -> Self {
         let (tx, _rx) = tokio::sync::broadcast::channel::<SseEvent>(256);
         let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+        let explicit = !default_agent.trim().is_empty()
+            && default_agent.trim() != crate::config::DEFAULT_AGENT;
         Self {
             workspace_dir,
             default_agent: RwLock::new(default_agent),
+            default_agent_explicit: std::sync::atomic::AtomicBool::new(explicit),
             discovery_options,
             chambers: Arc::new(RwLock::new(ChamberIndex::new())),
             tx,
@@ -227,6 +242,7 @@ impl AppState {
                 crate::hub::ratelimit::WRITE_REFILL_PER_MIN,
             ),
             voice: Arc::new(crate::hub::voice::VoiceHub::new()),
+            worker_agents: Arc::new(crate::hub::agents::WorkerAgentHub::new()),
             push: Arc::new(crate::hub::voice::push::PushHub::new()),
             auth_ctx: RwLock::new(None),
             pinned_config_dir_id: RwLock::new(None),
@@ -255,6 +271,7 @@ impl AppState {
             DiscoveryOptions::local_only(),
             config.default_agent.clone(),
         );
+        state.worker_agents = Arc::clone(supervisor.worker_agents());
         let sse_bridge = crate::hub::v2::spawn_hub_event_sse_bridge(
             Arc::clone(&db),
             Arc::clone(&supervisor),
@@ -268,6 +285,47 @@ impl AppState {
 
     pub fn v2(&self) -> Option<Arc<crate::hub::v2::V2Runtime>> {
         self.v2.clone()
+    }
+
+    pub fn with_worker_agents(
+        mut self,
+        worker_agents: Arc<crate::hub::agents::WorkerAgentHub>,
+    ) -> Self {
+        self.worker_agents = worker_agents;
+        self
+    }
+
+    pub fn set_default_agent_explicit(&self, explicit: bool) {
+        self.default_agent_explicit
+            .store(explicit, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn is_default_agent_explicit(&self) -> bool {
+        self.default_agent_explicit
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn effective_default_agent(&self) -> String {
+        let raw_default = self
+            .default_agent
+            .read()
+            .map(|a| a.clone())
+            .unwrap_or_else(|_| crate::config::default_agent());
+        self.worker_agents
+            .effective_default_agent(&raw_default, self.is_default_agent_explicit())
+    }
+
+    pub fn discover_worker_agents(
+        &self,
+        extra_bin: Option<&std::path::Path>,
+    ) -> crate::hub::agents::WorkerAgentCatalog {
+        let raw_default = self
+            .default_agent
+            .read()
+            .map(|a| a.clone())
+            .unwrap_or_else(|_| crate::config::default_agent());
+        self.worker_agents
+            .discover(&raw_default, self.is_default_agent_explicit(), extra_bin)
     }
 
     pub fn auth_ctx(&self) -> Option<Arc<crate::hub::auth::AuthCtx>> {

@@ -1,6 +1,6 @@
 # Contributing & Release Operations
 
-Developer setup and architecture guidelines live in [CLAUDE.md](./CLAUDE.md). This document captures release verification and dependency audit procedures for maintainers.
+Developer setup and architecture guidelines live in [AGENTS.md](./AGENTS.md). This document captures release verification and dependency audit procedures for maintainers.
 
 ## Local checks
 

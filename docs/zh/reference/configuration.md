@@ -1,8 +1,9 @@
 # 配置参考
 
-Cryochamber 使用两个宿主机级 TOML 配置文件加一个 SQLite 数据库（`$CRYO_HOME/cryohub.db`，默认 `~/.cryo/cryohub.db`）：
+Cryochamber 使用宿主机级 TOML 配置文件加一个 SQLite 数据库（`$CRYO_HOME/cryohub.db`，默认 `~/.cryo/cryohub.db`）：
 
 - **`cryohub.toml`** —— 宿主机全局中心配置（`~/.config/cryo/cryohub.toml`）。
+- **`cryohub-agents.toml`** —— 可选的宿主机命名后台智能体配置与各配置项环境变量密钥（`~/.config/cryo/cryohub-agents.toml`，权限 `0600`）。
 - **`cryohub-voice.toml`** —— 宿主机语音房间与主动来电密钥/配置（`~/.config/cryo/cryohub-voice.toml`，权限 `0600`）。
 - **单舱配置**（`agent`、`max_session_duration`、`project_dirs`、`watch_dirs`、可选 Provider 环境变量）直接存储在 `cryohub.db` 中；常驻指令存放在 `<chamber>/AGENTS.md`。
 
@@ -45,6 +46,45 @@ public_hosts = ["agents.example.com"]
 | `console_dir` | *（内嵌）* | 覆盖内嵌控制台的 Vite `console/dist` 绝对路径（仅开发调试使用）。 |
 
 手动编辑 `cryohub.toml` 后运行 `cryohub restart` 生效。
+
+## `cryohub-agents.toml` {#cryohub-agents-toml}
+
+路径为 `${XDG_CONFIG_HOME:-$HOME/.config}/cryo/cryohub-agents.toml`（请设置 `chmod 600`，拒绝加载同组或其他用户可写的文件）。该文件可选：未配置时，Cryohub 会自动探测 `PATH` 中已安装的内置运行器（`pi`、`agy`、`opencode`、`codex`、`kimi`）。
+
+```toml
+default_agent = "codex-fast"
+
+[[agents]]
+id = "codex-fast"
+name = "Codex (GPT-5.5)"
+command = "codex -m gpt-5.5"
+default = true
+[agents.env]
+OPENAI_API_KEY = "<your-openai-api-key>"
+
+[[agents]]
+id = "pi-qwen"
+name = "Pi (Qwen Coder)"
+command = "pi --provider dashscope --model qwen3-coder-plus"
+[agents.env]
+DASHSCOPE_API_KEY = "<your-dashscope-api-key>"
+
+[[agents]]
+id = "agy"
+name = "Antigravity"
+command = "agy"
+```
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `default_agent` | 首个 `[[agents]]`（或标记 `default = true` 者） | 未在 `cryohub.toml` 显式覆盖 `default_agent` 时，新建休眠舱使用的默认配置 ID。 |
+| `[[agents]].id` | *（必填）* | 稳定的配置标识（`[A-Za-z0-9._-]`，最多 64 字符）。休眠舱以 `profile:<id>` 形式持久化保存引用（CLI 参数兼容 `<id>` 与 `profile:<id>`），删除配置时安全失败而不回退执行同名二进制。 |
+| `[[agents]].name` | `id` | 在所有者控制台下拉菜单中展示的名称。 |
+| `[[agents]].command` | *（必填）* | 每次休眠舱唤醒时执行的完整 CLI 命令与参数；必须为绝对路径或与工作目录无关的 `PATH` 命令（拒绝 `./worker` 等相对路径）。 |
+| `[[agents]].default` | `false` | 可替代顶层 `default_agent`（最多只能有一项设为 `true`）。 |
+| `[agents.env]` | `{}` | 派生后台智能体进程时注入的服务端环境变量（如 API Key 或自定义端点）。严格保存在此 `0600` 文件中，永不下发给 `/api` 客户端或写入 `cryohub.db`。禁止覆盖保留变量（`PATH`、`CRYO_CHAMBER_DIR`、`CRYO_HUB_SOCK`、`CRYO_SESSION_TOKEN`）。 |
+
+Cryohub 在每次休眠舱唤醒和配置读取时都会重新加载 `cryohub-agents.toml`，因此轮换密钥或升级模型参数会在下次会话自动生效，无需逐个修改休眠舱。非敏感的 `worker_agents` 列表仅对所有者令牌可见（协作者与讨论访客不可见）。
 
 ## `cryohub-voice.toml` {#cryohub-voice-toml}
 

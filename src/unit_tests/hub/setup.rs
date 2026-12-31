@@ -113,6 +113,7 @@ struct FakeEnv {
     voice_config: RefCell<Option<VoiceConfig>>,
     voice_raw_bytes: RefCell<Option<Vec<u8>>>,
     voice_load_err: RefCell<Option<String>>,
+    worker_agents_config: RefCell<Option<crate::hub::agents::WorkerAgentsConfig>>,
     installed_agents: Vec<String>,
     agent_search_path: Option<std::ffi::OsString>,
     cryo_bin_dir: Option<PathBuf>,
@@ -211,7 +212,8 @@ impl FakeEnv {
             voice_config: RefCell::new(None),
             voice_raw_bytes: RefCell::new(None),
             voice_load_err: RefCell::new(None),
-            installed_agents: vec!["claude".into(), "codex".into()],
+            worker_agents_config: RefCell::new(None),
+            installed_agents: vec!["agy".into(), "codex".into()],
             agent_search_path: None,
             cryo_bin_dir: None,
             token: TEST_TOKEN.into(),
@@ -509,6 +511,10 @@ impl SetupEnv for FakeEnv {
             return Ok(shell_words::join(rebuilt));
         }
         Ok(trimmed.to_string())
+    }
+
+    fn load_worker_agents_config(&self) -> Result<Option<crate::hub::agents::WorkerAgentsConfig>> {
+        Ok(self.worker_agents_config.borrow().clone())
     }
 
     fn snapshot_service(&self) -> Result<Option<crate::service::ServiceSnapshot>> {
@@ -3524,7 +3530,7 @@ fn run_setup_detects_pre_save_concurrent_edit_and_skips_unchanged_config_rewrite
     // 3. Unchanged rerun preserves hand-written comments without rewriting `cryohub.toml`.
     let env3 = FakeEnv::new();
     let desired = HubConfig {
-        default_agent: "claude".into(),
+        default_agent: "agy".into(),
         public: true,
         ..Default::default()
     };
@@ -3538,7 +3544,7 @@ fn run_setup_detects_pre_save_concurrent_edit_and_skips_unchanged_config_rewrite
     let mut out3 = Vec::new();
     run_setup(
         &SetupOptions {
-            default_agent: Some("claude".into()),
+            default_agent: Some("agy".into()),
             no_tailscale: true,
             yes: true,
             ..Default::default()
@@ -6489,9 +6495,9 @@ fn round19_tailscale_v6_web_post_verify_tokens_lock_and_relative_agent() {
         std::fs::set_permissions(&rel_runner, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let abs_bin = tempfile::tempdir().unwrap();
-        let abs_claude = abs_bin.path().join("claude");
-        std::fs::write(&abs_claude, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&abs_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let abs_agy = abs_bin.path().join("agy");
+        std::fs::write(&abs_agy, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&abs_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
         let abs_custom = abs_bin.path().join("custom");
         std::fs::write(&abs_custom, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&abs_custom, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -6507,12 +6513,12 @@ fn round19_tailscale_v6_web_post_verify_tokens_lock_and_relative_agent() {
 
         assert_eq!(
             normalize_setup_agent_command_with(
-                "claude --model opus",
+                "agy --model gemini",
                 None,
                 Some(abs_bin.path().as_os_str()),
             )
             .unwrap(),
-            "claude --model opus"
+            "agy --model gemini"
         );
         let abs_custom_cmd = format!("{} --x 1", shell_words::quote(abs_custom.to_str().unwrap()));
         assert_eq!(
@@ -6851,7 +6857,7 @@ fn round21_owner_token_validation_legacy_links_and_auto_agent_normalization() {
     }
 
     // 3. P2-5: Automatic worker selection (`--yes` AND interactive Enter when
-    //    current default agent `pi` is absent and `claude` is found exclusively
+    //    current default agent `pi` is absent and `agy` is found exclusively
     //    via a relative PATH entry) normalizes and persists the absolute path!
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
@@ -6860,10 +6866,10 @@ fn round21_owner_token_validation_legacy_links_and_auto_agent_normalization() {
         let rel_dir_name = format!("target/rel-auto-agent-{}", crate::state::new_instance_id());
         let abs_dir = cwd.join(&rel_dir_name);
         std::fs::create_dir_all(&abs_dir).unwrap();
-        let fake_claude = abs_dir.join("claude");
-        std::fs::write(&fake_claude, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let canon_claude = abs_dir.canonicalize().unwrap().join("claude");
+        let fake_agy = abs_dir.join("agy");
+        std::fs::write(&fake_agy, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let canon_agy = abs_dir.canonicalize().unwrap().join("agy");
 
         // 3a. Non-interactive `--yes` fallback (injected search PATH — zero global PATH mutation,
         //     and parsed with `shell_words::split` so checkouts containing spaces pass cleanly):
@@ -6889,12 +6895,12 @@ fn round21_owner_token_validation_legacy_links_and_auto_agent_normalization() {
             let saved_parts = shell_words::split(&outcome.config.default_agent).unwrap();
             assert_eq!(
                 saved_parts,
-                vec![canon_claude.to_str().unwrap().to_string()],
+                vec![canon_agy.to_str().unwrap().to_string()],
                 "automatic --yes fallback must normalize and persist absolute path"
             );
             assert_eq!(
                 shell_words::split(&env.config.borrow().default_agent).unwrap(),
-                vec![canon_claude.to_str().unwrap().to_string()]
+                vec![canon_agy.to_str().unwrap().to_string()]
             );
         }
 
@@ -6920,12 +6926,12 @@ fn round21_owner_token_validation_legacy_links_and_auto_agent_normalization() {
             let saved_parts = shell_words::split(&outcome.config.default_agent).unwrap();
             assert_eq!(
                 saved_parts,
-                vec![canon_claude.to_str().unwrap().to_string()],
+                vec![canon_agy.to_str().unwrap().to_string()],
                 "interactive Enter accepting recommended fallback must persist absolute path"
             );
             assert_eq!(
                 shell_words::split(&env.config.borrow().default_agent).unwrap(),
-                vec![canon_claude.to_str().unwrap().to_string()]
+                vec![canon_agy.to_str().unwrap().to_string()]
             );
         }
 
@@ -6937,7 +6943,7 @@ fn round21_owner_token_validation_legacy_links_and_auto_agent_normalization() {
 fn round22_agent_precedence_permissions_and_oversized_qr() {
     // 1. P2-3: Sibling executable beside `cryo` takes precedence over a
     //    same-named executable in a relative PATH directory — keeping bare
-    //    `claude` portable instead of hijacking it to `./rel-dir/claude`!
+    //    `agy` portable instead of hijacking it to `./rel-dir/agy`!
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -6945,14 +6951,14 @@ fn round22_agent_precedence_permissions_and_oversized_qr() {
         let rel_dir_name = format!("target/rel-prec-{}", crate::state::new_instance_id());
         let rel_abs = cwd.join(&rel_dir_name);
         std::fs::create_dir_all(&rel_abs).unwrap();
-        let rel_claude = rel_abs.join("claude");
-        std::fs::write(&rel_claude, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&rel_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let rel_agy = rel_abs.join("agy");
+        std::fs::write(&rel_agy, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&rel_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let cryo_dir = tempfile::tempdir().unwrap();
-        let sibling_claude = cryo_dir.path().join("claude");
-        std::fs::write(&sibling_claude, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&sibling_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sibling_agy = cryo_dir.path().join("agy");
+        std::fs::write(&sibling_agy, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&sibling_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let mut env = FakeEnv::new();
         env.voice_exists = true;
@@ -6975,7 +6981,7 @@ fn round22_agent_precedence_permissions_and_oversized_qr() {
         )
         .unwrap();
         assert_eq!(
-            outcome.config.default_agent, "claude",
+            outcome.config.default_agent, "agy",
             "cryo-sibling executable must take precedence over relative PATH entry"
         );
 
@@ -6986,15 +6992,14 @@ fn round22_agent_precedence_permissions_and_oversized_qr() {
             let unexec_dir_name = format!("target/rel-noexec-{}", crate::state::new_instance_id());
             let unexec_abs = cwd.join(&unexec_dir_name);
             std::fs::create_dir_all(&unexec_abs).unwrap();
-            let unexec_claude = unexec_abs.join("claude");
-            std::fs::write(&unexec_claude, "#!/bin/sh\nexit 0\n").unwrap();
+            let unexec_agy = unexec_abs.join("agy");
+            std::fs::write(&unexec_agy, "#!/bin/sh\nexit 0\n").unwrap();
             // Owner has NO execute bit (`0o601`), even though `mode & 0o111 != 0`!
-            std::fs::set_permissions(&unexec_claude, std::fs::Permissions::from_mode(0o601))
-                .unwrap();
+            std::fs::set_permissions(&unexec_agy, std::fs::Permissions::from_mode(0o601)).unwrap();
 
             assert!(
                 normalize_setup_agent_command_with(
-                    "claude",
+                    "agy",
                     None,
                     Some(std::ffi::OsStr::new(&unexec_dir_name)),
                 )
@@ -7004,18 +7009,18 @@ fn round22_agent_precedence_permissions_and_oversized_qr() {
 
             // Round 23 P2-5: When an earlier relative PATH entry precedes the
             // winning absolute executable (`PATH=unexec_rel:abs_dir`), another
-            // chamber's working directory could contain `unexec_rel/claude` and
+            // chamber's working directory could contain `unexec_rel/agy` and
             // shadow it, so normalization MUST persist the resolved absolute path!
             let combined_rel_first =
                 std::env::join_paths([std::path::Path::new(&unexec_dir_name), cryo_dir.path()])
                     .unwrap();
             let norm_rel_first = normalize_setup_agent_command_with(
-                "claude",
+                "agy",
                 None,
                 Some(combined_rel_first.as_os_str()),
             )
             .unwrap();
-            let canon_sibling = cryo_dir.path().canonicalize().unwrap().join("claude");
+            let canon_sibling = cryo_dir.path().canonicalize().unwrap().join("agy");
             assert_eq!(
                 shell_words::split(&norm_rel_first).unwrap(),
                 vec![canon_sibling.to_str().unwrap().to_string()],
@@ -7024,18 +7029,18 @@ fn round22_agent_precedence_permissions_and_oversized_qr() {
 
             // Conversely, when the absolute candidate comes BEFORE any relative
             // entry (`PATH=abs_dir:unexec_rel`), resolution is cwd-independent
-            // and stays portable as bare `claude`!
+            // and stays portable as bare `agy`!
             let combined_abs_first =
                 std::env::join_paths([cryo_dir.path(), std::path::Path::new(&unexec_dir_name)])
                     .unwrap();
             assert_eq!(
                 normalize_setup_agent_command_with(
-                    "claude",
+                    "agy",
                     None,
                     Some(combined_abs_first.as_os_str()),
                 )
                 .unwrap(),
-                "claude",
+                "agy",
                 "absolute PATH match before any relative entry should stay portable"
             );
 
@@ -9112,7 +9117,7 @@ fn round36_setup_finalization_rollback_checked_removal_and_relative_paths() {
     //      sync EIO after clean exchange -> rollback MUST restore original port 8765!
     let orig_cfg_path = crate::hub::paths::hub_config_path();
     let orig_cfg_text = format!(
-        "# user comment\nhost = \"127.0.0.1\"\nport = 8765\npublic = true\ndefault_agent = \"claude\"\nchamber_root = \"{}\"\n",
+        "# user comment\nhost = \"127.0.0.1\"\nport = 8765\npublic = true\ndefault_agent = \"agy\"\nchamber_root = \"{}\"\n",
         chambers.display()
     );
     std::fs::write(&orig_cfg_path, &orig_cfg_text).unwrap();
@@ -9228,7 +9233,7 @@ fn round36_setup_finalization_rollback_checked_removal_and_relative_paths() {
     //      `.cryohub.toml.cryo-tmp.*` staging file via checked removal!
     {
         let open_cfg_text = format!(
-            "host = \"127.0.0.1\"\nport = 8765\npublic = false\ndefault_agent = \"claude\"\nchamber_root = \"{}\"\n",
+            "host = \"127.0.0.1\"\nport = 8765\npublic = false\ndefault_agent = \"agy\"\nchamber_root = \"{}\"\n",
             chambers.display()
         );
         std::fs::write(&orig_cfg_path, &open_cfg_text).unwrap();
@@ -12857,8 +12862,7 @@ fn round63_p2_8_p2_9_p3_1_p3_3_tailscale_activation_final_order_port0_and_voice_
         env.voice_exists = true;
         env.tailscale_id = Some(ts_id("node-1", "box.tail1234.ts.net"));
         let ext_bytes =
-            b"host = \"127.0.0.1\"\nport = 9876\npublic = true\ndefault_agent = \"claude\"\n"
-                .to_vec();
+            b"host = \"127.0.0.1\"\nport = 9876\npublic = true\ndefault_agent = \"agy\"\n".to_vec();
         *env.mutate_config_on_serve_probe_after_ready.borrow_mut() = Some(ext_bytes.clone());
         let mut inp = Cursor::new(Vec::new());
         let mut out = Vec::new();
@@ -13686,4 +13690,62 @@ fn round70_setup_delayed_pid_and_refreshed_serve_profile_switch() {
             );
         }
     }
+}
+
+#[test]
+fn run_setup_resolves_and_preserves_configured_worker_profiles() {
+    let worker_cfg: crate::hub::agents::WorkerAgentsConfig = toml::from_str(
+        r#"
+default_agent = "codex-fast"
+
+[[agents]]
+id = "codex-fast"
+name = "Codex Fast"
+command = "codex -m gpt-5.5"
+"#,
+    )
+    .unwrap();
+
+    // 1. Explicit `--default-agent codex-fast` resolves profile and saves canonical `profile:codex-fast`.
+    let env = FakeEnv::new();
+    *env.worker_agents_config.borrow_mut() = Some(worker_cfg.clone());
+    let mut input = std::io::Cursor::new(Vec::<u8>::new());
+    let mut output = Vec::new();
+    let outcome = run_setup(
+        &SetupOptions {
+            default_agent: Some("codex-fast".into()),
+            no_tailscale: true,
+            yes: true,
+            ..Default::default()
+        },
+        &env,
+        &mut input,
+        &mut output,
+        TerminalCaps {
+            stdin_tty: false,
+            stdout_tty: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(outcome.config.default_agent, "profile:codex-fast");
+
+    // 2. Re-running `setup --yes` preserves saved `profile:codex-fast` instead of replacing with `agy`.
+    let mut input2 = std::io::Cursor::new(Vec::<u8>::new());
+    let mut output2 = Vec::new();
+    let outcome2 = run_setup(
+        &SetupOptions {
+            no_tailscale: true,
+            yes: true,
+            ..Default::default()
+        },
+        &env,
+        &mut input2,
+        &mut output2,
+        TerminalCaps {
+            stdin_tty: false,
+            stdout_tty: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(outcome2.config.default_agent, "profile:codex-fast");
 }

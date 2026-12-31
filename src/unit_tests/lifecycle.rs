@@ -105,7 +105,7 @@ fn archive_runtime_moves_calls_directory_into_history() {
 #[test]
 fn prepare_start_refuses_when_daemon_lock_is_held() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("cryo.toml"), "agent = \"claude\"\n").unwrap();
+    std::fs::write(dir.path().join("cryo.toml"), "agent = \"codex\"\n").unwrap();
     std::fs::write(dir.path().join("plan.md"), "# Plan\n").unwrap();
     let _held =
         crate::persistence::FileLock::lock_exclusive(&daemon_lock_path(dir.path())).unwrap();

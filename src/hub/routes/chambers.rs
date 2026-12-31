@@ -477,16 +477,51 @@ where
     };
 
     let explicit_agent = trim_option(&payload.agent);
-    let chosen_agent = match explicit_agent {
-        Some(ref agent) => agent.clone(),
-        None => app
-            .default_agent
-            .read()
-            .map(|agent| agent.clone())
-            .unwrap_or_else(|_| crate::config::default_agent()),
+    let resolved_worker = match explicit_agent {
+        Some(ref agent) => match app.worker_agents.resolve_input_spec(agent) {
+            Ok(r) => r,
+            Err(error) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!("cannot start chamber: {error:#}")
+                    })),
+                );
+            }
+        },
+        None => {
+            let default_spec = app.effective_default_agent();
+            match app.worker_agents.resolve_persisted_spec(&default_spec) {
+                Ok(r) => r,
+                Err(error) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "error": format!("cannot start chamber: {error:#}")
+                        })),
+                    );
+                }
+            }
+        }
     };
+    if let Some(ref pid) = resolved_worker.profile_id {
+        if !resolved_worker.env.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "cannot start chamber: worker agent profile '{pid}' defines server-only [agents.env] which requires the v2 Supervisor runtime"
+                    )
+                })),
+            );
+        }
+    }
+    // Non-v2 legacy filesystem chambers (`cryo.toml`) execute commands directly
+    // without a v2 Supervisor profile registry, so expand env-free profiles to
+    // their resolved command for scaffolding and final validation.
+    let chosen_agent = resolved_worker.command.clone();
     if provider_config.as_ref().is_some_and(|p| p.model.is_some()) {
-        if let Some(error) = model_refusal(&chosen_agent) {
+        if let Some(error) = model_refusal(&resolved_worker.command) {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({ "error": error })),
@@ -494,22 +529,29 @@ where
         }
     }
     if payload.start || explicit_agent.is_some() {
-        // Validate syntax and non-cwd-dependent executables (absolute paths and
-        // cwd-independent PATH lookups) BEFORE creating directories or cloning;
-        // defer only genuinely chamber-relative resolution (`./worker` or
-        // relative PATH entries) until after cloning/scaffolding and BEFORE
-        // disarming rollback (Round 61 P3-1, Round 62 P3-1).
-        match agent_needs_chamber_dir_resolution(&chosen_agent) {
-            Err(error) => {
+        if resolved_worker.profile_id.is_some() {
+            let path_env = std::env::var_os("PATH");
+            if let Err(error) = crate::hub::agents::validate_resolved_executable(
+                &resolved_worker,
+                None,
+                crate::hub::lifecycle::cryo_bin_dir().as_deref(),
+                path_env.as_deref(),
+            ) {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({
-                        "error": format!("cannot start chamber: {error}")
+                        "error": format!("cannot start chamber: {error:#}")
                     })),
                 );
             }
-            Ok(false) => {
-                if let Err(error) = crate::hub::lifecycle::validate_agent_command(&chosen_agent) {
+        } else {
+            // Validate syntax and non-cwd-dependent executables (absolute paths and
+            // cwd-independent PATH lookups) BEFORE creating directories or cloning;
+            // defer only genuinely chamber-relative resolution (`./worker` or
+            // relative PATH entries) until after cloning/scaffolding and BEFORE
+            // disarming rollback (Round 61 P3-1, Round 62 P3-1).
+            match agent_needs_chamber_dir_resolution(&resolved_worker.command) {
+                Err(error) => {
                     return (
                         StatusCode::BAD_REQUEST,
                         Json(serde_json::json!({
@@ -517,8 +559,20 @@ where
                         })),
                     );
                 }
+                Ok(false) => {
+                    if let Err(error) =
+                        crate::hub::lifecycle::validate_agent_command(&resolved_worker.command)
+                    {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({
+                                "error": format!("cannot start chamber: {error}")
+                            })),
+                        );
+                    }
+                }
+                Ok(true) => {}
             }
-            Ok(true) => {}
         }
     }
 
@@ -855,7 +909,6 @@ fn is_valid_provider_id(value: &str) -> bool {
 
 fn api_key_env_for_provider(provider: &str) -> String {
     match provider {
-        "anthropic" => "ANTHROPIC_API_KEY".to_string(),
         "openai" => "OPENAI_API_KEY".to_string(),
         "openrouter" => "OPENROUTER_API_KEY".to_string(),
         "google" | "gemini" => "GOOGLE_GENERATIVE_AI_API_KEY".to_string(),
@@ -967,6 +1020,7 @@ impl ProviderConfigInput {
             agent,
             crate::config::ProviderConfig {
                 name: self.provider.clone(),
+                model: self.model.clone(),
                 env,
             },
         ))
@@ -1014,6 +1068,7 @@ fn write_provider_config(
     );
     config.provider = Some(crate::config::ProviderConfig {
         name: provider.provider.clone(),
+        model: provider.model.clone(),
         env,
     });
     config.providers.clear();

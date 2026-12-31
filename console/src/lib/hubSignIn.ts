@@ -1,6 +1,7 @@
 import { HubClient, type WhoAmI } from '../api/hubClient'
 import { useAppStore } from '../store/appStore'
 import { parseVoiceAgents } from './voiceAgent'
+import { parseWorkerAgents } from '../api/agents'
 
 /** Shown when a token no longer opens the hub — the invite-link case, which is
  * the one users actually hit (the owner revoked it, or it expired). */
@@ -21,6 +22,7 @@ export function applyHubWhoami(token: string, who: WhoAmI): void {
   store.setHubCapabilities(who.capabilities ?? {})
   store.setVoiceEnabled(who.voice_enabled === true)
   store.setVoiceAgents(parseVoiceAgents(who.voice_agents))
+  store.setWorkerAgents(parseWorkerAgents(who.worker_agents))
   store.setHubVersion(who.hub_version ?? null)
 }
 

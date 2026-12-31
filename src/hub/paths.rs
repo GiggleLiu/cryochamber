@@ -102,6 +102,10 @@ pub fn hub_tokens_path() -> PathBuf {
     hub_config_dir().join("cryohub-tokens.json")
 }
 
+pub fn hub_agents_config_path() -> PathBuf {
+    hub_config_dir().join("cryohub-agents.toml")
+}
+
 pub fn hub_voice_config_path() -> PathBuf {
     hub_config_dir().join("cryohub-voice.toml")
 }

@@ -1,8 +1,9 @@
 # Configuration
 
-Cryochamber uses two host-wide TOML files plus one SQLite database (`$CRYO_HOME/cryohub.db`, default `~/.cryo/cryohub.db`):
+Cryochamber uses host-wide TOML files plus one SQLite database (`$CRYO_HOME/cryohub.db`, default `~/.cryo/cryohub.db`):
 
 - **`cryohub.toml`** — host-wide Cryohub settings (`~/.config/cryo/cryohub.toml`).
+- **`cryohub-agents.toml`** — optional host-wide named worker agent profiles & per-profile env secrets (`~/.config/cryo/cryohub-agents.toml`, mode `0600`).
 - **`cryohub-voice.toml`** — host-wide Voice Room & outbound-call secrets/settings (`~/.config/cryo/cryohub-voice.toml`, mode `0600`).
 - **Per-chamber settings** (`agent`, `max_session_duration`, `project_dirs`, `watch_dirs`, optional provider env) are stored directly in `cryohub.db`. Standing instructions live in `<chamber>/AGENTS.md`.
 
@@ -45,6 +46,45 @@ public_hosts = ["agents.example.com"]
 | `console_dir` | *(embedded)* | Absolute path to an external Vite `console/dist` directory to override the embedded Agent Console (development only). |
 
 Hand edits to `cryohub.toml` take effect after `cryohub restart`.
+
+## `cryohub-agents.toml` {#cryohub-agents-toml}
+
+Stored at `${XDG_CONFIG_HOME:-$HOME/.config}/cryo/cryohub-agents.toml` (protect with `chmod 600`; group- or world-writable modes are refused). Optional: when omitted, Cryohub automatically detects which built-in runners (`pi`, `agy`, `opencode`, `codex`, `kimi`) are installed on `PATH`.
+
+```toml
+default_agent = "codex-fast"
+
+[[agents]]
+id = "codex-fast"
+name = "Codex (GPT-5.5)"
+command = "codex -m gpt-5.5"
+default = true
+[agents.env]
+OPENAI_API_KEY = "<your-openai-api-key>"
+
+[[agents]]
+id = "pi-qwen"
+name = "Pi (Qwen Coder)"
+command = "pi --provider dashscope --model qwen3-coder-plus"
+[agents.env]
+DASHSCOPE_API_KEY = "<your-dashscope-api-key>"
+
+[[agents]]
+id = "agy"
+name = "Antigravity"
+command = "agy"
+```
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `default_agent` | First `[[agents]]` entry (or `default = true`) | Optional default profile ID used for new chambers when `cryohub.toml` has not overridden `default_agent`. |
+| `[[agents]].id` | *(required)* | Stable profile identifier (`[A-Za-z0-9._-]`, up to 64 chars). Chambers store configured profile selections as `profile:<id>` (CLI flags accept either `<id>` or `profile:<id>`) so removing a profile fails closed instead of running an unrelated binary. |
+| `[[agents]].name` | `id` | Human-readable label shown in the Owner Console's runner dropdowns. |
+| `[[agents]].command` | *(required)* | Exact CLI command & flags launched on every chamber wake. Must use an absolute executable path or a cwd-independent bare executable on `PATH` (relative paths such as `./worker` are rejected). |
+| `[[agents]].default` | `false` | Optional alternative to top-level `default_agent` (at most one entry may set `default = true`). |
+| `[agents.env]` | `{}` | Server-side environment variables (such as API keys or base URLs) injected into spawned worker processes. Kept strictly in this `0600` file — never exposed over `/api` or copied into `cryohub.db`. Reserved Cryochamber keys (`PATH`, `CRYO_CHAMBER_DIR`, `CRYO_HUB_SOCK`, `CRYO_SESSION_TOKEN`) are rejected. |
+
+Cryohub reads `cryohub-agents.toml` dynamically on each chamber wake and discovery request, so rotating an API key or updating a profile's model flag takes effect on the next session without editing individual chambers. Non-secret `worker_agents` metadata is exposed only to Owner tokens (never to Collaborators or Discuss Visitors).
 
 ## `cryohub-voice.toml` {#cryohub-voice-toml}
 

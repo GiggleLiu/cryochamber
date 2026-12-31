@@ -151,6 +151,32 @@ pub fn load_config_at(path: &Path) -> Result<HubConfig> {
     Ok(load_config_with_snapshot_at(path)?.0)
 }
 
+/// Returns `true` when raw `cryohub.toml` bytes explicitly define a
+/// `default_agent` key (distinguishing an explicit `default_agent = "pi"`
+/// override from an omitted key falling back to the built-in default).
+pub fn config_bytes_have_explicit_default_agent(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let Ok(table) = toml::from_str::<toml::Table>(text) else {
+        return false;
+    };
+    table.contains_key("default_agent")
+}
+
+/// Returns `true` when `path` exists as a regular `cryohub.toml` file and
+/// explicitly specifies `default_agent`.
+pub fn config_file_has_explicit_default_agent(path: &Path) -> bool {
+    let Ok(Some((bytes, _))) = crate::persistence::read_regular_file_bounded(
+        path,
+        "cryohub.toml",
+        crate::persistence::MAX_CONFIG_FILE_BYTES,
+    ) else {
+        return false;
+    };
+    config_bytes_have_explicit_default_agent(&bytes)
+}
+
 /// Load `cryohub.toml` together with its exact bounded raw bytes and Unix
 /// `(dev, ino)` identity (`None` when absent) so checked read-modify-write
 /// callers can refuse to clobber concurrent external edits (Round 57 P3-8).
