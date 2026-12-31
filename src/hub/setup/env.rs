@@ -323,10 +323,6 @@ pub trait SetupEnv {
         crate::hub::auth::rollback_token_mutation(receipt)
     }
     fn validate_agent(&self, cmd: &str) -> Result<()>;
-    fn validate_profile_agent(&self, cmd: &str) -> Result<()> {
-        self.validate_agent(cmd)
-    }
-    fn normalize_agent_command(&self, raw: &str) -> Result<String>;
     fn load_worker_agents_config(&self) -> Result<Option<crate::hub::agents::WorkerAgentsConfig>> {
         Ok(None)
     }
@@ -811,26 +807,6 @@ impl SetupEnv for RealSetupEnv {
 
     fn validate_agent(&self, cmd: &str) -> Result<()> {
         crate::hub::lifecycle::validate_agent_command(cmd)
-    }
-
-    fn validate_profile_agent(&self, cmd: &str) -> Result<()> {
-        let extra = crate::hub::lifecycle::cryo_bin_dir();
-        let path_env = std::env::var_os("PATH");
-        let exec = crate::lifecycle::resolve_agent_executable_in_path(
-            cmd,
-            extra.as_deref(),
-            path_env.as_deref(),
-        )?;
-        if exec.cwd_dependent {
-            bail!(
-                "worker agent profile command '{cmd}' resolves via a relative PATH or working directory; use an absolute path in cryohub-agents.toml"
-            );
-        }
-        Ok(())
-    }
-
-    fn normalize_agent_command(&self, raw: &str) -> Result<String> {
-        crate::hub::lifecycle::normalize_host_default_agent_command(raw)
     }
 
     fn load_worker_agents_config(&self) -> Result<Option<crate::hub::agents::WorkerAgentsConfig>> {

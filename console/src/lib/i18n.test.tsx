@@ -469,7 +469,6 @@ describe('UI language switching', () => {
         creds: { token: 't', name: 'Owner', role: 'owner' },
         hubRole: 'owner',
         hubAccess: 'owner',
-        voiceEnabled: true,
         client,
         chambers: [
           {
@@ -564,7 +563,6 @@ describe('UI language switching', () => {
         trust: { kind: 'https' },
       })
       const hubClient = new HubClient({ token: hub.token, fetch: vi.fn() })
-      vi.spyOn(hubClient, 'hostConfig').mockResolvedValue({ default_agent: 'pi' })
       useAppStore.getState().initApp([hub], new MemoryHubsBackend(), () => hubClient)
       useAppStore.setState({
         settingsOpen: true,

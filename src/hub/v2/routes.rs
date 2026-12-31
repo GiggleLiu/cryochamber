@@ -196,18 +196,18 @@ pub async fn post_new(
                 );
             }
         },
-        None => {
-            let default_spec = app.effective_default_agent();
-            match app.worker_agents.resolve_persisted_spec(&default_spec) {
-                Ok(r) => r,
-                Err(err) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({ "error": format!("invalid agent command: {err:#}") })),
-                    );
-                }
+        None => match app
+            .initial_worker_agent_spec()
+            .and_then(|spec| app.worker_agents.resolve_persisted_spec(&spec))
+        {
+            Ok(r) => r,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("invalid agent command: {err:#}") })),
+                );
             }
-        }
+        },
     };
     let mut chosen_agent = resolved_worker.canonical_spec.clone();
     if provider_input.as_ref().is_some_and(|p| p.model.is_some()) {

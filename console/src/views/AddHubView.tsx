@@ -70,6 +70,7 @@ export function AddHubView({
   initialUrl = '',
   initialToken = '',
   initialLabel = '',
+  initialTrust,
   repairMode,
   compact = false,
 }: {
@@ -81,6 +82,9 @@ export function AddHubView({
   initialUrl?: string
   initialToken?: string
   initialLabel?: string
+  /** Existing trust mode when rotating a token so pinned hubs never downgrade
+   * to unpinned HTTPS or transmit a new token before confirming a changed cert. */
+  initialTrust?: HubTrust
   /** When repairing a saved hub's certificate pin or rotating its token, lock
    * the hub origin so credentials can never be redirected to another host, and
    * on `repin` always require explicit replacement-fingerprint confirmation. */
@@ -212,9 +216,32 @@ export function AddHubView({
           })
           return
         }
+        // When rotating a token on a pinned hub, preserve the saved pin and
+        // require explicit fingerprint confirmation if the certificate changed
+        // — even if the new cert passes system trust.
+        const preservePin =
+          repairMode === 'token' && initialTrust?.kind === 'pinned' ? initialTrust : null
+        if (preservePin) {
+          if (!report.fingerprint) {
+            setError({ key: 'addHub.repinNoFingerprint' })
+            return
+          }
+          if (report.fingerprint !== preservePin.sha256) {
+            setPin({
+              sha256: report.fingerprint,
+              account: makeHubAccount({
+                url: address.url,
+                token: token.trim(),
+                label: label.trim(),
+                trust: { kind: 'pinned', sha256: report.fingerprint },
+              }),
+            })
+            return
+          }
+        }
         // No fingerprint means no handshake at all: the hub is unreachable, and
         // the whoami below says so in the words the user already knows.
-        if (!report.https_valid && report.fingerprint) {
+        if (!preservePin && !report.https_valid && report.fingerprint) {
           setPin({
             sha256: report.fingerprint,
             account: makeHubAccount({
@@ -229,7 +256,11 @@ export function AddHubView({
       }
       // Both from the same parse: the acknowledgement the user gave and the
       // trust the record keeps are about the same address.
-      const trust: HubTrust = plainHttp ? { kind: 'plain-http' } : { kind: 'https' }
+      const trust: HubTrust = plainHttp
+        ? { kind: 'plain-http' }
+        : repairMode === 'token' && initialTrust?.kind === 'pinned'
+          ? initialTrust
+          : { kind: 'https' }
       const account = makeHubAccount({
         url: address.url,
         token: token.trim(),
@@ -248,7 +279,6 @@ export function AddHubView({
             {
               access: who.access ?? (who.role === 'owner' ? 'owner' : 'collaborator'),
               capabilities: who.capabilities ?? {},
-              voiceEnabled: who.voice_enabled === true,
               voiceAgents: parseVoiceAgents(who.voice_agents),
               workerAgents: parseWorkerAgents(who.worker_agents),
               version: who.hub_version ?? null,
@@ -297,7 +327,6 @@ export function AddHubView({
             {
               access: who.access ?? (who.role === 'owner' ? 'owner' : 'collaborator'),
               capabilities: who.capabilities ?? {},
-              voiceEnabled: who.voice_enabled === true,
               voiceAgents: parseVoiceAgents(who.voice_agents),
               workerAgents: parseWorkerAgents(who.worker_agents),
               version: who.hub_version ?? null,

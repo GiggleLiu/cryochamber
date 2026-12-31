@@ -44,9 +44,11 @@ pub struct VoiceAgentInfo {
 pub struct VoiceConfig {
     #[serde(default = "default_provider")]
     pub provider: String,
-    /// Optional default voice agent ID when `[[agents]]` is configured.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_agent: Option<String>,
+    /// Legacy `default_agent` key accepted on deserialize so existing
+    /// `cryohub-voice.toml` files continue loading cleanly; ignored and never
+    /// written back (list order in `[[agents]]` defines priority).
+    #[serde(default, skip_serializing, rename = "default_agent")]
+    pub legacy_default_agent: Option<String>,
     #[serde(default, skip_serializing_if = "OpeningConfig::is_empty")]
     pub opening: OpeningConfig,
     /// Maximum call duration in seconds for `visitor` invite links (0 = no cap).
@@ -76,7 +78,7 @@ impl Default for VoiceConfig {
     fn default() -> Self {
         Self {
             provider: default_provider(),
-            default_agent: None,
+            legacy_default_agent: None,
             opening: OpeningConfig::default(),
             max_visitor_call_secs: default_visitor_call_secs(),
             max_collaborator_call_secs: default_collaborator_call_secs(),
@@ -171,8 +173,11 @@ pub struct VoiceAgentConfig {
     pub provider: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub languages: Vec<String>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub default: bool,
+    /// Legacy `default` key accepted on deserialize so existing
+    /// `cryohub-voice.toml` files continue loading cleanly; ignored and never
+    /// written back (list order defines priority).
+    #[serde(default, skip_serializing, rename = "default")]
+    pub legacy_default: bool,
     #[serde(default, skip_serializing_if = "OpeningConfig::is_empty")]
     pub opening: OpeningConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -187,10 +192,6 @@ pub struct VoiceAgentConfig {
     pub doubao: Option<DoubaoAgentOverrides>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qwen: Option<QwenAgentOverrides>,
-}
-
-fn is_false(v: &bool) -> bool {
-    !*v
 }
 
 pub(super) enum ActiveProvider<'a> {
@@ -276,14 +277,6 @@ impl VoiceConfig {
                     ResolvedProviderConfig::Qwen(c.clone()),
                 ),
             };
-            if let Some(ref def) = self.default_agent {
-                let target = def.trim();
-                if !target.is_empty() && target != id && target != provider_name {
-                    anyhow::bail!(
-                        "default_agent in cryohub-voice.toml does not match any configured voice agent"
-                    );
-                }
-            }
             return Ok(vec![ResolvedVoiceAgent {
                 info: VoiceAgentInfo {
                     id: id.to_string(),
@@ -298,7 +291,6 @@ impl VoiceConfig {
         }
 
         let mut seen_ids = HashSet::with_capacity(self.agents.len());
-        let mut explicit_default_idx: Option<usize> = None;
         let mut resolved = Vec::with_capacity(self.agents.len());
 
         for (index, agent) in self.agents.iter().enumerate() {
@@ -330,14 +322,6 @@ impl VoiceConfig {
                 {
                     languages.push(normalized);
                 }
-            }
-            if agent.default {
-                if explicit_default_idx.is_some() {
-                    anyhow::bail!(
-                        "multiple [[agents]] entries set default = true in cryohub-voice.toml"
-                    );
-                }
-                explicit_default_idx = Some(index);
             }
 
             let (provider_name, provider_cfg) = match agent
@@ -469,41 +453,13 @@ impl VoiceConfig {
                     name,
                     provider: provider_name.to_string(),
                     languages,
-                    default: false,
+                    default: index == 0,
                 },
                 provider: provider_cfg,
                 opening,
             });
         }
 
-        let default_idx = if let Some(ref def) = self.default_agent {
-            let target = def.trim();
-            if target.is_empty() {
-                explicit_default_idx.unwrap_or(0)
-            } else {
-                let matched = resolved
-                    .iter()
-                    .position(|a| a.info.id == target)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "default_agent in cryohub-voice.toml does not match any configured voice agent"
-                        )
-                    })?;
-                if let Some(explicit) = explicit_default_idx {
-                    if explicit != matched {
-                        anyhow::bail!(
-                            "default_agent in cryohub-voice.toml conflicts with [[agents]].default"
-                        );
-                    }
-                }
-                matched
-            }
-        } else {
-            explicit_default_idx.unwrap_or(0)
-        };
-        if let Some(entry) = resolved.get_mut(default_idx) {
-            entry.info.default = true;
-        }
         Ok(resolved)
     }
 
@@ -972,14 +928,6 @@ fn validate_voice_config(path: &Path, cfg: &VoiceConfig) -> Result<()> {
     if !cfg.agents.is_empty() {
         cfg.resolved_agents()
             .with_context(|| format!("invalid [[agents]] in {}", path.display()))?;
-    } else if cfg
-        .default_agent
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
-        && cfg.active_provider().is_ok()
-    {
-        cfg.resolved_agents()
-            .with_context(|| format!("invalid default_agent in {}", path.display()))?;
     }
     if let Some(ref window) = cfg.outbound_calls.quiet_hours {
         let trimmed = window.trim();
@@ -1099,13 +1047,14 @@ silence_duration_ms = 900
         assert_eq!(resolved[0].info.name, "Doubao (中文)");
         assert_eq!(resolved[0].info.provider, "doubao-seed-realtime");
         assert_eq!(resolved[0].info.languages, vec!["zh-CN", "zh"]);
-        assert!(!resolved[0].info.default);
+        // First configured entry wins by list order; legacy `default_agent` is ignored.
+        assert!(resolved[0].info.default);
 
         assert_eq!(resolved[1].info.id, "qwen-en");
         assert_eq!(resolved[1].info.name, "Jennifer");
         assert_eq!(resolved[1].info.provider, "qwen-omni-realtime");
         assert_eq!(resolved[1].info.languages, vec!["en", "en-US"]);
-        assert!(resolved[1].info.default);
+        assert!(!resolved[1].info.default);
         assert_eq!(
             resolved[1].opening.inbound.as_deref(),
             Some("Welcome to {chamber}!")
@@ -1124,18 +1073,21 @@ silence_duration_ms = 900
             _ => panic!("expected qwen provider"),
         }
 
-        // Round-trip save/load preserves all agents and resolves cleanly via VoiceHub.
+        // Round-trip save/load drops legacy `default_agent`, preserves all agents, and resolves via VoiceHub.
         save_voice_config_at(&path, &cfg).unwrap();
+        let saved_raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!saved_raw.contains("default_agent"));
         let hub = crate::hub::voice::VoiceHub::with_config_path(path.clone());
         let listed = hub.list_agents();
         assert_eq!(listed.len(), 2);
-        assert!(listed[1].default);
+        assert!(listed[0].default);
+        assert!(!listed[1].default);
         let default_sel = hub.resolve_selection(None).unwrap();
-        assert_eq!(default_sel.agent.id, "qwen-en");
-        assert_eq!(default_sel.factory.name(), "qwen-omni-realtime");
-        let zh_sel = hub.resolve_selection(Some("doubao-zh")).unwrap();
-        assert_eq!(zh_sel.agent.id, "doubao-zh");
-        assert_eq!(zh_sel.factory.name(), "doubao-seed-realtime");
+        assert_eq!(default_sel.agent.id, "doubao-zh");
+        assert_eq!(default_sel.factory.name(), "doubao-seed-realtime");
+        let en_sel = hub.resolve_selection(Some("qwen-en")).unwrap();
+        assert_eq!(en_sel.agent.id, "qwen-en");
+        assert_eq!(en_sel.factory.name(), "qwen-omni-realtime");
         assert!(matches!(
             hub.resolve_selection(Some("missing")),
             Err(crate::hub::voice::ResolveVoiceError::UnknownAgent { .. })
@@ -1175,30 +1127,8 @@ id = "q1"
 provider = "qwen"
 languages = ["not a tag!"]
 "#,
-            // Multiple defaults
-            r#"
-[qwen]
-api_key = "top-secret-key"
-[[agents]]
-id = "q1"
-provider = "qwen"
-default = true
-[[agents]]
-id = "q2"
-provider = "qwen"
-default = true
-"#,
             // Missing API key
             r#"
-[[agents]]
-id = "q1"
-provider = "qwen"
-"#,
-            // Unknown default_agent
-            r#"
-default_agent = "missing"
-[qwen]
-api_key = "top-secret-key"
 [[agents]]
 id = "q1"
 provider = "qwen"

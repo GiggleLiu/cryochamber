@@ -232,8 +232,8 @@ impl VoiceHub {
 
     /// Test / embedded voice hub backed by multiple named [`InjectedVoiceAgent`]s.
     pub fn with_agents(mut agents: Vec<InjectedVoiceAgent>, config: VoiceConfig) -> Self {
-        if !agents.is_empty() && !agents.iter().any(|a| a.info.default) {
-            agents[0].info.default = true;
+        for (idx, agent) in agents.iter_mut().enumerate() {
+            agent.info.default = idx == 0;
         }
         Self {
             config_path: None,
@@ -311,10 +311,7 @@ impl VoiceHub {
             }
             let all_agents: Vec<VoiceAgentInfo> = agents.iter().map(|a| a.info.clone()).collect();
             let chosen = match requested {
-                None => agents
-                    .iter()
-                    .find(|a| a.info.default)
-                    .or_else(|| agents.first()),
+                None => agents.first(),
                 Some(req) => agents.iter().find(|a| a.info.id == req).or_else(|| {
                     (agents.len() == 1 && agents[0].info.provider == req).then_some(&agents[0])
                 }),
@@ -353,10 +350,7 @@ impl VoiceHub {
         }
         let all_agents: Vec<VoiceAgentInfo> = resolved.iter().map(|a| a.info.clone()).collect();
         let chosen = match requested {
-            None => resolved
-                .iter()
-                .find(|a| a.info.default)
-                .or_else(|| resolved.first()),
+            None => resolved.first(),
             Some(req) => resolved.iter().find(|a| a.info.id == req).or_else(|| {
                 (cfg.agents.is_empty() && resolved.len() == 1 && resolved[0].info.provider == req)
                     .then_some(&resolved[0])

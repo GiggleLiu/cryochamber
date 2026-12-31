@@ -559,7 +559,7 @@ describe('the app shell', () => {
     expect(invoke).toHaveBeenCalledWith('minimize_app', undefined)
   })
 
-  test('app mode retries whoami after failed boot when the hub comes live and heals voiceEnabledByHub', async () => {
+  test('app mode retries whoami after failed boot when the hub comes live and heals voiceAgentsByHub', async () => {
     ;(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {}
     ;(window as unknown as { __TAURI__?: unknown }).__TAURI__ = {
       core: { invoke: vi.fn(async () => []) },
@@ -591,7 +591,9 @@ describe('the app shell', () => {
                 role: 'invite',
                 access: 'collaborator',
                 name: 'Friend',
-                voice_enabled: true,
+                voice_agents: [
+                  { id: 'doubao', name: 'Doubao', provider: 'doubao-seed-realtime', languages: [] },
+                ],
                 capabilities: { collaborator_todos: true },
                 hub_version: '0.5.1',
               }),
@@ -611,12 +613,11 @@ describe('the app shell', () => {
     await waitFor(() => {
       const st = useAppStore.getState()
       expect(whoamiCalls).toBeGreaterThanOrEqual(2)
-      expect(st.voiceEnabledByHub[hub.id]).toBe(true)
+      expect(st.voiceAgentsByHub[hub.id]?.map((a) => a.id)).toEqual(['doubao'])
       expect(st.accessByHub[hub.id]).toBe('collaborator')
       expect(st.accessPendingHubs).not.toContain(hub.id)
       expect(st.capabilitiesByHub[hub.id]).toEqual({ collaborator_todos: true })
       expect(st.versionByHub[hub.id]).toBe('0.5.1')
-      expect(st.identityStatusByHub[hub.id]).toBe('synced')
     })
   })
 
@@ -649,7 +650,7 @@ describe('the app shell', () => {
                 role: 'owner',
                 access: 'owner',
                 name: 'Alice',
-                voice_enabled: whoamiCalls >= 2,
+                hub_version: whoamiCalls >= 2 ? '0.6.0' : '0.5.0',
               }),
               { status: 200 },
             )
@@ -663,8 +664,7 @@ describe('the app shell', () => {
 
     render(<App />)
     await screen.findByRole('heading', { name: 'Chambers' })
-    await waitFor(() => expect(useAppStore.getState().identityStatusByHub[hub.id]).toBe('synced'))
-    expect(useAppStore.getState().voiceEnabledByHub[hub.id]).toBe(false)
+    await waitFor(() => expect(useAppStore.getState().versionByHub[hub.id]).toBe('0.5.0'))
 
     act(() => {
       useAppStore.getState().setConnectionForHub(hub.id, 'offline')
@@ -676,7 +676,7 @@ describe('the app shell', () => {
       useAppStore.getState().setConnectionForHub(hub.id, 'live')
     })
 
-    await waitFor(() => expect(useAppStore.getState().voiceEnabledByHub[hub.id]).toBe(true))
+    await waitFor(() => expect(useAppStore.getState().versionByHub[hub.id]).toBe('0.6.0'))
     expect(whoamiCalls).toBe(2)
   })
 })
@@ -695,7 +695,7 @@ describe('browser mode whoami retry on reconnect', () => {
             throw new TypeError('Offline at boot')
           }
           return new Response(
-            JSON.stringify({ role: 'owner', access: 'owner', name: 'Alice', voice_enabled: true }),
+            JSON.stringify({ role: 'owner', access: 'owner', name: 'Alice', hub_version: '0.6.0' }),
             { status: 200 },
           )
         }
@@ -711,7 +711,7 @@ describe('browser mode whoami retry on reconnect', () => {
 
     await waitFor(() => {
       expect(whoamiCalls).toBeGreaterThanOrEqual(2)
-      expect(useAppStore.getState().voiceEnabled).toBe(true)
+      expect(useAppStore.getState().hubVersion).toBe('0.6.0')
     })
   })
 
@@ -758,7 +758,7 @@ describe('browser mode whoami retry on reconnect', () => {
           role: 'invite',
           access: 'collaborator',
           name: 'Friend',
-          voice_enabled: true,
+          hub_version: '0.6.0',
         }),
         { status: 200 },
       ),
@@ -768,7 +768,7 @@ describe('browser mode whoami retry on reconnect', () => {
       const st = useAppStore.getState()
       expect(st.hubAccessPending).toBe(false)
       expect(st.hubAccess).toBe('collaborator')
-      expect(st.voiceEnabled).toBe(true)
+      expect(st.hubVersion).toBe('0.6.0')
     })
   })
 })
@@ -779,7 +779,7 @@ describe('app mode identity probe ordering', () => {
     delete (window as unknown as { __TAURI__?: unknown }).__TAURI__
   })
 
-  test('stale boot whoami resolving after offline-to-live recovery does not overwrite voiceEnabledByHub', async () => {
+  test('stale boot whoami resolving after offline-to-live recovery does not overwrite versionByHub', async () => {
     ;(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {}
     ;(window as unknown as { __TAURI__?: unknown }).__TAURI__ = {
       core: { invoke: vi.fn(async () => []) },
@@ -837,23 +837,23 @@ describe('app mode identity probe ordering', () => {
     })
     await waitFor(() => expect(whoamiCalls).toBe(2))
 
-    // Recovery finishes first with voice enabled.
+    // Recovery finishes first with newer hub_version.
     resolveRecoveryWhoami(
       new Response(
-        JSON.stringify({ role: 'owner', access: 'owner', name: 'Alice', voice_enabled: true }),
+        JSON.stringify({ role: 'owner', access: 'owner', name: 'Alice', hub_version: '0.6.0' }),
         { status: 200 },
       ),
     )
-    await waitFor(() => expect(useAppStore.getState().voiceEnabledByHub[hub.id]).toBe(true))
+    await waitFor(() => expect(useAppStore.getState().versionByHub[hub.id]).toBe('0.6.0'))
 
-    // Stale boot response arrives later with voice_enabled: false and must be ignored.
+    // Stale boot response arrives later with older hub_version and must be ignored.
     resolveBootWhoami(
       new Response(
-        JSON.stringify({ role: 'owner', access: 'owner', name: 'Alice', voice_enabled: false }),
+        JSON.stringify({ role: 'owner', access: 'owner', name: 'Alice', hub_version: '0.5.0' }),
         { status: 200 },
       ),
     )
     await new Promise((r) => setTimeout(r, 20))
-    expect(useAppStore.getState().voiceEnabledByHub[hub.id]).toBe(true)
+    expect(useAppStore.getState().versionByHub[hub.id]).toBe('0.6.0')
   })
 })

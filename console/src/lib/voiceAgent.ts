@@ -162,17 +162,12 @@ export function preferredClientLanguages(
   return out
 }
 
-function pickBestCandidate(matches: readonly VoiceAgentInfo[]): VoiceAgentInfo {
-  return matches.find((a) => a.default === true) ?? matches[0]
-}
-
 /** Pick the most suitable voice agent from `agents` for `preferredLangs`.
  * Precedence for each preferred user language in priority order:
  * 1. Exact full BCP-47 tag match (e.g. `zh-hk` === `zh-hk`)
  * 2. Agent bare primary language match (e.g. user `en-US` → agent `en`)
  * 3. Shared primary language subtag (e.g. user `en-US` → agent `en-GB`)
- * Ties prefer the server's `default` agent, then config order.
- * If no language matches, returns the server's `default` agent or `agents[0]`. */
+ * Ties and unmatched languages fall back to server config list order (`agents[0]`). */
 export function pickSuitedVoiceAgent(
   agents: readonly VoiceAgentInfo[],
   preferredLangs: readonly string[],
@@ -185,19 +180,19 @@ export function pickSuitedVoiceAgent(
     const uPrimary = primarySubtag(userLang)
     if (!uNorm || !uPrimary) continue
 
-    const exact = agents.filter((a) => a.languages.some((l) => normLangTag(l) === uNorm))
-    if (exact.length > 0) return pickBestCandidate(exact)
+    const exact = agents.find((a) => a.languages.some((l) => normLangTag(l) === uNorm))
+    if (exact) return exact
 
-    const barePrimary = agents.filter((a) => a.languages.some((l) => normLangTag(l) === uPrimary))
-    if (barePrimary.length > 0) return pickBestCandidate(barePrimary)
+    const barePrimary = agents.find((a) => a.languages.some((l) => normLangTag(l) === uPrimary))
+    if (barePrimary) return barePrimary
 
-    const sharedPrimary = agents.filter((a) =>
+    const sharedPrimary = agents.find((a) =>
       a.languages.some((l) => primarySubtag(l) === uPrimary),
     )
-    if (sharedPrimary.length > 0) return pickBestCandidate(sharedPrimary)
+    if (sharedPrimary) return sharedPrimary
   }
 
-  return pickBestCandidate(agents)
+  return agents[0]
 }
 
 /** Resolve the effective voice agent for a hub given an optional explicit user

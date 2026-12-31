@@ -207,7 +207,10 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   voiceAgentPrefRef.current = voiceAgentPref
   const preferredLangsRef = useRef(preferredLangs)
   preferredLangsRef.current = preferredLangs
-  const desiredAgentIdRef = useRef<string | null>(resolvedPrefAgent.agent?.id ?? null)
+  const resolvedDesiredId =
+    resolvedPrefAgent.agent?.id ??
+    (availableAgents.length === 0 && voiceAgentPref ? voiceAgentPref : null)
+  const desiredAgentIdRef = useRef<string | null>(resolvedDesiredId)
   const lastConfirmedAgentRef = useRef<VoiceAgentInfo | null>(resolvedPrefAgent.agent)
   const pendingSwitchRef = useRef<{
     targetAgent: VoiceAgentInfo
@@ -216,7 +219,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
     sent: boolean
   } | null>(null)
   if (!pendingSwitchRef.current) {
-    desiredAgentIdRef.current = resolvedPrefAgent.agent?.id ?? null
+    desiredAgentIdRef.current = resolvedDesiredId
   }
 
   const syncHubVoiceAgents = useCallback(
@@ -577,6 +580,19 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
               opts.agentId = agentId
             }
             return opts
+          }
+          // If dialing a cached chamber before `/api/whoami` populated the voice
+          // catalog and the caller is on Auto (no saved chamber preference), try
+          // fetching the catalog first so language matching still picks the
+          // suited agent on the initial ticket.
+          if (availableAgentsRef.current.length === 0 && !voiceAgentPrefRef.current) {
+            const fresh = await refreshHubVoiceCatalog()
+            if (cancelled) return ''
+            if (fresh && fresh.length > 0 && !pendingSwitchRef.current) {
+              desiredAgentIdRef.current =
+                resolveVoiceAgent(fresh, voiceAgentPrefRef.current, preferredLangsRef.current)
+                  .agent?.id ?? null
+            }
           }
           // Omit `agentId` for Auto on a single-agent/empty catalog so hot-swapping
           // a single server provider never sends an obsolete cached agent ID.

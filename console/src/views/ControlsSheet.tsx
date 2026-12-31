@@ -2,11 +2,10 @@ import { useCallback, useEffect, useState } from 'react'
 import { isV2ChamberStatus, type ChamberStatus, type LifecycleAction } from '../api/hubClient'
 import { useAppStore } from '../store/appStore'
 import { subscribeChamberEvents } from '../store/chamberEvents'
-import { ApiError, isUnauthorized, type Chamber, type ChamberMessage } from '../api/types'
+import { ApiError, isUnauthorized, type Chamber } from '../api/types'
 import { Sheet } from '../components/Sheet'
 import { NoticeBanner } from '../components/NoticeBanner'
 import { TodosTab } from './controls/TodosTab'
-import { CallsTab } from './controls/CallsTab'
 import { FeedbackTab } from './controls/FeedbackTab'
 import { SettingsTab } from './controls/SettingsTab'
 import { AgentSettingsFold } from './controls/AgentSettingsFold'
@@ -20,8 +19,7 @@ import {
   type UiMessage,
 } from '../lib/i18n'
 
-const OWNER_STATUS_TABS = ['Todos', 'Calls', 'Feedback'] as const
-const COLLABORATOR_STATUS_TABS = ['Todos', 'Calls'] as const
+const OWNER_STATUS_TABS = ['Todos', 'Feedback'] as const
 export type WorkspaceTab = (typeof OWNER_STATUS_TABS)[number]
 
 /** What the hub said, when it said nothing: the panel's status words. */
@@ -83,7 +81,6 @@ const STATE_KEY: Record<'Working' | 'Asleep' | 'Stopped' | 'Archived', MessageKe
 
 const TAB_KEY: Record<WorkspaceTab, MessageKey> = {
   Todos: 'controls.tab.Todos',
-  Calls: 'controls.tab.Calls',
   Feedback: 'controls.tab.Feedback',
 }
 
@@ -137,13 +134,12 @@ function useOwnerChamberStatus(chamberId: string, chamberName: string, enabled: 
  * status header.
  *
  * - **Owner (`isOwner = true`):** shows live State (`Working` / `Asleep` /
- *   `Stopped` / `Archived`), Session #, Next wake, Plan completion, and
- *   lifecycle actions (`Start` / `Stop` / `Restart` / `Archive` / `Unarchive`)
- *   sourced strictly from `GET /status` (no optimistic UI), followed directly
- *   by the `Todos · Calls · Feedback` tabs.
+ *   `Stopped` / `Archived`), Session #, Next wake, Plan completion, lifecycle
+ *   actions (`Start` / `Stop` / `Restart` / `Archive` / `Unarchive`), flat
+ *   agent controls (`Worker agent`, `Voice model`, `Diagnostics`), and
+ *   `Todos · Feedback` tabs.
  * - **Collaborator (`isOwner = false`):** read-only live worker State, Session
- *   #, and Next wake from the chamber index (never calls owner-only
- *   `GET /status`), followed directly by `Todos · Calls`.
+ *   #, Next wake, flat `Voice model`, and `<TodosTab>` directly with no tab bar.
  */
 function buildStatusViewModel(
   chamber: Chamber,
@@ -151,11 +147,9 @@ function buildStatusViewModel(
   tab: WorkspaceTab,
   isOwner: boolean,
 ) {
-  const tabs: readonly WorkspaceTab[] = isOwner ? OWNER_STATUS_TABS : COLLABORATOR_STATUS_TABS
   const activeTab: WorkspaceTab = !isOwner && tab === 'Feedback' ? 'Todos' : tab
   if (isOwner) {
     return {
-      tabs,
       activeTab,
       loading: status === null,
       pill: status ? statePillLabel(status, chamber.archived) : null,
@@ -165,7 +159,6 @@ function buildStatusViewModel(
     }
   }
   return {
-    tabs,
     activeTab,
     loading: false,
     pill: statePillLabel(
@@ -181,38 +174,10 @@ function buildStatusViewModel(
 export function ChamberStatusSheet({
   chamber,
   isOwner,
-  hubChamberId,
-  fetchBlob,
-  canCallBack = false,
-  latestMissedCallId = null,
-  historyLoading = false,
-  historyError = null,
-  onRetryHistory,
-  hasEarlier = false,
-  loadingEarlier = false,
-  onLoadEarlier,
-  onOpenTranscript,
-  onFollowUp,
-  onCallBack,
-  onDismissMissed,
   onClose,
 }: {
   chamber: Chamber
   isOwner: boolean
-  hubChamberId?: string
-  fetchBlob?: (url: string) => Promise<Blob>
-  canCallBack?: boolean
-  latestMissedCallId?: string | null
-  historyLoading?: boolean
-  historyError?: string | null
-  onRetryHistory?: () => void
-  hasEarlier?: boolean
-  loadingEarlier?: boolean
-  onLoadEarlier?: () => void
-  onOpenTranscript?: (caller: string, relPath: string) => void
-  onFollowUp?: (message: ChamberMessage) => void
-  onCallBack?: (requestId: string, callback: boolean) => void
-  onDismissMissed?: (requestId: string) => void
   onClose: () => void
 }) {
   const { locale, t } = useI18n()
@@ -254,7 +219,7 @@ export function ChamberStatusSheet({
     }
   }
 
-  const { tabs, activeTab, loading, pill, sessionNum, nextWake, openFeedbackCount } =
+  const { activeTab, loading, pill, sessionNum, nextWake, openFeedbackCount } =
     buildStatusViewModel(chamber, status, tab, isOwner)
 
   const renderedActionError = actionError
@@ -396,60 +361,35 @@ export function ChamberStatusSheet({
         onOpenDiagnostics={isOwner ? () => setDiagnosticsOpen(true) : undefined}
       />
 
-      <div className="workspace-tabs" role="tablist" aria-label={t('controls.workspaceSections')}>
-        {tabs.map((item) => (
-          <button
-            key={item}
-            type="button"
-            role="tab"
-            aria-selected={activeTab === item}
-            className={`workspace-tab${activeTab === item ? ' is-active' : ''}`}
-            onClick={() => setTab(item)}
-          >
-            {t(TAB_KEY[item])}
-            {item === 'Feedback' && openFeedbackCount > 0 && (
-              <span className="feedback-count-badge is-inline">{openFeedbackCount}</span>
-            )}
-          </button>
-        ))}
-      </div>
-      <div role="tabpanel" aria-label={t(TAB_KEY[activeTab])}>
-        {activeTab === 'Todos' && <TodosTab chamberId={chamber.id} />}
-        {activeTab === 'Calls' && (
-          <CallsTab
-            chamberId={chamber.id}
-            hubChamberId={hubChamberId ?? chamber.id}
-            fetchBlob={fetchBlob}
-            canCallBack={isOwner && canCallBack}
-            latestMissedCallId={isOwner ? latestMissedCallId : null}
-            historyLoading={historyLoading}
-            historyError={historyError}
-            onRetryHistory={onRetryHistory}
-            hasEarlier={hasEarlier}
-            loadingEarlier={loadingEarlier}
-            onLoadEarlier={onLoadEarlier}
-            onOpenTranscript={onOpenTranscript}
-            onFollowUp={
-              onFollowUp
-                ? (m) => {
-                    onClose()
-                    onFollowUp(m)
-                  }
-                : undefined
-            }
-            onCallBack={
-              isOwner && onCallBack
-                ? (requestId, callback) => {
-                    onClose()
-                    onCallBack(requestId, callback)
-                  }
-                : undefined
-            }
-            onDismissMissed={isOwner ? onDismissMissed : undefined}
-          />
-        )}
-        {isOwner && activeTab === 'Feedback' && <FeedbackTab chamberId={chamber.id} />}
-      </div>
+      {isOwner ? (
+        <>
+          <div className="workspace-tabs" role="tablist" aria-label={t('controls.workspaceSections')}>
+            {OWNER_STATUS_TABS.map((item) => (
+              <button
+                key={item}
+                type="button"
+                role="tab"
+                aria-selected={activeTab === item}
+                className={`workspace-tab${activeTab === item ? ' is-active' : ''}`}
+                onClick={() => setTab(item)}
+              >
+                {t(TAB_KEY[item])}
+                {item === 'Feedback' && openFeedbackCount > 0 && (
+                  <span className="feedback-count-badge is-inline">{openFeedbackCount}</span>
+                )}
+              </button>
+            ))}
+          </div>
+          <div role="tabpanel" aria-label={t(TAB_KEY[activeTab])}>
+            {activeTab === 'Todos' && <TodosTab chamberId={chamber.id} />}
+            {activeTab === 'Feedback' && <FeedbackTab chamberId={chamber.id} />}
+          </div>
+        </>
+      ) : (
+        <div className="group-spaced">
+          <TodosTab chamberId={chamber.id} />
+        </div>
+      )}
 
       {isOwner && diagnosticsOpen && status !== null && (
         <Sheet

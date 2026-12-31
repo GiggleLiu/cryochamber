@@ -9,11 +9,11 @@ Cryochamber uses host-wide TOML files plus one SQLite database (`$CRYO_HOME/cryo
 
 ## Chamber settings & provider env {#provider}
 
-When creating a chamber via the Console's **+ New chamber** sheet (`agent`, optional Git repo, optional Provider API key / model) or `cryohub ch create` (`--agent`, `--attach`, `--watch`, `--git`, `--instructions`, `--no-start`), Cryohub stores per-chamber settings in `cryohub.db`. Stopped v0.4 chambers (`cryo.toml`) are migrated automatically on first boot (stop running legacy daemons with `cryo cancel` before upgrading):
+When creating a chamber via the Console's **+ New chamber** sheet (optional Git repo, optional Provider API key / model) or `cryohub ch create` (`--agent`, `--attach`, `--watch`, `--git`, `--instructions`, `--no-start`), Cryohub stores per-chamber settings in `cryohub.db`. Stopped v0.4 chambers (`cryo.toml`) are migrated automatically on first boot (stop running legacy daemons with `cryo cancel` before upgrading):
 
 | Field | Default | Description |
 | --- | --- | --- |
-| `agent` | host `default_agent` (`"pi"`) | Agent runner command on `PATH` (or named `profile:<id>` from `cryohub-agents.toml`). Set via Console **+ New chamber** or `cryohub ch create --agent`, and changeable anytime from the chamber's **top status header → Agent settings → Worker agent** (applies on next restart). |
+| `agent` | First `[[agents]]` profile in `cryohub-agents.toml`, else first installed runner on `PATH` (`"pi"` fallback) | Agent runner command on `PATH` (or named `profile:<id>` from `cryohub-agents.toml`). Set via `cryohub ch create --agent`, and changeable anytime from the chamber's **top status header → Worker agent** (applies on next restart). |
 | `max_session_duration` | `3600` | Maximum duration in seconds per session (`0` disables timeout; inherited from migrated v0.4 `cryo.toml`). Paused while a `hibernate --linger` reply window is parked. |
 | `project_dirs` | `[]` | Attached external codebases (`cryohub ch create --attach <dir>` or cloned repo). Visible to the chamber agent prompt and exposed strictly read-only (`.gitignore` + secret-file filtered) to the Voice Room assistant for both owners and invited guests (Git snapshots remain owner-only). |
 | `watch_dirs` | `[]` | Optional external directories (`cryohub ch create --watch <dir>`) monitored via OS filesystem notifications to wake the agent reactively. Internal messages and TODOs wake via in-process SQLite notifications without filesystem watchers. |
@@ -27,7 +27,6 @@ Stored at `${XDG_CONFIG_HOME:-$HOME/.config}/cryo/cryohub.toml`. Unknown keys ar
 host = "127.0.0.1"
 port = 8765
 chamber_root = "/Users/alice/.cryo/chambers"
-default_agent = "pi"
 public = true
 owner_name = "human"
 public_hosts = ["agents.example.com"]
@@ -39,7 +38,6 @@ public_hosts = ["agents.example.com"]
 | `host` | `"127.0.0.1"` | Bind address. Open mode (`public = false`) refuses non-loopback binds. |
 | `port` | `8765` | TCP port. |
 | `chamber_root` | `~/.cryo/chambers` | Directory where chambers created via the Console's **+ New chamber** sheet live. |
-| `default_agent` | `"pi"` | Host-wide default runner for new chambers (Console and `cryohub ch create`). Existing chambers keep their saved runner in `cryohub.db`. Set via `cryohub.toml`, `cryohub-agents.toml` (`default = true` / `default_agent`), `cryohub setup`, `cryohub start --default-agent`, or `POST /api/config`. |
 | `public` | `true` | Enforce bearer-token auth on REST/SSE `/api` routes (browser Voice Room WebSocket upgrades use a 30-second single-use ticket minted over `/api`). Only cleared explicitly via `cryohub start --no-public`. |
 | `owner_name` | `"human"` | Sender name stamped on owner messages in public mode. |
 | `public_hosts` | `[]` | Additional `Host` header values accepted by Cryohub's DNS-rebinding guard (required for Tailscale Serve or Caddy hostnames). |
@@ -49,16 +47,13 @@ Hand edits to `cryohub.toml` take effect after `cryohub restart`.
 
 ## `cryohub-agents.toml` {#cryohub-agents-toml}
 
-Stored at `${XDG_CONFIG_HOME:-$HOME/.config}/cryo/cryohub-agents.toml` (protect with `chmod 600`; group- or world-writable modes are refused). Optional: when omitted, Cryohub automatically detects which built-in runners (`pi`, `agy`, `opencode`, `codex`, `kimi`) are installed on `PATH`.
+Stored at `${XDG_CONFIG_HOME:-$HOME/.config}/cryo/cryohub-agents.toml` (protect with `chmod 600`; group- or world-writable modes are refused). Optional: when omitted, Cryohub automatically detects which built-in runners (`pi`, `agy`, `opencode`, `codex`, `kimi`) are installed on `PATH`. List order defines priority — the first `[[agents]]` entry is used for new chambers (legacy `default_agent` / `default` keys are silently ignored on load).
 
 ```toml
-default_agent = "codex-fast"
-
 [[agents]]
 id = "codex-fast"
 name = "Codex (GPT-5.5)"
 command = "codex -m gpt-5.5"
-default = true
 [agents.env]
 OPENAI_API_KEY = "<your-openai-api-key>"
 
@@ -77,11 +72,9 @@ command = "agy"
 
 | Field | Default | Description |
 | --- | --- | --- |
-| `default_agent` | First `[[agents]]` entry (or `default = true`) | Optional default profile ID used for new chambers when `cryohub.toml` has not overridden `default_agent`. |
 | `[[agents]].id` | *(required)* | Stable profile identifier (`[A-Za-z0-9._-]`, up to 64 chars). Chambers store configured profile selections as `profile:<id>` (CLI flags accept either `<id>` or `profile:<id>`) so removing a profile fails closed instead of running an unrelated binary. |
 | `[[agents]].name` | `id` | Human-readable label shown in the Owner Console's runner dropdowns. |
 | `[[agents]].command` | *(required)* | Exact CLI command & flags launched on every chamber wake. Must use an absolute executable path or a cwd-independent bare executable on `PATH` (relative paths such as `./worker` are rejected). |
-| `[[agents]].default` | `false` | Optional alternative to top-level `default_agent` (at most one entry may set `default = true`). |
 | `[agents.env]` | `{}` | Server-side environment variables (such as API keys or base URLs) injected into spawned worker processes. Kept strictly in this `0600` file — never exposed over `/api` or copied into `cryohub.db`. Reserved Cryochamber keys (`PATH`, `CRYO_CHAMBER_DIR`, `CRYO_HUB_SOCK`, `CRYO_SESSION_TOKEN`) are rejected. |
 
 Cryohub reads `cryohub-agents.toml` dynamically on each chamber wake and discovery request, so rotating an API key or updating a profile's model flag takes effect on the next session without editing individual chambers. Non-secret `worker_agents` metadata is exposed only to Owner tokens (never to Collaborators or Discuss Visitors).
@@ -131,8 +124,7 @@ urgent_bypasses_quiet_hours = false
 | Section / Field | Default | Description |
 | --- | --- | --- |
 | `provider` | `"doubao"` | Single-agent fallback provider (`doubao` or `qwen`) when `[[agents]]` is omitted. |
-| `default_agent` | First `[[agents]]` entry (or `default = true`) | Optional fallback agent ID when `[[agents]]` is configured and the caller's language does not match any entry. |
-| `[[agents]]` | *(optional — synthesizes one agent from `provider`)* | List of named voice agents exposed to clients (`id`, optional `name`, `provider`, BCP-47 `languages` such as `["zh"]` or `["en"]`, optional `default = true`, optional `voice` / `model` / `ws_url` / `api_key`, optional `[agents.opening]`, and optional `[agents.doubao]` / `[agents.qwen]` overrides). Inherits unset provider fields from top-level `[doubao]` / `[qwen]` and `[opening]`. API keys are never sent to clients. |
+| `[[agents]]` | *(optional — synthesizes one agent from `provider`)* | Ordered list of named voice agents exposed to clients (`id`, optional `name`, `provider`, BCP-47 `languages` such as `["zh"]` or `["en"]`, optional `voice` / `model` / `ws_url` / `api_key`, optional `[agents.opening]`, and optional `[agents.doubao]` / `[agents.qwen]` overrides). List order defines priority (first entry is used on ties or unmatched languages; legacy `default_agent` / `default` keys are silently ignored on load). Inherits unset provider fields from top-level `[doubao]` / `[qwen]` and `[opening]`. API keys are never sent to clients. |
 | `[opening].inbound`, `owner`, `guest`, `outbound` | Built-in Chinese (or English for `en` agents) greetings | Shared [opening templates](/guide/voice-and-calls#customize-the-opening) (overrideable per agent under `[agents.opening]`). Use an empty string to listen first. |
 | `[qwen].api_key`, `ws_url` | Key required for Qwen | DashScope key and endpoint, defaulting to `wss://dashscope.aliyuncs.com/api-ws/v1/realtime`. |
 | `[qwen].model`, `voice`, `transcription_model` | `qwen3.5-omni-plus-realtime`, `Jennifer`, `qwen3-asr-flash-realtime` | Realtime model, speaker and transcription model. |

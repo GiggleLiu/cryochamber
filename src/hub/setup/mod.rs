@@ -1,7 +1,7 @@
 //! Guided first-run setup for Cryohub (`cryohub setup`).
 //!
 //! Guides the operator through:
-//! 1. **Worker agent** detection & selection (`default_agent` in `cryohub.toml`),
+//! 1. **Worker agent** detection (`cryohub-agents.toml` profiles or runners on `PATH`),
 //! 2. Optional **Voice agent** status/setup (`cryohub-voice.toml`, mode `0600`,
 //!    with fail-closed hidden terminal input and `sigaction`-restoring signal
 //!    cleanup),
@@ -56,8 +56,6 @@ pub use tailscale::{
 pub use tty::TerminalCaps;
 
 #[cfg(test)]
-use crate::hub::lifecycle::resolve_relative_executable_path;
-#[cfg(test)]
 use crate::process::{mutation_cancel, run_command_with_timeout};
 #[cfg(test)]
 use env::classify_tailscale_status_output;
@@ -68,18 +66,19 @@ use probe::{
 use rollback::SetupRollback;
 #[cfg(test)]
 use tailscale::{redact_proxy_target, sanitize_terminal_text, shell_quote_arg};
+#[cfg(test)]
+use tty::prompt_line;
+use tty::prompt_yes_no;
 #[cfg(all(unix, test))]
 use tty::read_hidden_line_on_fd;
-use tty::{prompt_line, prompt_yes_no};
 
 /// Built-in worker agent runners probed on `PATH` during `cryohub setup`.
-/// Mirrors `src/agent.rs` (`resolve_agent`) and `console/src/api/agents.ts`.
-pub const KNOWN_AGENT_RUNNERS: &[&str] = &["pi", "codex", "opencode", "kimi", "agy"];
+/// Shares the exact priority order of [`crate::hub::agents::AUTO_DISCOVER_RUNNERS`].
+pub const KNOWN_AGENT_RUNNERS: &[&str] = crate::hub::agents::AUTO_DISCOVER_RUNNERS;
 
 /// Options for [`run_setup`], parsed from `cryohub setup` CLI flags.
 #[derive(Debug, Clone, Default)]
 pub struct SetupOptions {
-    pub default_agent: Option<String>,
     pub port: Option<u16>,
     pub public_url: Option<String>,
     pub tailscale: bool,
@@ -112,164 +111,41 @@ pub fn detect_installed_agents_with(check: impl Fn(&str) -> bool) -> Vec<String>
         .collect()
 }
 
-#[cfg(test)]
-pub(crate) fn normalize_setup_agent_command_with(
-    raw: &str,
-    extra_bin_dir: Option<&Path>,
-    path_env: Option<&std::ffi::OsStr>,
-) -> Result<String> {
-    crate::hub::lifecycle::normalize_host_default_agent_command_with(raw, extra_bin_dir, path_env)
-}
-
-fn resolve_setup_agent_choice(
-    raw: &str,
-    persisted: bool,
-    worker_cfg: Option<&crate::hub::agents::WorkerAgentsConfig>,
-    worker_cfg_err: Option<&str>,
-    env: &dyn SetupEnv,
-) -> Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        bail!("agent command is empty");
-    }
-    if let Some(id_part) = crate::hub::agents::parse_profile_spec(trimmed) {
-        if let Some(err) = worker_cfg_err {
-            bail!("{err}");
-        }
-        let id_trimmed = id_part.trim();
-        let Some(profile) = worker_cfg.and_then(|c| c.find_profile(id_trimmed)) else {
-            bail!("worker agent profile '{id_trimmed}' is not defined in cryohub-agents.toml");
-        };
-        env.validate_profile_agent(profile.command.trim())?;
-        return Ok(crate::hub::agents::format_profile_spec(&profile.id));
-    }
-    if !persisted {
-        if let Some(profile) = worker_cfg.and_then(|c| c.find_profile(trimmed)) {
-            env.validate_profile_agent(profile.command.trim())?;
-            return Ok(crate::hub::agents::format_profile_spec(&profile.id));
-        }
-    }
-    let normalized = env.normalize_agent_command(trimmed)?;
-    env.validate_agent(&normalized)?;
-    Ok(normalized)
-}
-
-/// Outcome of the interactive worker-agent prompt: `(agent_cmd, explicitly_chosen)`.
-#[allow(clippy::too_many_arguments)]
-fn choose_default_agent(
-    opts: &SetupOptions,
-    current_agent: &str,
-    has_explicit_default: bool,
-    installed: &[String],
-    env: &dyn SetupEnv,
-    input: &mut dyn BufRead,
-    output: &mut dyn Write,
-    interactive: bool,
-) -> Result<(String, bool)> {
-    let (worker_cfg, worker_cfg_err) = match env.load_worker_agents_config() {
-        Ok(cfg) => (cfg, None),
-        Err(err) => (None, Some(format!("{err:#}"))),
-    };
-
-    if let Some(explicit) = opts.default_agent.as_deref() {
-        let resolved = resolve_setup_agent_choice(
-            explicit,
-            false,
-            worker_cfg.as_ref(),
-            worker_cfg_err.as_deref(),
-            env,
-        )
-        .context("Invalid --default-agent")?;
-        return Ok((resolved, true));
-    }
-
-    let recommended_from_catalog = if !has_explicit_default {
-        worker_cfg
-            .as_ref()
-            .and_then(|cfg| cfg.default_profile_id().and_then(|id| cfg.find_profile(id)))
-            .and_then(|profile| {
-                env.validate_profile_agent(profile.command.trim())
-                    .ok()
-                    .map(|()| crate::hub::agents::format_profile_spec(&profile.id))
-            })
-    } else {
-        None
-    };
-
-    let recommended = if let Some(profile_spec) = recommended_from_catalog {
-        profile_spec
-    } else if let Ok(validated_current) = resolve_setup_agent_choice(
-        current_agent,
-        true,
-        worker_cfg.as_ref(),
-        worker_cfg_err.as_deref(),
-        env,
-    ) {
-        validated_current
-    } else if let Some(first) = installed.first() {
-        let normalized = env
-            .normalize_agent_command(first)
-            .context("Failed to normalize detected worker agent")?;
-        env.validate_agent(&normalized)
-            .context("Normalized detected worker agent failed validation")?;
-        normalized
-    } else {
-        current_agent.to_string()
-    };
-
-    if installed.is_empty() && worker_cfg.as_ref().is_none_or(|c| c.agents.is_empty()) {
-        writeln!(
-            output,
-            "No built-in worker agent ({}) found on PATH yet.",
-            KNOWN_AGENT_RUNNERS.join(", ")
-        )?;
-        if !interactive {
+/// Report available worker agents configured in `cryohub-agents.toml` (in
+/// priority order) or discovered on `PATH`. Returns a short summary string for
+/// the final setup output. Never prompts or mutates `cryohub.toml`.
+fn report_worker_agents(env: &dyn SetupEnv, output: &mut dyn Write) -> Result<String> {
+    match env.load_worker_agents_config() {
+        Ok(Some(cfg)) if !cfg.agents.is_empty() => {
+            let ids: Vec<&str> = cfg.agents.iter().map(|a| a.id.trim()).collect();
             writeln!(
                 output,
-                "Keeping default worker agent `{recommended}` — install and authenticate one before starting a chamber, or pass `--default-agent <cmd>` for a custom runner."
+                "Configured worker agents (priority order): {}",
+                ids.join(", ")
             )?;
-            return Ok((recommended, false));
+            return Ok(ids[0].to_string());
         }
-        writeln!(
-            output,
-            "Enter a custom worker agent command (or pass `--default-agent <cmd>`), or press Enter to keep `{recommended}`."
-        )?;
-    } else {
-        if !installed.is_empty() {
-            writeln!(output, "Detected worker agents: {}", installed.join(", "))?;
-        }
-        if !interactive {
-            return Ok((recommended, false));
+        Ok(_) => {}
+        Err(err) => {
+            writeln!(
+                output,
+                "Warning: cryohub-agents.toml could not be loaded ({err:#}); leaving it untouched."
+            )?;
+            return Ok("unavailable (fix cryohub-agents.toml)".to_string());
         }
     }
 
-    loop {
-        let Some(choice) = prompt_line(
-            input,
+    let installed = detect_installed_agents_with(|cmd| env.validate_agent(cmd).is_ok());
+    if installed.is_empty() {
+        writeln!(
             output,
-            &format!("Default worker agent [{recommended}]: "),
-        )?
-        else {
-            bail!("Setup cancelled (EOF on input). No configuration was modified.");
-        };
-        if choice.is_empty() {
-            return Ok((recommended, false));
-        }
-        match resolve_setup_agent_choice(
-            &choice,
-            false,
-            worker_cfg.as_ref(),
-            worker_cfg_err.as_deref(),
-            env,
-        ) {
-            Ok(resolved) => return Ok((resolved, true)),
-            Err(e) => {
-                writeln!(
-                    output,
-                    "  {e}. Try again or press Enter to use `{recommended}`."
-                )?;
-            }
-        }
+            "No built-in worker agent ({}) found on PATH yet. Install a runner or configure cryohub-agents.toml before starting a chamber.",
+            KNOWN_AGENT_RUNNERS.join(", ")
+        )?;
+        Ok("none detected".to_string())
+    } else {
+        writeln!(output, "Detected worker agents: {}", installed.join(", "))?;
+        Ok(installed[0].clone())
     }
 }
 
@@ -673,9 +549,6 @@ fn execute_setup_mutations(
     output: &mut dyn Write,
     interactive: bool,
     may_print_credentials: bool,
-    chosen_agent: String,
-    agent_explicitly_set: bool,
-    initial_agent: &str,
     voice_prompt: VoicePromptOutcome,
     explicit_public: Option<ParsedPublicUrl>,
     preflight_ts_id: Option<TailscaleIdentity>,
@@ -769,12 +642,6 @@ fn execute_setup_mutations(
     };
     ensure_not_cancelled(env)?;
 
-    // Only overwrite `default_agent` if the operator explicitly selected/passed
-    // it OR disk still matches the initial pre-prompt value (avoiding clobbering
-    // a concurrent Console Settings update made while prompts waited).
-    if agent_explicitly_set || config.default_agent == initial_agent {
-        config.default_agent = chosen_agent;
-    }
     if let Some(port) = opts.port {
         config.port = port;
     }
@@ -1865,25 +1732,9 @@ pub fn run_setup(
     writeln!(output, "Cryohub setup")?;
     writeln!(output, "-------------")?;
 
-    // 1. Worker agent detection & selection.
+    // 1. Worker agent detection.
     writeln!(output, "1. Worker agent (runs inside each chamber)")?;
-    let has_explicit_default = env
-        .read_config_bytes()
-        .ok()
-        .flatten()
-        .is_some_and(|b| crate::hub::config::config_bytes_have_explicit_default_agent(&b))
-        || initial_config.default_agent.trim() != crate::config::DEFAULT_AGENT;
-    let installed_agents = detect_installed_agents_with(|cmd| env.validate_agent(cmd).is_ok());
-    let (chosen_agent, agent_explicitly_set) = choose_default_agent(
-        opts,
-        &initial_config.default_agent,
-        has_explicit_default,
-        &installed_agents,
-        env,
-        input,
-        output,
-        interactive,
-    )?;
+    let worker_agent_summary = report_worker_agents(env, output)?;
 
     // 2. Optional Voice agent check & guided collection (file creation happens
     //    under the shared transaction lock below via atomic create-new).
@@ -2052,9 +1903,6 @@ pub fn run_setup(
         output,
         interactive,
         may_print_credentials,
-        chosen_agent,
-        agent_explicitly_set,
-        &initial_config.default_agent,
         voice_prompt,
         explicit_public,
         preflight_ts_id,
@@ -2216,7 +2064,7 @@ pub fn run_setup(
         )?;
     }
     writeln!(output, "Cryohub service running at {local_url}")?;
-    writeln!(output, "Worker agent: {}", config.default_agent)?;
+    writeln!(output, "Worker agent: {worker_agent_summary}")?;
     writeln!(output, "Log: {}", log_path.display())?;
 
     // 4. Connection links + QR code (strictly gated on safe, verified origin +

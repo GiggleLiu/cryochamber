@@ -343,8 +343,6 @@ async fn whoami_exposes_worker_agents_to_owner_only() {
     crate::persistence::write_durable(
         &agents_path,
         r#"
-default_agent = "codex-fast"
-
 [[agents]]
 id = "codex-fast"
 name = "Codex Fast"
@@ -387,7 +385,6 @@ OPENAI_API_KEY = "sk-never-leak"
     assert_eq!(list.len(), 1);
     assert_eq!(list[0]["id"], "profile:codex-fast");
     assert_eq!(list[0]["name"], "Codex Fast");
-    assert_eq!(list[0]["default"], true);
     assert_eq!(list[0]["configured"], true);
 
     let (status, alice_body) = send(&router, "GET", "/api/whoami", Some(&alice.token), None).await;

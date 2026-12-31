@@ -89,7 +89,6 @@ describe('Voice Room access tiers', () => {
       selfName: visitorCreds.name,
       hubRole: 'invite',
       hubAccess: 'visitor',
-      voiceEnabled: true,
       client,
       chambers: [makeChamber()],
     })
@@ -117,14 +116,13 @@ describe('Voice Room access tiers', () => {
     expect(screen.getByText('Great demo!')).toBeInTheDocument()
   })
 
-  test('a Discuss visitor keeps the same Call UI and sees a warning when tapping Call if voice is unavailable', async () => {
+  test('a Discuss visitor keeps the same Call UI and tapping Call starts a call even with no voiceAgents listed', async () => {
     const client = fakeClient()
     useAppStore.setState({
       creds: visitorCreds,
       selfName: visitorCreds.name,
       hubRole: 'invite',
       hubAccess: 'visitor',
-      voiceEnabled: false,
       client,
       chambers: [makeChamber()],
     })
@@ -132,26 +130,22 @@ describe('Voice Room access tiers', () => {
 
     expect(client.getMessages).not.toHaveBeenCalled()
     expect(screen.queryByLabelText('Message')).toBeNull()
-    expect(screen.getByText('Voice unavailable')).toBeInTheDocument()
+    expect(screen.getByText('Voice ready 24/7')).toBeInTheDocument()
     const callBtn = screen.getByRole('button', { name: 'Call alpha' })
     expect(callBtn).toBeEnabled()
     expect(screen.queryByRole('alert')).toBeNull()
 
     await userEvent.click(callBtn)
-    expect(useAppStore.getState().activeCallChamberId).toBeNull()
-    expect(screen.getByRole('alert')).toHaveTextContent(/voice agent is not available/i)
-
-    await userEvent.click(screen.getByRole('button', { name: 'Dismiss' }))
+    expect(useAppStore.getState().activeCallChamberId).toBe('cham-a')
     expect(screen.queryByRole('alert')).toBeNull()
   })
 
-  test('an Owner keeps the voice-first dock when voice is unavailable and gets a warning on tapping Call', async () => {
+  test('an Owner keeps the voice-first dock and tapping Call starts a call uniformly without pre-blocking', async () => {
     useAppStore.setState({
       creds: ownerCreds,
       selfName: ownerCreds.name,
       hubRole: 'owner',
       hubAccess: 'owner',
-      voiceEnabled: false,
       client: fakeClient(),
       chambers: [makeChamber({ agentRunning: false })],
     })
@@ -162,25 +156,23 @@ describe('Voice Room access tiers', () => {
     expect(callBtn).toBeEnabled()
     expect(screen.getByRole('button', { name: 'Switch to keyboard' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Attach file' })).toBeInTheDocument()
-    expect(screen.queryByText('Voice ready 24/7')).toBeNull()
+    expect(screen.getByText('Asleep · in 1 h')).toBeInTheDocument()
 
     await userEvent.click(callBtn)
-    expect(useAppStore.getState().activeCallChamberId).toBeNull()
-    expect(screen.getByRole('alert')).toHaveTextContent(/voice agent is not available/i)
-
-    // Switching to keyboard clears the warning cleanly and opens the text composer.
-    await userEvent.click(screen.getByRole('button', { name: 'Switch to keyboard' }))
+    expect(useAppStore.getState().activeCallChamberId).toBe('cham-a')
     expect(screen.queryByRole('alert')).toBeNull()
+
+    // Switching to keyboard opens the text composer cleanly.
+    await userEvent.click(screen.getByRole('button', { name: 'Switch to keyboard' }))
     expect(screen.getByRole('textbox')).toBeInTheDocument()
   })
 
-  test('an Owner with voice enabled gets a single WeChat-style Call/Keyboard dock with upload always visible', async () => {
+  test('an Owner gets a single WeChat-style Call/Keyboard dock with upload always visible', async () => {
     useAppStore.setState({
       creds: ownerCreds,
       selfName: ownerCreds.name,
       hubRole: 'owner',
       hubAccess: 'owner',
-      voiceEnabled: true,
       client: fakeClient(),
       chambers: [makeChamber({ agentRunning: false })],
     })
@@ -193,7 +185,7 @@ describe('Voice Room access tiers', () => {
     expect(screen.getByRole('button', { name: 'Switch to keyboard' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Attach file' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Call project agent' })).toBeNull()
-    expect(screen.getByText('Voice ready 24/7')).toBeInTheDocument()
+    expect(screen.getByText('Asleep · in 1 h')).toBeInTheDocument()
     expect(screen.queryByRole('textbox')).toBeNull()
     expect(screen.queryByText(/Agent is asleep/)).toBeNull()
 
@@ -226,7 +218,6 @@ describe('Voice Room access tiers', () => {
       selfName: ownerCreds.name,
       hubRole: 'owner',
       hubAccess: 'owner',
-      voiceEnabled: true,
       client,
       chambers: [makeChamber({ agentRunning: true })],
     })
@@ -254,7 +245,6 @@ describe('Voice Room access tiers', () => {
       selfName: ownerCreds.name,
       hubRole: 'owner',
       hubAccess: 'owner',
-      voiceEnabled: true,
       client,
       chambers: [makeChamber()],
     })
@@ -272,7 +262,6 @@ describe('Voice Room access tiers', () => {
       selfName: ownerCreds.name,
       hubRole: 'owner',
       hubAccess: 'owner',
-      voiceEnabled: true,
       client: fakeClient(),
       chambers: [makeChamber({ agentRunning: true })],
     })
@@ -290,7 +279,6 @@ describe('Call summary card and transcript drawer', () => {
       selfName: ownerCreds.name,
       hubRole: 'owner',
       hubAccess: 'owner',
-      voiceEnabled: true,
       client,
       chambers: [makeChamber({ agentRunning: true })],
     })
@@ -328,7 +316,6 @@ describe('Call summary card and transcript drawer', () => {
       selfName: ownerCreds.name,
       hubRole: 'owner',
       hubAccess: 'owner',
-      voiceEnabled: true,
       client,
       chambers: [makeChamber({ agentRunning: true })],
     })
@@ -358,7 +345,6 @@ describe('ProjectsView quick call button', () => {
       selfName: ownerCreds.name,
       hubRole: 'owner',
       hubAccess: 'owner',
-      voiceEnabled: true,
       connection: 'live',
       chambersLoaded: true,
       chambers: [makeChamber()],
@@ -370,23 +356,20 @@ describe('ProjectsView quick call button', () => {
     expect(useAppStore.getState().activeCallChamberId).toBe('cham-a')
   })
 
-  test('keeps the quick-call button when voice is unavailable and warns on tap', async () => {
+  test('keeps the quick-call button even when offline and dials directly without pre-blocking', async () => {
     useAppStore.setState({
       creds: ownerCreds,
       selfName: ownerCreds.name,
       hubRole: 'owner',
       hubAccess: 'owner',
-      voiceEnabled: false,
-      connection: 'live',
+      connection: 'offline',
       chambersLoaded: true,
       chambers: [makeChamber()],
     })
     render(<ProjectsView />)
     const callBtn = screen.getByRole('button', { name: 'Call alpha' })
     await userEvent.click(callBtn)
-    expect(useAppStore.getState().activeCallChamberId).toBeNull()
-    expect(screen.getByRole('alert')).toHaveTextContent(/voice agent is not available/i)
-    await userEvent.click(screen.getByRole('button', { name: 'Dismiss' }))
+    expect(useAppStore.getState().activeCallChamberId).toBe('cham-a')
     expect(screen.queryByRole('alert')).toBeNull()
   })
 })
@@ -533,7 +516,7 @@ describe('voiceSession helpers and lifecycle', () => {
     }
   })
 
-  test('addHub initializes accessByHub and voiceEnabledByHub immediately in app mode', async () => {
+  test('addHub initializes accessByHub and versionByHub immediately in app mode', async () => {
     const backend = new MemoryHubsBackend()
     useAppStore.getState().initApp([], backend, (h) => new HubClient({ token: h.token, baseUrl: h.url }))
     const hub = makeHubAccount({
@@ -545,12 +528,10 @@ describe('voiceSession helpers and lifecycle', () => {
     })
     await useAppStore.getState().addHub(hub, {
       access: 'visitor',
-      voiceEnabled: true,
       version: '0.2.8',
     })
     const st = useAppStore.getState()
     expect(st.accessByHub[hub.id]).toBe('visitor')
-    expect(st.voiceEnabledByHub[hub.id]).toBe(true)
     expect(st.versionByHub[hub.id]).toBe('0.2.8')
   })
 
@@ -621,7 +602,6 @@ describe('voiceSession helpers and lifecycle', () => {
       selfName: ownerCreds.name,
       hubRole: 'owner',
       hubAccess: 'owner',
-      voiceEnabled: true,
       client,
       chambers: [makeChamber()],
     })
@@ -646,7 +626,6 @@ describe('Agent-initiated calls UI', () => {
       selfName: ownerCreds.name,
       hubRole: 'owner',
       hubAccess: 'owner',
-      voiceEnabled: true,
       client,
       chambers: [makeChamber()],
     })
@@ -686,7 +665,6 @@ describe('Agent-initiated calls UI', () => {
       selfName: ownerCreds.name,
       hubRole: 'owner',
       hubAccess: 'owner',
-      voiceEnabled: true,
       client,
       chambers: [makeChamber()],
     })
@@ -737,7 +715,6 @@ describe('Agent-initiated calls UI', () => {
       selfName: ownerCreds.name,
       hubRole: 'owner',
       hubAccess: 'owner',
-      voiceEnabled: true,
       client,
       chambers: [makeChamber()],
       messagesByChamber: { 'cham-a': [msg] },
@@ -761,7 +738,6 @@ describe('Agent-initiated calls UI', () => {
       selfName: ownerCreds.name,
       hubRole: 'owner',
       hubAccess: 'owner',
-      voiceEnabled: true,
       client: fakeClient(),
       chambers: [makeChamber({ hasMissedCall: true, hasOpenQuestion: true })],
       chambersLoaded: true,
@@ -810,7 +786,6 @@ describe('Agent-initiated calls UI', () => {
         selfName: ownerCreds.name,
         hubRole: 'owner',
         hubAccess: 'owner',
-        voiceEnabled: true,
         client,
         chambers: [makeChamber()],
       })
@@ -856,7 +831,6 @@ describe('Agent-initiated calls UI', () => {
       selfName: ownerCreds.name,
       hubRole: 'owner',
       hubAccess: 'owner',
-      voiceEnabled: true,
       client,
       chambers: [makeChamber()],
       messagesByChamber: { 'cham-a': [msg] },
@@ -1172,7 +1146,6 @@ describe('Agent-initiated calls UI', () => {
         selfName: ownerCreds.name,
         hubRole: 'owner',
         hubAccess: 'owner',
-        voiceEnabled: true,
         client,
         chambers: [makeChamber()],
       })
@@ -1241,7 +1214,6 @@ describe('Agent-initiated calls UI', () => {
       selfName: ownerCreds.name,
       hubRole: 'owner',
       hubAccess: 'owner',
-      voiceEnabled: true,
       client: fakeClient(),
       chambers: [makeChamber({ hasMissedCall: true }), summaryChamber],
       messagesByChamber: {
@@ -1292,7 +1264,6 @@ describe('Agent-initiated calls UI', () => {
       selfName: ownerCreds.name,
       hubRole: 'owner',
       hubAccess: 'owner',
-      voiceEnabled: true,
       client,
       chambers: [makeChamber({ hasMissedCall: true })],
       messagesByChamber: { 'cham-a': [missedReqMsg] },
@@ -1314,7 +1285,6 @@ describe('Agent-initiated calls UI', () => {
       selfName: ownerCreds.name,
       hubRole: 'owner',
       hubAccess: 'owner',
-      voiceEnabled: true,
       chambers: [makeChamber({ id: 'cham-a', name: 'alpha' }), makeChamber({ id: 'cham-b', name: 'beta' })],
     })
     expect(useAppStore.getState().startCall('cham-a')).toBe(true)
@@ -1339,7 +1309,6 @@ describe('Agent-initiated calls UI', () => {
       selfName: ownerCreds.name,
       hubRole: 'owner',
       hubAccess: 'owner',
-      voiceEnabled: true,
       connection: 'live',
       chambersLoaded: true,
       chambers: [
@@ -1396,7 +1365,6 @@ describe('Agent-initiated calls UI', () => {
       selfName: ownerCreds.name,
       hubRole: 'owner',
       hubAccess: 'owner',
-      voiceEnabled: false,
       client,
       chambers: [makeChamber({ agentRunning: true })],
     })
@@ -1404,12 +1372,14 @@ describe('Agent-initiated calls UI', () => {
     render(<ConversationView chamberId="cham-a" />)
     await screen.findByText('Voice call with Friend')
 
-    // User switches to keyboard and begins typing before whoami flips voiceEnabled to true.
+    // User switches to keyboard and begins typing before whoami populates voiceAgents.
     await userEvent.click(screen.getByRole('button', { name: 'Switch to keyboard' }))
     const box = screen.getByRole('textbox')
     await userEvent.type(box, 'keep typing')
     act(() => {
-      useAppStore.getState().setVoiceEnabled(true)
+      useAppStore.getState().setVoiceAgents([
+        { id: 'doubao', name: 'Doubao', provider: 'doubao-seed-realtime', languages: ['zh'], default: true },
+      ])
     })
     // Composer must stay open instead of vanishing mid-edit.
     expect(screen.getByRole('textbox')).toHaveValue('keep typing')
@@ -1466,7 +1436,6 @@ describe('Agent-initiated calls UI', () => {
     useAppStore.setState({
       creds: ownerCreds,
       hubRole: 'owner',
-      voiceEnabled: true,
       chambers: [makeChamber({ hasMissedCall: true })],
       messagesByChamber: { 'cham-a': [olderDeclined, newerMissed] },
     })
@@ -1504,7 +1473,6 @@ describe('Agent-initiated calls UI', () => {
         creds: ownerCreds,
         hubRole: 'owner',
         hubAccess: 'owner',
-        voiceEnabled: true,
         client,
         chambers: [makeChamber()],
       })
@@ -1567,25 +1535,24 @@ describe('Agent-initiated calls UI', () => {
     }
   })
 
-  test('offline hub keeps Call visible and warns when tapped instead of advertising Voice ready 24/7', async () => {
+  test('offline hub keeps Call visible and starts a call uniformly so CallOverlay handles connectivity', async () => {
     useAppStore.setState({
       creds: ownerCreds,
       selfName: ownerCreds.name,
       hubRole: 'owner',
       hubAccess: 'owner',
-      voiceEnabled: true,
       connection: 'offline',
       client: fakeClient(),
       chambers: [makeChamber({ agentRunning: false })],
     })
     render(<ConversationView chamberId="cham-a" />)
     await screen.findByText('Voice call with Friend')
-    expect(screen.getByText('Offline — voice unavailable')).toBeInTheDocument()
+    expect(screen.getByText('Asleep · in 1 h')).toBeInTheDocument()
     const callBtn = screen.getByRole('button', { name: 'Call alpha' })
     expect(callBtn).toBeEnabled()
     await userEvent.click(callBtn)
-    expect(useAppStore.getState().activeCallChamberId).toBeNull()
-    expect(screen.getByRole('alert')).toHaveTextContent(/offline/i)
+    expect(useAppStore.getState().activeCallChamberId).toBe('cham-a')
+    expect(screen.queryByRole('alert')).toBeNull()
   })
 
   test('VoiceSession retries once on transient pre-open code 1006 and surfaces CSP violations without retrying', async () => {
@@ -1809,7 +1776,6 @@ describe('Agent-initiated calls UI', () => {
       selfName: ownerCreds.name,
       hubRole: 'owner',
       hubAccess: 'owner',
-      voiceEnabled: true,
       connection: 'live',
       client,
       chambers: [
@@ -1876,7 +1842,6 @@ describe('Agent-initiated calls UI', () => {
         creds: { token: 'v', name: 'visitor', role: 'invite' },
         hubRole: 'invite',
         hubAccess: 'visitor',
-        voiceEnabled: true,
         client,
         chambers: [makeChamber()],
       })
@@ -1951,7 +1916,6 @@ describe('Agent-initiated calls UI', () => {
         creds: visitorCreds,
         hubRole: 'invite',
         hubAccess: 'visitor',
-        voiceEnabled: true,
         client,
         chambers: [makeChamber()],
       })
@@ -2028,7 +1992,6 @@ describe('Agent-initiated calls UI', () => {
       selfName: ownerCreds.name,
       hubRole: 'owner',
       hubAccess: 'owner',
-      voiceEnabled: true,
       client,
       chambers: [makeChamber({ agentRunning: true })],
     })
@@ -2070,7 +2033,6 @@ describe('Agent-initiated calls UI', () => {
       hubRole: 'invite',
       hubAccess: 'visitor',
       hubCapabilities: { visitor_isolated: true, visitor_call_history: true },
-      voiceEnabled: true,
       client,
       chambers: [makeChamber()],
     })
@@ -2102,7 +2064,6 @@ describe('Agent-initiated calls UI', () => {
       hubRole: 'invite',
       hubAccess: 'visitor',
       hubCapabilities: { visitor_isolated: true },
-      voiceEnabled: true,
       client: fakeClient({ chamberMyCalls: legacyMyCalls }),
       chambers: [makeChamber()],
     })
@@ -2175,7 +2136,6 @@ describe('Agent-initiated calls UI', () => {
       selfName: ownerCreds.name,
       hubRole: 'owner',
       hubAccess: 'owner',
-      voiceEnabled: true,
       client,
       chambers: [makeChamber({ agentRunning: true })],
     })
@@ -2219,29 +2179,7 @@ describe('Agent-initiated calls UI', () => {
     expect(sendMessage).not.toHaveBeenCalled()
   })
 
-  test('Workspace Calls tab lists calls newest-first, paginates directly past >100 cached messages, and shows retry on errors', async () => {
-    const filler: ChamberMessage[] = Array.from({ length: 105 }, (_, i) => ({
-      id: `outbox/f-${i}.md`,
-      chamberId: 'cham-a',
-      direction: 'outbox',
-      sender: 'agent',
-      subject: '',
-      body: `filler ${i}`,
-      timestamp: `2026-12-13T11:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}`,
-      session: null,
-      isQuestion: false,
-    }))
-    const callOlder = makeCallSummary({
-      id: 'outbox/call-old.md',
-      timestamp: '2026-12-13T10:00:00',
-      body: 'Older call summary text.',
-      callMeta: {
-        call_id: 'call-old',
-        caller: 'Alice',
-        duration_secs: 60,
-        started_at: '2026-12-13T09:59:00',
-      },
-    })
+  test('Chat call summary follow-up does not claim TODOs already logged for unscheduled prose bullets', async () => {
     const callNewer = makeCallSummary({
       id: 'outbox/call-new.md',
       timestamp: '2026-12-13T16:45:00',
@@ -2253,33 +2191,8 @@ describe('Agent-initiated calls UI', () => {
         started_at: '2026-12-13T16:42:00',
       },
     })
-    const getMessagePage = vi.fn(async (_id: string, before?: string) =>
-      before
-        ? { messages: [callOlder], next: null }
-        : { messages: [...filler, callNewer], next: 'cursor-older' },
-    )
     const client = fakeClient({
-      getMessagePage,
-      chamberStatus: vi.fn(async () => ({
-        running: true,
-        agent_running: false,
-        session: 2,
-        agent: 'pi',
-        config_agent: 'pi',
-        log_tail: '',
-        daily_digests: [],
-        next_wake: null,
-        notes_html: '',
-        plan_html: '',
-        plan_content: '',
-        has_config: true,
-        settings_rows: [],
-        task: null,
-        session_summary: null,
-        completed: false,
-        completion_summary: null,
-        project_dirs: [],
-      })),
+      getMessagePage: vi.fn(async () => ({ messages: [callNewer], next: null })),
       chamberTodos: vi.fn(async () => []),
     })
     useAppStore.setState({
@@ -2287,33 +2200,16 @@ describe('Agent-initiated calls UI', () => {
       selfName: ownerCreds.name,
       hubRole: 'owner',
       hubAccess: 'owner',
-      voiceEnabled: true,
       client,
       chambers: [makeChamber()],
     })
 
     render(<ConversationView chamberId="cham-a" />)
-    await screen.findByText('Voice call with Bob')
-
-    await userEvent.click(screen.getByRole('button', { name: /alpha status/i }))
-    await userEvent.click(await screen.findByRole('tab', { name: 'Calls' }))
-
-    const panel = screen.getByRole('tabpanel', { name: 'Calls' })
-    expect(within(panel).getAllByRole('article')).toHaveLength(1)
-
-    // Even with >100 cached messages (`firstVisible > 0`), "Load earlier calls"
-    // fetches `cursor-older` directly from the hub instead of doing nothing.
-    await userEvent.click(within(panel).getByRole('button', { name: 'Load earlier calls' }))
-    await waitFor(() => expect(getMessagePage).toHaveBeenCalledWith('cham-a', 'cursor-older'))
-    const cards = await within(panel).findAllByRole('article')
-    expect(cards).toHaveLength(2)
-    expect(cards[0]).toHaveTextContent('Newer call summary text.')
-    expect(cards[1]).toHaveTextContent('Older call summary text.')
+    await userEvent.click(await screen.findByText('Voice call with Bob'))
 
     // Unscheduled prose bullets without `#<id>` or `created_todos_count` must
     // NOT falsely claim "TODOs already logged" in the follow-up draft.
-    await userEvent.click(within(cards[0]).getByRole('button', { name: 'Follow up in Chat' }))
-    expect(screen.queryByRole('tabpanel', { name: 'Calls' })).toBeNull()
+    await userEvent.click(screen.getByRole('button', { name: 'Follow up in Chat' }))
     expect(screen.getByRole('textbox')).toHaveValue('Re: Call with Bob (2026-12-13 16:42) — ')
   })
 
@@ -2336,7 +2232,6 @@ describe('Agent-initiated calls UI', () => {
       useAppStore.getState().setCreds(visitorCreds)
       useAppStore.setState({
         client: fakeClient({ getMessages, getMessagePage }),
-        voiceEnabled: true,
         chambers: [makeChamber()],
         messagesByChamber: { 'cham-a': [staleMsg] },
       })
@@ -2380,7 +2275,6 @@ describe('Agent-initiated calls UI', () => {
       hubRole: 'invite',
       hubAccess: 'collaborator',
       hubCapabilities: { visitor_isolated: true, collaborator_todos: true },
-      voiceEnabled: true,
       client,
       chambers: [makeChamber({ running: true, agentRunning: true, session: 7, nextWakeDisplay: 'in 30 m' })],
     })
@@ -2408,51 +2302,10 @@ describe('Agent-initiated calls UI', () => {
     expect(items[1]).toHaveTextContent('Run overnight sweep')
     expect(within(dialog).getByText('History (1)')).toBeInTheDocument()
 
-    // Collaborator has Todos and Calls tabs, never owner-only Feedback or Settings.
+    // Collaborator renders Todos directly with no tab bar and never owner-only Feedback or Settings.
+    expect(within(dialog).queryByRole('tablist')).toBeNull()
     expect(within(dialog).queryByRole('tab', { name: 'Feedback' })).toBeNull()
-    await userEvent.click(within(dialog).getByRole('tab', { name: 'Calls' }))
-    expect(within(dialog).getByText('Voice call with Friend')).toBeInTheDocument()
-  })
-
-  test('CallsTab shows loading, error+retry, and partial-pagination state instead of falsely saying empty', async () => {
-    const getMessagePage = vi
-      .fn()
-      .mockRejectedValueOnce(new Error('network blip'))
-      .mockResolvedValueOnce({ messages: [], next: 'cursor-1' })
-      .mockResolvedValueOnce({ messages: [], next: null })
-    const client = fakeClient({
-      getMessagePage,
-      chamberTodos: vi.fn(async () => []),
-    })
-    const collabCreds: Credentials = { token: 'c', name: 'Partner', role: 'invite' }
-    useAppStore.setState({
-      creds: collabCreds,
-      selfName: collabCreds.name,
-      hubRole: 'invite',
-      hubAccess: 'collaborator',
-      voiceEnabled: true,
-      client,
-      chambers: [makeChamber()],
-    })
-
-    render(<ConversationView chamberId="cham-a" />)
-    await screen.findByRole('alert')
-    await userEvent.click(screen.getByRole('button', { name: /alpha status/i }))
-    const dialog = await screen.findByRole('dialog', { name: 'alpha status' })
-    await userEvent.click(within(dialog).getByRole('tab', { name: 'Calls' }))
-
-    // Error state shows inline Retry inside Calls tab (NOT "No recorded calls yet.").
-    expect(within(dialog).queryByText('No recorded calls yet.')).toBeNull()
-    await userEvent.click(within(dialog).getByRole('button', { name: 'Try again' }))
-
-    // Partial pagination (next cursor still exists) says "none in loaded" + Load earlier calls.
-    expect(
-      await within(dialog).findByText('No recorded calls in the messages loaded so far.'),
-    ).toBeInTheDocument()
-    await userEvent.click(within(dialog).getByRole('button', { name: 'Load earlier calls' }))
-
-    // Only once history is exhausted cleanly does it say "No recorded calls yet.".
-    expect(await within(dialog).findByText('No recorded calls yet.')).toBeInTheDocument()
+    expect(within(dialog).queryByRole('tab', { name: 'Calls' })).toBeNull()
   })
 
   test('ProjectsView shows clean Voice & feedback subtitle for Discuss visitor chambers', () => {
@@ -2461,7 +2314,6 @@ describe('Agent-initiated calls UI', () => {
       selfName: visitorCreds.name,
       hubRole: 'invite',
       hubAccess: 'visitor',
-      voiceEnabled: true,
       connection: 'live',
       chambersLoaded: true,
       chambers: [makeChamber()],
@@ -2490,7 +2342,6 @@ describe('Agent-initiated calls UI', () => {
       selfName: visitorCreds.name,
       hubRole: 'invite',
       hubAccess: 'visitor',
-      voiceEnabled: true,
       client,
       chambers: [makeChamber()],
     })
@@ -2539,7 +2390,6 @@ describe('Agent-initiated calls UI', () => {
       hubRole: 'invite',
       hubAccess: 'visitor',
       hubCapabilities: { visitor_isolated: true, visitor_call_history: true },
-      voiceEnabled: true,
       client,
       chambers: [makeChamber()],
     })
@@ -2567,31 +2417,12 @@ describe('Agent-initiated calls UI', () => {
       selfName: visitorCreds.name,
       hubRole: 'invite',
       hubAccess: 'visitor',
-      voiceEnabled: true,
       client,
       chambers: [makeChamber()],
     })
     render(<ConversationView chamberId="cham-a" />)
     expect(screen.queryByRole('button', { name: 'Attach file' })).toBeNull()
     expect(screen.queryByRole('button', { name: 'Switch to keyboard' })).toBeNull()
-  })
-
-  test('ProjectsView renders unavailable quick-call warning outside projects-scroll', async () => {
-    useAppStore.setState({
-      creds: ownerCreds,
-      selfName: ownerCreds.name,
-      hubRole: 'owner',
-      hubAccess: 'owner',
-      voiceEnabled: false,
-      connection: 'live',
-      chambersLoaded: true,
-      chambers: [makeChamber()],
-    })
-    const { container } = render(<ProjectsView />)
-    await userEvent.click(screen.getByRole('button', { name: 'Call alpha' }))
-    const alert = await screen.findByRole('alert')
-    const scrollEl = container.querySelector('.projects-scroll')!
-    expect(scrollEl.contains(alert)).toBe(false)
   })
 })
 
@@ -2664,7 +2495,6 @@ describe('CallOverlay audio output switching', () => {
       selfName: ownerCreds.name,
       hubRole: 'owner',
       hubAccess: 'owner',
-      voiceEnabled: true,
       client,
       chambers: [makeChamber()],
     })
@@ -2689,7 +2519,6 @@ describe('CallOverlay audio output switching', () => {
       selfName: ownerCreds.name,
       hubRole: 'owner',
       hubAccess: 'owner',
-      voiceEnabled: true,
       client,
       chambers: [makeChamber()],
     })
@@ -2764,7 +2593,6 @@ describe('CallOverlay audio output switching', () => {
       selfName: ownerCreds.name,
       hubRole: 'owner',
       hubAccess: 'owner',
-      voiceEnabled: true,
       client,
       chambers: [makeChamber()],
     })
@@ -2827,7 +2655,6 @@ describe('CallOverlay audio output switching', () => {
       selfName: ownerCreds.name,
       hubRole: 'owner',
       hubAccess: 'owner',
-      voiceEnabled: true,
       client,
       chambers: [makeChamber()],
     })
@@ -2932,7 +2759,6 @@ describe('Multi-voice-agent language matching & switching', () => {
         selfName: ownerCreds.name,
         hubRole: 'owner',
         hubAccess: 'owner',
-        voiceEnabled: true,
         voiceAgents: polyglotAgents,
         client,
         chambers: [chamA, chamB],
@@ -2945,10 +2771,9 @@ describe('Multi-voice-agent language matching & switching', () => {
       // Bottom Voice Dock stays uncluttered — no inline Voice agent picker button.
       expect(screen.queryByRole('button', { name: /Voice agent:/i })).toBeNull()
 
-      // Tapping Top Status header opens ChamberStatusSheet with collapsible Agent settings.
+      // Tapping Top Status header opens ChamberStatusSheet with flat Voice model selector.
       await userEvent.click(screen.getByRole('button', { name: /alpha status/i }))
-      await userEvent.click(await screen.findByText('Agent settings'))
-      const selectA = screen.getByRole('combobox', { name: 'Voice model' })
+      const selectA = await screen.findByRole('combobox', { name: 'Voice model' })
       expect(selectA).toHaveValue('')
       expect(selectA).toHaveTextContent('Auto (Jennifer)')
 
@@ -2960,8 +2785,7 @@ describe('Multi-voice-agent language matching & switching', () => {
       // A second chamber on the same hub stays on Auto independently.
       rerender(<ConversationView chamberId="cham-b" />)
       await userEvent.click(screen.getByRole('button', { name: /beta status/i }))
-      await userEvent.click(await screen.findByText('Agent settings'))
-      expect(screen.getByRole('combobox', { name: 'Voice model' })).toHaveValue('')
+      expect(await screen.findByRole('combobox', { name: 'Voice model' })).toHaveValue('')
       unmount()
 
       // Discuss Visitor gets a minimal Agent settings sheet with ONLY Voice model (zero GET /status or Todos).
@@ -2971,7 +2795,6 @@ describe('Multi-voice-agent language matching & switching', () => {
         selfName: 'Guest',
         hubRole: 'invite',
         hubAccess: 'visitor',
-        voiceEnabled: true,
         voiceAgents: polyglotAgents,
       })
       render(<ConversationView chamberId="cham-a" />)
@@ -3020,7 +2843,6 @@ describe('Multi-voice-agent language matching & switching', () => {
         selfName: ownerCreds.name,
         hubRole: 'owner',
         hubAccess: 'owner',
-        voiceEnabled: true,
         voiceAgents: polyglotAgents,
         client,
         chambers: [makeChamber()],
@@ -3092,7 +2914,6 @@ describe('Multi-voice-agent language matching & switching', () => {
         selfName: ownerCreds.name,
         hubRole: 'owner',
         hubAccess: 'owner',
-        voiceEnabled: true,
         voiceAgents: polyglotAgents,
         client,
         chambers: [makeChamber()],
@@ -3163,7 +2984,6 @@ describe('Multi-voice-agent language matching & switching', () => {
         selfName: ownerCreds.name,
         hubRole: 'owner',
         hubAccess: 'owner',
-        voiceEnabled: true,
         voiceAgents: polyglotAgents,
         voiceAgentPrefByChamber: { 'cham-a': 'qwen-en' },
         client,
@@ -3236,7 +3056,6 @@ describe('Multi-voice-agent language matching & switching', () => {
         selfName: ownerCreds.name,
         hubRole: 'owner',
         hubAccess: 'owner',
-        voiceEnabled: true,
         voiceAgents: polyglotAgents,
         voiceAgentPrefByChamber: { 'cham-a': '' },
         client,
@@ -3319,7 +3138,6 @@ describe('Multi-voice-agent language matching & switching', () => {
         selfName: ownerCreds.name,
         hubRole: 'owner',
         hubAccess: 'owner',
-        voiceEnabled: true,
         voiceAgents: polyglotAgents,
         client,
         chambers: [makeChamber()],
@@ -3374,6 +3192,46 @@ describe('Multi-voice-agent language matching & switching', () => {
       startSpy.mockRestore()
       isConnectedSpy.mockRestore()
       switchAgentSpy.mockRestore()
+      disposeSpy.mockRestore()
+    }
+  })
+
+  test('CallOverlay honors a saved chamber voice preference even before /api/whoami populates voiceAgents', async () => {
+    const startSpy = vi
+      .spyOn(VoiceSession.prototype, 'start')
+      .mockImplementation(async (_resolveWsUrl) => {
+        if (typeof _resolveWsUrl === 'function') await _resolveWsUrl()
+      })
+    const disposeSpy = vi.spyOn(VoiceSession.prototype, 'dispose').mockImplementation(() => {})
+    try {
+      const createVoiceTicket = vi.fn(async () => ({
+        ticket: 't',
+        expires_in: 30,
+        ws_path: '/api/chambers/cham-a/voice?ticket=t',
+        access: 'owner' as const,
+        can_act: true,
+        max_secs: null,
+        agent: polyglotAgents[0],
+        voice_agents: polyglotAgents,
+      }))
+      const client = fakeClient({ createVoiceTicket })
+      useAppStore.setState({
+        creds: ownerCreds,
+        selfName: ownerCreds.name,
+        hubRole: 'owner',
+        hubAccess: 'owner',
+        voiceAgents: [],
+        voiceAgentPrefByChamber: { 'cham-a': 'doubao-zh' },
+        client,
+        chambers: [makeChamber()],
+        activeCallChamberId: 'cham-a',
+      })
+      render(<CallOverlay chamberId="cham-a" />)
+      await waitFor(() =>
+        expect(createVoiceTicket).toHaveBeenCalledWith('cham-a', { agentId: 'doubao-zh' }),
+      )
+    } finally {
+      startSpy.mockRestore()
       disposeSpy.mockRestore()
     }
   })

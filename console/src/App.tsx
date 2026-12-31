@@ -16,7 +16,8 @@ import { isAndroidTauri, isTauri, supportsNativeBgRing } from './lib/env'
 import {
   appRuntime,
   bootApp,
-  hubIdentityFingerprint,
+  isHubIdentityProbeInFlight,
+  isHubIdentitySynced,
   parseInviteLink,
   refreshAppHubIdentity,
 } from './lib/appBoot'
@@ -74,7 +75,6 @@ export default function App() {
   const hubs = useAppStore((s) => s.hubs)
   const roleByHub = useAppStore((s) => s.roleByHub)
   const connectionByHub = useAppStore((s) => s.connectionByHub)
-  const identityStatusByHub = useAppStore((s) => s.identityStatusByHub)
   const authFailedHubs = useAppStore((s) => s.authFailedHubs)
   const pinFailedHubs = useAppStore((s) => s.pinFailedHubs)
   const bgRingPref = useAppStore((s) => s.bgRingPref)
@@ -102,15 +102,14 @@ export default function App() {
   })
   const inviteSeqRef = useRef(1)
   const switchProbeSeqRef = useRef(0)
-  const appSawOfflineRef = useRef<Set<string>>(new Set())
-  const appLastAttemptEpochRef = useRef<Record<string, number>>({})
-  const appInflightFpRef = useRef<Map<string, number>>(new Map())
-  const appLaunchSeqRef = useRef(0)
-  const browserWhoamiSeqRef = useRef(0)
-  const browserWhoamiInflightRef = useRef(false)
-  const browserWhoamiFailedRef = useRef(false)
-  const browserSawOfflineRef = useRef(false)
-  const browserAttemptEpochRef = useRef<number | null>(null)
+  const whoamiSyncRef = useRef({
+    bootedClient: null as HubClient | null,
+    seq: 0,
+    sawOffline: new Set<string>(),
+    failed: new Set<string>(),
+    lastEpoch: new Map<string, number>(),
+    inflight: new Map<string, number>(),
+  })
   const [pendingSwitch, setPendingSwitch] = useState<{ token: string; who: WhoAmI } | null>(null)
   const [downloadNote, setDownloadNote] = useState<UiMessage | null>(null)
   const [openedLink, setOpenedLink] = useState<string | null>(null)
@@ -230,7 +229,6 @@ export default function App() {
     s.setHubRole(who.role)
     s.setHubAccess(access)
     s.setHubCapabilities(who.capabilities ?? {})
-    s.setVoiceEnabled(who.voice_enabled === true)
     s.setVoiceAgents(parseVoiceAgents(who.voice_agents))
     s.setWorkerAgents(parseWorkerAgents(who.worker_agents))
     s.setHubVersion(who.hub_version ?? null)
@@ -243,139 +241,118 @@ export default function App() {
     useAppStore.setState({ creds: next, selfName: next.name })
   }
 
-  function startBrowserWhoami(reqClient: HubClient, epoch: number | null) {
-    const seq = ++browserWhoamiSeqRef.current
-    browserWhoamiInflightRef.current = true
-    if (epoch !== null) browserAttemptEpochRef.current = epoch
-    reqClient
-      .whoami()
-      .then((who) => {
-        if (browserWhoamiSeqRef.current !== seq || useAppStore.getState().client !== reqClient) {
-          return
-        }
-        browserWhoamiInflightRef.current = false
-        browserWhoamiFailedRef.current = false
-        applyBrowserWhoami(who)
-      })
-      .catch(() => {
-        if (browserWhoamiSeqRef.current !== seq || useAppStore.getState().client !== reqClient) {
-          return
-        }
-        browserWhoamiInflightRef.current = false
-        browserWhoamiFailedRef.current = true
-        const stateNow = useAppStore.getState()
-        const currentEpoch = stateNow.hubEpochByHub[''] ?? 0
-        if (
-          stateNow.connection === 'live' &&
-          browserAttemptEpochRef.current !== currentEpoch
-        ) {
-          startBrowserWhoami(reqClient, currentEpoch)
-        }
-      })
-  }
-
-  // App mode has no session-wide identity: retry `/api/whoami` per hub when a
-  // hub recovers from offline or reaches `live` after a failed initial attempt,
-  // so `voiceEnabledByHub` / access / capabilities heal automatically.
+  // Unified `/api/whoami` sync for both browser mode (`''`) and app mode (`hubs`):
+  // refreshes identity, access tier, capabilities, and agent catalogs on boot
+  // (browser mode), on failed-boot-to-live recovery, and after any offline gap.
   useEffect(() => {
-    if (mode !== 'app' || !(client instanceof HubRouter)) {
-      appSawOfflineRef.current.clear()
-      appLastAttemptEpochRef.current = {}
-      appInflightFpRef.current.clear()
+    const sync = whoamiSyncRef.current
+    const storeState = useAppStore.getState()
+
+    if (mode === 'app' && client instanceof HubRouter) {
+      const liveIds = new Set(hubs.map((h) => h.id))
+      for (const id of Array.from(sync.sawOffline)) {
+        if (!liveIds.has(id)) sync.sawOffline.delete(id)
+      }
+      for (const id of Array.from(sync.lastEpoch.keys())) {
+        if (!liveIds.has(id)) sync.lastEpoch.delete(id)
+      }
+      for (const hub of hubs) {
+        const conn = connectionByHub[hub.id]
+        if (conn === 'offline') {
+          sync.sawOffline.add(hub.id)
+          continue
+        }
+        if (
+          conn !== 'live' ||
+          authFailedHubs.includes(hub.id) ||
+          pinFailedHubs.includes(hub.id)
+        ) {
+          continue
+        }
+        const recovered = sync.sawOffline.delete(hub.id)
+        const epoch = storeState.hubEpochByHub[hub.id] ?? 0
+        if (
+          !recovered &&
+          (isHubIdentitySynced(hub) ||
+            isHubIdentityProbeInFlight(hub) ||
+            sync.lastEpoch.get(hub.id) === epoch)
+        ) {
+          continue
+        }
+        const hubClient = client.forHub(hub.id)
+        if (!hubClient) continue
+        sync.lastEpoch.set(hub.id, epoch)
+        void refreshAppHubIdentity(hub, hubClient)
+      }
       return
     }
-    const liveIds = new Set(hubs.map((h) => h.id))
-    for (const id of Array.from(appSawOfflineRef.current)) {
-      if (!liveIds.has(id)) appSawOfflineRef.current.delete(id)
-    }
-    for (const id of Object.keys(appLastAttemptEpochRef.current)) {
-      if (!liveIds.has(id)) delete appLastAttemptEpochRef.current[id]
-    }
-    const storeState = useAppStore.getState()
-    for (const hub of hubs) {
-      const conn = connectionByHub[hub.id]
-      if (conn === 'offline') {
-        appSawOfflineRef.current.add(hub.id)
-        continue
-      }
-      if (
-        conn !== 'live' ||
-        authFailedHubs.includes(hub.id) ||
-        pinFailedHubs.includes(hub.id)
-      ) {
-        continue
-      }
-      const recoveredFromOffline = appSawOfflineRef.current.delete(hub.id)
-      const status = identityStatusByHub[hub.id]
-      const epoch = storeState.hubEpochByHub[hub.id] ?? 0
-      const needsRetry =
-        recoveredFromOffline ||
-        (status === 'failed' && appLastAttemptEpochRef.current[hub.id] !== epoch)
-      if (!needsRetry) continue
-      const hubClient = client.forHub(hub.id)
-      if (!hubClient) continue
-      const fp = hubIdentityFingerprint(hub)
-      // On offline-to-live recovery, always start a new generation even if an
-      // older pre-offline probe is still in flight; `refreshAppHubIdentity`
-      // supersedes and ignores the stale attempt.
-      if (!recoveredFromOffline && appInflightFpRef.current.has(fp)) continue
-      const launchToken = ++appLaunchSeqRef.current
-      appLastAttemptEpochRef.current[hub.id] = epoch
-      appInflightFpRef.current.set(fp, launchToken)
-      void refreshAppHubIdentity(hub, hubClient).finally(() => {
-        if (appInflightFpRef.current.get(fp) === launchToken) {
-          appInflightFpRef.current.delete(fp)
-        }
-      })
-    }
-  }, [mode, client, hubs, connectionByHub, identityStatusByHub, authFailedHubs, pinFailedHubs])
 
-  // Stored credentials carry a role and a name, but both are the hub's answer
-  // and both can be stale, so every boot re-asks — this call is also the
-  // revocation probe (a 401 signs out through the client's own hook rather
-  // than waiting for the event loop). Other failures stay silent and
-  // owner-only UI simply stays hidden.
-  useEffect(() => {
-    // Browser mode's single hub. App mode has no session-wide identity to
-    // refresh: each hub answers its own whoami through `setHubIdentity`, which
-    // `bootApp` and the app-mode reconnect effect above own.
-    browserWhoamiSeqRef.current += 1
-    browserWhoamiInflightRef.current = false
-    browserWhoamiFailedRef.current = false
-    browserSawOfflineRef.current = false
-    browserAttemptEpochRef.current = null
-    if (isTauri() || !(client instanceof HubClient)) return
-    startBrowserWhoami(client, null)
-    return () => {
-      browserWhoamiSeqRef.current += 1
-      browserWhoamiInflightRef.current = false
+    if (isTauri() || !(client instanceof HubClient)) {
+      sync.bootedClient = null
+      sync.sawOffline.clear()
+      sync.failed.clear()
+      sync.lastEpoch.clear()
+      sync.inflight.clear()
+      return
     }
-    // Keyed on the client, not the credentials: a corrected name writes creds
-    // back without replacing the client, and re-asking whoami for our own edit
-    // would be a second round-trip that can only agree with the first.
-  }, [client])
 
-  // If a restored invite or owner session booted briefly offline (or recovered
-  // after an offline gap), re-verify `/api/whoami` once SSE reaches `live` so
-  // access gates and `voiceEnabled` always recover automatically.
-  // Coordinated with `browserWhoamiSeqRef` so an older failure never cancels
-  // a newer in-flight retry.
-  useEffect(() => {
-    if (isTauri() || !(client instanceof HubClient)) return
+    const probeBrowser = (reqClient: HubClient, epoch: number | null) => {
+      const token = ++sync.seq
+      sync.inflight.set('', token)
+      if (epoch !== null) sync.lastEpoch.set('', epoch)
+      void reqClient
+        .whoami()
+        .then((who) => {
+          if (sync.inflight.get('') !== token || useAppStore.getState().client !== reqClient) {
+            return
+          }
+          sync.inflight.delete('')
+          sync.failed.delete('')
+          applyBrowserWhoami(who)
+        })
+        .catch(() => {
+          if (sync.inflight.get('') !== token || useAppStore.getState().client !== reqClient) {
+            return
+          }
+          sync.inflight.delete('')
+          sync.failed.add('')
+          const now = useAppStore.getState()
+          const curEpoch = now.hubEpochByHub[''] ?? 0
+          if (now.connection === 'live' && sync.lastEpoch.get('') !== curEpoch) {
+            probeBrowser(reqClient, curEpoch)
+          }
+        })
+    }
+
+    if (sync.bootedClient !== client) {
+      sync.bootedClient = client
+      sync.sawOffline.delete('')
+      sync.failed.delete('')
+      sync.lastEpoch.delete('')
+      probeBrowser(client, null)
+      return
+    }
+
     if (connection === 'offline') {
-      browserSawOfflineRef.current = true
+      sync.sawOffline.add('')
       return
     }
     if (connection !== 'live') return
-    const recovered = browserSawOfflineRef.current
-    if (recovered) browserSawOfflineRef.current = false
-    const epoch = useAppStore.getState().hubEpochByHub[''] ?? 0
-    if (!recovered && !hubAccessPending && !browserWhoamiFailedRef.current) return
-    if (!recovered && (browserWhoamiInflightRef.current || browserAttemptEpochRef.current === epoch)) {
-      return
-    }
-    startBrowserWhoami(client, epoch)
-  }, [client, connection, hubAccessPending])
+    const recovered = sync.sawOffline.delete('')
+    const epoch = storeState.hubEpochByHub[''] ?? 0
+    if (!recovered && !hubAccessPending && !sync.failed.has('')) return
+    if (!recovered && (sync.inflight.has('') || sync.lastEpoch.get('') === epoch)) return
+    probeBrowser(client, epoch)
+  }, [
+    mode,
+    client,
+    hubs,
+    connection,
+    connectionByHub,
+    hubAccessPending,
+    authFailedHubs,
+    pinFailedHubs,
+  ])
 
   useEffect(() => {
     const onHash = () => {

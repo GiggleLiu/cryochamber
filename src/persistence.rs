@@ -1077,6 +1077,7 @@ pub(crate) fn set_test_fail_parent_dir_sync(fail: bool) {
 }
 
 #[cfg(all(test, unix))]
+#[allow(dead_code)]
 pub(crate) fn set_test_fail_parent_dir_sync_once_any_thread(fail: bool) {
     TEST_FAIL_PARENT_DIR_SYNC_GLOBAL.store(fail, std::sync::atomic::Ordering::SeqCst);
 }

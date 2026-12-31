@@ -122,12 +122,12 @@ impl V2TestHarness {
 
         let hub_cfg = HubConfig {
             chamber_root: cryo_home.join("chambers"),
-            default_agent: mock_agent_cmd(),
             public: true,
             ..Default::default()
         };
 
-        let mut app_state = AppState::from_v2(Arc::clone(&db), Arc::clone(&supervisor), &hub_cfg);
+        let mut app_state = AppState::from_v2(Arc::clone(&db), Arc::clone(&supervisor), &hub_cfg)
+            .with_fallback_agent(mock_agent_cmd());
         if with_voice {
             let voice_cfg = VoiceConfig {
                 provider: "dummy".into(),
@@ -1836,8 +1836,6 @@ async fn worker_agent_profiles_resolve_at_wake_and_inject_server_only_env() {
 
     write_agents(&format!(
         r#"
-default_agent = "mock-fast"
-
 [[agents]]
 id = "mock-fast"
 name = "Mock Fast"
@@ -1870,7 +1868,7 @@ WORKER_PROFILE_SECRET = "pi-profile-secret-77"
     let mut h = V2TestHarness::new_with_worker_agents(false, worker_agents);
     h.start_ipc();
 
-    // 1. Owner discovery exposes non-secret canonical `profile:<id>` entries via /api/whoami and /api/config.
+    // 1. Owner discovery exposes non-secret canonical `profile:<id>` entries via /api/whoami.
     let (st, who) = h
         .req_json(Method::GET, "/api/whoami", &h.owner_token, None)
         .await;
@@ -1889,14 +1887,6 @@ WORKER_PROFILE_SECRET = "pi-profile-secret-77"
         .unwrap()
         .iter()
         .any(|a| a["id"] == "profile:mock-alt"));
-
-    let (st, cfg_json) = h
-        .req_json(Method::GET, "/api/config", &h.owner_token, None)
-        .await;
-    assert_eq!(st, StatusCode::OK);
-    let cfg_str = cfg_json.to_string();
-    assert!(!cfg_str.contains("top-secret-42"));
-    assert!(!cfg_str.contains("alt-secret-99"));
 
     // 2. Create chamber with profile ID "mock-fast"; SQLite stores canonical "profile:mock-fast", never secrets.
     let (st, created) = h

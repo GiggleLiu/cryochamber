@@ -51,7 +51,7 @@ Open your hub URL (e.g. `https://agents.example.com` or `http://127.0.0.1:8765`)
 The native app can hold any number of owner and invite tokens across hubs (**Settings → Hubs**):
 
 - Chambers are grouped under **Owned** and **Joined**. If both an owner token and an invite token expose the same chamber on the same hub, it appears once under **Owned** so admin controls remain available.
-- Owners can copy a `cryochamber://` admin link from **Settings → Advanced → Copy admin link** to pair another device quickly (treat it like a password — anyone holding it can administer all chambers on that hub).
+- Owners can tap a hub row in **Settings** (or **Settings → Hubs**) and choose **Copy admin link** to copy a `cryochamber://` admin link and pair another device quickly (treat it like a password — anyone holding it can administer all chambers on that hub).
 - Hubs fail independently: an unreachable hub's rows show `· unreachable` and stay muted while every other hub keeps working, recovering automatically when it returns.
 - Unread counts, drafts, and read watermarks stay isolated per saved hub access.
 

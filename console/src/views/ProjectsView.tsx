@@ -6,8 +6,6 @@ import {
   isOwnerFor,
   unreadCount,
   useAppStore,
-  voiceUnavailableReasonFor,
-  type VoiceUnavailableReason,
 } from '../store/appStore'
 import { useOwnerHub } from '../hooks/useOwnerHub'
 import { Gear, Inbox, Phone, Plus } from '../components/Icon'
@@ -17,7 +15,6 @@ import { AddHubView } from './AddHubView'
 import { NewChamberSheet } from './NewChamberSheet'
 import { Sheet } from '../components/Sheet'
 import { StatusDot } from '../components/StatusDot'
-import { VoiceWarningBanner } from '../components/NoticeBanner'
 import { getLocale, t as tr, useI18n, type Locale } from '../lib/i18n'
 
 export const SETUP_GUIDE_URL =
@@ -151,7 +148,6 @@ export function ProjectsView() {
   const mode = useAppStore((s) => s.mode)
   const hubs = useAppStore((s) => s.hubs)
   const connectionByHub = useAppStore((s) => s.connectionByHub)
-  const authFailedHubs = useAppStore((s) => s.authFailedHubs)
   const pinFailedHubs = useAppStore((s) => s.pinFailedHubs)
   const navigate = useAppStore((s) => s.navigate)
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen)
@@ -165,8 +161,6 @@ export function ProjectsView() {
   const accessByHub = useAppStore((s) => s.accessByHub)
   const hubAccessPending = useAppStore((s) => s.hubAccessPending)
   const accessPendingHubs = useAppStore((s) => s.accessPendingHubs)
-  const voiceEnabled = useAppStore((s) => s.voiceEnabled)
-  const voiceEnabledByHub = useAppStore((s) => s.voiceEnabledByHub)
   const activeCallChamberId = useAppStore((s) => s.activeCallChamberId)
   const setCallMinimized = useAppStore((s) => s.setCallMinimized)
   const startCall = useAppStore((s) => s.startCall)
@@ -178,21 +172,6 @@ export function ProjectsView() {
       { hubRole, roleByHub, hubAccess, accessByHub, hubAccessPending, accessPendingHubs },
       c.id,
     )
-  const voiceUnavailableReasonForChamber = (c: Chamber) =>
-    voiceUnavailableReasonFor(
-      {
-        mode,
-        connection,
-        connectionByHub,
-        authFailedHubs,
-        pinFailedHubs,
-        voiceEnabled,
-        voiceEnabledByHub,
-      },
-      c.id,
-    )
-  const callableFor = (c: Chamber) => voiceUnavailableReasonForChamber(c) === null
-  const [voiceWarning, setVoiceWarning] = useState<VoiceUnavailableReason | null>(null)
   // Creating a chamber is a hub-level act: owning *any* hub opens the creation
   // form directly. When the session only holds guest invite link(s), keep the
   // `+` button visible so tapping it explains why and guides the user straight
@@ -258,20 +237,13 @@ export function ProjectsView() {
 
   // Surface missed agent calls right at the top of the home screen as a 1-tap
   // attention strip so you never have to hunt through the list to call back.
-  const missedAttention = active.filter((c) => c.hasMissedCall && ownerFor(c) && callableFor(c))
+  const missedAttention = active.filter((c) => c.hasMissedCall && ownerFor(c))
 
   function startOrCallback(c: Chamber) {
     if (activeCallChamberId === c.id) {
-      setVoiceWarning(null)
       setCallMinimized(false)
       return
     }
-    const unavailable = voiceUnavailableReasonForChamber(c)
-    if (unavailable) {
-      setVoiceWarning(unavailable)
-      return
-    }
-    setVoiceWarning(null)
     if (c.hasMissedCall && ownerFor(c)) {
       const missed = resolveMissedTarget(c, messagesByChamber[c.id])
       if (missed) {
@@ -417,12 +389,6 @@ export function ProjectsView() {
           </button>
         </div>
       </header>
-
-      <VoiceWarningBanner
-        reason={voiceWarning}
-        onDismiss={() => setVoiceWarning(null)}
-        className="projects-voice-warn"
-      />
 
       <div className="projects-scroll">
         {loading && <SkeletonList />}

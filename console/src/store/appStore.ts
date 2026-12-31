@@ -20,6 +20,7 @@ import {
   loadAllVoiceAgentPrefs,
   saveVoiceAgentPref,
 } from '../lib/voiceAgent'
+import { clearSyncedHubIdentities, pruneSyncedHubIdentities } from '../lib/appBoot'
 import { splitChamberKey } from '../lib/hubKeys'
 import type { HubAccount, HubsBackend } from './hubs'
 import { saveCredentials, clearCredentials } from './auth'
@@ -47,7 +48,6 @@ import {
   type ActiveCallBarSnapshot,
   type AppState,
   type Connection,
-  type HubIdentityStatus,
   type HubRole,
   type OutboxItem,
   type View,
@@ -83,7 +83,6 @@ export {
   type ActiveCallBarSnapshot,
   type AppState,
   type Connection,
-  type HubIdentityStatus,
   type HubRole,
   type OutboxItem,
   type View,
@@ -107,11 +106,9 @@ const initialData = {
   accessByHub: {} as Record<string, AccessLevel>,
   accessPendingHubs: [] as string[],
   capabilitiesByHub: {} as Record<string, HubCapabilities>,
-  voiceEnabledByHub: {} as Record<string, boolean>,
   voiceAgentsByHub: {} as Record<string, VoiceAgentInfo[]>,
   workerAgentsByHub: {} as Record<string, WorkerAgentInfo[]>,
   voiceAgentPrefByChamber: {} as Record<string, string>,
-  identityStatusByHub: {} as Record<string, HubIdentityStatus>,
   selfNameByHub: {} as Record<string, string>,
   versionByHub: {} as Record<string, string | null>,
   connectionByHub: {} as Record<string, Connection>,
@@ -143,7 +140,6 @@ const initialData = {
   hubAccess: null as AccessLevel | null,
   hubAccessPending: false,
   hubCapabilities: null as HubCapabilities | null,
-  voiceEnabled: false,
   voiceAgents: [] as VoiceAgentInfo[],
   workerAgents: [] as WorkerAgentInfo[],
   activeCallChamberId: null as string | null,
@@ -292,6 +288,7 @@ export const useAppStore = create<AppState>()((set, get) => {
 
     initApp: (hubs, backend, makeClient, loadFailed = false) => {
       hubClientFactory = makeClient
+      pruneSyncedHubIdentities(hubs)
       // Hydrate from every hub's cache before a single round-trip, as browser
       // mode does at sign-in: the list and recent messages paint immediately,
       // and each hub's index read merges its own rows on top. The keys are
@@ -346,13 +343,9 @@ export const useAppStore = create<AppState>()((set, get) => {
         ),
         accessPendingHubs: hubs.filter((h) => h.role !== 'owner').map((h) => h.id),
         capabilitiesByHub: {},
-        voiceEnabledByHub: {},
         voiceAgentsByHub: {},
         workerAgentsByHub: {},
         voiceAgentPrefByChamber: loadAllVoiceAgentPrefs(hubs.map((h) => h.id)),
-        identityStatusByHub: Object.fromEntries(
-          hubs.map((h) => [h.id, 'pending' as HubIdentityStatus]),
-        ),
         selfNameByHub: Object.fromEntries(hubs.map((h) => [h.id, h.name])),
         versionByHub: {},
         connectionByHub: Object.fromEntries(hubs.map((h) => [h.id, 'connecting' as Connection])),
@@ -372,6 +365,7 @@ export const useAppStore = create<AppState>()((set, get) => {
       const state = get()
       const known = state.hubs.find((h) => h.id === hub.id)
       const hubs = known ? state.hubs.map((h) => (h.id === hub.id ? hub : h)) : [...state.hubs, hub]
+      pruneSyncedHubIdentities(hubs)
       const identityChanged = Boolean(
         known &&
           (known.token !== hub.token || JSON.stringify(known.trust) !== JSON.stringify(hub.trust)),
@@ -396,14 +390,6 @@ export const useAppStore = create<AppState>()((set, get) => {
         identity?.capabilities !== undefined
           ? { ...state.capabilitiesByHub, [hub.id]: identity.capabilities }
           : state.capabilitiesByHub
-      const voiceEnabledByHub =
-        identity?.voiceEnabled !== undefined
-          ? { ...state.voiceEnabledByHub, [hub.id]: identity.voiceEnabled }
-          : identityChanged
-            ? Object.fromEntries(
-                Object.entries(state.voiceEnabledByHub).filter(([id]) => id !== hub.id),
-              )
-            : state.voiceEnabledByHub
       const voiceAgentsByHub =
         identity?.voiceAgents !== undefined
           ? { ...state.voiceAgentsByHub, [hub.id]: identity.voiceAgents }
@@ -420,15 +406,6 @@ export const useAppStore = create<AppState>()((set, get) => {
                 Object.entries(state.workerAgentsByHub).filter(([id]) => id !== hub.id),
               )
             : state.workerAgentsByHub
-      const identityStatusByHub = {
-        ...state.identityStatusByHub,
-        [hub.id]:
-          identity !== undefined
-            ? ('synced' as HubIdentityStatus)
-            : known && !identityChanged && state.identityStatusByHub[hub.id]
-              ? state.identityStatusByHub[hub.id]
-              : ('pending' as HubIdentityStatus),
-      }
       const versionByHub =
         identity?.version !== undefined
           ? { ...state.versionByHub, [hub.id]: identity.version }
@@ -442,14 +419,12 @@ export const useAppStore = create<AppState>()((set, get) => {
         accessByHub,
         accessPendingHubs,
         capabilitiesByHub,
-        voiceEnabledByHub,
         voiceAgentsByHub,
         workerAgentsByHub,
         voiceAgentPrefByChamber: {
           ...loadAllVoiceAgentPrefs([hub.id]),
           ...state.voiceAgentPrefByChamber,
         },
-        identityStatusByHub,
         selfNameByHub: { ...state.selfNameByHub, [hub.id]: hub.name },
         versionByHub,
         ...(purgeVisitor
@@ -485,6 +460,7 @@ export const useAppStore = create<AppState>()((set, get) => {
       const hub = state.hubs.find((h) => h.id === hubId)
       if (!hub) return
       const hubs = state.hubs.filter((h) => h.id !== hubId)
+      pruneSyncedHubIdentities(hubs)
       // Order matters, as in logout: a pending debounced write would otherwise
       // land after the clear and put the forgotten hub's cache back.
       cancelPendingCachedState()
@@ -495,21 +471,17 @@ export const useAppStore = create<AppState>()((set, get) => {
       const roleByHub = { ...state.roleByHub }
       const accessByHub = { ...state.accessByHub }
       const capabilitiesByHub = { ...state.capabilitiesByHub }
-      const voiceEnabledByHub = { ...state.voiceEnabledByHub }
       const voiceAgentsByHub = { ...state.voiceAgentsByHub }
       const workerAgentsByHub = { ...state.workerAgentsByHub }
-      const identityStatusByHub = { ...state.identityStatusByHub }
       const selfNameByHub = { ...state.selfNameByHub }
       const versionByHub = { ...state.versionByHub }
       delete connectionByHub[hubId]
       delete roleByHub[hubId]
       delete accessByHub[hubId]
       delete capabilitiesByHub[hubId]
-      delete voiceEnabledByHub[hubId]
       delete voiceAgentsByHub[hubId]
       delete workerAgentsByHub[hubId]
       clearVoiceAgentPrefsForHub(hubId)
-      delete identityStatusByHub[hubId]
       delete selfNameByHub[hubId]
       delete versionByHub[hubId]
       const onThisHub = (key: string) => splitChamberKey(key).hubId === hubId
@@ -555,11 +527,9 @@ export const useAppStore = create<AppState>()((set, get) => {
         accessByHub,
         accessPendingHubs: state.accessPendingHubs.filter((id) => id !== hubId),
         capabilitiesByHub,
-        voiceEnabledByHub,
         voiceAgentsByHub,
         workerAgentsByHub,
         voiceAgentPrefByChamber: withoutHub(state.voiceAgentPrefByChamber, hubId),
-        identityStatusByHub,
         selfNameByHub,
         versionByHub,
         connectionByHub,
@@ -609,10 +579,6 @@ export const useAppStore = create<AppState>()((set, get) => {
             who.capabilities === undefined
               ? state.capabilitiesByHub
               : { ...state.capabilitiesByHub, [hubId]: who.capabilities },
-          voiceEnabledByHub:
-            who.voiceEnabled === undefined
-              ? state.voiceEnabledByHub
-              : { ...state.voiceEnabledByHub, [hubId]: who.voiceEnabled },
           voiceAgentsByHub:
             who.voiceAgents === undefined
               ? state.voiceAgentsByHub
@@ -621,7 +587,6 @@ export const useAppStore = create<AppState>()((set, get) => {
             who.workerAgents === undefined
               ? state.workerAgentsByHub
               : { ...state.workerAgentsByHub, [hubId]: who.workerAgents },
-          identityStatusByHub: { ...state.identityStatusByHub, [hubId]: 'synced' },
           selfNameByHub:
             who.name === undefined
               ? state.selfNameByHub
@@ -962,18 +927,6 @@ export const useAppStore = create<AppState>()((set, get) => {
         state.pinFailedHubs.includes(hubId)
           ? state
           : { pinFailedHubs: [...state.pinFailedHubs, hubId] },
-      ),
-
-    markHubIdentityFailed: (hubId) =>
-      set((state) =>
-        state.identityStatusByHub[hubId] === 'failed'
-          ? state
-          : {
-              identityStatusByHub: {
-                ...state.identityStatusByHub,
-                [hubId]: 'failed',
-              },
-            },
       ),
 
     navigate: (v, options) => {
@@ -1421,7 +1374,6 @@ export const useAppStore = create<AppState>()((set, get) => {
       if (access === 'visitor') persist()
     },
     setHubCapabilities: (caps) => set({ hubCapabilities: caps }),
-    setVoiceEnabled: (enabled) => set({ voiceEnabled: enabled }),
     setVoiceAgents: (agents) => set({ voiceAgents: agents }),
     setWorkerAgents: (agents, hubId) => {
       if (hubId && hubId !== '') {
@@ -1618,18 +1570,6 @@ export function useHubCapabilities(scope?: string): HubCapabilities | null {
   return useAppStore((s) => hubCapabilitiesFor(s, scope))
 }
 
-export function voiceEnabledFor(
-  s: Pick<AppState, 'voiceEnabled' | 'voiceEnabledByHub'>,
-  scope?: string,
-): boolean {
-  if (scope === undefined) return s.voiceEnabled
-  return s.voiceEnabledByHub[splitChamberKey(scope).hubId] ?? s.voiceEnabled
-}
-
-export function useVoiceEnabled(scope?: string): boolean {
-  return useAppStore((s) => voiceEnabledFor(s, scope))
-}
-
 const EMPTY_VOICE_AGENTS: VoiceAgentInfo[] = []
 
 export function voiceAgentsFor(
@@ -1674,65 +1614,6 @@ export function useVoiceAgentPref(chamberId?: string): string {
   return useAppStore((s) => voiceAgentPrefFor(s, chamberId))
 }
 
-export type VoiceUnavailableReason = 'not_configured' | 'offline'
-
-/** Returns why a new voice call cannot currently be placed for `chamberId`, or
- * `null` when voice is enabled on that hub and the hub is reachable. */
-export function voiceUnavailableReasonFor(
-  s: Pick<
-    AppState,
-    | 'mode'
-    | 'connection'
-    | 'connectionByHub'
-    | 'authFailedHubs'
-    | 'pinFailedHubs'
-    | 'voiceEnabled'
-    | 'voiceEnabledByHub'
-  >,
-  chamberId: string,
-): VoiceUnavailableReason | null {
-  if (s.mode === 'app') {
-    const hubId = splitChamberKey(chamberId).hubId
-    if (
-      s.pinFailedHubs.includes(hubId) ||
-      s.authFailedHubs.includes(hubId) ||
-      s.connectionByHub[hubId] === 'offline'
-    ) {
-      return 'offline'
-    }
-  } else if (s.connection === 'offline') {
-    return 'offline'
-  }
-  if (!voiceEnabledFor(s, chamberId)) return 'not_configured'
-  return null
-}
-
-export function useVoiceUnavailableReason(chamberId: string): VoiceUnavailableReason | null {
-  return useAppStore((s) => voiceUnavailableReasonFor(s, chamberId))
-}
-
-/** True when a new voice call can actually be initiated for `chamberId`:
- * voice must be enabled on its hub AND that hub must be reachable/authenticated. */
-export function isVoiceCallable(
-  s: Pick<
-    AppState,
-    | 'mode'
-    | 'connection'
-    | 'connectionByHub'
-    | 'authFailedHubs'
-    | 'pinFailedHubs'
-    | 'voiceEnabled'
-    | 'voiceEnabledByHub'
-  >,
-  chamberId: string,
-): boolean {
-  return voiceUnavailableReasonFor(s, chamberId) === null
-}
-
-export function useVoiceCallable(chamberId: string): boolean {
-  return useAppStore((s) => isVoiceCallable(s, chamberId))
-}
-
 export function isNativeRingPlayingFor(
   s: Pick<AppState, 'nativeRingingCallKeys'>,
   call: Pick<IncomingCall, 'chamberId' | 'requestId'>,
@@ -1743,6 +1624,7 @@ export function isNativeRingPlayingFor(
 export function resetAppStore(): void {
   resetChamberEvents()
   cancelPendingCachedState()
+  clearSyncedHubIdentities()
   hubClientFactory = null
   try {
     for (const key of Object.keys(localStorage)) {

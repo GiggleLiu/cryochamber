@@ -641,8 +641,6 @@ const OWNER_ONLY: &[(&str, &str)] = &[
     ("POST", "/api/chambers/{id}/plan"),
     ("POST", "/api/chambers/refresh"),
     ("POST", "/api/chambers/new"),
-    ("GET", "/api/config"),
-    ("POST", "/api/config"),
     ("GET", "/api/tokens"),
     ("POST", "/api/tokens"),
     ("POST", "/api/tokens/Alice/revoke"),

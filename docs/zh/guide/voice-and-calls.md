@@ -122,8 +122,6 @@ outbound = "这里是 {chamber}，想跟你确认一下{subject}。{brief}"
 如果希望同时提供多个语音助手（例如中文使用 **豆包**、英文使用 **Qwen**，或同一提供方下的多种音色），可在 `cryohub-voice.toml` 中添加 `[[agents]]` 列表并声明各自的 BCP-47 `languages`。每个条目会自动继承顶层 `[doubao]` / `[qwen]` 与 `[opening]` 的默认配置，也可单独覆盖 `voice`、`model`、`[agents.opening]` 或提供方专属参数（`[agents.doubao]` / `[agents.qwen]`）：
 
 ```toml
-default_agent = "doubao-zh"
-
 [doubao]
 api_key = "<your-doubao-seed-realtime-api-key>"
 
@@ -147,7 +145,7 @@ voice = "Jennifer"
 inbound = "Welcome to {chamber}. What would you like to discuss?"
 ```
 
-当服务端配置了两个及以上语音助手时，Agent Console 默认采用 **自动（按语言匹配）** 模式，自动根据客户端或浏览器语言选择最合适的语音助手（未命中时回退到 `default_agent` 或首个条目）。如需为单个休眠舱手动指定，可点击房间顶部的 **状态栏 → 智能体设置 → 语音模型**（讨论访客点击顶部标题即可打开仅含 **语音模型** 的精简设置面板），保持全局 `⚙️` 设置、底部语音栏与通话界面简洁。
+当服务端配置了两个及以上语音助手时，Agent Console 默认采用 **自动（按语言匹配）** 模式，自动根据客户端或浏览器语言选择最合适的语音助手（平票或未命中时回退到 `[[agents]]` 列表首个条目）。点击房间顶部的 **状态栏** 即可直接查看或按单舱切换 **语音模型**（配置 1 个时只读展示，`>= 2` 个时提供下拉选择；讨论访客点击顶部标题即可打开仅含 **语音模型** 的精简设置面板），保持全局 `⚙️` 设置、底部语音栏与通话界面简洁。
 
 ### 自定义开场白
 

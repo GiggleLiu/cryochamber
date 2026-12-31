@@ -44,7 +44,7 @@ beforeEach(() => {
   resetAppStore()
 })
 
-test('Agent settings fold starts collapsed and exposes Worker agent and Diagnostics for Owners', async () => {
+test('Agent settings renders flat with Worker agent and Diagnostics for Owners', async () => {
   ownerHub()
   const onOpenDiagnostics = vi.fn()
   render(
@@ -56,11 +56,7 @@ test('Agent settings fold starts collapsed and exposes Worker agent and Diagnost
       onOpenDiagnostics={onOpenDiagnostics}
     />,
   )
-  const summary = screen.getByText('Agent settings')
-  expect(summary.closest('details')).not.toHaveAttribute('open')
-
-  await userEvent.click(summary)
-  expect(summary.closest('details')).toHaveAttribute('open')
+  expect(screen.queryByText('Agent settings')).toBeNull()
   expect(screen.getByRole('combobox', { name: 'Worker agent' })).toHaveValue('opencode')
 
   await userEvent.click(screen.getByRole('button', { name: /Diagnostics/ }))
@@ -78,7 +74,6 @@ test('Worker agent offers custom saved commands, writes changes, and refetches s
       onAgentChanged={onAgentChanged}
     />,
   )
-  await userEvent.click(screen.getByText('Agent settings'))
   const select = screen.getByRole('combobox', { name: 'Worker agent' })
   expect(select).toHaveValue('pi --thinking high')
   expect(Array.from(select.querySelectorAll('option')).map((o) => o.value)).toEqual([
@@ -111,7 +106,6 @@ test('running chamber shows restart hint, override hint, and restores runner on 
       onAgentChanged={vi.fn()}
     />,
   )
-  await userEvent.click(screen.getByText('Agent settings'))
   await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Worker agent' }), 'agy')
   expect(await screen.findByRole('status')).toHaveTextContent('Restart this chamber')
 
@@ -151,7 +145,6 @@ test('status poll resyncs Worker agent and re-picking the active runner is a no-
       onAgentChanged={vi.fn()}
     />,
   )
-  await userEvent.click(screen.getByText('Agent settings'))
   await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Worker agent' }), 'opencode')
   expect(client.setChamberAgent).not.toHaveBeenCalled()
 
@@ -182,7 +175,6 @@ test('configured worker profiles render display names and submit profile ids', a
       onAgentChanged={vi.fn()}
     />,
   )
-  await userEvent.click(screen.getByText('Agent settings'))
   const select = screen.getByRole('combobox', { name: 'Worker agent' })
   expect(select).toHaveValue('pi --thinking high')
   expect(screen.getByRole('option', { name: 'Codex (GPT-5.5)' })).toHaveValue('profile:codex-fast')
@@ -190,7 +182,7 @@ test('configured worker profiles render display names and submit profile ids', a
   expect(client.setChamberAgent).toHaveBeenCalledWith('cham-a', 'profile:codex-fast')
 })
 
-test('Voice model appears when >= 2 voice agents exist and scopes strictly per chamber', async () => {
+test('Voice model shows read-only label for 1 voice agent, selector for >= 2, and scopes strictly per chamber', async () => {
   const voiceAgents = [
     {
       id: 'doubao-zh',
@@ -219,8 +211,9 @@ test('Voice model appears when >= 2 voice agents exist and scopes strictly per c
         onAgentChanged={vi.fn()}
       />,
     )
-    await userEvent.click(screen.getByText('Agent settings'))
     expect(screen.queryByRole('combobox', { name: 'Voice model' })).toBeNull()
+    expect(screen.getByText('Voice model')).toBeInTheDocument()
+    expect(screen.getByText('Doubao (中文)')).toBeInTheDocument()
 
     // 2+ voice agents: shows Auto (Jennifer) and persists strictly for cham-a.
     useAppStore.setState({ voiceAgents })
@@ -274,20 +267,25 @@ test('Voice model appears when >= 2 voice agents exist and scopes strictly per c
   }
 })
 
-test('Collaborator sees Agent settings with only Voice model when >= 2 voice agents exist', async () => {
+test('Collaborator sees flat Voice model row when >= 1 voice agent exists', async () => {
   const voiceAgents = [
     { id: 'doubao-zh', name: 'Doubao', provider: 'doubao-seed-realtime', languages: ['zh'], default: true },
     { id: 'qwen-en', name: 'Jennifer', provider: 'qwen-omni-realtime', languages: ['en'], default: false },
   ]
-  useAppStore.setState({ voiceAgents: [voiceAgents[0]] })
+  useAppStore.setState({ voiceAgents: [] })
   const { rerender } = render(
     <AgentSettingsFold chamberId="cham-a" isOwner={false} status={null} />,
   )
-  expect(screen.queryByText('Agent settings')).toBeNull()
+  expect(screen.queryByText('Voice model')).toBeNull()
+
+  useAppStore.setState({ voiceAgents: [voiceAgents[0]] })
+  rerender(<AgentSettingsFold chamberId="cham-a" isOwner={false} status={null} />)
+  expect(screen.getByText('Voice model')).toBeInTheDocument()
+  expect(screen.getByText('Doubao (中文)')).toBeInTheDocument()
+  expect(screen.queryByRole('combobox', { name: 'Voice model' })).toBeNull()
 
   useAppStore.setState({ voiceAgents })
   rerender(<AgentSettingsFold chamberId="cham-a" isOwner={false} status={null} />)
-  await userEvent.click(screen.getByText('Agent settings'))
   expect(screen.getByRole('combobox', { name: 'Voice model' })).toBeInTheDocument()
   expect(screen.queryByRole('combobox', { name: 'Worker agent' })).toBeNull()
   expect(screen.queryByRole('button', { name: /Diagnostics/ })).toBeNull()

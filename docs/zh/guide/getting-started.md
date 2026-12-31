@@ -63,7 +63,7 @@ Cryochamber 由**两类协同智能体**分工配合：
 
 请在运行 `cryohub setup` **之前**确认所选命令在 `PATH` 中且无需交互式登录即可运行（例如 `which pi`、`which codex`）。Cryohub 在创建或启动休眠舱前会按系统服务的 `PATH` 校验命令是否存在；若之后才安装运行器或调整了 `PATH`，请重新运行 `cryohub setup`（或 `cryohub start`）更新服务环境。
 
-你可以通过 `cryohub setup`、`~/.config/cryo/cryohub-agents.toml`（`default = true` / `default_agent`）、`~/.config/cryo/cryohub.toml`，或运行 `cryohub start --default-agent codex` 设置宿主机默认运行器，也可以在 **+ 新建休眠舱** 或休眠舱 **顶部状态栏 → 智能体设置** 中为每个休眠舱单独指定。
+新建休眠舱会自动按列表顺序选用 `~/.config/cryo/cryohub-agents.toml` 中的首个配置项；未配置该文件时，自动选用 `PATH` 上首个已安装的运行器（`pi`、`agy`、`opencode`、`codex`、`kimi`）。你也可以随时通过 `cryohub ch create --agent` 或休眠舱 **顶部状态栏 → 执行智能体** 为单个休眠舱指定运行器。
 
 ::: tip 命名智能体配置与 API Key
 你可以在 `~/.config/cryo/cryohub-agents.toml`（`0600` 权限）中定义可复用的命名后台执行智能体（自定义模型、参数及仅服务端可见的 API Key），控制台会自动在下拉列表中展示这些配置（见 [配置参考](/zh/reference/configuration#cryohub-agents-toml)）。未配置该文件时，Cryohub 会自动探测 `PATH` 中已安装的运行器，也支持在控制台的 **+ 新建休眠舱 → Provider** 折叠区为单个休眠舱配置密钥。

@@ -29,7 +29,7 @@ pub enum ChamberAction {
         /// Clone a Git repository into <chamber>/repo and attach it
         #[arg(long)]
         git: Option<String>,
-        /// Worker agent command (defaults to hub default_agent)
+        /// Worker agent command or profile ID (defaults to first configured agent)
         #[arg(long)]
         agent: Option<String>,
         /// Path to an initial AGENTS.md instructions file
@@ -151,25 +151,12 @@ pub fn run_against_socket(sock: &Path, action: ChamberAction) -> Result<()> {
                 })?),
                 None => None,
             };
-            let agent_cmd = agent.or_else(|| {
-                let cfg_path = crate::hub::paths::hub_config_path();
-                let explicit =
-                    crate::hub::config::config_file_has_explicit_default_agent(&cfg_path);
-                let raw_default = crate::hub::config::load_config_at(&cfg_path)
-                    .ok()
-                    .map(|c| c.default_agent)
-                    .unwrap_or_else(crate::config::default_agent);
-                Some(
-                    crate::hub::agents::WorkerAgentHub::new()
-                        .effective_default_agent(&raw_default, explicit),
-                )
-            });
             let resp = send_op(
                 sock,
                 &OperatorCommand::ChamberCreate {
                     slug: name,
                     name: None,
-                    agent_cmd,
+                    agent_cmd: agent,
                     max_session_duration: None,
                     project_dirs,
                     watch_dirs,

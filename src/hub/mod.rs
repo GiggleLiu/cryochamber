@@ -62,9 +62,6 @@ pub fn build_router_with_config(
     app: Arc<WebAppState>,
     config: crate::hub::config::HubConfig,
 ) -> Router {
-    if let Ok(mut default_agent) = app.default_agent.write() {
-        *default_agent = config.default_agent.clone();
-    }
     let mut configured_hosts = vec![config.host.clone()];
     configured_hosts.extend(config.public_hosts.iter().cloned());
     // The page surface belongs entirely to the console, which is served from
@@ -83,11 +80,6 @@ pub fn build_router_with_config(
         .route(
             "/api/chambers/new",
             post(crate::hub::routes::chambers::post_new),
-        )
-        .route(
-            "/api/config",
-            get(crate::hub::routes::config::get_config)
-                .post(crate::hub::routes::config::post_config),
         )
         .route(
             "/api/chambers/{id}/status",
@@ -517,7 +509,7 @@ type PreparedHubStartup = (
 /// through canonical pinned paths, and revalidating directory identity after
 /// blocking DNS and token-store operations (Round 60 P2-3, Round 61 P2-8).
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) async fn prepare_hub_startup_with_hook(
     host_override: Option<String>,
     port_override: Option<u16>,
@@ -599,7 +591,6 @@ async fn prepare_hub_startup_inner(
         host_override,
         port_override,
         public_override,
-        None,
     );
     crate::hub::config::validate_runtime_config_for(&config, &effective_cfg_path)?;
 
@@ -837,7 +828,6 @@ async fn serve_inner(
         Arc::clone(&supervisor),
         &config,
     ));
-    app.set_default_agent_explicit(prepared_app.is_default_agent_explicit());
     if let Some(dir_id) = prepared_app.pinned_config_dir_id() {
         app.set_pinned_config_dir_id(dir_id);
     }

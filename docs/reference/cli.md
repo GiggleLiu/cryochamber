@@ -8,14 +8,14 @@ One global user service per machine, runnable from any directory.
 
 | Command | Description |
 | --- | --- |
-| `cryohub setup [--default-agent <cmd>] [--port <n>] [--public-url <url>] [--tailscale \| --no-tailscale] [--no-qr] [--print-token] [--yes]` | Guided first-run setup: detect installed worker agents, optionally configure the voice agent (`cryohub-voice.toml`), start the user service (on Linux requires `systemd --user` and `busctl --json=short`; fails closed if unavailable — use `cryohub start --foreground` and `cryohub token owner`), verify live readiness + auth, optionally configure Tailscale Serve HTTPS + `public_hosts`, and print browser/app admin links + QR code (credentials printed only on a TTY or with `--print-token`). |
-| `cryohub start [--host <ip>] [--port <n>] [--default-agent <cmd>]` | Install and start the global hub service (default `127.0.0.1:8765`, bearer auth on). On first run, prints the owner token only when stdout is an interactive terminal; when redirected or piped, it suppresses the token and prints `cryohub token owner` retrieval instructions instead. Supplied flags update `cryohub.toml`. |
+| `cryohub setup [--port <n>] [--public-url <url>] [--tailscale \| --no-tailscale] [--no-qr] [--print-token] [--yes]` | Guided first-run setup: detect installed worker agents, optionally configure the voice agent (`cryohub-voice.toml`), start the user service (on Linux requires `systemd --user` and `busctl --json=short`; fails closed if unavailable — use `cryohub start --foreground` and `cryohub token owner`), verify live readiness + auth, optionally configure Tailscale Serve HTTPS + `public_hosts`, and print browser/app admin links + QR code (credentials printed only on a TTY or with `--print-token`). |
+| `cryohub start [--host <ip>] [--port <n>]` | Install and start the global hub service (default `127.0.0.1:8765`, bearer auth on). On first run, prints the owner token only when stdout is an interactive terminal; when redirected or piped, it suppresses the token and prints `cryohub token owner` retrieval instructions instead. Supplied flags update `cryohub.toml`. |
 | `cryohub start --foreground` | Run in the current terminal instead of installing a user service. |
 | `cryohub start --public` | Enforce bearer auth on REST/SSE `/api` routes (with single-use tickets for browser Voice Room WebSockets) — the default, persisted to `cryohub.toml`. |
 | `cryohub start --no-public` | Opt out of auth on loopback only (non-loopback binds refused; sharing disabled; persisted to `cryohub.toml`). |
 | `cryohub stop` | Stop and uninstall the global hub service (gracefully shuts down all supervised chambers). |
 | `cryohub restart` | Restart the installed hub service without reinstalling it. |
-| `cryohub status` | Print hub URL, auth mode, `chamber_root`, `default_agent`, config/log paths, console source (`embedded` or `console_dir`), and service status. |
+| `cryohub status` | Print hub URL, auth mode, `chamber_root`, config/log paths, console source (`embedded` or `console_dir`), and service status. |
 | `cryohub token owner` | Print the owner token (creates one in `cryohub.db` on first use; idempotent). |
 | `cryohub token create --name <name> --chambers <slug,...> [--access visitor\|collaborator]` | Mint a scoped invite by chamber slug/ID (`collaborator` default; `visitor` = Discuss). Prints token and `#invite=` fragment **once**. |
 | `cryohub token list` | List invites with tier, scope, creation time, and revocation state (never prints secrets). |

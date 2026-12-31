@@ -110,25 +110,29 @@ async fn start_chamber_via_api_starts_v2_supervisor_chamber() {
     let cryo_home = tmp.path().join("cryo-home");
     std::fs::create_dir_all(&cryo_home).unwrap();
     let db = Arc::new(Db::open(cryo_home.join("cryohub.db")).unwrap());
+    let sup_cfg = SupervisorConfig {
+        worker_agents: Arc::new(cryochamber::hub::agents::WorkerAgentHub::with_config_path(
+            tmp.path().join("no-agents.toml"),
+        )),
+        ..Default::default()
+    };
     let supervisor = Arc::new(
         Supervisor::new(
             Arc::clone(&db),
             cryo_home.clone(),
             cryo_home.join("hub.sock"),
-            SupervisorConfig::default(),
+            sup_cfg,
         )
         .unwrap(),
     );
     let hub_config = HubConfig {
-        default_agent: "true".into(),
         public: false,
         ..Default::default()
     };
-    let app = Arc::new(AppState::from_v2(
-        Arc::clone(&db),
-        Arc::clone(&supervisor),
-        &hub_config,
-    ));
+    let app = Arc::new(
+        AppState::from_v2(Arc::clone(&db), Arc::clone(&supervisor), &hub_config)
+            .with_fallback_agent("true"),
+    );
     let router = build_router_with_config(app, hub_config);
 
     // Create stopped first, then start via POST /api/chambers/alpha/start.
@@ -179,25 +183,29 @@ async fn create_and_start_chamber_via_api_starts_v2_supervisor_chamber() {
     let cryo_home = tmp.path().join("cryo-home");
     std::fs::create_dir_all(&cryo_home).unwrap();
     let db = Arc::new(Db::open(cryo_home.join("cryohub.db")).unwrap());
+    let sup_cfg = SupervisorConfig {
+        worker_agents: Arc::new(cryochamber::hub::agents::WorkerAgentHub::with_config_path(
+            tmp.path().join("no-agents.toml"),
+        )),
+        ..Default::default()
+    };
     let supervisor = Arc::new(
         Supervisor::new(
             Arc::clone(&db),
             cryo_home.clone(),
             cryo_home.join("hub.sock"),
-            SupervisorConfig::default(),
+            sup_cfg,
         )
         .unwrap(),
     );
     let hub_config = HubConfig {
-        default_agent: "true".into(),
         public: false,
         ..Default::default()
     };
-    let app = Arc::new(AppState::from_v2(
-        Arc::clone(&db),
-        Arc::clone(&supervisor),
-        &hub_config,
-    ));
+    let app = Arc::new(
+        AppState::from_v2(Arc::clone(&db), Arc::clone(&supervisor), &hub_config)
+            .with_fallback_agent("true"),
+    );
     let router = build_router_with_config(app, hub_config);
 
     let body = serde_json::json!({"name": "alpha", "start": true}).to_string();

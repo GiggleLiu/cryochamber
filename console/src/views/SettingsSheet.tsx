@@ -1,7 +1,7 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
+import { HubClient } from '../api/hubClient'
 import { HubRouter } from '../api/hubRouter'
 import { useAppStore } from '../store/appStore'
-import { useOwnerHub } from '../hooks/useOwnerHub'
 import type { HubAccount } from '../store/hubs'
 import { isUnauthorized } from '../api/types'
 import { compareVersions } from '../lib/format'
@@ -72,25 +72,212 @@ export function hubLabel(): string {
   return typeof window === 'undefined' ? '' : window.location.origin
 }
 
+function HubSettingsSheet({
+  hubId,
+  onRepair,
+  onForget,
+  onClose,
+}: {
+  hubId: string
+  onRepair: (mode: 'repin' | 'token', hub: HubAccount) => void
+  onForget: (hub: HubAccount) => void
+  onClose: () => void
+}) {
+  const { locale, t } = useI18n()
+  const mode = useAppStore((s) => s.mode)
+  const creds = useAppStore((s) => s.creds)
+  const client = useAppStore((s) => s.client)
+  const hubs = useAppStore((s) => s.hubs)
+  const hubRole = useAppStore((s) => s.hubRole)
+  const hubAccess = useAppStore((s) => s.hubAccess)
+  const hubVersion = useAppStore((s) => s.hubVersion)
+  const roleByHub = useAppStore((s) => s.roleByHub)
+  const accessByHub = useAppStore((s) => s.accessByHub)
+  const versionByHub = useAppStore((s) => s.versionByHub)
+  const connectionByHub = useAppStore((s) => s.connectionByHub)
+  const authFailedHubs = useAppStore((s) => s.authFailedHubs)
+  const pinFailedHubs = useAppStore((s) => s.pinFailedHubs)
+  const [refreshing, setRefreshing] = useState(false)
+  const [refreshError, setRefreshError] = useState<UiMessage | null>(null)
+  const [copyNote, setCopyNote] = useState<UiMessage | null>(null)
+
+  const app = mode === 'app'
+  const hub = app ? hubs.find((h) => h.id === hubId) : undefined
+  if (app && !hub) return null
+  if (!app && !creds) return null
+
+  const title = hub ? hub.label : creds?.name || hubLabel() || t('settings.hub')
+  const address = hub ? hub.url : hubLabel()
+  const role = hub ? (roleByHub[hub.id] ?? hub.role) : hubRole
+  const access = hub ? accessByHub[hub.id] : hubAccess
+  const isOwner = role === 'owner'
+  const accessLabel = isOwner
+    ? t('role.owner')
+    : access === 'visitor'
+      ? t('role.discuss')
+      : t('role.collaborator')
+  const version = hub ? versionByHub[hub.id] : hubVersion
+  const pinFailed = hub ? pinFailedHubs.includes(hub.id) : false
+  const authFailed = hub ? authFailedHubs.includes(hub.id) : false
+  const older =
+    !!version && CONSOLE_VERSION !== '' && compareVersions(version, CONSOLE_VERSION) === -1
+  const hubClient: HubClient | null = hub
+    ? client instanceof HubRouter
+      ? (client.forHub(hub.id) ?? null)
+      : null
+    : client instanceof HubClient
+      ? client
+      : null
+
+  async function refreshChambers() {
+    if (!hubClient || refreshing) return
+    setRefreshing(true)
+    setRefreshError(null)
+    try {
+      await hubClient.refreshIndex()
+      const list =
+        app && client instanceof HubRouter
+          ? await client.listChambersFor(hubId)
+          : await hubClient.listChambers()
+      if (useAppStore.getState().client !== client) return
+      useAppStore.getState().setChambersForHub(hubId, list)
+    } catch (e) {
+      if (useAppStore.getState().client !== client) return
+      if (isUnauthorized(e)) return
+      setRefreshError({ key: 'settings.refreshError' })
+    } finally {
+      setRefreshing(false)
+    }
+  }
+
+  async function copyAdminLink() {
+    const accessTarget = hub
+      ? isOwner
+        ? { url: hub.url, token: hub.token }
+        : null
+      : creds && isOwner
+        ? { url: window.location.origin, token: creds.token }
+        : null
+    if (!accessTarget) return
+    if (!window.confirm(t('settings.copyAdminConfirm'))) return
+    try {
+      await navigator.clipboard.writeText(appAccessLink(accessTarget.url, accessTarget.token))
+      setCopyNote({ key: 'settings.copyAdminCopied' })
+    } catch {
+      setCopyNote({ key: 'settings.copyAdminFailed' })
+    }
+  }
+
+  return (
+    <Sheet title={title} label={title} onClose={onClose}>
+      <div className="group">
+        {address && (
+          <div className="row">
+            {t('settings.hubAddress')}
+            <span className="row-value">{address}</span>
+          </div>
+        )}
+        <div className="row">
+          {t('settings.hubAccess')}
+          <span className="row-value">{accessLabel}</span>
+        </div>
+        {version && (
+          <div className="row">
+            {t('settings.hubVersion')}
+            <span className="row-value">{`cryohub v${version}`}</span>
+          </div>
+        )}
+      </div>
+      {pinFailed && (
+        <p className="group-hint" role="alert">
+          {t('settings.hubCertChanged')}
+        </p>
+      )}
+      {authFailed && (
+        <p className="group-hint" role="alert">
+          {t('settings.hubAuthFailed')}
+        </p>
+      )}
+      {hub && !pinFailed && !authFailed && connectionByHub[hub.id] === 'offline' && (
+        <p className="group-hint">{t('settings.hubUnreachable')}</p>
+      )}
+      {hub && !pinFailed && connectionByHub[hub.id] === 'connecting' && (
+        <p className="group-hint">{t('settings.hubConnecting')}</p>
+      )}
+      {older && <p className="group-hint">{t('settings.hubOlder')}</p>}
+
+      {isOwner && (
+        <>
+          <div className="group group-spaced">
+            <button type="button" className="row" onClick={refreshChambers} disabled={refreshing}>
+              {t('settings.refreshChambers')}
+              <span className="row-value" aria-hidden="true">
+                {refreshing ? t('settings.refreshing') : t('settings.rescan')}
+              </span>
+            </button>
+            <button type="button" className="row" onClick={copyAdminLink}>
+              {t('settings.copyAdminLink')}
+              <span className="row-value">{t('settings.fullAccess')}</span>
+            </button>
+          </div>
+          {refreshError && (
+            <p className="group-hint" role="alert">
+              {renderUiMessage(refreshError, locale)}
+            </p>
+          )}
+          {copyNote && (
+            <p className="group-hint" role="status">
+              {renderUiMessage(copyNote, locale)}
+            </p>
+          )}
+        </>
+      )}
+
+      {hub && (
+        <div className="group group-spaced">
+          {pinFailed && (
+            <button
+              type="button"
+              className="row"
+              aria-label={t('settings.repinAria', { label: hub.label })}
+              onClick={() => onRepair('repin', hub)}
+            >
+              {t('settings.repin')}
+            </button>
+          )}
+          {!pinFailed && (
+            <button
+              type="button"
+              className="row"
+              aria-label={t('settings.updateTokenAria', { label: hub.label })}
+              onClick={() => onRepair('token', hub)}
+            >
+              {t('settings.updateToken')}
+            </button>
+          )}
+          <button
+            type="button"
+            className="row row-danger"
+            aria-label={t('settings.removeAria', { label: hub.label })}
+            onClick={() => onForget(hub)}
+          >
+            {t('common.remove')}
+          </button>
+        </div>
+      )}
+    </Sheet>
+  )
+}
+
 /**
- * Hub-wide settings: what this token is, how the app looks, and controls that
- * affect the host rather than any one chamber. Everything chamber-specific
- * lives in its controls sheet instead.
- *
- * Owner and guest get the same sheet, in the same shell, in the same order —
- * the guest's simply has no Chambers section, because those controls act on
- * host state only an owner may change.
- *
- * App mode adds a Hubs section and turns the owner section per-hub: the app
- * holds N hubs and can own some of them, so "the hub" is a choice rather than
- * the page's origin.
+ * Hub-wide settings: account / hub list (click any hub to open its own
+ * settings sheet), appearance, chamber folding, background call notifications,
+ * and sign-out. Everything chamber-specific lives in its top status sheet.
  */
 export function SettingsSheet() {
   const { locale, t, setLanguage } = useI18n()
   const languagePref = useLanguagePref()
-  // Which hub the owner rows act on, and the choice that steers it — shared
-  // with the New Chamber sheet, which asks the same question of the same hubs.
-  const { app, ownedHubs, ownerHubId, ownerHub, isOwner, chooseHub } = useOwnerHub()
+  const mode = useAppStore((s) => s.mode)
   const creds = useAppStore((s) => s.creds)
   const hubRole = useAppStore((s) => s.hubRole)
   const hubAccess = useAppStore((s) => s.hubAccess)
@@ -111,13 +298,11 @@ export function SettingsSheet() {
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen)
   const logout = useAppStore((s) => s.logout)
   const [theme, setTheme] = useState<Theme>(readTheme)
-  const [refreshing, setRefreshing] = useState(false)
-  const [refreshError, setRefreshError] = useState<UiMessage | null>(null)
-  const [copyNote, setCopyNote] = useState<UiMessage | null>(null)
   const [bgRingEnabled, setBgRingEnabled] = useState(false)
   const [bgRingBusy, setBgRingBusy] = useState(false)
   const [bgRingNote, setBgRingNote] = useState<UiMessage | null>(null)
   const [androidNeedsSettings, setAndroidNeedsSettings] = useState(false)
+  const [selectedHubId, setSelectedHubId] = useState<string | null>(null)
   const [addingHub, setAddingHub] = useState(false)
   const [repairHub, setRepairHub] = useState<{
     mode: 'repin' | 'token'
@@ -125,13 +310,11 @@ export function SettingsSheet() {
   } | null>(null)
   const [confirmLogout, setConfirmLogout] = useState(false)
 
-  // Which hub the owner rows point at *now*, for a request that resolves after
-  // the operator has already switched to another one.
-  const selectedRef = useRef(ownerHubId)
-  useLayoutEffect(() => {
-    selectedRef.current = ownerHubId
-  })
-
+  const app = mode === 'app'
+  const isOwner = app
+    ? hubs.some((h) => (roleByHub[h.id] ?? h.role) === 'owner')
+    : hubRole === 'owner'
+  const browserHubClient = !app && client instanceof HubClient ? client : null
   const showCallsSection = !app || supportsNativeBgRing()
 
   useEffect(() => {
@@ -177,7 +360,7 @@ export function SettingsSheet() {
     return () => {
       cancelled = true
     }
-  }, [app, bgRingPref, isOwner, ownerHubId, showCallsSection])
+  }, [app, bgRingPref, isOwner, showCallsSection])
 
   // App mode's sign-in is its hub list, not a credential.
   if (!creds && !app) return null
@@ -187,69 +370,13 @@ export function SettingsSheet() {
     setTheme(next)
   }
 
-  /** A completion that lands after a logout — or after the hub list changed —
-   * belongs to a session that no longer exists: applying it would install the
-   * previous owner's chamber list under the new account, and a late 401 would
-   * sign the new session out. Both modes ask the same question of the store's
-   * own client, which is the router in app mode and the hub in browser mode;
-   * app mode also drops an answer about a hub the owner rows have left behind.
-   * Browser mode's one hub is `''` on both sides, so it asks only the first. */
-  function stale(hubId: string): boolean {
-    return useAppStore.getState().client !== client || selectedRef.current !== hubId
-  }
-
-  async function refreshChambers() {
-    const hubId = ownerHubId
-    if (!ownerHub || refreshing) return
-    setRefreshing(true)
-    setRefreshError(null)
-    try {
-      await ownerHub.refreshIndex()
-      // The hub also emits `index`, but re-reading here means the list is
-      // already correct when the sheet closes rather than a beat later.
-      // In app mode the read goes through the router, which stamps the hub on
-      // every row it returns; browser mode's rows are the hub's own ids.
-      const list =
-        app && client instanceof HubRouter
-          ? await client.listChambersFor(hubId)
-          : await ownerHub.listChambers()
-      if (stale(hubId)) return
-      // Only this hub's rows are replaced — `''` in browser mode, which is the
-      // whole list there.
-      useAppStore.getState().setChambersForHub(hubId, list)
-    } catch (e) {
-      if (stale(hubId)) return
-      if (isUnauthorized(e)) return
-      setRefreshError({ key: 'settings.refreshError' })
-    } finally {
-      setRefreshing(false)
-    }
-  }
-
   /** Forgetting a hub throws away conversations, watermarks and unsent
    * messages that only exist on this device, so it asks first. */
   function forgetHub(hub: HubAccount) {
     const ok = window.confirm(t('settings.forgetConfirm', { label: hub.label }))
     if (!ok) return
+    if (selectedHubId === hub.id) setSelectedHubId(null)
     void removeHub(hub.id)
-  }
-
-  async function copyAdminLink() {
-    const access = app
-      ? ownedHubs.find((hub) => hub.id === ownerHubId)
-      : creds && hubRole === 'owner'
-        ? { url: window.location.origin, token: creds.token }
-        : null
-    if (!access) return
-    if (!window.confirm(t('settings.copyAdminConfirm'))) {
-      return
-    }
-    try {
-      await navigator.clipboard.writeText(appAccessLink(access.url, access.token))
-      setCopyNote({ key: 'settings.copyAdminCopied' })
-    } catch {
-      setCopyNote({ key: 'settings.copyAdminFailed' })
-    }
   }
 
   const accessLabel =
@@ -298,13 +425,13 @@ export function SettingsSheet() {
           )
         }
       } else {
-        if (!ownerHub) return
+        if (!browserHubClient) return
         if (next) {
-          await enableWebPush(ownerHub)
+          await enableWebPush(browserHubClient)
           setBgRingEnabled(true)
           setBgRingNote({ key: 'settings.webPushEnabled' })
         } else {
-          await disableWebPush(ownerHub)
+          await disableWebPush(browserHubClient)
           setBgRingEnabled(false)
           setBgRingNote({ key: 'settings.webPushDisabled' })
         }
@@ -326,8 +453,8 @@ export function SettingsSheet() {
       if (app) {
         await testAndroidRingNotification()
         setBgRingNote({ key: 'settings.testRingNative' })
-      } else if (ownerHub) {
-        const res = await ownerHub.testPush()
+      } else if (browserHubClient) {
+        const res = await browserHubClient.testPush()
         if (res.delivered > 0 || res.webhook_sent) {
           setBgRingNote({ key: 'settings.testRingSent' })
         } else {
@@ -345,18 +472,25 @@ export function SettingsSheet() {
     <Sheet title={t('settings.title')} label={t('settings.title')} onClose={() => setSettingsOpen(false)}>
       {creds && (
         <div className="group">
-          <div className="row account-row">
-            <div className="account-main">
+          <button
+            type="button"
+            className="row row-nav account-row"
+            onClick={() => setSelectedHubId('')}
+          >
+            <span className="account-main">
               <strong className="account-name">{creds.name}</strong>
               <span className="account-sub">{hubLabel()}</span>
-            </div>
+            </span>
             <span className="account-pill">{accessLabel}</span>
-          </div>
+            <span className="row-chevron" aria-hidden="true">
+              ›
+            </span>
+          </button>
         </div>
       )}
 
-      {/* The app's own sign-in: every hub it remembers, what that hub calls
-          this token, and whether the hub is answering at all. */}
+      {/* The app's own sign-in: click any remembered hub to inspect its
+          details, refresh chambers, copy an admin link, repair, or remove it. */}
       {app && (
         <>
           <p className="group-label">{t('settings.hubs')}</p>
@@ -366,7 +500,7 @@ export function SettingsSheet() {
               const pinFailed = pinFailedHubs.includes(h.id)
               const authFailed = authFailedHubs.includes(h.id)
               const hubRoleLabel =
-                roleByHub[h.id] === 'owner'
+                (roleByHub[h.id] ?? h.role) === 'owner'
                   ? t('role.owner')
                   : accessByHub[h.id] === 'visitor'
                     ? t('role.discuss')
@@ -376,7 +510,12 @@ export function SettingsSheet() {
                 CONSOLE_VERSION !== '' &&
                 compareVersions(version, CONSOLE_VERSION) === -1
               return (
-                <div className="row hub-row" key={h.id}>
+                <button
+                  type="button"
+                  className="row row-nav hub-row"
+                  key={h.id}
+                  onClick={() => setSelectedHubId(h.id)}
+                >
                   <span className="hub-main">
                     <span className="hub-name">{h.label}</span>
                     <span className="hub-meta">{h.url}</span>
@@ -404,37 +543,13 @@ export function SettingsSheet() {
                       <span className="hub-note">{t('settings.hubOlder')}</span>
                     )}
                   </span>
-                  <span className="hub-actions">
-                    {pinFailed && (
-                      <button
-                        className="row-action"
-                        aria-label={t('settings.repinAria', { label: h.label })}
-                        onClick={() => setRepairHub({ mode: 'repin', hub: h })}
-                      >
-                        {t('settings.repin')}
-                      </button>
-                    )}
-                    {authFailed && (
-                      <button
-                        className="row-action"
-                        aria-label={t('settings.updateTokenAria', { label: h.label })}
-                        onClick={() => setRepairHub({ mode: 'token', hub: h })}
-                      >
-                        {t('settings.updateToken')}
-                      </button>
-                    )}
-                    <button
-                      className="row-action row-action-danger"
-                      aria-label={t('settings.removeAria', { label: h.label })}
-                      onClick={() => forgetHub(h)}
-                    >
-                      {t('common.remove')}
-                    </button>
+                  <span className="row-chevron" aria-hidden="true">
+                    ›
                   </span>
-                </div>
+                </button>
               )
             })}
-            <button className="row" onClick={() => setAddingHub(true)}>
+            <button type="button" className="row" onClick={() => setAddingHub(true)}>
               {t('settings.addHub')}
             </button>
           </div>
@@ -544,47 +659,6 @@ export function SettingsSheet() {
               )}
             </>
           )}
-
-          <details className="group group-spaced settings-disclosure">
-            <summary className="row">{t('settings.advanced')}</summary>
-            {ownedHubs.length > 1 && (
-              <label className="row">
-                {t('settings.hub')}
-                <select
-                  className="row-input is-select"
-                  aria-label={t('settings.hub')}
-                  value={ownerHubId}
-                  onChange={(e) => chooseHub(e.target.value)}
-                >
-                  {ownedHubs.map((h) => (
-                    <option key={h.id} value={h.id}>
-                      {h.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-            <button className="row" onClick={refreshChambers} disabled={refreshing}>
-              {t('settings.refreshChambers')}
-              <span className="row-value" aria-hidden="true">
-                {refreshing ? t('settings.refreshing') : t('settings.rescan')}
-              </span>
-            </button>
-            <button className="row" onClick={copyAdminLink}>
-              {t('settings.copyAdminLink')}
-              <span className="row-value">{t('settings.fullAccess')}</span>
-            </button>
-          </details>
-          {refreshError && (
-            <p className="group-hint" role="alert">
-              {renderUiMessage(refreshError, locale)}
-            </p>
-          )}
-          {copyNote && (
-            <p className="group-hint" role="status">
-              {renderUiMessage(copyNote, locale)}
-            </p>
-          )}
         </>
       )}
 
@@ -636,6 +710,18 @@ export function SettingsSheet() {
             : 'cryohub'}
       </p>
 
+      {selectedHubId !== null && (
+        <HubSettingsSheet
+          hubId={selectedHubId}
+          onRepair={(repairKind, hub) => {
+            setSelectedHubId(null)
+            setRepairHub({ mode: repairKind, hub })
+          }}
+          onForget={forgetHub}
+          onClose={() => setSelectedHubId(null)}
+        />
+      )}
+
       {addingHub && (
         <Sheet
           title={t('addHub.sheetTitle')}
@@ -667,6 +753,7 @@ export function SettingsSheet() {
             initialUrl={repairHub.hub.url}
             initialToken={repairHub.mode === 'repin' ? repairHub.hub.token : ''}
             initialLabel={repairHub.hub.label}
+            initialTrust={repairHub.hub.trust}
             onAdded={(added) => {
               const previous = repairHub.hub
               const repairKind = repairHub.mode

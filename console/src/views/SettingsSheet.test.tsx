@@ -130,10 +130,6 @@ describe('appearance', () => {
 describe('owner-only rows', () => {
   function ownerHub() {
     const client = new HubClient({ token: 'k', fetch: vi.fn() })
-    vi.spyOn(client, 'hostConfig').mockResolvedValue({ default_agent: 'pi' })
-    vi.spyOn(client, 'updateHostConfig').mockImplementation(async (default_agent) => ({
-      default_agent,
-    }))
     vi.spyOn(client, 'refreshIndex').mockResolvedValue(undefined)
     vi.spyOn(client, 'listChambers').mockResolvedValue([chamber('cham-c', 'gamma')])
     return client
@@ -148,7 +144,7 @@ describe('owner-only rows', () => {
     expect(useAppStore.getState().showCompletedArchived).toBe(true)
   })
 
-  test('copying an admin link warns first and keeps the token out of the query', async () => {
+  test('clicking the hub account row opens HubSettingsSheet to copy admin link', async () => {
     const token = 'ab'.repeat(16)
     const writeText = vi.fn(async (_text: string) => {})
     Object.defineProperty(navigator, 'clipboard', {
@@ -163,6 +159,7 @@ describe('owner-only rows', () => {
     })
     render(<SettingsSheet />)
 
+    await userEvent.click(screen.getByRole('button', { name: /owner/i }))
     await userEvent.click(screen.getByRole('button', { name: /copy admin link/i }))
 
     expect(confirm).toHaveBeenCalledWith(expect.stringContaining('administer every chamber'))
@@ -173,12 +170,11 @@ describe('owner-only rows', () => {
     confirm.mockRestore()
   })
 
-  test('omits Default agent and Voice model from hub-level Settings and puts Show completed & archived under Chambers', () => {
+  test('omits Default agent, Voice model, and Advanced disclosure from hub-level Settings', () => {
     const client = ownerHub()
     useAppStore.setState({
       hubRole: 'owner',
       client,
-      voiceEnabled: true,
       voiceAgents: [
         { id: 'doubao-zh', name: 'Doubao', provider: 'doubao-seed-realtime', languages: ['zh'], default: true },
         { id: 'qwen-en', name: 'Jennifer', provider: 'qwen-omni-realtime', languages: ['en'], default: false },
@@ -188,17 +184,18 @@ describe('owner-only rows', () => {
 
     expect(screen.queryByRole('combobox', { name: 'Default agent' })).toBeNull()
     expect(screen.queryByRole('combobox', { name: /Voice (agent|model)/i })).toBeNull()
-    expect(client.hostConfig).not.toHaveBeenCalled()
+    expect(screen.queryByText('Advanced')).toBeNull()
 
     const showCompleted = screen.getByRole('checkbox', { name: 'Show completed & archived' })
     expect(showCompleted.closest('details')).toBeNull()
     expect(screen.getByText('Chambers')).toBeInTheDocument()
   })
 
-  test('refresh chambers re-scans the hub and re-registers', async () => {
+  test('clicking the hub row opens Refresh chambers and re-registers', async () => {
     const client = ownerHub()
     useAppStore.setState({ hubRole: 'owner', client })
     render(<SettingsSheet />)
+    await userEvent.click(screen.getByRole('button', { name: /me@b\.c/i }))
     await userEvent.click(screen.getByRole('button', { name: 'Refresh chambers' }))
     expect(client.refreshIndex).toHaveBeenCalledTimes(1)
     await waitFor(() =>
@@ -211,16 +208,19 @@ describe('owner-only rows', () => {
     vi.mocked(client.refreshIndex).mockRejectedValue(new ApiError(401, 'HTTP 401'))
     useAppStore.setState({ hubRole: 'owner', client })
     render(<SettingsSheet />)
+    await userEvent.click(screen.getByRole('button', { name: /me@b\.c/i }))
     await userEvent.click(screen.getByRole('button', { name: 'Refresh chambers' }))
     await waitFor(() => expect(client.refreshIndex).toHaveBeenCalled())
     expect(screen.queryByText(/Could not refresh/)).toBeNull()
   })
 
-  test('a guest sees neither owner row', () => {
+  test('a guest sees neither owner row, even inside the hub detail sheet', async () => {
     useAppStore.setState({ hubRole: 'invite' })
     render(<SettingsSheet />)
     expect(screen.queryByRole('checkbox', { name: 'Show completed & archived' })).toBeNull()
+    await userEvent.click(screen.getByRole('button', { name: /me@b\.c/i }))
     expect(screen.queryByRole('button', { name: 'Refresh chambers' })).toBeNull()
+    expect(screen.queryByRole('button', { name: /copy admin link/i })).toBeNull()
   })
 
   test('a session whose role is unknown sees neither owner row', () => {
@@ -246,12 +246,10 @@ describe('app mode', () => {
     trust: { kind: 'https' },
   })
 
-  /** One HubClient per hub, each answering with its own host config, wired
-   * through `initApp` so the store holds a real router over them. */
+  /** One HubClient per hub, wired through `initApp` so the store holds a real router over them. */
   function enterAppMode(
     hubs: HubAccount[],
     extra: {
-      agents?: Record<string, string>
       versionByHub?: Record<string, string | null>
       connectionByHub?: Record<string, Connection>
       authFailedHubs?: string[]
@@ -261,12 +259,6 @@ describe('app mode', () => {
     const clients = new Map<string, HubClient>()
     for (const h of hubs) {
       const client = new HubClient({ token: h.token, baseUrl: h.url, fetch: vi.fn() })
-      vi.spyOn(client, 'hostConfig').mockResolvedValue({
-        default_agent: extra.agents?.[h.id] ?? 'pi',
-      })
-      vi.spyOn(client, 'updateHostConfig').mockImplementation(async (default_agent) => ({
-        default_agent,
-      }))
       vi.spyOn(client, 'refreshIndex').mockResolvedValue(undefined)
       vi.spyOn(client, 'listChambers').mockResolvedValue([chamber('cham-c', 'gamma')])
       clients.set(h.id, client)
@@ -284,11 +276,9 @@ describe('app mode', () => {
     return clients
   }
 
-  /** The Hubs row for one hub, found by the only control unique to it. */
+  /** The clickable Hubs row button for one hub. */
   function hubRow(label: string): HTMLElement {
-    const row = screen.getByRole('button', { name: `Remove ${label}` }).closest('.row')
-    if (!row) throw new Error(`no hub row for ${label}`)
-    return row as HTMLElement
+    return screen.getByRole('button', { name: new RegExp(label) })
   }
 
   test('the hub list names every remembered hub, its address and its access', () => {
@@ -299,7 +289,7 @@ describe('app mode', () => {
     expect(hubRow('Beta hub')).toHaveTextContent('https://b.example')
   })
 
-  test('a hub that is down, and one whose token was refused, say which', () => {
+  test('a hub that is down, and one whose token was refused, say which and expose Update token on click', async () => {
     enterAppMode([alpha, beta], {
       connectionByHub: { [alpha.id]: 'live', [beta.id]: 'offline' },
       authFailedHubs: [alpha.id],
@@ -307,10 +297,11 @@ describe('app mode', () => {
     render(<SettingsSheet />)
     expect(screen.getByText('unreachable')).toBeInTheDocument()
     expect(screen.getByText(/token revoked/)).toBeInTheDocument()
+    await userEvent.click(hubRow('Alpha hub'))
     expect(screen.getByRole('button', { name: 'Update token for Alpha hub' })).toBeInTheDocument()
   })
 
-  test('a hub whose pinned certificate changed says so and offers in-place Re-pin', () => {
+  test('a hub whose pinned certificate changed says so and offers Re-pin inside its hub sheet', async () => {
     enterAppMode([alpha, beta], {
       connectionByHub: { [alpha.id]: 'offline', [beta.id]: 'live' },
     })
@@ -318,7 +309,9 @@ describe('app mode', () => {
     render(<SettingsSheet />)
     expect(hubRow('Alpha hub')).toHaveTextContent(/certificate changed/i)
     expect(hubRow('Alpha hub')).not.toHaveTextContent('unreachable')
+    await userEvent.click(hubRow('Alpha hub'))
     expect(screen.getByRole('button', { name: 'Re-pin Alpha hub' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Update token for Alpha hub' })).toBeNull()
   })
 
   test('a hub we have not heard from yet says connecting, not unreachable', () => {
@@ -338,10 +331,11 @@ describe('app mode', () => {
     expect(screen.getAllByText(/hub is older/)).toHaveLength(1)
   })
 
-  test('removing a hub asks first, and forgetting it takes its rows with it', async () => {
+  test('removing a hub asks first inside its hub sheet, and forgetting it takes its rows with it', async () => {
     enterAppMode([alpha, beta])
     const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
     render(<SettingsSheet />)
+    await userEvent.click(hubRow('Beta hub'))
     await userEvent.click(screen.getByRole('button', { name: 'Remove Beta hub' }))
     expect(confirm).toHaveBeenCalled()
     expect(useAppStore.getState().hubs.map((h) => h.id)).toEqual([alpha.id, beta.id])
@@ -359,18 +353,19 @@ describe('app mode', () => {
     expect(await screen.findByRole('heading', { name: 'Add a chamber' })).toBeInTheDocument()
   })
 
-  test('Advanced actions act on the hub the select names', async () => {
+  test('clicking a hub row opens its own settings sheet with no Hub dropdown or Advanced fold', async () => {
     const clients = enterAppMode([alpha, beta])
     render(<SettingsSheet />)
-    const hubSelect = screen.getByRole('combobox', { name: 'Hub' })
-    expect(hubSelect.closest('details')).not.toBeNull()
-    await userEvent.selectOptions(hubSelect, beta.id)
+    expect(screen.queryByRole('combobox', { name: 'Hub' })).toBeNull()
+    expect(screen.queryByText('Advanced')).toBeNull()
+
+    await userEvent.click(hubRow('Beta hub'))
     await userEvent.click(screen.getByRole('button', { name: 'Refresh chambers' }))
     await waitFor(() => expect(clients.get(beta.id)!.refreshIndex).toHaveBeenCalledTimes(1))
     expect(clients.get(alpha.id)!.refreshIndex).not.toHaveBeenCalled()
   })
 
-  test('the selected owner hub is the one copied', async () => {
+  test('clicking an owned hub row copies that hub admin link', async () => {
     const writeText = vi.fn(async (_text: string) => {})
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,
@@ -379,7 +374,7 @@ describe('app mode', () => {
     const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
     enterAppMode([alpha, beta])
     render(<SettingsSheet />)
-    await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Hub' }), beta.id)
+    await userEvent.click(hubRow('Beta hub'))
     await userEvent.click(screen.getByRole('button', { name: /copy admin link/i }))
 
     expect(parseInviteLink(vi.mocked(writeText).mock.calls[0][0])).toEqual({
@@ -389,11 +384,13 @@ describe('app mode', () => {
     confirm.mockRestore()
   })
 
-  test('one owned hub needs no hub select', () => {
+  test('clicking an invite hub row hides owner-only Refresh and Copy admin link', async () => {
     enterAppMode([alpha, beta], { roleByHub: { [alpha.id]: 'owner', [beta.id]: 'invite' } })
     render(<SettingsSheet />)
-    expect(screen.queryByRole('combobox', { name: 'Hub' })).toBeNull()
     expect(screen.getByText('Chambers')).toBeInTheDocument()
+    await userEvent.click(hubRow('Beta hub'))
+    expect(screen.queryByRole('button', { name: 'Refresh chambers' })).toBeNull()
+    expect(screen.queryByRole('button', { name: /copy admin link/i })).toBeNull()
   })
 
   test('a token that owns nothing sees no owner section at all', () => {
@@ -415,6 +412,7 @@ test('a refresh that finishes after logout does not touch the next session', asy
   vi.spyOn(hub, 'listChambers').mockReturnValue(new Promise((r) => { resolveIndex = r }))
   useAppStore.setState({ hubRole: 'owner', client: hub, creds })
   render(<SettingsSheet />)
+  await userEvent.click(screen.getByRole('button', { name: /me@b\.c/i }))
   await userEvent.click(screen.getByRole('button', { name: 'Refresh chambers' }))
   // Sign out and back in as another token while the register is in flight.
   useAppStore.getState().logout()

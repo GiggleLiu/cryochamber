@@ -96,11 +96,9 @@ fn apply_overview_to_entry(
 
 pub struct AppState {
     pub workspace_dir: PathBuf,
-    pub default_agent: RwLock<String>,
-    /// True when `default_agent` was explicitly configured in `cryohub.toml` or
-    /// updated via `/api/config`, so an explicit `default_agent = "pi"` is not
-    /// silently overridden by `cryohub-agents.toml`'s default profile.
-    pub default_agent_explicit: std::sync::atomic::AtomicBool,
+    /// Optional fallback worker agent override used only by test harnesses on
+    /// hosts without built-in runners installed on `PATH`.
+    fallback_agent: Option<String>,
     pub discovery_options: DiscoveryOptions,
     pub chambers: Arc<RwLock<ChamberIndex>>,
     pub tx: tokio::sync::broadcast::Sender<SseEvent>,
@@ -187,17 +185,10 @@ impl AppState {
     /// Construct global hub state directly from a pre-validated [`HubConfig`]
     /// snapshot so `serve()` never rereads a diverging config file.
     pub fn from_config(config: &crate::hub::config::HubConfig) -> Self {
-        let state = Self::with_discovery_options_and_agent(
+        Self::with_discovery_options(
             config.chamber_root.clone(),
             DiscoveryOptions::all_chambers(),
-            config.default_agent.clone(),
-        );
-        if crate::hub::config::config_file_has_explicit_default_agent(
-            &crate::hub::paths::hub_config_path(),
-        ) {
-            state.set_default_agent_explicit(true);
-        }
-        state
+        )
     }
 
     pub fn new(workspace_dir: PathBuf) -> Self {
@@ -212,26 +203,29 @@ impl AppState {
         workspace_dir: PathBuf,
         discovery_options: DiscoveryOptions,
     ) -> Self {
-        Self::with_discovery_options_and_agent(
-            workspace_dir,
-            discovery_options,
-            crate::config::default_agent(),
-        )
+        Self::with_discovery_options_and_fallback(workspace_dir, discovery_options, None)
     }
 
     pub fn with_discovery_options_and_agent(
         workspace_dir: PathBuf,
         discovery_options: DiscoveryOptions,
-        default_agent: String,
+        fallback_agent: String,
+    ) -> Self {
+        let trimmed = fallback_agent.trim();
+        let override_agent = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        Self::with_discovery_options_and_fallback(workspace_dir, discovery_options, override_agent)
+    }
+
+    fn with_discovery_options_and_fallback(
+        workspace_dir: PathBuf,
+        discovery_options: DiscoveryOptions,
+        fallback_agent: Option<String>,
     ) -> Self {
         let (tx, _rx) = tokio::sync::broadcast::channel::<SseEvent>(256);
         let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
-        let explicit = !default_agent.trim().is_empty()
-            && default_agent.trim() != crate::config::DEFAULT_AGENT;
         Self {
             workspace_dir,
-            default_agent: RwLock::new(default_agent),
-            default_agent_explicit: std::sync::atomic::AtomicBool::new(explicit),
+            fallback_agent,
             discovery_options,
             chambers: Arc::new(RwLock::new(ChamberIndex::new())),
             tx,
@@ -264,12 +258,12 @@ impl AppState {
     pub fn from_v2(
         db: Arc<crate::db::Db>,
         supervisor: Arc<crate::supervisor::Supervisor>,
-        config: &crate::hub::config::HubConfig,
+        _config: &crate::hub::config::HubConfig,
     ) -> Self {
-        let mut state = Self::with_discovery_options_and_agent(
+        let mut state = Self::with_discovery_options_and_fallback(
             supervisor.chambers_root().to_path_buf(),
             DiscoveryOptions::local_only(),
-            config.default_agent.clone(),
+            None,
         );
         state.worker_agents = Arc::clone(supervisor.worker_agents());
         let sse_bridge = crate::hub::v2::spawn_hub_event_sse_bridge(
@@ -295,37 +289,33 @@ impl AppState {
         self
     }
 
-    pub fn set_default_agent_explicit(&self, explicit: bool) {
-        self.default_agent_explicit
-            .store(explicit, std::sync::atomic::Ordering::Release);
+    /// Test-only fallback runner used when `cryohub-agents.toml` is absent
+    /// (keeps integration tests deterministic regardless of host `PATH`).
+    pub fn with_fallback_agent(mut self, fallback_agent: impl Into<String>) -> Self {
+        let trimmed = fallback_agent.into();
+        let trimmed = trimmed.trim();
+        self.fallback_agent = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        self
     }
 
-    pub fn is_default_agent_explicit(&self) -> bool {
-        self.default_agent_explicit
-            .load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    pub fn effective_default_agent(&self) -> String {
-        let raw_default = self
-            .default_agent
-            .read()
-            .map(|a| a.clone())
-            .unwrap_or_else(|_| crate::config::default_agent());
+    pub fn initial_worker_agent_spec(&self) -> anyhow::Result<String> {
+        let extra_bin = self
+            .v2()
+            .and_then(|v2| {
+                v2.supervisor
+                    .effective_extra_bin_dir()
+                    .map(std::path::Path::to_path_buf)
+            })
+            .or_else(crate::hub::lifecycle::cryo_bin_dir);
         self.worker_agents
-            .effective_default_agent(&raw_default, self.is_default_agent_explicit())
+            .initial_agent_spec(extra_bin.as_deref(), self.fallback_agent.as_deref())
     }
 
     pub fn discover_worker_agents(
         &self,
         extra_bin: Option<&std::path::Path>,
     ) -> crate::hub::agents::WorkerAgentCatalog {
-        let raw_default = self
-            .default_agent
-            .read()
-            .map(|a| a.clone())
-            .unwrap_or_else(|_| crate::config::default_agent());
-        self.worker_agents
-            .discover(&raw_default, self.is_default_agent_explicit(), extra_bin)
+        self.worker_agents.discover(extra_bin)
     }
 
     pub fn auth_ctx(&self) -> Option<Arc<crate::hub::auth::AuthCtx>> {

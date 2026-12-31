@@ -52,7 +52,6 @@ export const ACCESS_REVOKED_NOTICE = 'You no longer have access to this chamber.
 export type View = { name: 'projects' } | { name: 'conversation'; chamberId: string }
 export type Connection = 'live' | 'connecting' | 'offline'
 export type HubRole = 'owner' | 'invite'
-export type HubIdentityStatus = 'pending' | 'synced' | 'failed'
 
 /** A message the user sent that the thread has not shown back yet. `sending`
  * → in flight; `sent` → the hub took it and minted `serverId`, waiting for
@@ -89,13 +88,11 @@ export interface AppState {
    * `collaborator`) has not yet been confirmed by `/api/whoami` this session. */
   accessPendingHubs: string[]
   capabilitiesByHub: Record<string, HubCapabilities>
-  voiceEnabledByHub: Record<string, boolean>
   voiceAgentsByHub: Record<string, VoiceAgentInfo[]>
   workerAgentsByHub: Record<string, WorkerAgentInfo[]>
   /** Preferred voice agent ID per chamber (`''` = Auto match client language).
    * Keyed by chamber key (`cham-a` in browser mode, `<hubId>:cham-a` in app mode). */
   voiceAgentPrefByChamber: Record<string, string>
-  identityStatusByHub: Record<string, HubIdentityStatus>
   selfNameByHub: Record<string, string>
   versionByHub: Record<string, string | null>
   /** Per-hub liveness; `connection` is the aggregate the chrome shows. */
@@ -159,7 +156,6 @@ export interface AppState {
    * `/api/whoami` confirms whether it is a `visitor` or `collaborator`. */
   hubAccessPending: boolean
   hubCapabilities: HubCapabilities | null
-  voiceEnabled: boolean
   voiceAgents: VoiceAgentInfo[]
   workerAgents: WorkerAgentInfo[]
   /** Chamber currently hosting an active live voice call overlay, if any. */
@@ -226,7 +222,6 @@ export interface AppState {
     hub: HubAccount,
     identity?: {
       access?: AccessLevel
-      voiceEnabled?: boolean
       voiceAgents?: VoiceAgentInfo[]
       workerAgents?: WorkerAgentInfo[]
       version?: string | null
@@ -245,7 +240,6 @@ export interface AppState {
     who: {
       role: HubRole
       access?: AccessLevel
-      voiceEnabled?: boolean
       voiceAgents?: VoiceAgentInfo[]
       workerAgents?: WorkerAgentInfo[]
       name?: string
@@ -267,7 +261,6 @@ export interface AppState {
   reconcileHubCalls(hubId: string, liveCalls: IncomingCall[], opts?: { startedSeq?: number }): void
   markHubAuthFailed(hubId: string): void
   markHubPinFailed(hubId: string): void
-  markHubIdentityFailed(hubId: string): void
   navigate(v: View, options?: { replace?: boolean }): void
   setSettingsOpen(open: boolean): void
   setUpdateAvailable(v: boolean): void
@@ -306,7 +299,6 @@ export interface AppState {
   setHubRole(role: HubRole | null): void
   setHubAccess(access: AccessLevel | null): void
   setHubCapabilities(caps: HubCapabilities | null): void
-  setVoiceEnabled(enabled: boolean): void
   setVoiceAgents(agents: VoiceAgentInfo[]): void
   setWorkerAgents(agents: WorkerAgentInfo[], hubId?: string): void
   setVoiceAgentPref(chamberId: string, agentId: string): void

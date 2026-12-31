@@ -299,7 +299,18 @@ mod post_new {
     #[tokio::test]
     async fn creates_new_chamber_without_api_key_provider() {
         let dir = tempfile::tempdir().unwrap();
-        let app = Arc::new(AppState::local_only(dir.path().to_path_buf()));
+        let app = Arc::new(
+            AppState::with_discovery_options_and_agent(
+                dir.path().to_path_buf(),
+                crate::hub::discovery::DiscoveryOptions::local_only(),
+                "pi".to_string(),
+            )
+            .with_worker_agents(Arc::new(
+                crate::hub::agents::WorkerAgentHub::with_config_path(
+                    dir.path().join("no-agents.toml"),
+                ),
+            )),
+        );
 
         let (status, Json(_body)) = post_new(
             State(app),
@@ -329,11 +340,18 @@ mod post_new {
     #[tokio::test]
     async fn creates_new_chamber_with_configured_host_agent() {
         let dir = tempfile::tempdir().unwrap();
-        let app = Arc::new(AppState::with_discovery_options_and_agent(
-            dir.path().to_path_buf(),
-            crate::hub::discovery::DiscoveryOptions::local_only(),
-            "codex --model gpt-5".to_string(),
-        ));
+        let app = Arc::new(
+            AppState::with_discovery_options_and_agent(
+                dir.path().to_path_buf(),
+                crate::hub::discovery::DiscoveryOptions::local_only(),
+                "codex --model gpt-5".to_string(),
+            )
+            .with_worker_agents(Arc::new(
+                crate::hub::agents::WorkerAgentHub::with_config_path(
+                    dir.path().join("no-agents.toml"),
+                ),
+            )),
+        );
 
         let (status, Json(_body)) = post_new(
             State(app),
@@ -358,11 +376,18 @@ mod post_new {
     #[tokio::test]
     async fn create_and_start_rejects_missing_agent_before_scaffolding() {
         let dir = tempfile::tempdir().unwrap();
-        let app = Arc::new(AppState::with_discovery_options_and_agent(
-            dir.path().to_path_buf(),
-            crate::hub::discovery::DiscoveryOptions::local_only(),
-            "definitely-not-an-installed-cryo-agent".to_string(),
-        ));
+        let app = Arc::new(
+            AppState::with_discovery_options_and_agent(
+                dir.path().to_path_buf(),
+                crate::hub::discovery::DiscoveryOptions::local_only(),
+                "definitely-not-an-installed-cryo-agent".to_string(),
+            )
+            .with_worker_agents(Arc::new(
+                crate::hub::agents::WorkerAgentHub::with_config_path(
+                    dir.path().join("no-agents.toml"),
+                ),
+            )),
+        );
 
         let (status, Json(body)) = post_new(
             State(app),
@@ -388,11 +413,18 @@ mod post_new {
     #[tokio::test]
     async fn opencode_host_default_keeps_opencode_provider_environment() {
         let dir = tempfile::tempdir().unwrap();
-        let app = Arc::new(AppState::with_discovery_options_and_agent(
-            dir.path().to_path_buf(),
-            crate::hub::discovery::DiscoveryOptions::local_only(),
-            "opencode".to_string(),
-        ));
+        let app = Arc::new(
+            AppState::with_discovery_options_and_agent(
+                dir.path().to_path_buf(),
+                crate::hub::discovery::DiscoveryOptions::local_only(),
+                "opencode".to_string(),
+            )
+            .with_worker_agents(Arc::new(
+                crate::hub::agents::WorkerAgentHub::with_config_path(
+                    dir.path().join("no-agents.toml"),
+                ),
+            )),
+        );
 
         let (status, Json(_body)) = post_new(
             State(app),
@@ -423,11 +455,18 @@ mod post_new {
         // owner's model and writing it nowhere would scaffold a chamber that
         // quietly runs a different model than the one they picked.
         let dir = tempfile::tempdir().unwrap();
-        let app = Arc::new(AppState::with_discovery_options_and_agent(
-            dir.path().to_path_buf(),
-            crate::hub::discovery::DiscoveryOptions::local_only(),
-            "codex".to_string(),
-        ));
+        let app = Arc::new(
+            AppState::with_discovery_options_and_agent(
+                dir.path().to_path_buf(),
+                crate::hub::discovery::DiscoveryOptions::local_only(),
+                "codex".to_string(),
+            )
+            .with_worker_agents(Arc::new(
+                crate::hub::agents::WorkerAgentHub::with_config_path(
+                    dir.path().join("no-agents.toml"),
+                ),
+            )),
+        );
 
         let (status, Json(body)) = post_new(
             State(app),
@@ -458,11 +497,18 @@ mod post_new {
         // The API key is universal, so provider-only setup still works for a
         // runner Cryohub has no model wiring for.
         let dir = tempfile::tempdir().unwrap();
-        let app = Arc::new(AppState::with_discovery_options_and_agent(
-            dir.path().to_path_buf(),
-            crate::hub::discovery::DiscoveryOptions::local_only(),
-            "codex".to_string(),
-        ));
+        let app = Arc::new(
+            AppState::with_discovery_options_and_agent(
+                dir.path().to_path_buf(),
+                crate::hub::discovery::DiscoveryOptions::local_only(),
+                "codex".to_string(),
+            )
+            .with_worker_agents(Arc::new(
+                crate::hub::agents::WorkerAgentHub::with_config_path(
+                    dir.path().join("no-agents.toml"),
+                ),
+            )),
+        );
 
         let (status, Json(_body)) = post_new(
             State(app),
@@ -489,7 +535,18 @@ mod post_new {
     #[tokio::test]
     async fn creates_new_chamber_with_selected_api_key_provider() {
         let dir = tempfile::tempdir().unwrap();
-        let app = Arc::new(AppState::local_only(dir.path().to_path_buf()));
+        let app = Arc::new(
+            AppState::with_discovery_options_and_agent(
+                dir.path().to_path_buf(),
+                crate::hub::discovery::DiscoveryOptions::local_only(),
+                "pi".to_string(),
+            )
+            .with_worker_agents(Arc::new(
+                crate::hub::agents::WorkerAgentHub::with_config_path(
+                    dir.path().join("no-agents.toml"),
+                ),
+            )),
+        );
 
         let (status, Json(_body)) = post_new(
             State(app),
@@ -526,7 +583,18 @@ mod post_new {
     #[tokio::test]
     async fn creates_new_chamber_with_custom_api_key_provider() {
         let dir = tempfile::tempdir().unwrap();
-        let app = Arc::new(AppState::local_only(dir.path().to_path_buf()));
+        let app = Arc::new(
+            AppState::with_discovery_options_and_agent(
+                dir.path().to_path_buf(),
+                crate::hub::discovery::DiscoveryOptions::local_only(),
+                "pi".to_string(),
+            )
+            .with_worker_agents(Arc::new(
+                crate::hub::agents::WorkerAgentHub::with_config_path(
+                    dir.path().join("no-agents.toml"),
+                ),
+            )),
+        );
 
         let (status, Json(_body)) = post_new(
             State(app),
