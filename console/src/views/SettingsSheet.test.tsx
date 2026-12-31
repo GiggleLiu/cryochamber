@@ -63,16 +63,18 @@ test('the per-project hide switches are gone for good', () => {
   expect(screen.queryByRole('checkbox', { name: 'beta' })).toBeNull()
 })
 
-test('guest and owner get the same sheet, minus the owner-only fold', () => {
+test('guest and owner get the same sheet, minus owner-only calls', () => {
   useAppStore.setState({ hubRole: 'invite' })
   const { unmount } = render(<SettingsSheet />)
   expect(screen.getByText('Appearance')).toBeInTheDocument()
   expect(screen.getByRole('button', { name: /log out/i })).toBeInTheDocument()
   expect(screen.queryByText('Chambers')).toBeNull()
+  expect(screen.queryByText('Calls')).toBeNull()
   unmount()
   useAppStore.setState({ hubRole: 'owner' })
   render(<SettingsSheet />)
-  expect(screen.getByText('Chambers')).toBeInTheDocument()
+  expect(screen.queryByText('Chambers')).toBeNull()
+  expect(screen.getByText('Calls')).toBeInTheDocument()
 })
 
 test('escape closes it, like every other sheet', async () => {
@@ -135,15 +137,6 @@ describe('owner-only rows', () => {
     return client
   }
 
-  test('the show-completed toggle flips the persisted preference', async () => {
-    useAppStore.setState({ hubRole: 'owner' })
-    render(<SettingsSheet />)
-    const toggle = screen.getByRole('checkbox', { name: 'Show completed & archived' })
-    expect(toggle).not.toBeChecked()
-    await userEvent.click(toggle)
-    expect(useAppStore.getState().showCompletedArchived).toBe(true)
-  })
-
   test('clicking the hub account row opens HubSettingsSheet to copy admin link', async () => {
     const token = 'ab'.repeat(16)
     const writeText = vi.fn(async (_text: string) => {})
@@ -170,7 +163,7 @@ describe('owner-only rows', () => {
     confirm.mockRestore()
   })
 
-  test('omits Default agent, Voice model, and Advanced disclosure from hub-level Settings', () => {
+  test('omits Default agent, Voice model, Advanced disclosure, and redundant Show completed toggle from hub-level Settings', () => {
     const client = ownerHub()
     useAppStore.setState({
       hubRole: 'owner',
@@ -185,10 +178,8 @@ describe('owner-only rows', () => {
     expect(screen.queryByRole('combobox', { name: 'Default agent' })).toBeNull()
     expect(screen.queryByRole('combobox', { name: /Voice (agent|model)/i })).toBeNull()
     expect(screen.queryByText('Advanced')).toBeNull()
-
-    const showCompleted = screen.getByRole('checkbox', { name: 'Show completed & archived' })
-    expect(showCompleted.closest('details')).toBeNull()
-    expect(screen.getByText('Chambers')).toBeInTheDocument()
+    expect(screen.queryByRole('checkbox', { name: 'Show completed & archived' })).toBeNull()
+    expect(screen.queryByText('Chambers')).toBeNull()
   })
 
   test('clicking the hub row opens Refresh chambers and re-registers', async () => {
@@ -387,7 +378,7 @@ describe('app mode', () => {
   test('clicking an invite hub row hides owner-only Refresh and Copy admin link', async () => {
     enterAppMode([alpha, beta], { roleByHub: { [alpha.id]: 'owner', [beta.id]: 'invite' } })
     render(<SettingsSheet />)
-    expect(screen.getByText('Chambers')).toBeInTheDocument()
+    expect(screen.queryByText('Chambers')).toBeNull()
     await userEvent.click(hubRow('Beta hub'))
     expect(screen.queryByRole('button', { name: 'Refresh chambers' })).toBeNull()
     expect(screen.queryByRole('button', { name: /copy admin link/i })).toBeNull()

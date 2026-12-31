@@ -17,6 +17,7 @@ import {
 import { Sheet } from '../components/Sheet'
 import { AddHubView } from './AddHubView'
 import { appAccessLink } from '../lib/appBoot'
+import { roleLabelKey } from '../lib/hubSignIn'
 import { isAndroidTauri, isMacosTauri, supportsNativeBgRing } from '../lib/env'
 import { normalizeHubUrl } from '../lib/hubKeys'
 import {
@@ -111,11 +112,7 @@ function HubSettingsSheet({
   const role = hub ? (roleByHub[hub.id] ?? hub.role) : hubRole
   const access = hub ? accessByHub[hub.id] : hubAccess
   const isOwner = role === 'owner'
-  const accessLabel = isOwner
-    ? t('role.owner')
-    : access === 'visitor'
-      ? t('role.discuss')
-      : t('role.collaborator')
+  const accessLabel = t(roleLabelKey(role, access))
   const version = hub ? versionByHub[hub.id] : hubVersion
   const pinFailed = hub ? pinFailedHubs.includes(hub.id) : false
   const authFailed = hub ? authFailedHubs.includes(hub.id) : false
@@ -293,8 +290,6 @@ export function SettingsSheet() {
   const bgRingPref = useAppStore((s) => s.bgRingPref)
   const setBgRingPref = useAppStore((s) => s.setBgRingPref)
   const removeHub = useAppStore((s) => s.removeHub)
-  const showCompletedArchived = useAppStore((s) => s.showCompletedArchived)
-  const setShowCompletedArchived = useAppStore((s) => s.setShowCompletedArchived)
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen)
   const logout = useAppStore((s) => s.logout)
   const [theme, setTheme] = useState<Theme>(readTheme)
@@ -379,12 +374,7 @@ export function SettingsSheet() {
     void removeHub(hub.id)
   }
 
-  const accessLabel =
-    hubRole === 'owner'
-      ? t('role.owner')
-      : hubAccess === 'visitor'
-        ? t('role.discuss')
-        : t('role.collaborator')
+  const accessLabel = t(roleLabelKey(hubRole, hubAccess))
 
   const webPushSupport = !app ? getWebPushSupport() : 'ready'
 
@@ -499,12 +489,7 @@ export function SettingsSheet() {
               const version = versionByHub[h.id]
               const pinFailed = pinFailedHubs.includes(h.id)
               const authFailed = authFailedHubs.includes(h.id)
-              const hubRoleLabel =
-                (roleByHub[h.id] ?? h.role) === 'owner'
-                  ? t('role.owner')
-                  : accessByHub[h.id] === 'visitor'
-                    ? t('role.discuss')
-                    : t('role.collaborator')
+              const hubRoleLabel = t(roleLabelKey(roleByHub[h.id] ?? h.role, accessByHub[h.id]))
               const older =
                 !!version &&
                 CONSOLE_VERSION !== '' &&
@@ -595,69 +580,52 @@ export function SettingsSheet() {
         </div>
       </div>
 
-      {isOwner && (
+      {isOwner && showCallsSection && (
         <>
-          <p className="group-label">{t('settings.chambers')}</p>
+          <p className="group-label">{t('settings.calls')}</p>
           <div className="group">
             <label className="row">
-              {t('settings.showCompletedArchived')}
+              {t('settings.bgRing')}
               <input
                 type="checkbox"
                 className="switch"
-                checked={showCompletedArchived}
-                onChange={(e) => setShowCompletedArchived(e.target.checked)}
+                checked={bgRingEnabled}
+                disabled={bgRingBusy || (!app && webPushSupport === 'unsupported')}
+                onChange={(e) => void toggleBackgroundRing(e.target.checked)}
               />
             </label>
+            {bgRingEnabled && (
+              <button className="row" onClick={() => void sendTestRing()} disabled={bgRingBusy}>
+                {t('settings.sendTestRing')}
+                <span className="row-value" aria-hidden="true">
+                  {t('settings.testBadge')}
+                </span>
+              </button>
+            )}
+            {isAndroidTauri() && androidNeedsSettings && (
+              <button
+                className="row"
+                onClick={() => void openAndroidNotificationSettings().catch(() => {})}
+              >
+                {t('settings.openAndroidSettings')}
+                <span className="row-value" aria-hidden="true">
+                  {t('settings.systemBadge')}
+                </span>
+              </button>
+            )}
           </div>
-
-          {showCallsSection && (
-            <>
-              <p className="group-label">{t('settings.calls')}</p>
-              <div className="group">
-                <label className="row">
-                  {t('settings.bgRing')}
-                  <input
-                    type="checkbox"
-                    className="switch"
-                    checked={bgRingEnabled}
-                    disabled={bgRingBusy || (!app && webPushSupport === 'unsupported')}
-                    onChange={(e) => void toggleBackgroundRing(e.target.checked)}
-                  />
-                </label>
-                {bgRingEnabled && (
-                  <button className="row" onClick={() => void sendTestRing()} disabled={bgRingBusy}>
-                    {t('settings.sendTestRing')}
-                    <span className="row-value" aria-hidden="true">
-                      {t('settings.testBadge')}
-                    </span>
-                  </button>
-                )}
-                {isAndroidTauri() && androidNeedsSettings && (
-                  <button
-                    className="row"
-                    onClick={() => void openAndroidNotificationSettings().catch(() => {})}
-                  >
-                    {t('settings.openAndroidSettings')}
-                    <span className="row-value" aria-hidden="true">
-                      {t('settings.systemBadge')}
-                    </span>
-                  </button>
-                )}
-              </div>
-              {!app && webPushSupport === 'ios-needs-pwa' && !bgRingNote && (
-                <p className="group-hint">{t('settings.iosPwaHint')}</p>
-              )}
-              {!app && webPushSupport === 'denied' && !bgRingNote && (
-                <p className="group-hint" role="alert">
-                  {t('settings.notificationsBlocked')}
-                </p>
-              )}
-              {bgRingNote && (
-                <p className="group-hint" role="status">
-                  {renderUiMessage(bgRingNote, locale)}
-                </p>
-              )}
-            </>
+          {!app && webPushSupport === 'ios-needs-pwa' && !bgRingNote && (
+            <p className="group-hint">{t('settings.iosPwaHint')}</p>
+          )}
+          {!app && webPushSupport === 'denied' && !bgRingNote && (
+            <p className="group-hint" role="alert">
+              {t('settings.notificationsBlocked')}
+            </p>
+          )}
+          {bgRingNote && (
+            <p className="group-hint" role="status">
+              {renderUiMessage(bgRingNote, locale)}
+            </p>
           )}
         </>
       )}

@@ -122,28 +122,20 @@ export function buildCallFollowUpDraft(
 ): string {
   const caller = message.callMeta?.caller ?? message.sender
   const time = formatCallReferenceStamp(message)
-  const { loggedTodoCount } = extractCallSummaryHighlights(message.body, message.callMeta)
+  const { loggedTodoCount: count } = extractCallSummaryHighlights(message.body, message.callMeta)
   const topic = extractAgentCallTopic(message.subject)
-  const selfCall = !topic && isSameCaller(caller, selfName)
-
-  if (topic) {
-    return loggedTodoCount > 0
-      ? tr('callCard.followUpDraftTopicWithTodos', { topic, time, count: loggedTodoCount }, locale)
-      : tr('callCard.followUpDraftTopic', { topic, time }, locale)
-  }
-  if (selfCall) {
-    return loggedTodoCount > 0
-      ? tr('callCard.followUpDraftSelfWithTodos', { time, count: loggedTodoCount }, locale)
-      : tr('callCard.followUpDraftSelf', { time }, locale)
-  }
-  if (loggedTodoCount > 0) {
-    return tr(
-      'callCard.followUpDraftWithTodos',
-      { caller, time, count: loggedTodoCount },
-      locale,
-    )
-  }
-  return tr('callCard.followUpDraft', { caller, time }, locale)
+  const key = topic
+    ? count > 0
+      ? 'callCard.followUpDraftTopicWithTodos'
+      : 'callCard.followUpDraftTopic'
+    : isSameCaller(caller, selfName)
+      ? count > 0
+        ? 'callCard.followUpDraftSelfWithTodos'
+        : 'callCard.followUpDraftSelf'
+      : count > 0
+        ? 'callCard.followUpDraftWithTodos'
+        : 'callCard.followUpDraft'
+  return tr(key, { topic: topic ?? '', caller, time, count }, locale)
 }
 
 export const CallSummaryCard = memo(function CallSummaryCard({

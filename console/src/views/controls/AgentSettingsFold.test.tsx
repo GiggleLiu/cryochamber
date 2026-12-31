@@ -44,10 +44,10 @@ beforeEach(() => {
   resetAppStore()
 })
 
-test('Agent settings renders flat with Worker agent and Diagnostics for Owners', async () => {
+test('Agent settings renders read-only Worker agent when 0 or 1 server profiles exist and opens Diagnostics', async () => {
   ownerHub()
   const onOpenDiagnostics = vi.fn()
-  render(
+  const { rerender } = render(
     <AgentSettingsFold
       chamberId="cham-a"
       isOwner
@@ -57,15 +57,61 @@ test('Agent settings renders flat with Worker agent and Diagnostics for Owners',
     />,
   )
   expect(screen.queryByText('Agent settings')).toBeNull()
-  expect(screen.getByRole('combobox', { name: 'Worker agent' })).toHaveValue('opencode')
+  expect(screen.queryByRole('combobox', { name: 'Worker agent' })).toBeNull()
+  expect(screen.getByText('Worker agent')).toBeInTheDocument()
+  expect(screen.getByText('opencode')).toBeInTheDocument()
+
+  // Unconfigured PATH runners from older hubs (`configured: false`) stay read-only too.
+  useAppStore.setState({
+    workerAgents: [
+      { id: 'pi', name: 'pi', runner: 'pi', default: true, configured: false },
+      { id: 'codex', name: 'codex', runner: 'codex', default: false, configured: false },
+    ],
+  })
+  rerender(
+    <AgentSettingsFold
+      chamberId="cham-a"
+      isOwner
+      status={status({ has_config: true, config_agent: 'opencode' })}
+      onAgentChanged={vi.fn()}
+      onOpenDiagnostics={onOpenDiagnostics}
+    />,
+  )
+  expect(screen.queryByRole('combobox', { name: 'Worker agent' })).toBeNull()
+  expect(screen.getByText('opencode')).toBeInTheDocument()
+
+  // Single configured server profile also renders as read-only display name (no hardcoded fallback choices).
+  useAppStore.setState({
+    workerAgents: [
+      { id: 'profile:codex-fast', name: 'Codex (GPT-5.5)', runner: 'codex', default: true, configured: true },
+    ],
+  })
+  rerender(
+    <AgentSettingsFold
+      chamberId="cham-a"
+      isOwner
+      status={status({ has_config: true, config_agent: 'profile:codex-fast' })}
+      onAgentChanged={vi.fn()}
+      onOpenDiagnostics={onOpenDiagnostics}
+    />,
+  )
+  expect(screen.queryByRole('combobox', { name: 'Worker agent' })).toBeNull()
+  expect(screen.getByText('Codex (GPT-5.5)')).toBeInTheDocument()
 
   await userEvent.click(screen.getByRole('button', { name: /Diagnostics/ }))
   expect(onOpenDiagnostics).toHaveBeenCalledTimes(1)
 })
 
-test('Worker agent offers custom saved commands, writes changes, and refetches status', async () => {
+const TWO_PROFILES = [
+  { id: 'profile:codex-fast', name: 'Codex (GPT-5.5)', runner: 'codex', default: true, configured: true },
+  { id: 'profile:pi-deep', name: 'Pi Deep', runner: 'pi', default: false, configured: true },
+  { id: 'profile:agy', name: 'Antigravity', runner: 'agy', default: false, configured: true },
+]
+
+test('Worker agent selector lists only server-configured profiles plus current custom command and refetches status', async () => {
   const client = ownerHub()
   const onAgentChanged = vi.fn()
+  useAppStore.setState({ workerAgents: TWO_PROFILES })
   render(
     <AgentSettingsFold
       chamberId="cham-a"
@@ -78,23 +124,22 @@ test('Worker agent offers custom saved commands, writes changes, and refetches s
   expect(select).toHaveValue('pi --thinking high')
   expect(Array.from(select.querySelectorAll('option')).map((o) => o.value)).toEqual([
     'pi --thinking high',
-    'pi',
-    'agy',
-    'opencode',
-    'codex',
-    'kimi',
+    'profile:codex-fast',
+    'profile:pi-deep',
+    'profile:agy',
   ])
 
-  await userEvent.selectOptions(select, 'agy')
-  expect(client.setChamberAgent).toHaveBeenCalledWith('cham-a', 'agy')
+  await userEvent.selectOptions(select, 'profile:agy')
+  expect(client.setChamberAgent).toHaveBeenCalledWith('cham-a', 'profile:agy')
   await waitFor(() => expect(onAgentChanged).toHaveBeenCalled())
-  expect(select).toHaveValue('agy')
+  expect(select).toHaveValue('profile:agy')
 })
 
 test('running chamber shows restart hint, override hint, and restores runner on error', async () => {
   const client = ownerHub()
+  useAppStore.setState({ workerAgents: TWO_PROFILES })
   vi.mocked(client.setChamberAgent).mockResolvedValueOnce({
-    agent: 'agy',
+    agent: 'profile:agy',
     restart_required: true,
     override_active: false,
   })
@@ -102,15 +147,15 @@ test('running chamber shows restart hint, override hint, and restores runner on 
     <AgentSettingsFold
       chamberId="cham-a"
       isOwner
-      status={status({ has_config: true, agent: 'opencode', config_agent: 'opencode', running: true })}
+      status={status({ has_config: true, agent: 'profile:pi-deep', config_agent: 'profile:pi-deep', running: true })}
       onAgentChanged={vi.fn()}
     />,
   )
-  await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Worker agent' }), 'agy')
+  await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Worker agent' }), 'profile:agy')
   expect(await screen.findByRole('status')).toHaveTextContent('Restart this chamber')
 
   vi.mocked(client.setChamberAgent).mockResolvedValueOnce({
-    agent: 'codex',
+    agent: 'profile:codex-fast',
     restart_required: true,
     override_active: true,
   })
@@ -118,11 +163,11 @@ test('running chamber shows restart hint, override hint, and restores runner on 
     <AgentSettingsFold
       chamberId="cham-a"
       isOwner
-      status={status({ has_config: true, agent: 'pi', config_agent: 'agy', running: true })}
+      status={status({ has_config: true, agent: 'pi', config_agent: 'profile:agy', running: true })}
       onAgentChanged={vi.fn()}
     />,
   )
-  await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Worker agent' }), 'codex')
+  await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Worker agent' }), 'profile:codex-fast')
   const hint = await screen.findByRole('status')
   expect(hint).toHaveTextContent('cryo start --agent pi')
   expect(hint).toHaveTextContent('wins until it is started again without the flag')
@@ -130,33 +175,34 @@ test('running chamber shows restart hint, override hint, and restores runner on 
   vi.mocked(client.setChamberAgent).mockRejectedValueOnce(
     new ApiError(400, 'invalid agent command: Agent command is empty'),
   )
-  await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Worker agent' }), 'kimi')
+  await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Worker agent' }), 'profile:pi-deep')
   expect(await screen.findByRole('alert')).toHaveTextContent('invalid agent command')
-  expect(screen.getByRole('combobox', { name: 'Worker agent' })).toHaveValue('codex')
+  expect(screen.getByRole('combobox', { name: 'Worker agent' })).toHaveValue('profile:codex-fast')
 })
 
 test('status poll resyncs Worker agent and re-picking the active runner is a no-op', async () => {
   const client = ownerHub()
+  useAppStore.setState({ workerAgents: TWO_PROFILES })
   const { rerender } = render(
     <AgentSettingsFold
       chamberId="cham-a"
       isOwner
-      status={status({ has_config: true, agent: 'opencode', config_agent: 'opencode' })}
+      status={status({ has_config: true, agent: 'profile:pi-deep', config_agent: 'profile:pi-deep' })}
       onAgentChanged={vi.fn()}
     />,
   )
-  await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Worker agent' }), 'opencode')
+  await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Worker agent' }), 'profile:pi-deep')
   expect(client.setChamberAgent).not.toHaveBeenCalled()
 
   rerender(
     <AgentSettingsFold
       chamberId="cham-a"
       isOwner
-      status={status({ has_config: true, agent: 'codex', config_agent: 'codex' })}
+      status={status({ has_config: true, agent: 'profile:codex-fast', config_agent: 'profile:codex-fast' })}
       onAgentChanged={vi.fn()}
     />,
   )
-  expect(screen.getByRole('combobox', { name: 'Worker agent' })).toHaveValue('codex')
+  expect(screen.getByRole('combobox', { name: 'Worker agent' })).toHaveValue('profile:codex-fast')
 })
 
 test('configured worker profiles render display names and submit profile ids', async () => {

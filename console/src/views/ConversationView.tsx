@@ -42,6 +42,7 @@ import {
   UserPlus,
 } from '../components/Icon'
 import { MAX_VISITOR_FEEDBACK_CHARS, useVisitorStream } from '../hooks/useVisitorStream'
+import type { PendingShareDelivery } from '../hooks/useAndroidShareTarget'
 import { StatusDot } from '../components/StatusDot'
 import { exactTimestamp, initial, messageSeconds, separatorLabel, tileColor } from '../lib/format'
 import { retryOutboxItem } from '../lib/outbox'
@@ -116,17 +117,17 @@ const ChatMessageRow = memo(function ChatMessageRow({
     return match ? match[1] : ''
   }, [title])
 
-  if (!isSelf) {
-    return (
-      <div
-        id={`thread-${message.id}`}
-        className={
-          'msg-row msg-other' +
-          (grouped ? ' msg-grouped' : '') +
-          (hasNextGrouped ? ' msg-has-next' : '') +
-          (rich ? ' msg-rich' : '')
-        }
-      >
+  return (
+    <div
+      id={`thread-${message.id}`}
+      className={
+        `msg-row ${isSelf ? 'msg-self' : 'msg-other'}` +
+        (grouped ? ' msg-grouped' : '') +
+        (hasNextGrouped ? ' msg-has-next' : '') +
+        (rich ? ' msg-rich' : '')
+      }
+    >
+      {!isSelf && (
         <div className={`msg-header${grouped ? ' is-grouped' : ''}`}>
           <div
             className={`avatar${grouped ? ' avatar-hidden' : ''}`}
@@ -142,36 +143,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
             </time>
           )}
         </div>
-        <div className="msg-col">
-          <div className="bubble" title={title}>
-            <MessageBody source={message.body} fetchBlob={fetchBlob} chamberId={hubChamberId} />
-          </div>
-          {canCopy && (
-            <div className="msg-actions">
-              <button
-                type="button"
-                className={`bubble-copy${isCopied ? ' is-copied' : ''}`}
-                onClick={() => onCopy(message.id, message.body)}
-              >
-                {isCopied ? t('common.copied') : t('common.copy')}
-              </button>
-            </div>
-          )}
-        </div>
-      </div>
-    )
-  }
-
-  return (
-    <div
-      id={`thread-${message.id}`}
-      className={
-        'msg-row msg-self' +
-        (grouped ? ' msg-grouped' : '') +
-        (hasNextGrouped ? ' msg-has-next' : '') +
-        (rich ? ' msg-rich' : '')
-      }
-    >
+      )}
       <div className="msg-col">
         <div className="bubble" title={title}>
           <MessageBody source={message.body} fetchBlob={fetchBlob} chamberId={hubChamberId} />
@@ -217,7 +189,15 @@ function SkeletonThread() {
   )
 }
 
-export function ConversationView({ chamberId }: { chamberId: string }) {
+export function ConversationView({
+  chamberId,
+  pendingShare,
+  onConsumeShare,
+}: {
+  chamberId: string
+  pendingShare?: PendingShareDelivery | null
+  onConsumeShare?: (id: number) => void
+}) {
   const { locale, t } = useI18n()
   const chamber = useAppStore((s) => s.chambers.find((c) => c.id === chamberId))
   const messages = useAppStore((s) => s.messagesByChamber[chamberId])
@@ -246,7 +226,16 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
   const [pendingDraftInsert, setPendingDraftInsert] = useState<{ id: number; text: string } | null>(
     null,
   )
+  const [pendingComposerFiles, setPendingComposerFiles] = useState<{
+    id: number
+    files: File[]
+    notice?: UiMessage | null
+  } | null>(null)
   const draftInsertSeqRef = useRef(0)
+  const composerFilesSeqRef = useRef(0)
+  const clearPendingComposerFiles = useCallback((id: number) => {
+    setPendingComposerFiles((cur) => (cur?.id === id ? null : cur))
+  }, [])
   const [sheet, setSheet] = useState<'invite' | 'status' | 'settings' | null>(null)
   const [transcriptSheet, setTranscriptSheet] = useState<TranscriptState | null>(null)
 
@@ -612,8 +601,25 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
     transcriptReqRef.current += 1
     setTranscriptSheet(null)
     setPendingDraftInsert(null)
+    setPendingComposerFiles(null)
     setComposerOpen(isVisitor ? false : hasSavedDraft(useAppStore.getState().creds, chamberId))
   }, [chamberId, isVisitor])
+
+  useEffect(() => {
+    if (!pendingShare || pendingShare.chamberId !== chamberId || !canAct) return
+    setComposerOpen(true)
+    if (pendingShare.text) {
+      setPendingDraftInsert({ id: ++draftInsertSeqRef.current, text: pendingShare.text })
+    }
+    if (pendingShare.files.length > 0 || pendingShare.notice) {
+      setPendingComposerFiles({
+        id: ++composerFilesSeqRef.current,
+        files: pendingShare.files,
+        notice: pendingShare.notice,
+      })
+    }
+    onConsumeShare?.(pendingShare.id)
+  }, [pendingShare, chamberId, canAct, onConsumeShare])
 
   const copyMessage = useCallback((id: string, body: string) => {
     if (!navigator.clipboard) return
@@ -1165,6 +1171,8 @@ export function ConversationView({ chamberId }: { chamberId: string }) {
             textMode={visitorTextMode}
             allowAttachments={!isVisitor}
             pendingInsert={canAct ? pendingDraftInsert : null}
+            pendingFiles={canAct ? pendingComposerFiles : null}
+            onPendingFilesConsumed={clearPendingComposerFiles}
             onUserActivity={
               isVisitor && !visitorStream.canSubmitFeedback
                 ? undefined

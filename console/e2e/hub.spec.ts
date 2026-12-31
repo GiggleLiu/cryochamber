@@ -329,8 +329,10 @@ test('an owner manages status/todos from top status and flat settings from ⋯',
   await statusSheet.getByRole('tab', { name: 'Feedback' }).click()
   await expect(statusSheet).toContainText('No visitor feedback yet.')
 
-  // Flat agent controls hold Worker agent & Diagnostics (agent.log) directly.
-  await expect(statusSheet.getByRole('combobox', { name: 'Worker agent' })).toHaveValue('opencode')
+  // Flat agent controls hold read-only Worker agent (0 configured profiles) & Diagnostics directly.
+  await expect(statusSheet.getByRole('combobox', { name: 'Worker agent' })).toHaveCount(0)
+  await expect(statusSheet).toContainText('Worker agent')
+  await expect(statusSheet).toContainText('opencode')
   await statusSheet.getByRole('button', { name: /Diagnostics \(agent\.log\)/ }).click()
   // The session number heads the log now, above the raw tail.
   await expect(page.getByText('Session #7')).toBeVisible()
@@ -359,7 +361,8 @@ test('an owner sees the owner-only affordances on the projects list and in Setti
   // finds the control for an owner.
   await expect(page.getByRole('button', { name: 'New chamber' })).toBeVisible()
   await page.getByRole('button', { name: /settings/i }).click()
-  await expect(page.getByRole('checkbox', { name: 'Show completed & archived' })).toBeVisible()
+  await expect(page.getByRole('checkbox', { name: 'Show completed & archived' })).toHaveCount(0)
+  await expect(page.getByRole('checkbox', { name: 'Background call ring' })).toBeVisible()
   await page.locator('.account-row').click()
   await expect(page.getByRole('button', { name: 'Refresh chambers' })).toBeVisible()
 })
@@ -384,6 +387,7 @@ test('an invited user sees no owner controls anywhere', async ({ page }) => {
   await page.getByRole('button', { name: /settings/i }).click()
   await expect(page.getByRole('button', { name: /log out/i })).toBeVisible()
   await expect(page.getByRole('checkbox', { name: 'Show completed & archived' })).toHaveCount(0)
+  await expect(page.getByRole('checkbox', { name: 'Background call ring' })).toHaveCount(0)
   await page.locator('.account-row').click()
   await expect(page.getByRole('button', { name: 'Refresh chambers' })).toHaveCount(0)
 })

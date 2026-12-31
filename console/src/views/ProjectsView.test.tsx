@@ -1,6 +1,6 @@
 import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { ProjectsView, foldedLabel } from './ProjectsView'
+import { ProjectsView } from './ProjectsView'
 import { useAppStore, resetAppStore, type Connection } from '../store/appStore'
 import { makeHubAccount, MemoryHubsBackend } from '../store/hubs'
 import { appRuntime, setAppRuntime } from '../lib/appBoot'
@@ -324,38 +324,25 @@ describe('groups, badge and meta line', () => {
     chamber('cham-c', 'gamma', { archived: true }),
   ]
 
-  test('completed and archived chambers are hidden until the owner asks for them', () => {
-    useAppStore.setState({ chambers: MIXED, hubRole: 'owner', showCompletedArchived: false })
-    render(<ProjectsView />)
-    expect(screen.getByText('alpha')).toBeInTheDocument()
-    expect(screen.queryByText('beta')).toBeNull()
-    expect(screen.queryByText('gamma')).toBeNull()
-  })
-
-  test('with the toggle on they appear as their own collapsed groups', () => {
-    useAppStore.setState({ chambers: MIXED, hubRole: 'owner', showCompletedArchived: true })
+  test('completed and archived chambers always render as collapsed groups for owners', () => {
+    useAppStore.setState({ chambers: MIXED, hubRole: 'owner' })
     const { container } = render(<ProjectsView />)
+    expect(screen.getByText('alpha')).toBeInTheDocument()
     expect(screen.getByText('Completed (1)')).toBeInTheDocument()
     expect(screen.getByText('Archived (1)')).toBeInTheDocument()
     expect(screen.getByText('beta')).toBeInTheDocument()
+    expect(screen.getByText('gamma')).toBeInTheDocument()
     // Collapsed by default: the fold exists and is closed.
     expect(container.querySelectorAll('details.stream-group')).toHaveLength(2)
     expect(container.querySelector('details.stream-group')?.hasAttribute('open')).toBe(false)
   })
 
-  test('a guest never sees the groups even with the flag set', () => {
-    useAppStore.setState({ chambers: MIXED, hubRole: 'invite', showCompletedArchived: true })
+  test('a guest never sees the groups and sees finished chambers as ordinary rows', () => {
+    useAppStore.setState({ chambers: MIXED, hubRole: 'invite' })
     const { container } = render(<ProjectsView />)
     expect(screen.queryByText(/^Completed/)).toBeNull()
     expect(screen.queryByText(/^Archived/)).toBeNull()
     expect(container.querySelector('details.stream-group')).toBeNull()
-  })
-
-  test('a guest still sees their completed and archived chambers as ordinary rows', () => {
-    useAppStore.setState({ chambers: MIXED, hubRole: 'invite', showCompletedArchived: false })
-    const { container } = render(<ProjectsView />)
-    // The owner-only fold is not a filter for anyone else: a guest scoped to a
-    // finished chamber would otherwise be left staring at an empty list.
     expect(screen.getByText('alpha')).toBeInTheDocument()
     expect(screen.getByText('beta')).toBeInTheDocument()
     expect(screen.getByText('gamma')).toBeInTheDocument()
@@ -383,55 +370,6 @@ describe('groups, badge and meta line', () => {
     render(<ProjectsView />)
     expect(screen.getByText('next wake in 2 h')).toBeInTheDocument()
     expect(screen.getAllByText(/next wake/)).toHaveLength(1)
-  })
-})
-
-describe('the folded chambers are always accounted for', () => {
-  const MIXED_ACTIVE = [
-    chamber('cham-a', 'alpha'),
-    chamber('cham-b', 'beta', { completed: true }),
-    chamber('cham-c', 'gamma', { archived: true }),
-  ]
-
-  test('a reveal row counts what the toggle is hiding', () => {
-    // The old empty-state hint only fired when nothing active was left, so a
-    // single active chamber was enough to make a completed one look lost.
-    useAppStore.setState({
-      chambers: MIXED_ACTIVE,
-      hubRole: 'owner',
-      showCompletedArchived: false,
-    })
-    render(<ProjectsView />)
-    expect(screen.getByRole('button', { name: /1 completed · 1 archived/ })).toBeInTheDocument()
-  })
-
-  test('tapping it unfolds them in place', async () => {
-    useAppStore.setState({
-      chambers: MIXED_ACTIVE,
-      hubRole: 'owner',
-      showCompletedArchived: false,
-    })
-    render(<ProjectsView />)
-    await userEvent.click(screen.getByRole('button', { name: /1 completed/ }))
-    expect(useAppStore.getState().showCompletedArchived).toBe(true)
-    expect(screen.getByText('Completed (1)')).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /1 completed ·/ })).toBeNull()
-  })
-
-  test('a guest is never shown a fold they do not have', () => {
-    useAppStore.setState({
-      chambers: MIXED_ACTIVE,
-      hubRole: 'invite',
-      showCompletedArchived: false,
-    })
-    render(<ProjectsView />)
-    expect(screen.queryByRole('button', { name: /completed/ })).toBeNull()
-  })
-
-  test('the row names only the kinds that exist', () => {
-    expect(foldedLabel(2, 0)).toBe('2 completed')
-    expect(foldedLabel(0, 3)).toBe('3 archived')
-    expect(foldedLabel(2, 3)).toBe('2 completed · 3 archived')
   })
 })
 
@@ -519,13 +457,13 @@ describe('hub chips in app mode', () => {
         chamber(`${beta.id}:cham-b`, 'beta done', { hubId: beta.id, completed: true }),
         chamber(`${beta.id}:cham-c`, 'beta live', { hubId: beta.id }),
       ],
-      showCompletedArchived: false,
     })
-    render(<ProjectsView />)
+    const { container } = render(<ProjectsView />)
     expect(screen.getByRole('heading', { name: 'Owned (1)' })).toBeInTheDocument()
     expect(screen.getByRole('heading', { name: 'Joined (2)' })).toBeInTheDocument()
-    expect(screen.queryByText('alpha done')).toBeNull()
-    expect(screen.getByRole('button', { name: /1 completed/ })).toBeInTheDocument()
+    expect(screen.getByText('Completed (1)')).toBeInTheDocument()
+    expect(container.querySelectorAll('details.stream-group')).toHaveLength(1)
+    expect(screen.getByText('alpha done')).toBeInTheDocument()
     // A guest's list is never filed for them: the finished chamber on the hub
     // this token only visits stays a plain row.
     expect(screen.getByText('beta done')).toBeInTheDocument()
@@ -586,7 +524,7 @@ describe('hub chips in app mode', () => {
     expect(screen.queryByText('Voice call & private feedback')).toBeNull()
   })
 
-  test('the switch unfolds the owned hub’s finished chambers', () => {
+  test('finished owned chambers render collapsed in app mode without any settings toggle', () => {
     useAppStore.setState({
       mode: 'app',
       creds: null,
@@ -598,7 +536,6 @@ describe('hub chips in app mode', () => {
         chamber(`${alpha.id}:cham-a`, 'alpha done', { hubId: alpha.id, completed: true }),
         chamber(`${beta.id}:cham-c`, 'beta live', { hubId: beta.id }),
       ],
-      showCompletedArchived: true,
     })
     render(<ProjectsView />)
     expect(screen.getByText('alpha done')).toBeInTheDocument()
@@ -606,17 +543,17 @@ describe('hub chips in app mode', () => {
   })
 })
 
-test('an owner whose chambers are all put away is told where they went', () => {
+test('an owner whose chambers are all completed or archived still sees their collapsed folds', () => {
   useAppStore.setState({
     hubRole: 'owner',
-    showCompletedArchived: false,
     chambers: [
       chamber('cham-a', 'done', { completed: true }),
       chamber('cham-b', 'old', { archived: true }),
     ],
   })
-  render(<ProjectsView />)
-  expect(screen.getByRole('heading', { name: 'No active chambers' })).toBeInTheDocument()
-  expect(screen.getByText(/2 completed or archived/)).toBeInTheDocument()
+  const { container } = render(<ProjectsView />)
+  expect(screen.getByText('Completed (1)')).toBeInTheDocument()
+  expect(screen.getByText('Archived (1)')).toBeInTheDocument()
+  expect(container.querySelectorAll('details.stream-group')).toHaveLength(2)
   expect(screen.queryByText('No chambers yet')).toBeNull()
 })

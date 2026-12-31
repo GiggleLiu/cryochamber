@@ -2,10 +2,8 @@ import { workerAgentSelectOptions } from '../api/agents'
 import type { WorkerAgentInfo } from '../api/types'
 
 /**
- * The runner dropdown, shared by the host-wide default in Settings, New
- * Chamber, and one chamber's own settings. Uses server-advertised
- * `worker_agents` profiles when provided (falling back to `AGENT_CHOICES` on
- * older hubs), while preserving any custom saved command.
+ * Runner dropdown rendered for server-configured `worker_agents` profiles
+ * (`cryohub-agents.toml`), preserving any existing chamber command at the top.
  */
 export function AgentSelect({
   label,

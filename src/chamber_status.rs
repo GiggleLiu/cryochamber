@@ -537,9 +537,13 @@ pub fn overview(dir: &Path) -> ChamberOverview {
     let (running, agent_running) = runtime_flags(state.as_ref());
 
     let mailbox = scan_mailbox_overview(dir);
+    let last_human_activity = match (mailbox.last_human_reply, mailbox.last_call_summary) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
     let latest_missed_call = crate::call_request::latest_unhandled_missed_call(
         dir,
-        mailbox.last_human_reply,
+        last_human_activity,
         chrono::Local::now().naive_local(),
     );
 
@@ -568,12 +572,13 @@ pub fn overview(dir: &Path) -> ChamberOverview {
 /// rather than answers from the user.
 pub fn has_open_question(dir: &Path) -> bool {
     let (last_human_reply, _) = scan_inbox_overview(dir, false);
-    let (has_question, _) = scan_outbox_overview(dir, last_human_reply, None, false);
+    let (has_question, _, _) = scan_outbox_overview(dir, last_human_reply, None, false, false);
     has_question
 }
 
 struct MailboxOverview {
     last_human_reply: Option<chrono::NaiveDateTime>,
+    last_call_summary: Option<chrono::NaiveDateTime>,
     has_open_question: bool,
     last_message_preview: Option<String>,
 }
@@ -713,17 +718,45 @@ fn scan_inbox_overview(
     (best_human_ts, best_preview)
 }
 
+fn call_summary_activity_timestamp(msg: &Message) -> chrono::NaiveDateTime {
+    let parse_ts = |raw: &str| {
+        chrono::NaiveDateTime::parse_from_str(raw.trim(), "%Y-%m-%dT%H:%M:%S")
+            .or_else(|_| chrono::NaiveDateTime::parse_from_str(raw.trim(), "%Y-%m-%d %H:%M:%S"))
+            .ok()
+    };
+    if let Some(ended) = msg.metadata.get("ended_at").and_then(|s| parse_ts(s)) {
+        return ended;
+    }
+    if let Some(started) = msg.metadata.get("started_at").and_then(|s| parse_ts(s)) {
+        let dur = msg
+            .metadata
+            .get("duration_secs")
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(0)
+            .max(0);
+        return started + chrono::Duration::seconds(dur);
+    }
+    msg.timestamp
+}
+
 /// Scan `outbox/` and `outbox/archive/` newest-first in a single pass to check
-/// for open questions newer than (or at the same second as) `last_human_reply`
+/// for open questions newer than (or at the same second as) `last_human_reply`,
+/// optionally track the latest completed room `call_summary` activity time,
 /// and refine `best_preview`.
 fn scan_outbox_overview(
     dir: &Path,
     last_human_reply: Option<chrono::NaiveDateTime>,
     mut best_preview: Option<PreviewCandidate>,
     need_preview: bool,
-) -> (bool, Option<PreviewCandidate>) {
+    need_call_summary: bool,
+) -> (
+    bool,
+    Option<chrono::NaiveDateTime>,
+    Option<PreviewCandidate>,
+) {
     let (nonstandard, standard) = collect_box_files(dir, &["outbox", "outbox/archive"]);
     let mut has_question = false;
+    let mut best_call_summary: Option<chrono::NaiveDateTime> = None;
 
     for (subdir, file) in nonstandard {
         let Some(msg) = parse_box_file_stable(dir, &subdir, &file) else {
@@ -735,6 +768,14 @@ fn scan_outbox_overview(
         {
             has_question = true;
         }
+        if need_call_summary && msg.metadata.get("kind").map(String::as_str) == Some("call_summary")
+        {
+            let activity_ts = call_summary_activity_timestamp(&msg);
+            best_call_summary = Some(match best_call_summary {
+                Some(prev) => prev.max(activity_ts),
+                None => activity_ts,
+            });
+        }
         if need_preview {
             consider_preview(&mut best_preview, &file.filename, &msg);
         }
@@ -743,11 +784,20 @@ fn scan_outbox_overview(
     for (file_ts, subdir, file) in standard {
         let question_settled =
             has_question || last_human_reply.is_some_and(|reply_ts| file_ts < reply_ts);
+        // Any outbox file written before `max(last_human_reply, best_call_summary)`
+        // cannot beat the clearing watermark (a summary's activity time is <= its
+        // publication timestamp `file_ts`), so the scan can stop early even on
+        // chambers that have never recorded a voice call.
+        let summary_floor = match (last_human_reply, best_call_summary) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let summary_settled = !need_call_summary || summary_floor.is_some_and(|ts| file_ts < ts);
         let preview_settled = !need_preview
             || best_preview
                 .as_ref()
                 .is_some_and(|(best_ts, _, _)| file_ts < *best_ts);
-        if question_settled && preview_settled {
+        if question_settled && summary_settled && preview_settled {
             break;
         }
         let Some(msg) = parse_box_file_stable(dir, &subdir, &file) else {
@@ -759,20 +809,29 @@ fn scan_outbox_overview(
         {
             has_question = true;
         }
+        if need_call_summary && msg.metadata.get("kind").map(String::as_str) == Some("call_summary")
+        {
+            let activity_ts = call_summary_activity_timestamp(&msg);
+            best_call_summary = Some(match best_call_summary {
+                Some(prev) => prev.max(activity_ts),
+                None => activity_ts,
+            });
+        }
         if need_preview {
             consider_preview(&mut best_preview, &file.filename, &msg);
         }
     }
 
-    (has_question, best_preview)
+    (has_question, best_call_summary, best_preview)
 }
 
 fn scan_mailbox_overview(dir: &Path) -> MailboxOverview {
     let (last_human_reply, inbox_preview) = scan_inbox_overview(dir, true);
-    let (has_open_question, best_preview) =
-        scan_outbox_overview(dir, last_human_reply, inbox_preview, true);
+    let (has_open_question, last_call_summary, best_preview) =
+        scan_outbox_overview(dir, last_human_reply, inbox_preview, true, true);
     MailboxOverview {
         last_human_reply,
+        last_call_summary,
         has_open_question,
         last_message_preview: best_preview.and_then(|(_, _, preview)| preview),
     }

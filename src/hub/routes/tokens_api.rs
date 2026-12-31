@@ -70,15 +70,7 @@ pub async fn get_whoami(
             let name = owner_name
                 .map(|Extension(crate::hub::config::OwnerName(n))| n)
                 .unwrap_or_else(|| "human".into());
-            let extra_bin = app
-                .v2()
-                .and_then(|v2| {
-                    v2.supervisor
-                        .effective_extra_bin_dir()
-                        .map(std::path::Path::to_path_buf)
-                })
-                .or_else(crate::hub::lifecycle::cryo_bin_dir);
-            let catalog = app.discover_worker_agents(extra_bin.as_deref());
+            let catalog = app.discover_worker_agents();
             let capabilities = json!({
                 "visitor_isolated": true,
                 "collaborator_todos": true,

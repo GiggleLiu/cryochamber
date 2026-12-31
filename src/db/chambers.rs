@@ -616,7 +616,10 @@ impl Db {
     pub fn list_chamber_summaries_at(&self, now: NaiveDateTime) -> DbResult<Vec<ChamberSummary>> {
         let now_str = now.format(DB_TIMESTAMP_FMT).to_string();
         self.read(|conn| {
-            let sql = "SELECT
+            let missed_call_where =
+                super::call_requests::unhandled_missed_call_where_sql("c.id", "?1");
+            let sql = format!(
+                "SELECT
                     c.id, c.slug, c.legacy_id, c.name, c.dir_path, c.project_dirs_json,
                     c.watch_dirs_json, c.agent_cmd, c.max_session_duration, c.provider_json,
                     c.status, c.generation, c.completed, c.created_at, c.updated_at,
@@ -643,42 +646,14 @@ impl Db {
                                    AND hum.created_at > q.created_at
                              )),
                     EXISTS(SELECT 1 FROM call_requests cr
-                           WHERE cr.chamber_id = c.id
-                             AND cr.dismissed = 0
-                             AND (
-                                 cr.status IN ('missed', 'declined')
-                                 OR (cr.status = 'ringing' AND cr.expires_at <= ?1)
-                                 OR (cr.status = 'claimed'
-                                     AND cr.committed = 0
-                                     AND cr.reservation_expires_at IS NOT NULL
-                                     AND cr.reservation_expires_at <= ?1
-                                     AND COALESCE(cr.prior_status, 'ringing') = 'ringing'
-                                     AND cr.expires_at <= ?1)
-                             )
-                             AND NOT EXISTS(
-                                 SELECT 1 FROM call_requests ans
-                                 WHERE ans.chamber_id = c.id
-                                   AND ans.status IN ('claimed', 'completed')
-                                   AND (ans.status = 'completed'
-                                        OR ans.committed = 1
-                                        OR ans.reservation_expires_at IS NULL
-                                        OR ans.reservation_expires_at > ?1)
-                                   AND COALESCE(ans.claimed_at, ans.created_at)
-                                       > COALESCE(cr.ended_at, cr.expires_at, cr.created_at)
-                             )
-                             AND NOT EXISTS(
-                                 SELECT 1 FROM messages hum
-                                 WHERE hum.chamber_id = c.id
-                                   AND hum.direction = 'in'
-                                   AND hum.from_name NOT IN ('operator', 'cryochamber', 'agent')
-                                   AND hum.created_at > COALESCE(cr.ended_at, cr.expires_at, cr.created_at)
-                             )),
+                           WHERE {missed_call_where}),
                     (SELECT m.body FROM messages m
                      WHERE m.chamber_id = c.id AND m.kind != 'call_request' AND m.delivery_failed = 0
                      ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1)
                  FROM chambers c
-                 ORDER BY c.name ASC, c.id ASC";
-            query_vec(conn, sql, [&now_str], |row| {
+                 ORDER BY c.name ASC, c.id ASC"
+            );
+            query_vec(conn, &sql, [&now_str], |row| {
                 let chamber = decode_chamber(row)?;
                 let active_session_num = row
                     .get::<_, Option<i64>>(15)?

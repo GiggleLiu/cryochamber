@@ -311,11 +311,8 @@ impl AppState {
             .initial_agent_spec(extra_bin.as_deref(), self.fallback_agent.as_deref())
     }
 
-    pub fn discover_worker_agents(
-        &self,
-        extra_bin: Option<&std::path::Path>,
-    ) -> crate::hub::agents::WorkerAgentCatalog {
-        self.worker_agents.discover(extra_bin)
+    pub fn discover_worker_agents(&self) -> crate::hub::agents::WorkerAgentCatalog {
+        self.worker_agents.discover()
     }
 
     pub fn auth_ctx(&self) -> Option<Arc<crate::hub::auth::AuthCtx>> {

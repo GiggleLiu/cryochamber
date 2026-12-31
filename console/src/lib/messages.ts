@@ -108,12 +108,6 @@ export const en = {
   'projects.noJoined': 'No joined chambers.',
   'projects.completedGroup': 'Completed ({count})',
   'projects.archivedGroup': 'Archived ({count})',
-  'projects.completedCount': '{count} completed',
-  'projects.archivedCount': '{count} archived',
-  'projects.showFolded': 'Show {label}',
-  'projects.noActiveTitle': 'No active chambers',
-  'projects.noActiveBody':
-    '{count} completed or archived — turn on “Show completed & archived” in Settings to see them.',
   'projects.emptyTitle': 'No chambers yet',
   'projects.emptyBrowser': 'Every chamber this token can reach shows up here.',
   'projects.emptyApp': 'Add an admin or invite link to see its chambers here.',
@@ -628,7 +622,6 @@ export const en = {
   'settings.theme.dark': 'Dark',
   'settings.language': 'Language',
   'settings.language.auto': 'Auto',
-  'settings.chambers': 'Chambers',
   'settings.hub': 'Hub',
   'settings.calls': 'Calls',
   'settings.bgRing': 'Background call ring',
@@ -672,7 +665,6 @@ export const en = {
     'No subscribed browser devices reached — toggle Background call ring off and back on.',
   'settings.testRingError': 'Could not send test ring.',
   'settings.advanced': 'Advanced',
-  'settings.showCompletedArchived': 'Show completed & archived',
   'settings.refreshChambers': 'Refresh chambers',
   'settings.refreshing': 'Refreshing…',
   'settings.rescan': 'Re-scan',
@@ -688,6 +680,16 @@ export const en = {
   'settings.logoutConfirm':
     'Log out of this hub? You will need your access token or invite link to sign back in.',
   'settings.confirmLogout': 'Confirm log out',
+
+  // Android Share-in
+  'share.pickChamberTitle': 'Send to chamber',
+  'share.pickChamberHint': 'Choose where to stage shared content',
+  'share.preparing': 'Preparing shared files…',
+  'share.noWritableChamber': 'No writable chamber available for shared content.',
+  'share.oversizedSkipped': 'Skipped files over 25 MB: {names}',
+  'share.failedFilesSkipped': 'Could not read shared files: {names}',
+  'share.truncatedSkipped': 'Only the first 10 shared files were attached.',
+  'share.failed': 'Could not import shared content.',
 
   // Time / format
   'time.today': 'Today',
@@ -807,11 +809,6 @@ export const zh: Record<MessageKey, string> = {
   'projects.noJoined': '暂无已加入的休眠舱。',
   'projects.completedGroup': '已完成 ({count})',
   'projects.archivedGroup': '已归档 ({count})',
-  'projects.completedCount': '{count} 个已完成',
-  'projects.archivedCount': '{count} 个已归档',
-  'projects.showFolded': '显示 {label}',
-  'projects.noActiveTitle': '暂无活动休眠舱',
-  'projects.noActiveBody': '有 {count} 个已完成或已归档的休眠舱——在设置中开启“显示已完成与已归档”即可查看。',
   'projects.emptyTitle': '还没有休眠舱',
   'projects.emptyBrowser': '此令牌可访问的所有休眠舱都会显示在这里。',
   'projects.emptyApp': '添加管理员链接或邀请链接以查看休眠舱。',
@@ -1302,7 +1299,6 @@ export const zh: Record<MessageKey, string> = {
   'settings.theme.dark': '深色',
   'settings.language': '语言',
   'settings.language.auto': '自动',
-  'settings.chambers': '休眠舱',
   'settings.hub': '中心',
   'settings.calls': '来电通知',
   'settings.bgRing': '后台来电响铃',
@@ -1336,7 +1332,6 @@ export const zh: Record<MessageKey, string> = {
   'settings.testRingNone': '未找到已订阅的浏览器设备——请先关闭再重新开启“后台来电响铃”。',
   'settings.testRingError': '无法发送测试响铃。',
   'settings.advanced': '高级',
-  'settings.showCompletedArchived': '显示已完成与已归档',
   'settings.refreshChambers': '刷新休眠舱列表',
   'settings.refreshing': '刷新中…',
   'settings.rescan': '重新扫描',
@@ -1350,6 +1345,16 @@ export const zh: Record<MessageKey, string> = {
   'settings.logout': '退出登录',
   'settings.logoutConfirm': '确定退出该中心？重新登录需要再次输入访问令牌或打开邀请链接。',
   'settings.confirmLogout': '确认退出',
+
+  // Android Share-in
+  'share.pickChamberTitle': '发送到休眠舱',
+  'share.pickChamberHint': '选择要放入草稿的休眠舱',
+  'share.preparing': '正在读取分享文件…',
+  'share.noWritableChamber': '没有可写入的休眠舱可用于接收分享内容。',
+  'share.oversizedSkipped': '已跳过超过 25 MB 的文件：{names}',
+  'share.failedFilesSkipped': '无法读取以下分享文件：{names}',
+  'share.truncatedSkipped': '仅附加了前 10 个分享文件。',
+  'share.failed': '无法导入分享内容。',
 
   // Time / format
   'time.today': '今天',

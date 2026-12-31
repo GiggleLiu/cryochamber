@@ -3,8 +3,7 @@ import { HubRouter } from '../api/hubRouter'
 import { useAppStore } from '../store/appStore'
 import { MemoryHubsBackend, parseHubAccounts, type HubAccount, type HubsBackend } from '../store/hubs'
 import { normalizeHubUrl } from './hubKeys'
-import { parseVoiceAgents } from './voiceAgent'
-import { parseWorkerAgents } from '../api/agents'
+import { parseWhoAmIIdentity } from './hubSignIn'
 
 /** Everything app mode needs from the shell it runs in, resolved once at start:
  * where the hub list lives, and how to reach a hub. Plan 2 swaps in the Tauri
@@ -145,15 +144,7 @@ export async function refreshAppHubIdentity(
       return false
     }
     const name = who.name ?? current.name
-    const identity = {
-      role: who.role,
-      access: who.access ?? (who.role === 'owner' ? 'owner' : 'collaborator'),
-      capabilities: who.capabilities ?? {},
-      voiceAgents: parseVoiceAgents(who.voice_agents),
-      workerAgents: parseWorkerAgents(who.worker_agents),
-      name: who.name,
-      version: who.hub_version ?? null,
-    }
+    const identity = parseWhoAmIIdentity(who)
     syncedIdentityFps.add(expectedFp)
     store.setHubIdentity(hub.id, identity)
     // Only a changed answer is written back: `addHub` rebuilds the router,

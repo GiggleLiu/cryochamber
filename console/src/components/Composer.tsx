@@ -75,6 +75,8 @@ export function Composer({
   textMode,
   allowAttachments,
   pendingInsert,
+  pendingFiles,
+  onPendingFilesConsumed,
   onUserActivity,
 }: {
   chamberId: string
@@ -82,6 +84,8 @@ export function Composer({
   textMode?: ComposerTextMode
   allowAttachments?: boolean
   pendingInsert?: { id: number; text: string } | null
+  pendingFiles?: { id: number; files: File[]; notice?: UiMessage | null } | null
+  onPendingFilesConsumed?: (id: number) => void
   onUserActivity?: () => void
 }) {
   const creds = useAppStore(s => s.creds)
@@ -96,6 +100,8 @@ export function Composer({
       textMode={textMode}
       allowAttachments={allowAttachments}
       pendingInsert={pendingInsert}
+      pendingFiles={pendingFiles}
+      onPendingFilesConsumed={onPendingFilesConsumed}
       onUserActivity={onUserActivity}
     />
   )
@@ -108,6 +114,8 @@ function DraftComposer({
   textMode,
   allowAttachments: allowAttachmentsProp,
   pendingInsert,
+  pendingFiles,
+  onPendingFilesConsumed,
   onUserActivity,
 }: {
   chamberId: string
@@ -116,6 +124,8 @@ function DraftComposer({
   textMode?: ComposerTextMode
   allowAttachments?: boolean
   pendingInsert?: { id: number; text: string } | null
+  pendingFiles?: { id: number; files: File[]; notice?: UiMessage | null } | null
+  onPendingFilesConsumed?: (id: number) => void
   onUserActivity?: () => void
 }) {
   const { locale, t } = useI18n()
@@ -149,8 +159,21 @@ function DraftComposer({
   const draftDirtyRef = useRef(false)
   const draftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const lastInsertIdRef = useRef<number>(0)
+  const lastFilesIdRef = useRef<number>(0)
   const pending = submitting || files.some(f => f.state !== 'ready')
   const voiceActive = Boolean(voiceDock?.active)
+
+  useEffect(() => {
+    if (!pendingFiles || pendingFiles.id === lastFilesIdRef.current) return
+    lastFilesIdRef.current = pendingFiles.id
+    if (allowAttachments && pendingFiles.files.length > 0) {
+      addFiles(pendingFiles.files)
+    }
+    if (pendingFiles.notice) {
+      setNotice((cur) => cur ?? pendingFiles.notice!)
+    }
+    onPendingFilesConsumed?.(pendingFiles.id)
+  }, [pendingFiles, allowAttachments, onPendingFilesConsumed])
 
   useEffect(() => {
     if (!pendingInsert || pendingInsert.id === lastInsertIdRef.current) return

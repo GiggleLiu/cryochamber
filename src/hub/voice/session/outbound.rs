@@ -3,7 +3,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message as AxumWsMessage, WebSocket};
 use futures_util::{Sink, SinkExt};
@@ -54,6 +54,10 @@ pub(super) struct OutboundQueueState {
     /// completed at least one `sink.send(Binary(pcm))` call (not merely queue
     /// admission) (Round 81 P2-12).
     delivered_pcm_gens: HashSet<u64>,
+    /// Timestamp of the very first downlink PCM frame actually delivered to
+    /// the client WebSocket sink (used to measure how long the caller actually
+    /// listened to the opening briefing).
+    first_pcm_delivered_at: Option<Instant>,
     pub(super) dropped_audio_frames: u64,
     closing: bool,
     closed: bool,
@@ -316,19 +320,27 @@ impl OutboundQueue {
     }
 
     pub(super) fn record_pcm_delivered(&self, gen: u64) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .delivered_pcm_gens
-            .insert(gen);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.delivered_pcm_gens.insert(gen);
+        guard
+            .first_pcm_delivered_at
+            .get_or_insert_with(Instant::now);
     }
 
+    #[cfg(test)]
     pub(super) fn has_delivered_pcm_for_gen(&self, gen: u64) -> bool {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .delivered_pcm_gens
             .contains(&gen)
+    }
+
+    pub(super) fn first_pcm_delivered_at(&self) -> Option<Instant> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .first_pcm_delivered_at
     }
 
     #[cfg(test)]
@@ -500,8 +512,13 @@ impl OutboundClient {
         self.queue.current_audio_gen()
     }
 
+    #[cfg(test)]
     pub(super) fn has_delivered_pcm_for_gen(&self, gen: u64) -> bool {
         self.queue.has_delivered_pcm_for_gen(gen)
+    }
+
+    pub(super) fn first_pcm_delivered_at(&self) -> Option<Instant> {
+        self.queue.first_pcm_delivered_at()
     }
 
     /// Best-effort bounded audio send: absorbs fast TTS bursts without dropping

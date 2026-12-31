@@ -42,7 +42,6 @@ import {
   saveAndroidBgRingPref,
 } from '../lib/androidBgRing'
 import {
-  APP_SHOW_COMPLETED_KEY,
   AUTH_LOGOUT_REASON,
   LIVENESS_FIELDS,
   type ActiveCallBarSnapshot,
@@ -65,16 +64,15 @@ import {
 import {
   aggregateConnection,
   hubIdOf,
-  loadAppShowCompleted,
-  loadShowCompleted,
   mergeMessages,
   onlyHubs,
+  purgeHubMessages,
   retireConfirmedOutbox,
   scopeCachedState,
   serverCursorKey,
   setOutboxState,
-  showCompletedKey,
   withoutHub,
+  withoutKey,
 } from './messageHelpers'
 
 export {
@@ -87,7 +85,7 @@ export {
   type OutboxItem,
   type View,
 } from './types'
-export { hubIdOf, selfNameFor, showCompletedKey, unreadCount } from './messageHelpers'
+export { hubIdOf, selfNameFor, unreadCount } from './messageHelpers'
 
 let nextClientId = 1
 
@@ -157,7 +155,6 @@ const initialData = {
   bgRingPref: false,
   callRequestStatusById: {} as Record<string, 'claimed' | 'completed' | 'declined' | 'missed'>,
   hubVersion: null as string | null,
-  showCompletedArchived: false,
   connection: 'connecting' as Connection,
   loginReason: null as string | null,
   accessNotice: null as string | null,
@@ -262,7 +259,6 @@ export const useAppStore = create<AppState>()((set, get) => {
         resolvedCallIds: {},
         callRequestStatusById: {},
         voiceAgentPrefByChamber: loadAllVoiceAgentPrefs(),
-        showCompletedArchived: loadShowCompleted(c),
         ...(cached
           ? {
               chambers: cached.chambers,
@@ -356,7 +352,6 @@ export const useAppStore = create<AppState>()((set, get) => {
         hubLoadFailed: loadFailed,
         ...(loadFailed ? {} : { loginReason: null }),
         view: { name: 'projects' },
-        showCompletedArchived: loadAppShowCompleted(),
         bgRingPref: loadAndroidBgRingPref(),
       })
     },
@@ -394,23 +389,18 @@ export const useAppStore = create<AppState>()((set, get) => {
         identity?.voiceAgents !== undefined
           ? { ...state.voiceAgentsByHub, [hub.id]: identity.voiceAgents }
           : identityChanged
-            ? Object.fromEntries(
-                Object.entries(state.voiceAgentsByHub).filter(([id]) => id !== hub.id),
-              )
+            ? withoutKey(state.voiceAgentsByHub, hub.id)
             : state.voiceAgentsByHub
       const workerAgentsByHub =
         identity?.workerAgents !== undefined
           ? { ...state.workerAgentsByHub, [hub.id]: identity.workerAgents }
           : identityChanged
-            ? Object.fromEntries(
-                Object.entries(state.workerAgentsByHub).filter(([id]) => id !== hub.id),
-              )
+            ? withoutKey(state.workerAgentsByHub, hub.id)
             : state.workerAgentsByHub
       const versionByHub =
         identity?.version !== undefined
           ? { ...state.versionByHub, [hub.id]: identity.version }
           : state.versionByHub
-      const onThisHub = (key: string) => splitChamberKey(key).hubId === hub.id
       const purgeVisitor = resolvedAccess === 'visitor'
       set({
         hubs,
@@ -427,19 +417,7 @@ export const useAppStore = create<AppState>()((set, get) => {
         },
         selfNameByHub: { ...state.selfNameByHub, [hub.id]: hub.name },
         versionByHub,
-        ...(purgeVisitor
-          ? {
-              messagesByChamber: withoutHub(state.messagesByChamber, hub.id),
-              lastReadByChamber: withoutHub(state.lastReadByChamber, hub.id),
-              outboxByChamber: withoutHub(state.outboxByChamber, hub.id),
-              loadedChambers: state.loadedChambers.filter((id) => !onThisHub(id)),
-              nextPageByChamber: withoutHub(state.nextPageByChamber, hub.id),
-              loadedOlderChambers: state.loadedOlderChambers.filter((id) => !onThisHub(id)),
-              verifiedHistoryIdsByChamber: withoutHub(state.verifiedHistoryIdsByChamber, hub.id),
-              liveMsgSeqByChamber: withoutHub(state.liveMsgSeqByChamber, hub.id),
-              unconfirmedSentSeqByChamber: withoutHub(state.unconfirmedSentSeqByChamber, hub.id),
-            }
-          : {}),
+        ...(purgeVisitor ? purgeHubMessages(state, hub.id) : {}),
         connectionByHub: {
           ...state.connectionByHub,
           [hub.id]: state.connectionByHub[hub.id] ?? 'connecting',
@@ -467,23 +445,8 @@ export const useAppStore = create<AppState>()((set, get) => {
       // The cache is keyed on the token, like every other per-account store —
       // so an alias of the same hub that stays still owns the shared record.
       if (!hubs.some((h) => h.token === hub.token)) clearCachedState({ token: hub.token })
-      const connectionByHub = { ...state.connectionByHub }
-      const roleByHub = { ...state.roleByHub }
-      const accessByHub = { ...state.accessByHub }
-      const capabilitiesByHub = { ...state.capabilitiesByHub }
-      const voiceAgentsByHub = { ...state.voiceAgentsByHub }
-      const workerAgentsByHub = { ...state.workerAgentsByHub }
-      const selfNameByHub = { ...state.selfNameByHub }
-      const versionByHub = { ...state.versionByHub }
-      delete connectionByHub[hubId]
-      delete roleByHub[hubId]
-      delete accessByHub[hubId]
-      delete capabilitiesByHub[hubId]
-      delete voiceAgentsByHub[hubId]
-      delete workerAgentsByHub[hubId]
       clearVoiceAgentPrefsForHub(hubId)
-      delete selfNameByHub[hubId]
-      delete versionByHub[hubId]
+      const connectionByHub = withoutKey(state.connectionByHub, hubId)
       const onThisHub = (key: string) => splitChamberKey(key).hubId === hubId
       const leavingConversation =
         state.view.name === 'conversation' && onThisHub(state.view.chamberId)
@@ -504,34 +467,22 @@ export const useAppStore = create<AppState>()((set, get) => {
         hubs,
         client: routerOver(hubs),
         chambers: state.chambers.filter((c) => hubIdOf(c) !== hubId),
-        messagesByChamber: withoutHub(state.messagesByChamber, hubId),
-        lastReadByChamber: withoutHub(state.lastReadByChamber, hubId),
-        outboxByChamber: withoutHub(state.outboxByChamber, hubId),
-        loadedChambers: state.loadedChambers.filter((id) => !onThisHub(id)),
-        nextPageByChamber: withoutHub(state.nextPageByChamber, hubId),
-        loadedOlderChambers: state.loadedOlderChambers.filter((id) => !onThisHub(id)),
-        hubEpochByHub: Object.fromEntries(
-          Object.entries(state.hubEpochByHub).filter(([id]) => id !== hubId),
-        ),
+        ...purgeHubMessages(state, hubId),
+        hubEpochByHub: withoutKey(state.hubEpochByHub, hubId),
         fetchedEpochByChamber: withoutHub(state.fetchedEpochByChamber, hubId),
-        sseReadyByHub: Object.fromEntries(
-          Object.entries(state.sseReadyByHub).filter(([id]) => id !== hubId),
-        ),
-        verifiedHistoryIdsByChamber: withoutHub(state.verifiedHistoryIdsByChamber, hubId),
-        liveMsgSeqByChamber: withoutHub(state.liveMsgSeqByChamber, hubId),
-        unconfirmedSentSeqByChamber: withoutHub(state.unconfirmedSentSeqByChamber, hubId),
+        sseReadyByHub: withoutKey(state.sseReadyByHub, hubId),
         liveCallSeqByKey: Object.fromEntries(
           Object.entries(state.liveCallSeqByKey).filter(([key]) => !key.startsWith(`${hubId}::`)),
         ),
-        roleByHub,
-        accessByHub,
+        roleByHub: withoutKey(state.roleByHub, hubId),
+        accessByHub: withoutKey(state.accessByHub, hubId),
         accessPendingHubs: state.accessPendingHubs.filter((id) => id !== hubId),
-        capabilitiesByHub,
-        voiceAgentsByHub,
-        workerAgentsByHub,
+        capabilitiesByHub: withoutKey(state.capabilitiesByHub, hubId),
+        voiceAgentsByHub: withoutKey(state.voiceAgentsByHub, hubId),
+        workerAgentsByHub: withoutKey(state.workerAgentsByHub, hubId),
         voiceAgentPrefByChamber: withoutHub(state.voiceAgentPrefByChamber, hubId),
-        selfNameByHub,
-        versionByHub,
+        selfNameByHub: withoutKey(state.selfNameByHub, hubId),
+        versionByHub: withoutKey(state.versionByHub, hubId),
         connectionByHub,
         connection: aggregateConnection(connectionByHub),
         authFailedHubs: state.authFailedHubs.filter((id) => id !== hubId),
@@ -562,7 +513,6 @@ export const useAppStore = create<AppState>()((set, get) => {
             : who.role === 'owner'
               ? 'owner'
               : state.accessByHub[hubId]
-        const onThisHub = (key: string) => splitChamberKey(key).hubId === hubId
         const purgeVisitor = nextAccess === 'visitor'
         purgedVisitor = purgeVisitor
         return {
@@ -595,19 +545,7 @@ export const useAppStore = create<AppState>()((set, get) => {
             who.version === undefined
               ? state.versionByHub
               : { ...state.versionByHub, [hubId]: who.version },
-          ...(purgeVisitor
-            ? {
-                messagesByChamber: withoutHub(state.messagesByChamber, hubId),
-                lastReadByChamber: withoutHub(state.lastReadByChamber, hubId),
-                outboxByChamber: withoutHub(state.outboxByChamber, hubId),
-                loadedChambers: state.loadedChambers.filter((id) => !onThisHub(id)),
-                nextPageByChamber: withoutHub(state.nextPageByChamber, hubId),
-                loadedOlderChambers: state.loadedOlderChambers.filter((id) => !onThisHub(id)),
-                verifiedHistoryIdsByChamber: withoutHub(state.verifiedHistoryIdsByChamber, hubId),
-                liveMsgSeqByChamber: withoutHub(state.liveMsgSeqByChamber, hubId),
-                unconfirmedSentSeqByChamber: withoutHub(state.unconfirmedSentSeqByChamber, hubId),
-              }
-            : {}),
+          ...(purgeVisitor ? purgeHubMessages(state, hubId) : {}),
         }
       })
       if (purgedVisitor) persist()
@@ -800,44 +738,31 @@ export const useAppStore = create<AppState>()((set, get) => {
         const nativeRingingCallKeys = { ...state.nativeRingingCallKeys }
         const liveCallSeqByKey = { ...state.liveCallSeqByKey }
         const nextLiveCallSeq = state.liveCallSeq + 1
-        if (targetHub !== undefined) {
-          const key = scopedCallKey(targetHub, requestId)
+        const nextStatus = statusFromClaimReason(opts?.reason)
+        const nextStatusMap = nextStatus ? { ...state.callRequestStatusById } : state.callRequestStatusById
+        const targets =
+          targetHub !== undefined
+            ? [{ hubId: targetHub, requestId, notify: true }]
+            : [
+                ...matching.map((m) => ({ hubId: callHubId(m), requestId: m.requestId, notify: true })),
+                { hubId: '', requestId, notify: matching.length === 0 },
+              ]
+        for (const t of targets) {
+          const key = scopedCallKey(t.hubId, t.requestId)
           targetMap[key] = now
           if (!isProvisional) delete provisional[key]
           delete nativeRingingCallKeys[key]
           liveCallSeqByKey[key] = nextLiveCallSeq
-          cancelAndroidCallNotification(requestId, targetHub)
-        } else {
-          for (const m of matching) {
-            const key = scopedCallKey(callHubId(m), m.requestId)
-            targetMap[key] = now
-            if (!isProvisional) delete provisional[key]
-            delete nativeRingingCallKeys[key]
-            liveCallSeqByKey[key] = nextLiveCallSeq
-            cancelAndroidCallNotification(m.requestId, callHubId(m))
-          }
-          const fallbackKey = scopedCallKey('', requestId)
-          targetMap[fallbackKey] = now
-          if (!isProvisional) delete provisional[fallbackKey]
-          delete nativeRingingCallKeys[fallbackKey]
-          liveCallSeqByKey[fallbackKey] = nextLiveCallSeq
-          if (matching.length === 0) {
-            cancelAndroidCallNotification(requestId)
+          if (nextStatus) nextStatusMap[key] = nextStatus
+          if (t.notify) {
+            if (t.hubId !== '' || targetHub !== undefined) {
+              cancelAndroidCallNotification(t.requestId, t.hubId)
+            } else {
+              cancelAndroidCallNotification(t.requestId)
+            }
           }
         }
         closeSwCallNotifications(requestId)
-        const nextStatus = statusFromClaimReason(opts?.reason)
-        const nextStatusMap = nextStatus ? { ...state.callRequestStatusById } : state.callRequestStatusById
-        if (nextStatus) {
-          if (targetHub !== undefined) {
-            nextStatusMap[scopedCallKey(targetHub, requestId)] = nextStatus
-          } else {
-            for (const m of matching) {
-              nextStatusMap[scopedCallKey(callHubId(m), m.requestId)] = nextStatus
-            }
-            nextStatusMap[scopedCallKey('', requestId)] = nextStatus
-          }
-        }
         const messagesByChamber = nextStatus
           ? patchCallRequestStatus(state.messagesByChamber, requestId, nextStatus, opts?.chamberId)
           : state.messagesByChamber
@@ -1270,44 +1195,23 @@ export const useAppStore = create<AppState>()((set, get) => {
     // stays in the list, stays tappable, and fails again on every tap.
     pruneChamber: (chamberId, notice) => {
       let redirected = false
+      clearVoiceAgentPref(chamberId)
       set((state) => {
-        const messagesByChamber = { ...state.messagesByChamber }
-        const lastReadByChamber = { ...state.lastReadByChamber }
-        const outboxByChamber = { ...state.outboxByChamber }
-        const nextPageByChamber = { ...state.nextPageByChamber }
-        const fetchedEpochByChamber = { ...state.fetchedEpochByChamber }
-        const verifiedHistoryIdsByChamber = { ...state.verifiedHistoryIdsByChamber }
-        const liveMsgSeqByChamber = { ...state.liveMsgSeqByChamber }
-        const unconfirmedSentSeqByChamber = { ...state.unconfirmedSentSeqByChamber }
-        const voiceAgentPrefByChamber = { ...state.voiceAgentPrefByChamber }
-        delete messagesByChamber[chamberId]
-        delete lastReadByChamber[chamberId]
-        delete outboxByChamber[chamberId]
-        delete nextPageByChamber[chamberId]
-        delete fetchedEpochByChamber[chamberId]
-        delete verifiedHistoryIdsByChamber[chamberId]
-        delete liveMsgSeqByChamber[chamberId]
-        delete unconfirmedSentSeqByChamber[chamberId]
-        delete voiceAgentPrefByChamber[chamberId]
-        clearVoiceAgentPref(chamberId)
         redirected = state.view.name === 'conversation' && state.view.chamberId === chamberId
         return {
           chambers: state.chambers.filter((c) => c.id !== chamberId),
-          messagesByChamber,
-          lastReadByChamber,
-          outboxByChamber,
+          messagesByChamber: withoutKey(state.messagesByChamber, chamberId),
+          lastReadByChamber: withoutKey(state.lastReadByChamber, chamberId),
+          outboxByChamber: withoutKey(state.outboxByChamber, chamberId),
           loadedChambers: state.loadedChambers.filter((id) => id !== chamberId),
-          fetchedEpochByChamber,
-          nextPageByChamber,
+          fetchedEpochByChamber: withoutKey(state.fetchedEpochByChamber, chamberId),
+          nextPageByChamber: withoutKey(state.nextPageByChamber, chamberId),
           loadedOlderChambers: state.loadedOlderChambers.filter((id) => id !== chamberId),
-          verifiedHistoryIdsByChamber,
-          liveMsgSeqByChamber,
-          unconfirmedSentSeqByChamber,
-          voiceAgentPrefByChamber,
-          view:
-            state.view.name === 'conversation' && state.view.chamberId === chamberId
-              ? { name: 'projects' as const }
-              : state.view,
+          verifiedHistoryIdsByChamber: withoutKey(state.verifiedHistoryIdsByChamber, chamberId),
+          liveMsgSeqByChamber: withoutKey(state.liveMsgSeqByChamber, chamberId),
+          unconfirmedSentSeqByChamber: withoutKey(state.unconfirmedSentSeqByChamber, chamberId),
+          voiceAgentPrefByChamber: withoutKey(state.voiceAgentPrefByChamber, chamberId),
+          view: redirected ? { name: 'projects' as const } : state.view,
           accessNotice: notice ?? state.accessNotice,
         }
       })
@@ -1316,24 +1220,6 @@ export const useAppStore = create<AppState>()((set, get) => {
     },
 
     setAccessNotice: (n) => set({ accessNotice: n }),
-
-    setShowCompletedArchived: (on) =>
-      set((state) => {
-        if (state.creds) {
-          try {
-            localStorage.setItem(showCompletedKey(state.creds), String(on))
-          } catch {
-            /* storage unavailable: the choice still applies for this session */
-          }
-        } else if (state.mode === 'app') {
-          try {
-            localStorage.setItem(APP_SHOW_COMPLETED_KEY, String(on))
-          } catch {
-            /* storage unavailable: the choice still applies for this session */
-          }
-        }
-        return { showCompletedArchived: on }
-      }),
 
     setConnection: (c) => get().setConnectionForHub('', c),
 
@@ -1357,19 +1243,7 @@ export const useAppStore = create<AppState>()((set, get) => {
       set((state) => ({
         hubAccess: access,
         hubAccessPending: false,
-        ...(access === 'visitor'
-          ? {
-              messagesByChamber: {},
-              lastReadByChamber: {},
-              outboxByChamber: {},
-              loadedChambers: [],
-              nextPageByChamber: {},
-              loadedOlderChambers: [],
-              verifiedHistoryIdsByChamber: {},
-              liveMsgSeqByChamber: {},
-              unconfirmedSentSeqByChamber: {},
-            }
-          : {}),
+        ...(access === 'visitor' ? purgeHubMessages(state, '') : {}),
       }))
       if (access === 'visitor') persist()
     },
@@ -1634,5 +1508,5 @@ export function resetAppStore(): void {
     /* storage unavailable */
   }
   clearAllVoiceAgentPrefs()
-  useAppStore.setState({ ...initialData, showCompletedArchived: false })
+  useAppStore.setState({ ...initialData })
 }

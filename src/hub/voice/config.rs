@@ -194,6 +194,105 @@ pub struct VoiceAgentConfig {
     pub qwen: Option<QwenAgentOverrides>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoiceProviderKind {
+    Doubao,
+    Qwen,
+}
+
+impl VoiceProviderKind {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "doubao" | "doubao-seed-realtime" => Some(Self::Doubao),
+            "qwen" | "qwen-omni-realtime" | "qwen-realtime" | "dashscope" => Some(Self::Qwen),
+            _ => None,
+        }
+    }
+}
+
+impl DoubaoAgentOverrides {
+    fn apply_to(
+        ov: Option<&Self>,
+        base: DoubaoVoiceConfig,
+        agent: &VoiceAgentConfig,
+    ) -> DoubaoVoiceConfig {
+        DoubaoVoiceConfig {
+            api_key: agent
+                .api_key
+                .clone()
+                .or_else(|| ov.and_then(|o| o.api_key.clone()))
+                .unwrap_or(base.api_key),
+            ws_url: agent
+                .ws_url
+                .clone()
+                .or_else(|| ov.and_then(|o| o.ws_url.clone()))
+                .unwrap_or(base.ws_url),
+            model: agent
+                .model
+                .clone()
+                .or_else(|| ov.and_then(|o| o.model.clone()))
+                .unwrap_or(base.model),
+            voice: agent
+                .voice
+                .clone()
+                .or_else(|| ov.and_then(|o| o.voice.clone()))
+                .unwrap_or(base.voice),
+            speed: ov.and_then(|o| o.speed).unwrap_or(base.speed),
+            loudness: ov.and_then(|o| o.loudness).unwrap_or(base.loudness),
+            enable_websearch: ov
+                .and_then(|o| o.enable_websearch)
+                .unwrap_or(base.enable_websearch),
+            volc_websearch_type: ov
+                .and_then(|o| o.volc_websearch_type.clone())
+                .or(base.volc_websearch_type),
+            volc_websearch_api_key: ov
+                .and_then(|o| o.volc_websearch_api_key.clone())
+                .or(base.volc_websearch_api_key),
+        }
+    }
+}
+
+impl QwenAgentOverrides {
+    fn apply_to(
+        ov: Option<&Self>,
+        base: QwenVoiceConfig,
+        agent: &VoiceAgentConfig,
+    ) -> QwenVoiceConfig {
+        QwenVoiceConfig {
+            api_key: agent
+                .api_key
+                .clone()
+                .or_else(|| ov.and_then(|o| o.api_key.clone()))
+                .unwrap_or(base.api_key),
+            ws_url: agent
+                .ws_url
+                .clone()
+                .or_else(|| ov.and_then(|o| o.ws_url.clone()))
+                .unwrap_or(base.ws_url),
+            model: agent
+                .model
+                .clone()
+                .or_else(|| ov.and_then(|o| o.model.clone()))
+                .unwrap_or(base.model),
+            voice: agent
+                .voice
+                .clone()
+                .or_else(|| ov.and_then(|o| o.voice.clone()))
+                .unwrap_or(base.voice),
+            transcription_model: ov
+                .and_then(|o| o.transcription_model.clone())
+                .unwrap_or(base.transcription_model),
+            vad_type: ov.and_then(|o| o.vad_type.clone()).unwrap_or(base.vad_type),
+            vad_threshold: ov
+                .and_then(|o| o.vad_threshold.clone())
+                .unwrap_or(base.vad_threshold),
+            silence_duration_ms: ov
+                .and_then(|o| o.silence_duration_ms)
+                .unwrap_or(base.silence_duration_ms),
+        }
+    }
+}
+
 pub(super) enum ActiveProvider<'a> {
     Doubao(&'a DoubaoVoiceConfig),
     Qwen(&'a QwenVoiceConfig),
@@ -242,20 +341,20 @@ impl VoiceConfig {
 
     /// Use the same aliases and credential checks for discovery and dialing.
     pub(super) fn active_provider(&self) -> Result<ActiveProvider<'_>> {
-        match self.provider.trim().to_ascii_lowercase().as_str() {
-            "doubao" | "doubao-seed-realtime" => self
+        match VoiceProviderKind::parse(&self.provider) {
+            Some(VoiceProviderKind::Doubao) => self
                 .doubao
                 .as_ref()
                 .filter(|cfg| !cfg.api_key.trim().is_empty())
                 .map(ActiveProvider::Doubao)
                 .ok_or_else(|| anyhow::anyhow!("missing [doubao].api_key in cryohub-voice.toml")),
-            "qwen" | "qwen-omni-realtime" | "qwen-realtime" | "dashscope" => self
+            Some(VoiceProviderKind::Qwen) => self
                 .qwen
                 .as_ref()
                 .filter(|cfg| !cfg.api_key.trim().is_empty())
                 .map(ActiveProvider::Qwen)
                 .ok_or_else(|| anyhow::anyhow!("missing [qwen].api_key in cryohub-voice.toml")),
-            _ => anyhow::bail!("unsupported voice provider in cryohub-voice.toml"),
+            None => anyhow::bail!("unsupported voice provider in cryohub-voice.toml"),
         }
     }
 
@@ -324,58 +423,13 @@ impl VoiceConfig {
                 }
             }
 
-            let (provider_name, provider_cfg) = match agent
-                .provider
-                .trim()
-                .to_ascii_lowercase()
-                .as_str()
-            {
-                "doubao" | "doubao-seed-realtime" => {
-                    let mut merged = self
+            let (provider_name, provider_cfg) = match VoiceProviderKind::parse(&agent.provider) {
+                Some(VoiceProviderKind::Doubao) => {
+                    let base = self
                         .doubao
                         .clone()
                         .unwrap_or_else(|| DoubaoVoiceConfig::with_api_key(String::new()));
-                    if let Some(ref ov) = agent.doubao {
-                        if let Some(ref v) = ov.api_key {
-                            merged.api_key = v.clone();
-                        }
-                        if let Some(ref v) = ov.ws_url {
-                            merged.ws_url = v.clone();
-                        }
-                        if let Some(ref v) = ov.model {
-                            merged.model = v.clone();
-                        }
-                        if let Some(ref v) = ov.voice {
-                            merged.voice = v.clone();
-                        }
-                        if let Some(v) = ov.speed {
-                            merged.speed = v;
-                        }
-                        if let Some(v) = ov.loudness {
-                            merged.loudness = v;
-                        }
-                        if let Some(v) = ov.enable_websearch {
-                            merged.enable_websearch = v;
-                        }
-                        if let Some(ref v) = ov.volc_websearch_type {
-                            merged.volc_websearch_type = Some(v.clone());
-                        }
-                        if let Some(ref v) = ov.volc_websearch_api_key {
-                            merged.volc_websearch_api_key = Some(v.clone());
-                        }
-                    }
-                    if let Some(ref v) = agent.api_key {
-                        merged.api_key = v.clone();
-                    }
-                    if let Some(ref v) = agent.ws_url {
-                        merged.ws_url = v.clone();
-                    }
-                    if let Some(ref v) = agent.model {
-                        merged.model = v.clone();
-                    }
-                    if let Some(ref v) = agent.voice {
-                        merged.voice = v.clone();
-                    }
+                    let merged = DoubaoAgentOverrides::apply_to(agent.doubao.as_ref(), base, agent);
                     if merged.api_key.trim().is_empty() {
                         anyhow::bail!(
                             "missing api_key for [[agents]] entry at index {index} in cryohub-voice.toml"
@@ -386,49 +440,12 @@ impl VoiceConfig {
                         ResolvedProviderConfig::Doubao(merged),
                     )
                 }
-                "qwen" | "qwen-omni-realtime" | "qwen-realtime" | "dashscope" => {
-                    let mut merged = self
+                Some(VoiceProviderKind::Qwen) => {
+                    let base = self
                         .qwen
                         .clone()
                         .unwrap_or_else(|| QwenVoiceConfig::with_api_key(String::new()));
-                    if let Some(ref ov) = agent.qwen {
-                        if let Some(ref v) = ov.api_key {
-                            merged.api_key = v.clone();
-                        }
-                        if let Some(ref v) = ov.ws_url {
-                            merged.ws_url = v.clone();
-                        }
-                        if let Some(ref v) = ov.model {
-                            merged.model = v.clone();
-                        }
-                        if let Some(ref v) = ov.voice {
-                            merged.voice = v.clone();
-                        }
-                        if let Some(ref v) = ov.transcription_model {
-                            merged.transcription_model = v.clone();
-                        }
-                        if let Some(ref v) = ov.vad_type {
-                            merged.vad_type = v.clone();
-                        }
-                        if let Some(ref v) = ov.vad_threshold {
-                            merged.vad_threshold = v.clone();
-                        }
-                        if let Some(v) = ov.silence_duration_ms {
-                            merged.silence_duration_ms = v;
-                        }
-                    }
-                    if let Some(ref v) = agent.api_key {
-                        merged.api_key = v.clone();
-                    }
-                    if let Some(ref v) = agent.ws_url {
-                        merged.ws_url = v.clone();
-                    }
-                    if let Some(ref v) = agent.model {
-                        merged.model = v.clone();
-                    }
-                    if let Some(ref v) = agent.voice {
-                        merged.voice = v.clone();
-                    }
+                    let merged = QwenAgentOverrides::apply_to(agent.qwen.as_ref(), base, agent);
                     if merged.api_key.trim().is_empty() {
                         anyhow::bail!(
                             "missing api_key for [[agents]] entry at index {index} in cryohub-voice.toml"
@@ -439,7 +456,7 @@ impl VoiceConfig {
                     })?;
                     ("qwen-omni-realtime", ResolvedProviderConfig::Qwen(merged))
                 }
-                _ => {
+                None => {
                     anyhow::bail!(
                         "unsupported provider for [[agents]] entry at index {index} in cryohub-voice.toml"
                     );
@@ -548,34 +565,30 @@ pub struct QwenVoiceConfig {
     pub silence_duration_ms: u64,
 }
 
-fn read_threshold<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Threshold {
-        Number(f64),
-        Text(String),
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Threshold {
+    Number(f64),
+    Text(String),
+}
+
+impl Threshold {
+    fn into_string(self) -> String {
+        match self {
+            Self::Number(n) => n.to_string(),
+            Self::Text(s) => s,
+        }
     }
-    Ok(match Threshold::deserialize(deserializer)? {
-        Threshold::Number(n) => n.to_string(),
-        Threshold::Text(s) => s,
-    })
+}
+
+fn read_threshold<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(Threshold::deserialize(deserializer)?.into_string())
 }
 
 fn read_opt_threshold<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum OptThreshold {
-        Number(f64),
-        Text(String),
-    }
-    Ok(
-        Option::<OptThreshold>::deserialize(deserializer)?.map(|v| match v {
-            OptThreshold::Number(n) => n.to_string(),
-            OptThreshold::Text(s) => s,
-        }),
-    )
+    Ok(Option::<Threshold>::deserialize(deserializer)?.map(Threshold::into_string))
 }
 
 fn validate_agent_id(raw: &str, index: usize) -> Result<String> {

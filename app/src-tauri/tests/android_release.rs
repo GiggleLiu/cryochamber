@@ -4,6 +4,10 @@ const MAIN_ACTIVITY: &str =
     include_str!("../gen/android/app/src/main/java/com/cryochamber/console/MainActivity.kt");
 const SHELL_PLUGIN: &str =
     include_str!("../gen/android/app/src/main/java/com/cryochamber/console/ShellPlugin.kt");
+const CALL_MONITOR_SERVICE: &str =
+    include_str!("../gen/android/app/src/main/java/com/cryochamber/console/CallMonitorService.kt");
+const SHARED_INBOUND_QUEUE: &str =
+    include_str!("../gen/android/app/src/main/java/com/cryochamber/console/SharedInboundQueue.kt");
 const CALL_AUDIO_ROUTER: &str =
     include_str!("../gen/android/app/src/main/java/com/cryochamber/console/CallAudioRouter.kt");
 const APP_LIB: &str = include_str!("../src/lib.rs");
@@ -94,4 +98,37 @@ fn native_shell_supports_audio_output_routing() {
     assert!(CALL_AUDIO_ROUTER.contains("clearCommunicationDevice"));
     assert!(CALL_AUDIO_ROUTER.contains("isSpeakerphoneOn"));
     assert!(CALL_AUDIO_ROUTER.contains("startBluetoothSco"));
+}
+
+#[test]
+fn android_supports_share_in_and_callstyle_foreground_hidden_monitor() {
+    assert!(MANIFEST.contains("android.intent.action.SEND_MULTIPLE"));
+    assert!(MANIFEST.contains("android:mimeType=\"*/*\""));
+    assert!(MANIFEST.contains("android:scheme=\"content\" android:mimeType=\"*/*\""));
+
+    assert!(APP_LIB.contains("shell::drain_pending_shared_items"));
+    assert!(APP_LIB.contains("shell::take_shared_file"));
+    assert!(APP_LIB.contains("shell::discard_shared_batch"));
+    assert!(SHELL_PLUGIN.contains("fun drainPendingSharedItems("));
+    assert!(SHELL_PLUGIN.contains("fun takeSharedFile("));
+    assert!(SHELL_PLUGIN.contains("fun discardSharedBatch("));
+    assert!(MAIN_ACTIVITY.contains("SharedInboundQueue.maybeCaptureIntent"));
+    assert!(MAIN_ACTIVITY.contains("cryo:shared-items-pending"));
+    assert!(SHARED_INBOUND_QUEUE.contains("uri.scheme?.lowercase() != \"content\""));
+    assert!(SHARED_INBOUND_QUEUE.contains(".fileprovider"));
+    assert!(SHARED_INBOUND_QUEUE.contains("Os.readlink"));
+    assert!(SHARED_INBOUND_QUEUE.contains("25 * 1024 * 1024"));
+
+    assert!(CALL_MONITOR_SERVICE.contains("MONITOR_CHANNEL_ID = \"cryo_bg_monitor_v3\""));
+    assert!(CALL_MONITOR_SERVICE.contains("NotificationManager.IMPORTANCE_MIN"));
+    assert!(CALL_MONITOR_SERVICE.contains("FOREGROUND_SERVICE_DEFERRED"));
+    assert!(
+        CALL_MONITOR_SERVICE.contains("!isTest && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S")
+    );
+    assert!(CALL_MONITOR_SERVICE.contains("CallStyle.forIncomingCall"));
+    assert!(CALL_MONITOR_SERVICE.contains("fun onAppForegrounded("));
+    assert!(CALL_MONITOR_SERVICE.contains("fun onAppBackgrounded("));
+    assert!(SHELL_PLUGIN.contains("EXTRA_EXCLUDE_COMPONENTS"));
+    assert!(MAIN_ACTIVITY.contains("CallMonitorService.onAppForegrounded(applicationContext)"));
+    assert!(MAIN_ACTIVITY.contains("CallMonitorService.onAppBackgrounded(applicationContext)"));
 }

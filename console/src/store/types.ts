@@ -12,12 +12,6 @@ import type {
 } from '../api/types'
 import type { HubAccount, HubsBackend } from './hubs'
 
-/** Per account: whether the projects list shows the completed and archived
- * folds. A name is reusable and a token is not, so the preference is keyed on
- * the token like every other per-account store. */
-export const SHOW_COMPLETED_PREFIX = 'agent-console.show-archived.'
-export const APP_SHOW_COMPLETED_KEY = 'agent-console.app.show-archived'
-
 /** The fields a status refresh is allowed to carry: liveness only. Name and
  * ordering belong to the index read, not to a status event. */
 export const LIVENESS_FIELDS = [
@@ -195,7 +189,6 @@ export interface AppState {
   callRequestStatusById: Record<string, 'claimed' | 'completed' | 'declined' | 'missed'>
   /** Version of the hub serving this console; null until whoami answers. */
   hubVersion: string | null
-  showCompletedArchived: boolean
   connection: Connection
   /** Why the sign-in screen is what the window shows: browser mode's
    * auth-forced logout, or app mode's unreadable hub store. Cleared on the next
@@ -294,7 +287,6 @@ export interface AppState {
    *  projects list with a notice. */
   pruneChamber(chamberId: string, notice?: string): void
   setAccessNotice(n: string | null): void
-  setShowCompletedArchived(on: boolean): void
   setConnection(c: Connection): void
   setHubRole(role: HubRole | null): void
   setHubAccess(access: AccessLevel | null): void

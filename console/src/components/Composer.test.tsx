@@ -457,4 +457,38 @@ describe('custom textMode (visitor private feedback)', () => {
     rerender(<Composer chamberId="cham-b" textMode={mode} />)
     expect(screen.getByLabelText('Leave feedback for the owner')).toHaveValue('')
   })
+
+  test('pendingFiles stages shared files once per id and surfaces skipped-file warnings', async () => {
+    const client = fakeClient({
+      uploadFile: vi.fn(async (file: File) => `/api/chambers/cham-a/files/${file.name}`),
+    })
+    useAppStore.setState({ client })
+    const sharedFile = new File(['hello'], 'shared.pdf', { type: 'application/pdf' })
+    const { rerender } = render(
+      <Composer
+        chamberId="cham-a"
+        pendingFiles={{
+          id: 1,
+          files: [sharedFile],
+          notice: { key: 'share.oversizedSkipped', vars: { names: 'big.mov' } },
+        }}
+      />,
+    )
+    await waitFor(() => expect(client.uploadFile).toHaveBeenCalledTimes(1))
+    expect(screen.getByText('shared.pdf')).toBeInTheDocument()
+    expect(screen.getByRole('alert')).toHaveTextContent('big.mov')
+
+    // Re-rendering with the same id must not duplicate the attachment.
+    rerender(
+      <Composer
+        chamberId="cham-a"
+        pendingFiles={{
+          id: 1,
+          files: [sharedFile],
+          notice: { key: 'share.oversizedSkipped', vars: { names: 'big.mov' } },
+        }}
+      />,
+    )
+    expect(client.uploadFile).toHaveBeenCalledTimes(1)
+  })
 })

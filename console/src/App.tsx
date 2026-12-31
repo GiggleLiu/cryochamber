@@ -1,37 +1,25 @@
-import { useEffect, useRef, useState } from 'react'
-import { useAppStore } from './store/appStore'
-import { loadCredentials, saveCredentials } from './store/auth'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { hubIdOf, useAppStore } from './store/appStore'
+import { loadCredentials } from './store/auth'
 import { purgeLegacyStorage } from './store/cache'
 import { useEventLoop } from './hooks/useEventLoop'
+import { useWhoamiSync } from './hooks/useWhoamiSync'
+import { useNativeCallBridge } from './hooks/useNativeCallBridge'
+import { useAndroidShareTarget } from './hooks/useAndroidShareTarget'
 import {
   applyHubWhoami,
   INVALID_INVITE_REASON,
   MALFORMED_INVITE_REASON,
+  roleLabelKey,
 } from './lib/hubSignIn'
 import { downloadUpload, filenameFromHref, HUB_FILES_RE } from './lib/download'
-import { isUnauthorized, type AccessLevel } from './api/types'
+import { isUnauthorized } from './api/types'
 import { HubClient, type WhoAmI } from './api/hubClient'
-import { HubRouter } from './api/hubRouter'
-import { isAndroidTauri, isTauri, supportsNativeBgRing } from './lib/env'
-import {
-  appRuntime,
-  bootApp,
-  isHubIdentityProbeInFlight,
-  isHubIdentitySynced,
-  parseInviteLink,
-  refreshAppHubIdentity,
-} from './lib/appBoot'
-import {
-  ackAndroidCallAction,
-  cancelAndroidCallNotification,
-  drainPendingAndroidCallActions,
-  syncAndroidBackgroundMonitor,
-} from './lib/androidBgRing'
-import { reconcileWebPush } from './lib/webPush'
+import { isTauri } from './lib/env'
+import { appRuntime, bootApp, parseInviteLink } from './lib/appBoot'
 import { dispatchBack } from './lib/backStack'
-import { chamberKey } from './lib/hubKeys'
+import { initial, tileColor } from './lib/format'
 import { tauriInvoke, tauriListen } from './lib/tauri'
-import { toIncomingCall } from './api/hubClient'
 import { AddHubView } from './views/AddHubView'
 import { LoginView } from './views/LoginView'
 import { ProjectsView } from './views/ProjectsView'
@@ -45,8 +33,6 @@ import { Sheet } from './components/Sheet'
 import { Logo } from './components/Icon'
 import { preloadMarkdown } from './components/MessageBody'
 import { hashForView, viewFromHash } from './lib/hashRoute'
-import { parseVoiceAgents } from './lib/voiceAgent'
-import { parseWorkerAgents } from './api/agents'
 import { renderUiMessage, translateKnownNotice, useI18n, type UiMessage } from './lib/i18n'
 
 /** Returned by takeInviteToken for a `#invite=` fragment whose value is not a
@@ -73,17 +59,11 @@ export default function App() {
   const client = useAppStore((s) => s.client)
   const mode = useAppStore((s) => s.mode)
   const hubs = useAppStore((s) => s.hubs)
-  const roleByHub = useAppStore((s) => s.roleByHub)
-  const connectionByHub = useAppStore((s) => s.connectionByHub)
-  const authFailedHubs = useAppStore((s) => s.authFailedHubs)
-  const pinFailedHubs = useAppStore((s) => s.pinFailedHubs)
-  const bgRingPref = useAppStore((s) => s.bgRingPref)
   const view = useAppStore((s) => s.view)
   const connection = useAppStore((s) => s.connection)
   const settingsOpen = useAppStore((s) => s.settingsOpen)
   const hubRole = useAppStore((s) => s.hubRole)
   const hubAccess = useAppStore((s) => s.hubAccess)
-  const hubAccessPending = useAppStore((s) => s.hubAccessPending)
   const chambers = useAppStore((s) => s.chambers)
   const chambersLoaded = useAppStore((s) => s.chambersLoaded)
   const accessNotice = useAppStore((s) => s.accessNotice)
@@ -97,19 +77,11 @@ export default function App() {
     id: number
     value: string | typeof MALFORMED_INVITE
   } | null>(() => {
-    const initial = takeInviteToken()
-    return initial ? { id: 1, value: initial } : null
+    const initialInvite = takeInviteToken()
+    return initialInvite ? { id: 1, value: initialInvite } : null
   })
   const inviteSeqRef = useRef(1)
   const switchProbeSeqRef = useRef(0)
-  const whoamiSyncRef = useRef({
-    bootedClient: null as HubClient | null,
-    seq: 0,
-    sawOffline: new Set<string>(),
-    failed: new Set<string>(),
-    lastEpoch: new Map<string, number>(),
-    inflight: new Map<string, number>(),
-  })
   const [pendingSwitch, setPendingSwitch] = useState<{ token: string; who: WhoAmI } | null>(null)
   const [downloadNote, setDownloadNote] = useState<UiMessage | null>(null)
   const [openedLink, setOpenedLink] = useState<string | null>(null)
@@ -117,11 +89,18 @@ export default function App() {
   const explicitConversationRoute = useRef(viewFromHash()?.name === 'conversation')
   const chamberCount = chambers.length
   const inviteToken = inviteEvent?.value ?? null
+  const isAuthenticated = mode === 'app' ? hubs.length > 0 : Boolean(creds)
 
-  // The app boots from its own remembered hubs, all of them at once. The three
-  // effects that follow are browser mode's single-hub session — a stored
-  // credential, an invite fragment, one session-wide identity — and none of
-  // them has a meaning when there are N hubs, so the app skips them.
+  const reportNotice = useCallback((msg: UiMessage) => setDownloadNote(msg), [])
+
+  useWhoamiSync()
+  useNativeCallBridge(isAuthenticated)
+  const share = useAndroidShareTarget({
+    isAuthenticated,
+    chambersLoaded,
+    onNotice: reportNotice,
+  })
+
   useEffect(() => {
     if (!isTauri()) return
     void bootApp(appRuntime())
@@ -156,9 +135,6 @@ export default function App() {
 
   useEffect(() => {
     if (isTauri()) return
-    // Before anything reads storage: the pre-cutover build's id maps and
-    // message cache are keyed on numbers this build has no use for, and a
-    // stale cache under a live key would be read as this build's own.
     purgeLegacyStorage()
     if (!useAppStore.getState().creds) {
       const saved = loadCredentials()
@@ -166,201 +142,53 @@ export default function App() {
     }
   }, [])
 
-  // Opening an invite link is the whole onboarding flow: when signed out, the
-  // token in the fragment is exchanged for a session on the spot. When ALREADY
-  // signed in with a different token (fresh tab or pasted `#invite=` hash),
-  // probe the incoming token without touching the active session and ask the
-  // user before switching so an existing session is never silently overwritten.
+  // Exchange `#invite=` tokens on sign-out, or probe safely and prompt before
+  // switching when already signed in under a different token.
   useEffect(() => {
     if (isTauri() || !inviteEvent) return
     const exchangeSeq = ++switchProbeSeqRef.current
     const currentCreds = useAppStore.getState().creds
     const startingToken = currentCreds?.token ?? null
-    if (!currentCreds) {
-      if (inviteEvent.value === MALFORMED_INVITE) {
-        useAppStore.getState().logout(MALFORMED_INVITE_REASON)
-        return
-      }
-      const incomingToken = inviteEvent.value
-      void new HubClient({ token: incomingToken })
-        .whoami()
-        .then((who) => {
-          if (switchProbeSeqRef.current !== exchangeSeq) return
-          if ((useAppStore.getState().creds?.token ?? null) !== startingToken) return
-          applyHubWhoami(incomingToken, who)
-        })
-        .catch(() => {
-          if (switchProbeSeqRef.current !== exchangeSeq) return
-          if ((useAppStore.getState().creds?.token ?? null) !== startingToken) return
-          useAppStore.getState().logout(INVALID_INVITE_REASON)
-        })
-      return
-    }
+    const stillCurrent = () =>
+      switchProbeSeqRef.current === exchangeSeq &&
+      (useAppStore.getState().creds?.token ?? null) === startingToken
+
     if (inviteEvent.value === MALFORMED_INVITE) {
-      setPendingSwitch(null)
-      setDownloadNote({ key: 'notice.malformedInvite' })
+      if (!currentCreds) {
+        useAppStore.getState().logout(MALFORMED_INVITE_REASON)
+      } else {
+        setPendingSwitch(null)
+        setDownloadNote({ key: 'notice.malformedInvite' })
+      }
       return
     }
-    if (inviteEvent.value === currentCreds.token) {
+    if (currentCreds && inviteEvent.value === currentCreds.token) {
       setPendingSwitch(null)
       return
     }
     const incomingToken = inviteEvent.value
-    // Probe with a bare HubClient (no `onAuthFailure` hook) so a revoked
-    // incoming link never signs out the active session.
     void new HubClient({ token: incomingToken })
       .whoami()
       .then((who) => {
-        if (switchProbeSeqRef.current !== exchangeSeq) return
-        if ((useAppStore.getState().creds?.token ?? null) !== startingToken) return
-        if (useAppStore.getState().creds?.token === incomingToken) return
-        setPendingSwitch({ token: incomingToken, who })
+        if (!stillCurrent()) return
+        if (!currentCreds) {
+          applyHubWhoami(incomingToken, who)
+        } else if (useAppStore.getState().creds?.token !== incomingToken) {
+          setPendingSwitch({ token: incomingToken, who })
+        }
       })
       .catch(() => {
-        if (switchProbeSeqRef.current !== exchangeSeq) return
-        if ((useAppStore.getState().creds?.token ?? null) !== startingToken) return
-        setDownloadNote({ key: 'notice.invalidInvite' })
+        if (!stillCurrent()) return
+        if (!currentCreds) useAppStore.getState().logout(INVALID_INVITE_REASON)
+        else setDownloadNote({ key: 'notice.invalidInvite' })
       })
   }, [inviteEvent])
-
-  function applyBrowserWhoami(who: WhoAmI) {
-    const s = useAppStore.getState()
-    const access = who.access ?? (who.role === 'owner' ? 'owner' : 'collaborator')
-    s.setHubRole(who.role)
-    s.setHubAccess(access)
-    s.setHubCapabilities(who.capabilities ?? {})
-    s.setVoiceAgents(parseVoiceAgents(who.voice_agents))
-    s.setWorkerAgents(parseWorkerAgents(who.worker_agents))
-    s.setHubVersion(who.hub_version ?? null)
-    if (!s.creds) return
-    if (s.creds.role === who.role && (!who.name || s.creds.name === who.name)) {
-      return
-    }
-    const next = { ...s.creds, role: who.role, name: who.name ?? s.creds.name }
-    saveCredentials(next)
-    useAppStore.setState({ creds: next, selfName: next.name })
-  }
-
-  // Unified `/api/whoami` sync for both browser mode (`''`) and app mode (`hubs`):
-  // refreshes identity, access tier, capabilities, and agent catalogs on boot
-  // (browser mode), on failed-boot-to-live recovery, and after any offline gap.
-  useEffect(() => {
-    const sync = whoamiSyncRef.current
-    const storeState = useAppStore.getState()
-
-    if (mode === 'app' && client instanceof HubRouter) {
-      const liveIds = new Set(hubs.map((h) => h.id))
-      for (const id of Array.from(sync.sawOffline)) {
-        if (!liveIds.has(id)) sync.sawOffline.delete(id)
-      }
-      for (const id of Array.from(sync.lastEpoch.keys())) {
-        if (!liveIds.has(id)) sync.lastEpoch.delete(id)
-      }
-      for (const hub of hubs) {
-        const conn = connectionByHub[hub.id]
-        if (conn === 'offline') {
-          sync.sawOffline.add(hub.id)
-          continue
-        }
-        if (
-          conn !== 'live' ||
-          authFailedHubs.includes(hub.id) ||
-          pinFailedHubs.includes(hub.id)
-        ) {
-          continue
-        }
-        const recovered = sync.sawOffline.delete(hub.id)
-        const epoch = storeState.hubEpochByHub[hub.id] ?? 0
-        if (
-          !recovered &&
-          (isHubIdentitySynced(hub) ||
-            isHubIdentityProbeInFlight(hub) ||
-            sync.lastEpoch.get(hub.id) === epoch)
-        ) {
-          continue
-        }
-        const hubClient = client.forHub(hub.id)
-        if (!hubClient) continue
-        sync.lastEpoch.set(hub.id, epoch)
-        void refreshAppHubIdentity(hub, hubClient)
-      }
-      return
-    }
-
-    if (isTauri() || !(client instanceof HubClient)) {
-      sync.bootedClient = null
-      sync.sawOffline.clear()
-      sync.failed.clear()
-      sync.lastEpoch.clear()
-      sync.inflight.clear()
-      return
-    }
-
-    const probeBrowser = (reqClient: HubClient, epoch: number | null) => {
-      const token = ++sync.seq
-      sync.inflight.set('', token)
-      if (epoch !== null) sync.lastEpoch.set('', epoch)
-      void reqClient
-        .whoami()
-        .then((who) => {
-          if (sync.inflight.get('') !== token || useAppStore.getState().client !== reqClient) {
-            return
-          }
-          sync.inflight.delete('')
-          sync.failed.delete('')
-          applyBrowserWhoami(who)
-        })
-        .catch(() => {
-          if (sync.inflight.get('') !== token || useAppStore.getState().client !== reqClient) {
-            return
-          }
-          sync.inflight.delete('')
-          sync.failed.add('')
-          const now = useAppStore.getState()
-          const curEpoch = now.hubEpochByHub[''] ?? 0
-          if (now.connection === 'live' && sync.lastEpoch.get('') !== curEpoch) {
-            probeBrowser(reqClient, curEpoch)
-          }
-        })
-    }
-
-    if (sync.bootedClient !== client) {
-      sync.bootedClient = client
-      sync.sawOffline.delete('')
-      sync.failed.delete('')
-      sync.lastEpoch.delete('')
-      probeBrowser(client, null)
-      return
-    }
-
-    if (connection === 'offline') {
-      sync.sawOffline.add('')
-      return
-    }
-    if (connection !== 'live') return
-    const recovered = sync.sawOffline.delete('')
-    const epoch = storeState.hubEpochByHub[''] ?? 0
-    if (!recovered && !hubAccessPending && !sync.failed.has('')) return
-    if (!recovered && (sync.inflight.has('') || sync.lastEpoch.get('') === epoch)) return
-    probeBrowser(client, epoch)
-  }, [
-    mode,
-    client,
-    hubs,
-    connection,
-    connectionByHub,
-    hubAccessPending,
-    authFailedHubs,
-    pinFailedHubs,
-  ])
 
   useEffect(() => {
     const onHash = () => {
       if (!isTauri()) {
         const incoming = takeInviteToken()
         if (incoming) {
-          // If already signed in, restore the active view's hash immediately so
-          // probing an invite never unmounts an open conversation or drops drafts.
           const store = useAppStore.getState()
           if (store.creds) {
             window.history.replaceState(null, '', window.location.pathname + hashForView(store.view))
@@ -380,10 +208,6 @@ export default function App() {
     }
   }, [])
 
-  // The hash proposes a view; the store owns it. Conversation routes wait for
-  // a completed chamber index so a cold deep link is not rejected against an
-  // empty pre-boot list. Once the index has loaded, Back and Forward keep
-  // working through reconnects from the last known scope.
   useEffect(() => {
     if (!creds) return
     const route = viewFromHash()
@@ -392,10 +216,7 @@ export default function App() {
       explicitConversationRoute.current = true
       if (!chambersLoaded) return
       if (chambers.some((c) => c.id === route.chamberId)) {
-        if (
-          store.view.name !== 'conversation' ||
-          store.view.chamberId !== route.chamberId
-        ) {
+        if (store.view.name !== 'conversation' || store.view.chamberId !== route.chamberId) {
           store.navigate(route)
         }
       } else {
@@ -410,12 +231,6 @@ export default function App() {
     }
   }, [creds, chambers, chambersLoaded, routeRevision])
 
-  // A guest's link is tied to one chamber, so landing them in a list of one is
-  // a step that says nothing. Once per app start, and only from the default
-  // view: a guest who taps Back to the list is meant to stay there, and a
-  // re-register after a reconnect must not yank them out of it. An invite that
-  // covers several chambers still gets the list, because then the list means
-  // something.
   const landed = useRef(false)
   useEffect(() => {
     if (landed.current || hubRole !== 'invite' || chamberCount !== 1) return
@@ -426,13 +241,7 @@ export default function App() {
     store.navigate({ name: 'conversation', chamberId: store.chambers[0].id }, { replace: true })
   }, [hubRole, chamberCount])
 
-  // Last line of defense against SPA-rebooting attachment clicks: whatever
-  // rendered the anchor (message body, a stale bundle, future views), a click
-  // on any chamber file link downloads in place instead of navigating. Bubble-phase
-  // on document, so component handlers (download/lightbox in MessageBody,
-  // which call preventDefault) always win first.
   useEffect(() => {
-    // App mode has no session-wide `creds`; its hubs are the sign-in.
     if (!client || (mode !== 'app' && !creds)) return
     const origin = window.location.origin
     const onClick = (e: MouseEvent) => {
@@ -444,10 +253,6 @@ export default function App() {
       if (!HUB_FILES_RE.test(href)) return
       e.preventDefault()
       const name = filenameFromHref(href)
-      // The chamber key names the hub the file lives on. Browser mode ignores
-      // it (one hub); in app mode a click outside a conversation cannot name
-      // one, and the router refuses rather than guessing — such links only
-      // ever render inside a conversation.
       downloadUpload(
         (u) => client.fetchBlobFor(view.name === 'conversation' ? view.chamberId : '', u),
         href,
@@ -460,9 +265,6 @@ export default function App() {
     return () => document.removeEventListener('click', onClick)
   }, [creds, client, mode, view])
 
-  // Android hardware / edge-swipe Back navigation: unwind overlays in LIFO
-  // order (Lightbox -> CallOverlay -> Sheet -> Conversation -> Projects) and
-  // only minimize the app when already on the root screen.
   useEffect(() => {
     if (!isTauri()) return
     const onAndroidBack = () => {
@@ -478,10 +280,6 @@ export default function App() {
     return () => window.removeEventListener('cryo:android-back', onAndroidBack)
   }, [])
 
-  // In the native Tauri shell, external http(s) links (Send feedback, message
-  // URLs, voice citation cards) must open in the OS browser instead of either
-  // being silently ignored (macOS target="_blank") or hijacking the WebView
-  // and killing live SSE/voice calls (Android).
   useEffect(() => {
     if (!isTauri()) return
     const origin = window.location.origin
@@ -502,7 +300,6 @@ export default function App() {
     return () => document.removeEventListener('click', onExternalClick)
   }, [])
 
-  // Auto-dismiss transient download / link / call policy notices so they never stick forever.
   useEffect(() => {
     if (!downloadNote) return
     const timer = setTimeout(() => setDownloadNote(null), 6000)
@@ -514,47 +311,16 @@ export default function App() {
     return () => clearTimeout(timer)
   }, [callNotice, setCallNotice])
 
-  // Keep native Android / macOS background call monitoring in sync whenever
-  // the user preference, hubs/roles, or auth/pin states change — including
-  // explicitly disabling monitoring when opted out or when hubs are removed.
-  useEffect(() => {
-    if (!supportsNativeBgRing() || mode !== 'app') return
-    const sync = () => {
-      const enabled = useAppStore.getState().bgRingPref
-      void syncAndroidBackgroundMonitor(enabled, hubs, roleByHub, {
-        authFailedHubs,
-        pinFailedHubs,
-      }).catch(() => {})
-    }
-    sync()
-    const onVis = () => {
-      if (document.visibilityState === 'visible') sync()
-    }
-    document.addEventListener('visibilitychange', onVis)
-    return () => document.removeEventListener('visibilitychange', onVis)
-  }, [mode, bgRingPref, hubs, roleByHub, authFailedHubs, pinFailedHubs])
-
-  // Reconcile browser Web Push subscription on owner startup (re-registers if
-  // VAPID key rotated or a prior subscribe failed).
-  useEffect(() => {
-    if (isTauri() || !creds || hubRole !== 'owner' || !(client instanceof HubClient)) return
-    void reconcileWebPush(client).catch(() => {})
-  }, [creds, hubRole, client])
-
-  // Bridge Service Worker notification clicks (browser/PWA) and native Android
-  // notification actions / background SSE call_ring events into the store.
-  const isAuthenticated = mode === 'app' ? hubs.length > 0 : Boolean(creds)
-
-  // Warm the markdown/KaTeX chunk during idle time right after sign-in so
-  // tapping a conversation renders directly in one pass without flashing
-  // plain-text fallbacks and re-parsing all 100 visible messages.
   useEffect(() => {
     if (!isAuthenticated) return
-    const ric = (window as unknown as {
-      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
-      cancelIdleCallback?: (id: number) => void
-    }).requestIdleCallback
-    const cic = (window as unknown as { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback
+    const ric = (
+      window as unknown as {
+        requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
+        cancelIdleCallback?: (id: number) => void
+      }
+    ).requestIdleCallback
+    const cic = (window as unknown as { cancelIdleCallback?: (id: number) => void })
+      .cancelIdleCallback
     if (typeof ric === 'function') {
       const id = ric(() => preloadMarkdown(), { timeout: 600 })
       return () => {
@@ -565,193 +331,8 @@ export default function App() {
     return () => clearTimeout(timer)
   }, [isAuthenticated])
 
-  useEffect(() => {
-    const handleCallAction = (payload: {
-      id?: string
-      action?: string
-      hubId?: string
-      chamberId?: string
-      requestId?: string
-    }): boolean => {
-      const store = useAppStore.getState()
-      // Never accept or execute notification actions while signed out.
-      const authed = store.mode === 'app' ? store.hubs.length > 0 : Boolean(store.creds)
-      if (!authed) return false
-
-      const hubId = payload.hubId ?? ''
-      const rawChamberId = payload.chamberId ?? ''
-      if (store.mode === 'app' && hubId && !store.hubs.some((h) => h.id === hubId)) {
-        // Stale action for a removed hub: discard cleanly.
-        return true
-      }
-      const scopedChamberId =
-        hubId && rawChamberId ? chamberKey(hubId, rawChamberId) : rawChamberId
-      const requestId = payload.requestId ?? ''
-      if (requestId) cancelAndroidCallNotification(requestId, hubId)
-
-      if (payload.action === 'decline') {
-        store.clearIncomingCall(requestId || undefined, {
-          hubId: store.mode === 'app' ? hubId : '',
-          chamberId: scopedChamberId || undefined,
-          reason: 'declined',
-        })
-        if (scopedChamberId && requestId) {
-          void store.client?.declineCallRequest?.(scopedChamberId, requestId).catch(() => {})
-        }
-        return true
-      }
-      if (payload.action === 'answer' && scopedChamberId) {
-        // Central single-active-call policy in `startCall` refuses hijacking
-        // an ongoing call and publishes `callNotice`.
-        const started = store.startCall(
-          scopedChamberId,
-          requestId ? { callRequestId: requestId, callback: false } : undefined,
-        )
-        if (started) {
-          store.navigate({ name: 'conversation', chamberId: scopedChamberId })
-        }
-        return true
-      }
-      if (scopedChamberId) {
-        store.navigate({ name: 'conversation', chamberId: scopedChamberId })
-      }
-      return true
-    }
-
-    const drainAndroidActions = () => {
-      if (!isAndroidTauri()) return
-      void drainPendingAndroidCallActions().then((actions) => {
-        for (const item of actions) {
-          if (handleCallAction(item)) {
-            ackAndroidCallAction(item.id)
-          }
-        }
-      })
-    }
-
-    const drainSwActions = () => {
-      if (isTauri()) return
-      try {
-        navigator.serviceWorker?.controller?.postMessage({ type: 'CRYO_DRAIN_PENDING_ACTIONS' })
-      } catch {
-        /* ignore */
-      }
-    }
-
-    if (isAuthenticated) {
-      drainAndroidActions()
-      drainSwActions()
-    }
-
-    const onSwMessage = (event: MessageEvent) => {
-      const data = event.data as {
-        type?: string
-        action?: string
-        chamberId?: string
-        requestId?: string
-      } | null
-      if (data?.type === 'CRYO_CALL_ACTION') {
-        handleCallAction(data)
-      } else if (data?.type === 'CRYO_PUSH_SUBSCRIPTION_CHANGED') {
-        const s = useAppStore.getState()
-        if (s.creds && s.hubRole === 'owner' && s.client instanceof HubClient) {
-          void reconcileWebPush(s.client).catch(() => {})
-        }
-      }
-    }
-    const onNativePending = () => {
-      drainAndroidActions()
-    }
-    const onNativeAction = (event: Event) => {
-      const detail = (event as CustomEvent<{
-        action?: string
-        hubId?: string
-        chamberId?: string
-        requestId?: string
-      }>).detail
-      if (detail) handleCallAction(detail)
-    }
-
-    navigator.serviceWorker?.addEventListener?.('message', onSwMessage)
-    window.addEventListener('cryo:call-action-pending', onNativePending)
-    window.addEventListener('cryo:call-action', onNativeAction)
-
-    let disposed = false
-    const unlisteners: Array<() => void> = []
-    if (supportsNativeBgRing()) {
-      try {
-        void tauriListen<Record<string, unknown>>('cryo-bg-call-ring', (ev) => {
-          const raw = ev.payload
-          const hubId = typeof raw.hub_id === 'string' ? raw.hub_id : ''
-          const store = useAppStore.getState()
-          if (hubId && !store.hubs.some((h) => h.id === hubId)) return
-          const call = toIncomingCall(raw)
-          if (call) {
-            if (raw.native_audio === true) {
-              store.setNativeRingPlaying(call.requestId, true, hubId)
-            }
-            store.setIncomingCall(
-              {
-                ...call,
-                chamberId: hubId ? chamberKey(hubId, call.chamberId) : call.chamberId,
-              },
-              { live: true },
-            )
-          }
-        })
-          .then((unlisten) => {
-            if (disposed) unlisten()
-            else unlisteners.push(unlisten)
-          })
-          .catch(() => {})
-        void tauriListen<{ request_id?: string }>('cryo-native-ring-stopped', (ev) => {
-          const reqId = ev.payload?.request_id ?? ''
-          useAppStore.getState().setNativeRingPlaying(reqId, false)
-        })
-          .then((unlisten) => {
-            if (disposed) unlisten()
-            else unlisteners.push(unlisten)
-          })
-          .catch(() => {})
-        void tauriListen<{ hub_id?: string; chamber_id?: string; request_id?: string; reason?: string }>(
-          'cryo-bg-call-claimed',
-          (ev) => {
-            const hubId = ev.payload?.hub_id ?? ''
-            const rawChamber = ev.payload?.chamber_id ?? ''
-            const chamberId = hubId && rawChamber ? chamberKey(hubId, rawChamber) : rawChamber
-            useAppStore.getState().clearIncomingCall(ev.payload?.request_id, {
-              hubId,
-              chamberId: chamberId || undefined,
-              reason: ev.payload?.reason,
-            })
-          },
-        )
-          .then((unlisten) => {
-            if (disposed) unlisten()
-            else unlisteners.push(unlisten)
-          })
-          .catch(() => {})
-      } catch {
-        /* non-tauri / test */
-      }
-    }
-
-    return () => {
-      disposed = true
-      navigator.serviceWorker?.removeEventListener?.('message', onSwMessage)
-      window.removeEventListener('cryo:call-action-pending', onNativePending)
-      window.removeEventListener('cryo:call-action', onNativeAction)
-      for (const un of unlisteners) un()
-    }
-  }, [isAuthenticated])
-
   useEventLoop()
 
-  // What "signed out" means differs: browser mode has no token yet, the app
-  // has no hub yet. The app's empty list only means "no hubs" once boot has
-  // read the store — `mode === 'app'`. Before that it is just the store's
-  // initial value, and Add Hub over it flashes onboarding at someone who has
-  // hubs, for the frame it takes the boot to resolve.
   if (isTauri()) {
     if (mode !== 'app') {
       return (
@@ -774,16 +355,8 @@ export default function App() {
     return <LoginView />
   }
 
-  // Suppress a false "Reconnecting" flash during the very first cold-start
-  // fetch before `/api/chambers` has answered once.
   const showReconnecting =
     connection === 'offline' || (connection === 'connecting' && chambersLoaded)
-
-  const roleLabelFor = (access: AccessLevel | null | undefined, role: 'owner' | 'invite') => {
-    if (access === 'owner' || role === 'owner') return t('role.owner')
-    if (access === 'visitor') return t('role.discuss')
-    return t('role.collaborator')
-  }
 
   function confirmSessionSwitch() {
     if (!pendingSwitch) return
@@ -799,7 +372,9 @@ export default function App() {
     <div className={`app${activeCallChamberId && callMinimized ? ' has-mini-call' : ''}`}>
       <div className="banner-stack">
         {showReconnecting && (
-          <div className="banner" role="status">{t('app.reconnecting')}</div>
+          <div className="banner" role="status">
+            {t('app.reconnecting')}
+          </div>
         )}
         <UpdateBar />
         {downloadNote && (
@@ -828,8 +403,6 @@ export default function App() {
             </button>
           </div>
         )}
-        {/* A chamber pruned from under the user leaves them on the list with no
-            explanation otherwise; cleared by the next navigation. */}
         {accessNotice && (
           <div className="banner banner-info" role="status">
             {translateKnownNotice(accessNotice, locale)}
@@ -841,12 +414,20 @@ export default function App() {
           <CallOverlay key={activeCallSessionId} chamberId={activeCallChamberId} />
         )}
         {view.name === 'conversation' ? (
-          <ConversationView key={view.chamberId} chamberId={view.chamberId} />
+          <ConversationView
+            key={view.chamberId}
+            chamberId={view.chamberId}
+            pendingShare={share.pendingShare}
+            onConsumeShare={share.consumeShare}
+          />
         ) : (
           <ProjectsView />
         )}
         {!activeCallChamberId && incomingCall && (
-          <IncomingCallOverlay key={`${incomingCall.chamberId}::${incomingCall.requestId}`} call={incomingCall} />
+          <IncomingCallOverlay
+            key={`${incomingCall.chamberId}::${incomingCall.requestId}`}
+            call={incomingCall}
+          />
         )}
         {settingsOpen && <SettingsSheet />}
         {openedLink && (
@@ -863,6 +444,42 @@ export default function App() {
             />
           </Sheet>
         )}
+        {share.pickerBatch && (
+          <Sheet
+            title={t('share.pickChamberTitle')}
+            label={t('share.pickChamberTitle')}
+            onClose={share.cancelPicker}
+          >
+            <p className="group-hint">
+              {share.pickerBusy ? t('share.preparing') : t('share.pickChamberHint')}
+            </p>
+            <div className="group">
+              {share.pickerTargets.map((c) => {
+                const hub = mode === 'app' ? hubs.find((h) => h.id === hubIdOf(c)) : undefined
+                return (
+                  <button
+                    key={c.id}
+                    type="button"
+                    className="row"
+                    disabled={share.pickerBusy}
+                    onClick={() => share.chooseChamber(c.id)}
+                  >
+                    <span className="stream-head">
+                      <span className="stream-tile" style={{ background: tileColor(c.name) }}>
+                        {initial(c.name)}
+                      </span>
+                      <span className="stream-name">{c.name}</span>
+                      {hub && hubs.length > 1 && <span className="hub-chip">{hub.label}</span>}
+                    </span>
+                    <span className="row-chevron" aria-hidden="true">
+                      ›
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+          </Sheet>
+        )}
         {pendingSwitch && creds && (
           <Sheet
             title={t('switchSession.title')}
@@ -875,19 +492,14 @@ export default function App() {
                 <div className="row">
                   {t('switchSession.current')}
                   <span className="row-value">
-                    {creds.name} ({roleLabelFor(hubAccess, creds.role)})
+                    {creds.name} ({t(roleLabelKey(creds.role, hubAccess))})
                   </span>
                 </div>
                 <div className="row">
                   {t('switchSession.incoming')}
                   <span className="row-value">
                     {pendingSwitch.who.name ?? 'human'} (
-                    {roleLabelFor(
-                      pendingSwitch.who.access ??
-                        (pendingSwitch.who.role === 'owner' ? 'owner' : 'collaborator'),
-                      pendingSwitch.who.role,
-                    )}
-                    )
+                    {t(roleLabelKey(pendingSwitch.who.role, pendingSwitch.who.access))})
                   </span>
                 </div>
               </div>

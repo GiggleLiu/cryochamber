@@ -12,10 +12,13 @@
 //! hijacks existing raw-command chambers.
 //!
 //! When `cryohub-agents.toml` is absent (or `[[agents]]` is empty),
-//! [`WorkerAgentHub::discover`] falls back to auto-discovering installed
-//! runners on the hub's session `PATH` (`pi`, `agy`, `opencode`, `codex`, `kimi`).
-//! When `cryohub-agents.toml` exists but fails to parse or validate, discovery
-//! surfaces a sanitized error instead of advertising misleading fallback choices.
+//! [`WorkerAgentHub::discover`] returns an empty catalog so Owner clients never
+//! show unconfigured `PATH` binaries in the switcher dropdown; new chambers
+//! still fall back to the first installed runner on `PATH`
+//! (`pi`, `agy`, `opencode`, `codex`, `kimi`) via
+//! [`WorkerAgentHub::initial_agent_spec`]. When `cryohub-agents.toml` exists
+//! but fails to parse or validate, discovery surfaces a sanitized error instead
+//! of advertising misleading fallback choices.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
@@ -555,41 +558,20 @@ impl WorkerAgentHub {
     ///
     /// - Configured `cryohub-agents.toml` with `[[agents]]`: returns configured
     ///   profiles (`profile:<id>`) in list order.
-    /// - Absent (or empty) `cryohub-agents.toml`: auto-discovers installed
-    ///   runners on `PATH`.
+    /// - Absent (or empty) `cryohub-agents.toml`: returns an empty list so the
+    ///   client strictly displays only server-configured profiles.
     /// - Invalid `cryohub-agents.toml`: returns an empty list plus a sanitized
     ///   `error` instead of advertising misleading fallback runners.
-    pub fn discover(&self, extra_bin_dir: Option<&Path>) -> WorkerAgentCatalog {
+    pub fn discover(&self) -> WorkerAgentCatalog {
         match self.load_config() {
             Ok(Some(cfg)) if !cfg.agents.is_empty() => WorkerAgentCatalog {
                 agents: cfg.list_infos(),
                 error: None,
             },
-            Ok(_) => {
-                let installed: Vec<&str> = AUTO_DISCOVER_RUNNERS
-                    .iter()
-                    .copied()
-                    .filter(|runner| Self::is_discoverable_runner(runner, extra_bin_dir))
-                    .collect();
-                let base_runners: &[&str] = if installed.is_empty() {
-                    AUTO_DISCOVER_RUNNERS
-                } else {
-                    &installed
-                };
-                let infos = base_runners
-                    .iter()
-                    .map(|&runner| WorkerAgentInfo {
-                        id: runner.to_string(),
-                        name: runner.to_string(),
-                        runner: runner.to_string(),
-                        configured: false,
-                    })
-                    .collect();
-                WorkerAgentCatalog {
-                    agents: infos,
-                    error: None,
-                }
-            }
+            Ok(_) => WorkerAgentCatalog {
+                agents: Vec::new(),
+                error: None,
+            },
             Err(err) => WorkerAgentCatalog {
                 agents: Vec::new(),
                 error: Some(format!("{err:#}")),
@@ -674,7 +656,7 @@ DASHSCOPE_API_KEY = "sk-super-secret-qwen"
         assert!(raw_pi.env.is_empty());
 
         // Discovery preserves list order and never exposes secrets.
-        let catalog = hub.discover(None);
+        let catalog = hub.discover();
         assert_eq!(catalog.error, None);
         assert_eq!(catalog.agents.len(), 2);
         assert_eq!(catalog.agents[0].id, "profile:codex-fast");
@@ -757,7 +739,7 @@ CRYO_SESSION_TOKEN = "forged"
 
         // Invalid catalog reports error instead of advertising fallback PATH runners
         let bad_hub = WorkerAgentHub::with_config_path(bad_path.clone());
-        let bad_catalog = bad_hub.discover(None);
+        let bad_catalog = bad_hub.discover();
         assert!(bad_catalog.agents.is_empty());
         assert!(bad_catalog
             .error
@@ -794,7 +776,7 @@ CRYO_SESSION_TOKEN = "forged"
     }
 
     #[test]
-    fn disabled_or_absent_config_auto_discovers_installed_path_runners() {
+    fn disabled_or_absent_config_discovers_empty_catalog_and_picks_path_initial_spec() {
         let tmp = tempfile::tempdir().unwrap();
         let fake_codex = tmp.path().join("codex");
         std::fs::write(&fake_codex, "#!/bin/sh\nexit 0\n").unwrap();
@@ -804,12 +786,15 @@ CRYO_SESSION_TOKEN = "forged"
             std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let hub = WorkerAgentHub::disabled();
-        let catalog = hub.discover(Some(tmp.path()));
+        let catalog = hub.discover();
         assert_eq!(catalog.error, None);
-        assert!(catalog
-            .agents
-            .iter()
-            .any(|a| a.id == "codex" && !a.configured));
+        assert!(
+            catalog.agents.is_empty(),
+            "absent cryohub-agents.toml must not advertise unconfigured PATH binaries"
+        );
+        // New chambers still pick an installed runner when cryohub-agents.toml is absent.
+        let picked = hub.initial_agent_spec(Some(tmp.path()), None).unwrap();
+        assert!(AUTO_DISCOVER_RUNNERS.contains(&picked.as_str()));
         // Relative extra_bin_dir must NOT be treated as a cwd-independent runner.
         assert!(!WorkerAgentHub::is_discoverable_runner(
             "definitely-not-a-real-runner",
