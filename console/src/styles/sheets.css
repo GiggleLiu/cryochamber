@@ -479,11 +479,13 @@
   border-bottom: 1px solid var(--line);
 }
 .todo-row.is-done { color: var(--ink-3); text-decoration: line-through; }
-.todo-text { flex: 1 1 auto; min-width: 0; }
+.todo-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .todo-when {
   flex: none;
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
   color: var(--ink-3);
 }
 .todo-claimed {

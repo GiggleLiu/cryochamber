@@ -2291,14 +2291,16 @@ describe('Agent-initiated calls UI', () => {
 
     const dialog = await screen.findByRole('dialog', { name: 'alpha status' })
     expect(dialog).toHaveTextContent('Working')
-    expect(dialog).toHaveTextContent('#7')
-    expect(dialog).toHaveTextContent('in 30 m')
+    expect(dialog).not.toHaveTextContent('#7')
+    expect(dialog).not.toHaveTextContent('in 30 m')
 
     // Todos tab shows claimed in-progress task first, then future scheduled TODO, plus collapsible history.
     expect(await within(dialog).findByText('Refactor solver loop')).toBeInTheDocument()
     const items = within(dialog).getAllByRole('listitem')
+    expect(items[0].firstElementChild).toHaveTextContent('2026-12-22T01:00')
     expect(items[0]).toHaveTextContent('Refactor solver loop')
     expect(items[0]).toHaveTextContent('in progress')
+    expect(items[1].firstElementChild).toHaveTextContent('2026-12-23T02:00')
     expect(items[1]).toHaveTextContent('Run overnight sweep')
     expect(within(dialog).getByText('History (1)')).toBeInTheDocument()
 
