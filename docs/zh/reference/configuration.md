@@ -13,7 +13,7 @@ Cryochamber 使用宿主机级 TOML 配置文件加一个 SQLite 数据库（`$C
 
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
-| `agent` | 宿主机 `default_agent`（`"pi"`） | `PATH` 上可执行的智能体运行器命令（支持自定义参数），可在控制台 **+ 新建休眠舱** 或 `cryohub ch create --agent` 中指定，也可随时在 **⋯ 休眠舱设置 → 智能体** 修改（下次重启生效）。 |
+| `agent` | 宿主机 `default_agent`（`"pi"`） | `PATH` 上可执行的智能体运行器命令（或 `cryohub-agents.toml` 中的命名 `profile:<id>`），可在控制台 **+ 新建休眠舱** 或 `cryohub ch create --agent` 中指定，也可随时在休眠舱 **顶部状态栏 → 智能体设置 → 执行智能体** 修改（下次重启生效）。 |
 | `max_session_duration` | `3600` | 单次会话最长运行秒数（`0` 不限；兼容迁移自旧版 `cryo.toml` 的值）。在 `hibernate --linger` 回复窗口停留期间暂停计时。 |
 | `project_dirs` | `[]` | 关联的外部代码目录（`cryohub ch create --attach <dir>` 或克隆的仓库）。会出现在后台智能体提示词中，并以严格只读模式（遵循 `.gitignore` 与敏感文件过滤）同时开放给所有者及受邀访客的语音助手（Git 快照仅所有者可见）。 |
 | `watch_dirs` | `[]` | 可选的外部监控目录（`cryohub ch create --watch <dir>`），出现文件变更时唤醒智能体。内部消息与待办均通过进程内 SQLite 通知即时唤醒，无需文件监听。 |
@@ -39,7 +39,7 @@ public_hosts = ["agents.example.com"]
 | `host` | `"127.0.0.1"` | 监听地址。免鉴权模式（`public = false`）拒绝非回环地址。 |
 | `port` | `8765` | 监听端口。 |
 | `chamber_root` | `~/.cryo/chambers` | 通过控制台 **+ New chamber** 创建休眠舱的默认根目录。 |
-| `default_agent` | `"pi"` | 宿主机新建休眠舱的默认运行器（控制台与 `cryohub ch create` 共用），不影响既有休眠舱。在控制台设置页修改后立即生效，无需重启。 |
+| `default_agent` | `"pi"` | 宿主机新建休眠舱的默认运行器（控制台与 `cryohub ch create` 共用），不影响既有休眠舱。可通过 `cryohub.toml`、`cryohub-agents.toml`（`default = true` / `default_agent`）、`cryohub setup`、`cryohub start --default-agent` 或 `PUT /api/config` 设置。 |
 | `public` | `true` | 对 REST/SSE `/api` 接口强制启用 Bearer 鉴权（浏览器语音房间 WebSocket 升级使用通过 `/api` 签发的 30 秒一次性票据），仅通过 `cryohub start --no-public` 显式关闭。 |
 | `owner_name` | `"human"` | 公开模式下所有者发送消息时写入的发件人名称。 |
 | `public_hosts` | `[]` | 额外允许的 `Host` 请求头白名单（配合 Tailscale Serve 或 Caddy 反向代理必填）。 |

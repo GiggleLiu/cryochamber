@@ -147,7 +147,7 @@ voice = "Jennifer"
 inbound = "Welcome to {chamber}. What would you like to discuss?"
 ```
 
-When two or more voice agents are configured, the Agent Console defaults to **Auto (match language)** — picking the agent whose `languages` best match the caller's Console or browser language (falling back to `default_agent` or the first entry). Callers can also switch voice agents before dialing from the **Voice Dock** or **Settings → Appearance → Voice agent**, or switch **live mid-call** from the call header without hanging up or splitting the call summary.
+When two or more voice agents are configured, the Agent Console defaults to **Auto (match language)** — picking the agent whose `languages` best match the caller's Console or browser language (falling back to `default_agent` or the first entry). Callers can override the **Voice model** per chamber by tapping the chamber's **top status header → Agent settings** (for Discuss Visitors, tapping the chamber header opens a minimal **Agent settings** sheet with only **Voice model**), keeping hub `⚙️` Settings, the Voice Dock, and the active call screen uncluttered.
 
 ### Customize the opening
 

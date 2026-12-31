@@ -75,7 +75,7 @@ test('pasting a Git remote link auto-fills Name and submits git_url plus chosen 
   render(<NewChamberSheet onClose={() => {}} />)
   await waitFor(() => expect(screen.getByRole('combobox', { name: 'Agent' })).toHaveValue('pi'))
 
-  await userEvent.type(screen.getByLabelText('Git repo'), 'https://github.com/GiggleLiu/fugu.git')
+  await userEvent.type(screen.getByLabelText('Git repo (optional)'), 'https://github.com/GiggleLiu/fugu.git')
   expect(screen.getByLabelText('Name')).toHaveValue('fugu')
 
   await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Agent' }), 'agy')
@@ -92,7 +92,7 @@ test('pasting a Git remote link auto-fills Name and submits git_url plus chosen 
 test('a manually typed Name is not overwritten when a Git repo URL is entered later', async () => {
   render(<NewChamberSheet onClose={() => {}} />)
   await userEvent.type(screen.getByLabelText('Name'), 'custom-room')
-  await userEvent.type(screen.getByLabelText('Git repo'), 'https://github.com/org/other.git')
+  await userEvent.type(screen.getByLabelText('Git repo (optional)'), 'https://github.com/org/other.git')
   expect(screen.getByLabelText('Name')).toHaveValue('custom-room')
 })
 

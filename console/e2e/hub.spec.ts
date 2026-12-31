@@ -330,17 +330,25 @@ test('an owner manages status/todos from top status and flat settings from ⋯',
   await expect(statusSheet).toContainText('No recorded calls yet.')
   await statusSheet.getByRole('tab', { name: 'Feedback' }).click()
   await expect(statusSheet).toContainText('No visitor feedback yet.')
-  await statusSheet.getByRole('button', { name: 'Close' }).click()
 
-  // ⋯ opens flat top-level Chamber Settings directly (no nested Settings submenu, no AGENTS.md editor).
-  await page.getByRole('button', { name: 'Chamber settings' }).click()
-  const settings = page.locator('.sheet[role="dialog"]').last()
-  await expect(settings.getByRole('combobox', { name: 'Agent' })).toHaveValue('opencode')
-  await settings.getByRole('button', { name: /Diagnostics \(agent\.log\)/ }).click()
+  // Collapsible Agent settings fold holds Worker agent & Diagnostics (agent.log).
+  await statusSheet.getByText('Agent settings').click()
+  await expect(statusSheet.getByRole('combobox', { name: 'Worker agent' })).toHaveValue('opencode')
+  await statusSheet.getByRole('button', { name: /Diagnostics \(agent\.log\)/ }).click()
   // The session number heads the log now, above the raw tail.
   await expect(page.getByText('Session #7')).toBeVisible()
   await expect(page.getByRole('log')).toContainText('session 7 started')
   await page.locator('.sheet[role="dialog"]').last().getByRole('button', { name: 'Close' }).click()
+  await statusSheet.getByRole('button', { name: 'Close' }).click()
+
+  // ⋯ opens room/storage Chamber Settings directly (Project folders, Config details, Danger zone).
+  await page.getByRole('button', { name: 'Chamber settings' }).click()
+  const settings = page.locator('.sheet[role="dialog"]').last()
+  await expect(settings.getByRole('combobox', { name: 'Worker agent' })).toHaveCount(0)
+  await settings.getByText('Danger zone').click()
+  await expect(settings.getByRole('button', { name: 'Reset chamber…' })).toBeVisible()
+  await expect(settings.getByRole('button', { name: 'Delete chamber…' })).toBeVisible()
+  await settings.getByRole('button', { name: 'Close' }).click()
 })
 
 test('an owner sees the owner-only affordances on the projects list and in Settings', async ({

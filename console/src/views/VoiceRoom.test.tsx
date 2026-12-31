@@ -419,9 +419,7 @@ describe('SettingsTab project folders list', () => {
   test('displays attached project folders read-only and hides the section when empty', () => {
     const client = fakeClient()
     useAppStore.setState({ client })
-    const { rerender } = render(
-      <SettingsTab status={baseStatus()} chamberId="cham-a" onAgentChanged={vi.fn()} />,
-    )
+    const { rerender } = render(<SettingsTab status={baseStatus()} />)
 
     const list = screen.getByRole('list', { name: 'Project folders' })
     expect(list).toHaveTextContent('/home/user/repo-a')
@@ -429,13 +427,7 @@ describe('SettingsTab project folders list', () => {
     expect(screen.queryByRole('textbox', { name: 'Project folders' })).toBeNull()
     expect(screen.queryByRole('button', { name: 'Save folders' })).toBeNull()
 
-    rerender(
-      <SettingsTab
-        status={baseStatus({ project_dirs: [] })}
-        chamberId="cham-a"
-        onAgentChanged={vi.fn()}
-      />,
-    )
+    rerender(<SettingsTab status={baseStatus({ project_dirs: [] })} />)
     expect(screen.queryByRole('list', { name: 'Project folders' })).toBeNull()
   })
 })
@@ -2905,13 +2897,36 @@ describe('Multi-voice-agent language matching & switching', () => {
     },
   ]
 
-  test('ConversationView auto-picks language-matched voice agent and lets caller switch before calling', async () => {
+  test('ConversationView hides Voice model from the bottom dock and exposes per-chamber Agent settings from the top header (Owner + Discuss Visitor)', async () => {
     const langSpy = vi.spyOn(navigator, 'languages', 'get').mockReturnValue(['en-US'])
     try {
+      const chamberStatus = vi.fn(async () => ({
+        running: true,
+        agent_running: false,
+        session: 1,
+        agent: 'pi',
+        config_agent: 'pi',
+        log_tail: '',
+        daily_digests: [],
+        next_wake: null,
+        notes_html: '',
+        plan_html: '',
+        plan_content: '',
+        has_config: true,
+        settings_rows: [],
+        task: null,
+        session_summary: null,
+        completed: false,
+        completion_summary: null,
+      }))
       const client = fakeClient({
         getMessages: vi.fn(async () => []),
         getMessagePage: vi.fn(async () => ({ messages: [], next: null })),
+        chamberStatus,
+        chamberTodos: vi.fn(async () => []),
       })
+      const chamA = makeChamber({ id: 'cham-a', name: 'alpha' })
+      const chamB = makeChamber({ id: 'cham-b', name: 'beta' })
       useAppStore.setState({
         creds: ownerCreds,
         selfName: ownerCreds.name,
@@ -2920,34 +2935,60 @@ describe('Multi-voice-agent language matching & switching', () => {
         voiceEnabled: true,
         voiceAgents: polyglotAgents,
         client,
-        chambers: [makeChamber()],
-        messagesByChamber: { 'cham-a': [] },
-        loadedChambers: ['cham-a'],
+        chambers: [chamA, chamB],
+        messagesByChamber: { 'cham-a': [], 'cham-b': [] },
+        loadedChambers: ['cham-a', 'cham-b'],
       })
 
+      const { rerender, unmount } = render(<ConversationView chamberId="cham-a" />)
+
+      // Bottom Voice Dock stays uncluttered — no inline Voice agent picker button.
+      expect(screen.queryByRole('button', { name: /Voice agent:/i })).toBeNull()
+
+      // Tapping Top Status header opens ChamberStatusSheet with collapsible Agent settings.
+      await userEvent.click(screen.getByRole('button', { name: /alpha status/i }))
+      await userEvent.click(await screen.findByText('Agent settings'))
+      const selectA = screen.getByRole('combobox', { name: 'Voice model' })
+      expect(selectA).toHaveValue('')
+      expect(selectA).toHaveTextContent('Auto (Jennifer)')
+
+      await userEvent.selectOptions(selectA, 'doubao-zh')
+      expect(useAppStore.getState().voiceAgentPrefByChamber['cham-a']).toBe('doubao-zh')
+      expect(useAppStore.getState().voiceAgentPrefByChamber['cham-b']).toBeUndefined()
+      await userEvent.click(screen.getByRole('button', { name: 'Close' }))
+
+      // A second chamber on the same hub stays on Auto independently.
+      rerender(<ConversationView chamberId="cham-b" />)
+      await userEvent.click(screen.getByRole('button', { name: /beta status/i }))
+      await userEvent.click(await screen.findByText('Agent settings'))
+      expect(screen.getByRole('combobox', { name: 'Voice model' })).toHaveValue('')
+      unmount()
+
+      // Discuss Visitor gets a minimal Agent settings sheet with ONLY Voice model (zero GET /status or Todos).
+      chamberStatus.mockClear()
+      useAppStore.setState({
+        creds: { token: 'v', name: 'Guest', role: 'invite' },
+        selfName: 'Guest',
+        hubRole: 'invite',
+        hubAccess: 'visitor',
+        voiceEnabled: true,
+        voiceAgents: polyglotAgents,
+      })
       render(<ConversationView chamberId="cham-a" />)
-
-      // Browser is en-US so the voice dock automatically displays Jennifer.
-      const dockAgentBtn = screen.getByRole('button', { name: 'Voice agent: Jennifer' })
-      expect(dockAgentBtn).toHaveTextContent('Jennifer')
-
-      await userEvent.click(dockAgentBtn)
-      const sheet = screen.getByRole('dialog', { name: 'Voice agent' })
-      expect(within(sheet).getByRole('radio', { name: /Auto \(match language\)/ })).toHaveAttribute(
-        'aria-checked',
-        'true',
-      )
-
-      // Switch explicitly to Doubao before dialing.
-      await userEvent.click(within(sheet).getByRole('radio', { name: /Doubao/ }))
-      expect(useAppStore.getState().voiceAgentPrefByHub['']).toBe('doubao-zh')
-      expect(screen.getByRole('button', { name: 'Voice agent: Doubao' })).toBeInTheDocument()
+      await userEvent.click(screen.getByRole('button', { name: 'alpha agent settings' }))
+      const visitorSelect = screen.getByRole('combobox', { name: 'Voice model' })
+      expect(visitorSelect).toHaveValue('doubao-zh')
+      await userEvent.selectOptions(visitorSelect, 'qwen-en')
+      expect(useAppStore.getState().voiceAgentPrefByChamber['cham-a']).toBe('qwen-en')
+      expect(screen.queryByRole('tab', { name: 'Todos' })).toBeNull()
+      expect(screen.queryByRole('combobox', { name: 'Worker agent' })).toBeNull()
+      expect(chamberStatus).not.toHaveBeenCalled()
     } finally {
       langSpy.mockRestore()
     }
   })
 
-  test('CallOverlay passes language-matched agentId to createVoiceTicket and switches live mid-call without resetting timer', async () => {
+  test('CallOverlay omits in-call switcher UI, dials language-matched agentId, and applies Settings updates cleanly', async () => {
     const langSpy = vi.spyOn(navigator, 'languages', 'get').mockReturnValue(['en-US'])
     let capturedCallbacks: ConstructorParameters<typeof VoiceSession>[0] | null = null
     const startSpy = vi
@@ -3004,32 +3045,17 @@ describe('Multi-voice-agent language matching & switching', () => {
         capturedCallbacks?.onPhase('listening')
       })
 
-      // Open in-call voice agent switcher drawer and pick Doubao live mid-call.
-      const agentBtn = screen.getByRole('button', { name: 'Switch voice agent (current: Jennifer)' })
-      await userEvent.click(agentBtn)
-      const drawer = screen.getByRole('region', { name: 'Voice agents' })
-      await userEvent.click(within(drawer).getByRole('radio', { name: /Doubao/ }))
+      // Active call header has no voice agent switcher button.
+      expect(screen.queryByRole('button', { name: /Switch voice agent/i })).toBeNull()
 
-      expect(switchAgentSpy).toHaveBeenCalledWith('doubao-zh')
-      expect(useAppStore.getState().voiceAgentPrefByHub['']).toBe('doubao-zh')
-      // Did NOT tear down and mint a second ticket for a live mid-call switch.
-      expect(createVoiceTicket).toHaveBeenCalledTimes(1)
-
-      // Replacement ready updates chip label while keeping the call active.
+      // Changing Voice model from Agent settings while the call is active applies smoothly without redialing.
       act(() => {
-        capturedCallbacks?.onReady({
-          callId: 'c1',
-          canAct: true,
-          recorded: true,
-          maxSecs: null,
-          provider: 'doubao-seed-realtime',
-          agent: polyglotAgents[0],
-          voiceAgents: polyglotAgents,
-        })
+        useAppStore.getState().setVoiceAgentPref('cham-a', 'doubao-zh')
       })
-      expect(
-        screen.getByRole('button', { name: 'Switch voice agent (current: Doubao)' }),
-      ).toBeInTheDocument()
+
+      await waitFor(() => expect(switchAgentSpy).toHaveBeenCalledWith('doubao-zh'))
+      expect(useAppStore.getState().voiceAgentPrefByChamber['cham-a']).toBe('doubao-zh')
+      expect(createVoiceTicket).toHaveBeenCalledTimes(1)
     } finally {
       langSpy.mockRestore()
       startSpy.mockRestore()
@@ -3039,7 +3065,7 @@ describe('Multi-voice-agent language matching & switching', () => {
     }
   })
 
-  test('CallOverlay retries with newly selected voice agent when switching from an error state', async () => {
+  test('CallOverlay retries with newly selected voice agent when Settings changes it on an error screen', async () => {
     let callCount = 0
     const startSpy = vi
       .spyOn(VoiceSession.prototype, 'start')
@@ -3075,13 +3101,12 @@ describe('Multi-voice-agent language matching & switching', () => {
       render(<CallOverlay chamberId="cham-a" />)
       expect(await screen.findByText('Doubao unavailable')).toBeInTheDocument()
       expect(createVoiceTicket).toHaveBeenCalledWith('cham-a', { agentId: 'doubao-zh' })
+      expect(screen.queryByRole('button', { name: /Switch voice agent/i })).toBeNull()
 
-      // Switch to Jennifer on the error screen -> immediately retries with qwen-en.
-      await userEvent.click(
-        screen.getByRole('button', { name: 'Switch voice agent (current: Doubao)' }),
-      )
-      const drawer = screen.getByRole('region', { name: 'Voice agents' })
-      await userEvent.click(within(drawer).getByRole('radio', { name: /Jennifer/ }))
+      // Updating preference from Agent settings retries with qwen-en.
+      act(() => {
+        useAppStore.getState().setVoiceAgentPref('cham-a', 'qwen-en')
+      })
 
       await waitFor(() =>
         expect(createVoiceTicket).toHaveBeenNthCalledWith(2, 'cham-a', { agentId: 'qwen-en' }),
@@ -3140,7 +3165,7 @@ describe('Multi-voice-agent language matching & switching', () => {
         hubAccess: 'owner',
         voiceEnabled: true,
         voiceAgents: polyglotAgents,
-        voiceAgentPrefByHub: { '': 'qwen-en' },
+        voiceAgentPrefByChamber: { 'cham-a': 'qwen-en' },
         client,
         chambers: [makeChamber()],
       })
@@ -3151,7 +3176,7 @@ describe('Multi-voice-agent language matching & switching', () => {
       expect(createVoiceTicket).toHaveBeenNthCalledWith(1, 'cham-a', { agentId: 'qwen-en' })
       // Stale preference was cleared and retry dialed the hub's fresh single agent without obsolete ID.
       expect(createVoiceTicket).toHaveBeenNthCalledWith(2, 'cham-a', undefined)
-      expect(useAppStore.getState().voiceAgentPrefByHub['']).toBe('')
+      expect(useAppStore.getState().voiceAgentPrefByChamber['cham-a']).toBe('')
       expect(useAppStore.getState().voiceAgents).toEqual(replacementCatalog)
     } finally {
       langSpy.mockRestore()
@@ -3160,7 +3185,7 @@ describe('Multi-voice-agent language matching & switching', () => {
     }
   })
 
-  test('CallOverlay queues voice agent switch made while connecting and restores saved preference on warning rejection', async () => {
+  test('CallOverlay queues Settings voice agent switch made while connecting and restores saved preference on warning rejection', async () => {
     const langSpy = vi.spyOn(navigator, 'languages', 'get').mockReturnValue(['en-US'])
     let capturedCallbacks: ConstructorParameters<typeof VoiceSession>[0] | null = null
     let resolveTicket!: (v: {
@@ -3213,7 +3238,7 @@ describe('Multi-voice-agent language matching & switching', () => {
         hubAccess: 'owner',
         voiceEnabled: true,
         voiceAgents: polyglotAgents,
-        voiceAgentPrefByHub: { '': '' },
+        voiceAgentPrefByChamber: { 'cham-a': '' },
         client,
         chambers: [makeChamber()],
       })
@@ -3221,15 +3246,13 @@ describe('Multi-voice-agent language matching & switching', () => {
       render(<CallOverlay chamberId="cham-a" />)
       await waitFor(() => expect(createVoiceTicket).toHaveBeenCalledTimes(1))
 
-      // User picks Doubao BEFORE the initial ticket finishes and BEFORE transport opens.
-      await userEvent.click(
-        screen.getByRole('button', { name: 'Switch voice agent (current: Jennifer)' }),
-      )
-      const drawer = screen.getByRole('region', { name: 'Voice agents' })
-      await userEvent.click(within(drawer).getByRole('radio', { name: /Doubao/ }))
+      // Preference changed in Agent settings BEFORE the initial ticket finishes and BEFORE transport opens.
+      act(() => {
+        useAppStore.getState().setVoiceAgentPref('cham-a', 'doubao-zh')
+      })
 
       expect(switchAgentSpy).not.toHaveBeenCalled()
-      expect(useAppStore.getState().voiceAgentPrefByHub['']).toBe('doubao-zh')
+      expect(useAppStore.getState().voiceAgentPrefByChamber['cham-a']).toBe('doubao-zh')
 
       // Initial ticket returns Jennifer and transport opens -> queued switch dispatches immediately.
       await act(async () => {
@@ -3246,30 +3269,13 @@ describe('Multi-voice-agent language matching & switching', () => {
       })
 
       await waitFor(() => expect(switchAgentSpy).toHaveBeenCalledWith('doubao-zh'))
-      // Even if a racing `ready` arrives for Jennifer first, the header keeps Doubao pending.
-      act(() => {
-        capturedCallbacks?.onReady({
-          callId: 'c1',
-          canAct: true,
-          recorded: true,
-          maxSecs: null,
-          provider: 'qwen-omni-realtime',
-          agent: polyglotAgents[1],
-          voiceAgents: polyglotAgents,
-        })
-      })
-      expect(
-        screen.getByRole('button', { name: 'Switch voice agent (current: Doubao)' }),
-      ).toBeInTheDocument()
 
-      // If the hub rejects the switch with a warning, BOTH active chip and saved Auto pref restore!
+      // If the hub rejects the switch with a warning, saved Auto pref restores cleanly without looping.
       act(() => {
         capturedCallbacks?.onWarning("Could not switch voice agent: Unknown voice agent 'doubao-zh'")
       })
-      expect(
-        screen.getByRole('button', { name: 'Switch voice agent (current: Jennifer)' }),
-      ).toBeInTheDocument()
-      expect(useAppStore.getState().voiceAgentPrefByHub['']).toBe('')
+      expect(useAppStore.getState().voiceAgentPrefByChamber['cham-a']).toBe('')
+      expect(switchAgentSpy).toHaveBeenCalledTimes(1)
     } finally {
       langSpy.mockRestore()
       startSpy.mockRestore()

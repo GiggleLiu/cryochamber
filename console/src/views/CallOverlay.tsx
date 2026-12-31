@@ -13,7 +13,6 @@ import {
   applyVoicePhaseToCaptions,
 } from '../lib/voiceCaptions'
 import {
-  formatVoiceAgentLanguages,
   parseVoiceAgent,
   parseVoiceAgents,
   preferredClientLanguages,
@@ -158,7 +157,6 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   const minimized = useAppStore((s) => s.callMinimized)
   const setMinimized = useAppStore((s) => s.setCallMinimized)
   const setActiveCallBarState = useAppStore((s) => s.setActiveCallBarState)
-  const setVoiceAgentPref = useAppStore((s) => s.setVoiceAgentPref)
   const callRequestId = useAppStore((s) => s.activeCallRequestId)
   const callCallback = useAppStore((s) => s.activeCallCallback)
   const isOwner = useIsOwner(chamberId)
@@ -173,10 +171,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
     () => resolveVoiceAgent(availableAgents, voiceAgentPref, preferredLangs),
     [availableAgents, voiceAgentPref, preferredLangs],
   )
-  const [activeAgent, setActiveAgent] = useState<VoiceAgentInfo | null>(
-    () => resolvedPrefAgent.agent,
-  )
-  const [agentPickerOpen, setAgentPickerOpen] = useState(false)
+  const appliedVoicePrefRef = useRef(voiceAgentPref)
 
   const [attempt, setAttempt] = useState(0)
   const [phase, setPhase] = useState<VoicePhase>('connecting')
@@ -275,7 +270,6 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
     noteOpen,
     cardsOpen,
     outputPickerOpen,
-    agentPickerOpen,
     phase,
     error,
     notice,
@@ -285,7 +279,6 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
     noteOpen,
     cardsOpen,
     outputPickerOpen,
-    agentPickerOpen,
     phase,
     error,
     notice,
@@ -316,10 +309,6 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
     }
     if (cur.outputPickerOpen) {
       setOutputPickerOpen(false)
-      return true
-    }
-    if (cur.agentPickerOpen) {
-      setAgentPickerOpen(false)
       return true
     }
     if (cur.cardsOpen) {
@@ -404,7 +393,6 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
     setPrivateHistory(false)
     setAudioOutput(EMPTY_AUDIO_OUTPUT_STATE)
     setOutputPickerOpen(false)
-    setAgentPickerOpen(false)
     setSwitchingOutput(false)
     setPhase('connecting')
     setDetail({ key: 'call.preparingMic' })
@@ -452,12 +440,8 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
           if (!pending.sent && session.isConnected()) {
             pending.sent = session.switchAgent(pending.targetAgent.id)
           }
-          setActiveAgent(pending.targetAgent)
         } else {
           pendingSwitchRef.current = null
-          if (info.agent) {
-            setActiveAgent(info.agent)
-          }
         }
         if (callStartedAt === null) {
           callStartedAt = Date.now()
@@ -499,9 +483,9 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
         if (pendingSwitchRef.current && /switch voice agent/i.test(msg)) {
           const { previousPref } = pendingSwitchRef.current
           pendingSwitchRef.current = null
-          useAppStore.getState().setVoiceAgentPref(hubId, previousPref)
+          appliedVoicePrefRef.current = previousPref
+          useAppStore.getState().setVoiceAgentPref(chamberId, previousPref)
           desiredAgentIdRef.current = lastConfirmedAgentRef.current?.id ?? null
-          setActiveAgent(lastConfirmedAgentRef.current)
           void refreshHubVoiceCatalog()
         }
         setWarning({ raw: msg })
@@ -627,7 +611,8 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
             const nextPref =
               currentPref && !freshCatalog.some((a) => a.id === currentPref) ? '' : currentPref
             if (nextPref !== currentPref) {
-              useAppStore.getState().setVoiceAgentPref(hubId, nextPref)
+              appliedVoicePrefRef.current = nextPref
+              useAppStore.getState().setVoiceAgentPref(chamberId, nextPref)
             }
             const fallback = resolveVoiceAgent(
               freshCatalog,
@@ -635,9 +620,6 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
               preferredLangsRef.current,
             ).agent
             desiredAgentIdRef.current = fallback?.id ?? null
-            if (!pendingSwitchRef.current) {
-              setActiveAgent(fallback)
-            }
             const retryAgentId =
               fallback && fallback.id !== requestedAgentId && freshCatalog.length > 1
                 ? fallback.id
@@ -657,7 +639,6 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
               pendingSwitchRef.current.targetAgent.id === ticketAgent.id
             ) {
               pendingSwitchRef.current = null
-              setActiveAgent(ticketAgent)
             }
           }
           const ticketAgents = parseVoiceAgents(ticket.voice_agents)
@@ -734,9 +715,6 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
     if (phase === 'ending' || phase === 'ended') {
       setOutputPickerOpen(false)
     }
-    if (phase === 'ending') {
-      setAgentPickerOpen(false)
-    }
   }, [phase])
 
   function toggleMute() {
@@ -751,7 +729,6 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
     if (next) {
       setUnreadCards(0)
       setOutputPickerOpen(false)
-      setAgentPickerOpen(false)
       setNoteOpen(false)
     }
   }
@@ -760,7 +737,6 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
     setNoteOpen(!noteOpen)
     if (!noteOpen) {
       setOutputPickerOpen(false)
-      setAgentPickerOpen(false)
       setCardsOpen(false)
     }
   }
@@ -768,43 +744,35 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   function showOutputPicker(open: boolean) {
     setOutputPickerOpen(open)
     if (open) {
-      setAgentPickerOpen(false)
       setCardsOpen(false)
       setNoteOpen(false)
     }
   }
 
-  function toggleAgentPicker() {
-    const next = !agentPickerOpen
-    setAgentPickerOpen(next)
-    if (next) {
-      setOutputPickerOpen(false)
-      setCardsOpen(false)
-      setNoteOpen(false)
-    }
-  }
-
-  function chooseVoiceAgent(nextPref: string) {
-    const previousPref = pendingSwitchRef.current?.previousPref ?? voiceAgentPrefRef.current
-    const { agent: targetAgent } = resolveVoiceAgent(availableAgents, nextPref, preferredLangs)
+  // Apply voice agent changes made from Settings while this call overlay is
+  // mounted (e.g. minimized call or error screen), without exposing an in-call picker.
+  useEffect(() => {
+    if (voiceAgentPref === appliedVoicePrefRef.current) return
+    const previousPref = pendingSwitchRef.current?.previousPref ?? appliedVoicePrefRef.current
+    appliedVoicePrefRef.current = voiceAgentPref
+    const { agent: targetAgent } = resolveVoiceAgent(
+      availableAgentsRef.current,
+      voiceAgentPref,
+      preferredLangsRef.current,
+    )
     desiredAgentIdRef.current = targetAgent?.id ?? null
-    setAgentPickerOpen(false)
-    if (!targetAgent) {
-      setVoiceAgentPref(hubId, nextPref)
-      return
-    }
+    if (!targetAgent) return
 
-    const currentId = activeAgent?.id ?? lastConfirmedAgentRef.current?.id ?? null
-    if (phase === 'ended' || Boolean(error) || Boolean(notice)) {
+    const cur = stateRef.current
+    const currentId =
+      pendingSwitchRef.current?.targetAgent.id ?? lastConfirmedAgentRef.current?.id ?? null
+    if (cur.phase === 'ended' || Boolean(cur.error) || Boolean(cur.notice)) {
       pendingSwitchRef.current = null
-      setVoiceAgentPref(hubId, nextPref)
-      setActiveAgent(targetAgent)
       if (targetAgent.id !== currentId) {
         retryCall()
       }
       return
     }
-    setVoiceAgentPref(hubId, nextPref)
     if (targetAgent.id === currentId && !pendingSwitchRef.current) {
       return
     }
@@ -814,20 +782,18 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
       targetAgent.id === lastConfirmedAgentRef.current?.id
     ) {
       pendingSwitchRef.current = null
-      setActiveAgent(targetAgent)
       return
     }
-    setActiveAgent(targetAgent)
     const sent = sessionRef.current?.isConnected()
       ? sessionRef.current.switchAgent(targetAgent.id)
       : false
     pendingSwitchRef.current = {
       targetAgent,
-      nextPref,
+      nextPref: voiceAgentPref,
       previousPref,
       sent,
     }
-  }
+  }, [voiceAgentPref])
 
   async function changeOutput(
     action: (session: VoiceSession) => Promise<AudioOutputState>,
@@ -1042,23 +1008,6 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
             </div>
           </div>
           <div className="call-header-actions">
-            {availableAgents.length > 1 && (
-              <button
-                type="button"
-                className={`call-chip-btn call-agent-chip${agentPickerOpen ? ' is-on' : ''}`}
-                aria-label={t('call.voiceAgentAria', {
-                  name: activeAgent?.name ?? resolvedPrefAgent.agent?.name ?? t('voice.agentTitle'),
-                })}
-                aria-expanded={agentPickerOpen}
-                disabled={phase === 'ending'}
-                onClick={toggleAgentPicker}
-              >
-                <span className="call-agent-chip-label">
-                  {activeAgent?.name ?? resolvedPrefAgent.agent?.name ?? t('voice.agentTitle')}
-                </span>
-                <ChevronDown size={14} />
-              </button>
-            )}
             <button
               type="button"
               className={`call-chip-btn${showCaptions ? ' is-on' : ''}`}
@@ -1193,79 +1142,6 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
               {cards.length === 1 ? t('call.viewCard') : t('call.cardCount', { count: cards.length })}
             </span>
           </button>
-        )}
-
-        {agentPickerOpen && availableAgents.length > 1 && (
-          <section
-            className="call-drawer call-output-drawer"
-            role="region"
-            aria-label={t('call.voiceAgentDrawerLabel')}
-          >
-            <div className="call-drawer-head">
-              <strong>{t('voice.agentTitle')}</strong>
-              <button
-                type="button"
-                className="icon-btn"
-                aria-label={t('call.closeVoiceAgent')}
-                onClick={() => setAgentPickerOpen(false)}
-              >
-                <Close size={20} />
-              </button>
-            </div>
-            <div className="call-drawer-body">
-              <div
-                className="call-output-list"
-                role="radiogroup"
-                aria-label={t('voice.agentTitle')}
-              >
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={resolvedPrefAgent.isAuto}
-                  className={`call-output-option${resolvedPrefAgent.isAuto ? ' is-active' : ''}`}
-                  onClick={() => chooseVoiceAgent('')}
-                >
-                  <span className="call-output-option-text">
-                    <span className="call-output-option-label">{t('voice.agentAuto')}</span>
-                    {resolvedPrefAgent.autoAgent && (
-                      <span className="call-output-option-langs">
-                        {resolvedPrefAgent.autoAgent.name}
-                      </span>
-                    )}
-                  </span>
-                  {resolvedPrefAgent.isAuto && (
-                    <span className="call-output-option-check" aria-hidden="true">
-                      <Check size={18} />
-                    </span>
-                  )}
-                </button>
-                {availableAgents.map((agent) => {
-                  const isSelected = !resolvedPrefAgent.isAuto && voiceAgentPref === agent.id
-                  const langs = formatVoiceAgentLanguages(agent.languages)
-                  return (
-                    <button
-                      key={agent.id}
-                      type="button"
-                      role="radio"
-                      aria-checked={isSelected}
-                      className={`call-output-option${isSelected ? ' is-active' : ''}`}
-                      onClick={() => chooseVoiceAgent(agent.id)}
-                    >
-                      <span className="call-output-option-text">
-                        <span className="call-output-option-label">{agent.name}</span>
-                        {langs && <span className="call-output-option-langs">{langs}</span>}
-                      </span>
-                      {isSelected && (
-                        <span className="call-output-option-check" aria-hidden="true">
-                          <Check size={18} />
-                        </span>
-                      )}
-                    </button>
-                  )
-                })}
-              </div>
-            </div>
-          </section>
         )}
 
         {outputPickerOpen && (

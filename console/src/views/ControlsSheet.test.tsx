@@ -162,8 +162,60 @@ describe('ChamberStatusSheet (Top Status — dynamic state + Todos/Calls/Feedbac
     expect(hub.chamberStatus).not.toHaveBeenCalled()
     expect(screen.queryByRole('button', { name: 'Stop' })).toBeNull()
     expect(screen.queryByRole('tab', { name: 'Feedback' })).toBeNull()
+    expect(screen.queryByText('Agent settings')).toBeNull()
     expect(screen.getByRole('tab', { name: 'Todos' })).toBeInTheDocument()
     expect(screen.getByRole('tab', { name: 'Calls' })).toBeInTheDocument()
+  })
+
+  test('Owner sees collapsible Agent settings (Worker agent, Voice model, Diagnostics) inside Top Status', async () => {
+    const voiceAgents = [
+      { id: 'doubao-zh', name: 'Doubao', provider: 'doubao-seed-realtime', languages: ['zh'], default: true },
+      { id: 'qwen-en', name: 'Jennifer', provider: 'qwen-omni-realtime', languages: ['en'], default: false },
+    ]
+    useAppStore.setState({
+      client: makeHub(
+        status({
+          has_config: true,
+          config_agent: 'codex',
+          log_tail: 'boot line one',
+          instructions_content: '# standing',
+        }),
+      ),
+      voiceAgents,
+    })
+    renderStatusSheet()
+    await screen.findByText('Stopped')
+    const fold = screen.getByText('Agent settings')
+    expect(fold.closest('details')).not.toHaveAttribute('open')
+    await userEvent.click(fold)
+    expect(screen.getByRole('combobox', { name: 'Worker agent' })).toHaveValue('codex')
+    expect(screen.getByRole('combobox', { name: 'Voice model' })).toHaveValue('')
+    await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Voice model' }), 'doubao-zh')
+    expect(useAppStore.getState().voiceAgentPrefByChamber['cham-a']).toBe('doubao-zh')
+
+    await userEvent.click(screen.getByRole('button', { name: /Diagnostics \(agent\.log\)/ }))
+    expect(await screen.findByText(/boot line one/)).toBeInTheDocument()
+    expect(screen.getByText('Session #7')).toBeInTheDocument()
+  })
+
+  test('Collaborator gets Agent settings with only Voice model when >= 2 voice agents exist', async () => {
+    const hub = makeHub()
+    useAppStore.setState({
+      creds: { token: 'c', name: 'Partner', role: 'invite' },
+      hubRole: 'invite',
+      hubAccess: 'collaborator',
+      client: hub,
+      voiceAgents: [
+        { id: 'doubao-zh', name: 'Doubao', provider: 'doubao-seed-realtime', languages: ['zh'], default: true },
+        { id: 'qwen-en', name: 'Jennifer', provider: 'qwen-omni-realtime', languages: ['en'], default: false },
+      ],
+    })
+    renderStatusSheet({ isOwner: false })
+    await userEvent.click(screen.getByText('Agent settings'))
+    expect(screen.getByRole('combobox', { name: 'Voice model' })).toBeInTheDocument()
+    expect(screen.queryByRole('combobox', { name: 'Worker agent' })).toBeNull()
+    expect(screen.queryByRole('button', { name: /Diagnostics/ })).toBeNull()
+    expect(hub.chamberStatus).not.toHaveBeenCalled()
   })
 
   test('stopped chamber offers Start and Archive; running offers Stop and Restart; archived offers Unarchive', async () => {
@@ -255,8 +307,8 @@ describe('ChamberStatusSheet (Top Status — dynamic state + Todos/Calls/Feedbac
   })
 })
 
-describe('ChamberSettingsSheet (⋯ — flat top-level static settings)', () => {
-  test('renders Agent, Project folders, Diagnostics, Config details, and Danger zone flat at top level (no State, Todos, or AGENTS.md editor)', async () => {
+describe('ChamberSettingsSheet (⋯ — room/storage settings)', () => {
+  test('renders Project folders, Config details, and Danger zone without Worker agent, Diagnostics, State, or Todos', async () => {
     useAppStore.setState({
       client: makeHub(
         status({
@@ -275,19 +327,18 @@ describe('ChamberSettingsSheet (⋯ — flat top-level static settings)', () => 
       ),
     })
     renderSettingsSheet()
-    expect(await screen.findByRole('combobox', { name: 'Agent' })).toHaveValue('codex')
-    expect(screen.getByText('/home/user/repo')).toBeInTheDocument()
+    expect(await screen.findByText('/home/user/repo')).toBeInTheDocument()
     expect(screen.getByText('anthropic · env: ANTHROPIC_API_KEY')).toBeInTheDocument()
     expect(screen.queryByText('["messages/inbox"]')).toBeNull()
+    // Agent runner & Diagnostics live in Top Status -> Agent settings, not here.
+    expect(screen.queryByRole('combobox', { name: 'Worker agent' })).toBeNull()
+    expect(screen.queryByRole('combobox', { name: 'Agent' })).toBeNull()
+    expect(screen.queryByRole('button', { name: /Diagnostics/ })).toBeNull()
     // No redundant State / Todos / Workspace / AGENTS.md editor in Settings.
     expect(screen.queryByText('Stopped')).toBeNull()
     expect(screen.queryByRole('button', { name: /Workspace/ })).toBeNull()
     expect(screen.queryByRole('button', { name: /Instructions/ })).toBeNull()
-
-    // Diagnostics opens LogTab directly from top level.
-    await userEvent.click(screen.getByRole('button', { name: /Diagnostics \(agent\.log\)/ }))
-    expect(await screen.findByText(/boot line one/)).toBeInTheDocument()
-    expect(screen.getByText('Session #7')).toBeInTheDocument()
+    expect(screen.getByText('Danger zone')).toBeInTheDocument()
   })
 
   test('Reset chamber asks first with v1/v2 copy and Delete prunes the store and closes', async () => {
@@ -408,6 +459,9 @@ describe('app mode', () => {
     expect(await screen.findByText('sweep the decoders')).toBeInTheDocument()
     await userEvent.click(screen.getByRole('button', { name: 'Start' }))
     expect(await screen.findByText('Started')).toBeInTheDocument()
+    await userEvent.click(screen.getByText('Agent settings'))
+    await userEvent.selectOptions(await screen.findByRole('combobox', { name: 'Worker agent' }), 'pi')
+    await waitFor(() => expect(calls).toContain('POST http://a.local:1/api/chambers/cham-a/agent'))
     expect(calls).toContain('GET http://a.local:1/api/chambers/cham-a/status')
     expect(calls).toContain('GET http://a.local:1/api/chambers/cham-a/todos')
     expect(calls).toContain('POST http://a.local:1/api/chambers/cham-a/start')
@@ -422,8 +476,7 @@ describe('app mode', () => {
         onClose={() => {}}
       />,
     )
-    await userEvent.selectOptions(await screen.findByRole('combobox', { name: 'Agent' }), 'pi')
-    await waitFor(() => expect(calls).toContain('POST http://a.local:1/api/chambers/cham-a/agent'))
+    expect(await screen.findByText('Danger zone')).toBeInTheDocument()
     expect(calls.some((c) => c.includes('b.local'))).toBe(false)
   })
 })

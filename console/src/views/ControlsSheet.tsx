@@ -9,6 +9,7 @@ import { TodosTab } from './controls/TodosTab'
 import { CallsTab } from './controls/CallsTab'
 import { FeedbackTab } from './controls/FeedbackTab'
 import { SettingsTab } from './controls/SettingsTab'
+import { AgentSettingsFold } from './controls/AgentSettingsFold'
 import { LogTab } from './controls/LogTab'
 import {
   renderUiMessage,
@@ -222,6 +223,7 @@ export function ChamberStatusSheet({
   const [actionError, setActionError] = useState<ActionErrorState | null>(null)
   const [pending, setPending] = useState(false)
   const [confirmStop, setConfirmStop] = useState(false)
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false)
 
   async function act(action: LifecycleAction) {
     if (!client || pending) return
@@ -259,6 +261,8 @@ export function ChamberStatusSheet({
     : null
   const alert = renderedActionError ?? renderUiMessage(loadError, locale)
   const renderedNotice = renderLifecycleNotice(notice, locale)
+  const isV2 = status ? isV2ChamberStatus(status) : false
+  const diagnosticsTitle = t(isV2 ? 'controls.diagnostics' : 'controls.diagnosticsV1')
 
   return (
     <Sheet
@@ -375,6 +379,16 @@ export function ChamberStatusSheet({
         </div>
       )}
 
+      {!loading && (
+        <AgentSettingsFold
+          chamberId={chamber.id}
+          isOwner={isOwner}
+          status={status}
+          onAgentChanged={load}
+          onOpenDiagnostics={isOwner ? () => setDiagnosticsOpen(true) : undefined}
+        />
+      )}
+
       <div className="workspace-tabs" role="tablist" aria-label={t('controls.workspaceSections')}>
         {tabs.map((item) => (
           <button
@@ -429,17 +443,34 @@ export function ChamberStatusSheet({
         )}
         {isOwner && activeTab === 'Feedback' && <FeedbackTab chamberId={chamber.id} />}
       </div>
+
+      {isOwner && diagnosticsOpen && status !== null && (
+        <Sheet
+          title={diagnosticsTitle}
+          label={`${chamber.name} ${diagnosticsTitle}`}
+          onClose={() => setDiagnosticsOpen(false)}
+        >
+          <LogTab
+            chamberId={chamber.id}
+            session={status.session}
+            sessionSummary={status.session_summary}
+            digests={status.daily_digests}
+            logTail={status.log_tail}
+          />
+        </Sheet>
+      )}
     </Sheet>
   )
 }
 
 /**
  * Flat top-level Chamber Settings sheet opened by the Owner-only `⋯` button:
- * Agent runner, linked Project folders, Diagnostics (`agent.log`), Config
- * details, and Danger zone (`Reset chamber…`, `Delete chamber…`).
+ * linked Project folders, Config details, and Danger zone (`Reset chamber…`,
+ * `Delete chamber…`).
  *
- * Dynamic runtime state (Working/Asleep/Stopped, Start/Stop/Restart, Todos,
- * Calls, Feedback) lives exclusively in `ChamberStatusSheet` via the top header.
+ * Dynamic runtime state (Working/Asleep/Stopped, Start/Stop/Restart, Agent
+ * settings, Diagnostics, Todos, Calls, Feedback) lives in `ChamberStatusSheet`
+ * via the top header.
  */
 export function ChamberSettingsSheet({
   chamberId,
@@ -460,7 +491,6 @@ export function ChamberSettingsSheet({
   const [actionError, setActionError] = useState<ActionErrorState | null>(null)
   const [pending, setPending] = useState(false)
   const [confirmAction, setConfirmAction] = useState<'reset' | 'delete' | null>(null)
-  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false)
 
   async function act(action: 'reset' | 'delete') {
     if (!client || pending) return
@@ -502,7 +532,6 @@ export function ChamberSettingsSheet({
   const renderedNotice = renderLifecycleNotice(notice, locale)
   const inActiveCall = activeCallChamberId === chamberId
   const isV2 = status ? isV2ChamberStatus(status) : false
-  const diagnosticsTitle = t(isV2 ? 'controls.diagnostics' : 'controls.diagnosticsV1')
 
   return (
     <Sheet title={t('controls.settings')} label={t('controls.settingsLabel')} onClose={onClose}>
@@ -517,12 +546,7 @@ export function ChamberSettingsSheet({
         loadError ? null : <p className="tab-empty">{t('common.loading')}</p>
       ) : (
         <>
-          <SettingsTab
-            status={status}
-            chamberId={chamberId}
-            onAgentChanged={load}
-            onOpenDiagnostics={() => setDiagnosticsOpen(true)}
-          />
+          <SettingsTab status={status} />
 
           <details className="group group-spaced settings-disclosure">
             <summary className="row">{t('controls.dangerZone')}</summary>
@@ -605,22 +629,6 @@ export function ChamberSettingsSheet({
             )}
           </details>
         </>
-      )}
-
-      {diagnosticsOpen && status !== null && (
-        <Sheet
-          title={diagnosticsTitle}
-          label={`${chamberName} ${diagnosticsTitle}`}
-          onClose={() => setDiagnosticsOpen(false)}
-        >
-          <LogTab
-            chamberId={chamberId}
-            session={status.session}
-            sessionSummary={status.session_summary}
-            digests={status.daily_digests}
-            logTail={status.log_tail}
-          />
-        </Sheet>
       )}
     </Sheet>
   )
