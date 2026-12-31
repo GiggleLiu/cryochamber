@@ -82,8 +82,8 @@ export function TodosTab({ chamberId }: { chamberId: string }) {
   const { pending, done } = sortTodos(items)
   const row = (tItem: TodoItem) => (
     <li className={`todo-row${tItem.done ? ' is-done' : ''}`} key={tItem.id}>
-      <span className="todo-text">{tItem.text}</span>
       {tItem.at && <span className="todo-when">{tItem.at}</span>}
+      <span className="todo-text">{tItem.text}</span>
       {!tItem.done && tItem.claimed && (
         <span className="todo-claimed" aria-label={t('todos.inProgress')}>{t('todos.inProgress')}</span>
       )}

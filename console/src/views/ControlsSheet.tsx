@@ -134,12 +134,12 @@ function useOwnerChamberStatus(chamberId: string, chamberName: string, enabled: 
  * status header.
  *
  * - **Owner (`isOwner = true`):** shows live State (`Working` / `Asleep` /
- *   `Stopped` / `Archived`), Session #, Next wake, Plan completion, lifecycle
- *   actions (`Start` / `Stop` / `Restart` / `Archive` / `Unarchive`), flat
- *   agent controls (`Worker agent`, `Voice model`, `Diagnostics`), and
- *   `Todos · Feedback` tabs.
- * - **Collaborator (`isOwner = false`):** read-only live worker State, Session
- *   #, Next wake, flat `Voice model`, and `<TodosTab>` directly with no tab bar.
+ *   `Stopped` / `Archived`), Plan completion, lifecycle actions (`Start` /
+ *   `Stop` / `Restart` / `Archive` / `Unarchive`), flat agent controls
+ *   (`Worker agent`, `Voice model`, `Diagnostics`), and `Todos · Feedback`
+ *   tabs.
+ * - **Collaborator (`isOwner = false`):** read-only live worker State, flat
+ *   `Voice model`, and `<TodosTab>` directly with no tab bar.
  */
 function buildStatusViewModel(
   chamber: Chamber,
@@ -153,8 +153,6 @@ function buildStatusViewModel(
       activeTab,
       loading: status === null,
       pill: status ? statePillLabel(status, chamber.archived) : null,
-      sessionNum: status?.session ?? null,
-      nextWake: status?.running ? status.next_wake : null,
       openFeedbackCount: status?.open_feedback_count ?? chamber.openFeedbackCount ?? 0,
     }
   }
@@ -165,8 +163,6 @@ function buildStatusViewModel(
       { running: chamber.running === true, agent_running: chamber.agentRunning === true },
       chamber.archived,
     ),
-    sessionNum: typeof chamber.session === 'number' ? chamber.session : null,
-    nextWake: chamber.running ? chamber.nextWakeDisplay : null,
     openFeedbackCount: 0,
   }
 }
@@ -219,7 +215,7 @@ export function ChamberStatusSheet({
     }
   }
 
-  const { activeTab, loading, pill, sessionNum, nextWake, openFeedbackCount } =
+  const { activeTab, loading, pill, openFeedbackCount } =
     buildStatusViewModel(chamber, status, tab, isOwner)
 
   const renderedActionError = actionError
@@ -256,18 +252,6 @@ export function ChamberStatusSheet({
             {t('controls.state')}
             <span className={`row-value state-${pill!.toLowerCase()}`}>{t(STATE_KEY[pill!])}</span>
           </div>
-          {typeof sessionNum === 'number' && sessionNum > 0 && (
-            <div className="row">
-              {t('controls.session')}
-              <span className="row-value">#{sessionNum}</span>
-            </div>
-          )}
-          {nextWake && (
-            <div className="row">
-              {t('controls.nextWake')}
-              <span className="row-value">{nextWake}</span>
-            </div>
-          )}
           {isOwner && status?.completed && (
             <div className="row">
               {t('controls.plan')}

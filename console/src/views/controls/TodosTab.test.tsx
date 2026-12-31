@@ -38,8 +38,10 @@ test('pending items come first, with their scheduled time', async () => {
   // Scoped to the top-level list: the History fold holds a `.todo-list` of its
   // own, which an unscoped selector would sweep up along with it.
   const rows = container.querySelectorAll(':scope > .todo-list .todo-row')
-  expect(rows[0]).toHaveTextContent('read the log')
-  expect(rows[0]).toHaveTextContent('2026-08-15T09:00')
+  expect(rows[0].firstElementChild).toHaveClass('todo-when')
+  expect(rows[0].firstElementChild).toHaveTextContent('2026-08-15T09:00')
+  expect(rows[0].children[1]).toHaveClass('todo-text')
+  expect(rows[0].children[1]).toHaveTextContent('read the log')
   // Done items live behind the History fold, not in the main list.
   expect(rows).toHaveLength(1)
   expect(screen.getByText('History (1)')).toBeInTheDocument()

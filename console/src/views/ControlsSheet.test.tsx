@@ -106,7 +106,7 @@ test('state pill wording covers every state', () => {
 })
 
 describe('ChamberStatusSheet (Top Status — dynamic state + Todos/Feedback)', () => {
-  test('shows live state, session, next wake, and opens directly on Todos tab for Owner', async () => {
+  test('shows live state without session or next wake, and opens directly on Todos tab for Owner', async () => {
     const hub = makeHub(
       status({ running: true, agent_running: true, session: 7, next_wake: 'in 2 h' }),
     )
@@ -114,14 +114,16 @@ describe('ChamberStatusSheet (Top Status — dynamic state + Todos/Feedback)', (
     renderStatusSheet()
     expect(await screen.findByText('Working')).toBeInTheDocument()
     expect(screen.getByRole('heading', { name: 'alpha' })).toBeInTheDocument()
-    expect(screen.getByText('#7')).toBeInTheDocument()
-    expect(screen.getByText('in 2 h')).toBeInTheDocument()
+    expect(screen.queryByText('#7')).toBeNull()
+    expect(screen.queryByText('in 2 h')).toBeNull()
+    expect(screen.queryByText('Session')).toBeNull()
+    expect(screen.queryByText(/Next wake/)).toBeNull()
     expect(screen.getByRole('tab', { name: 'Todos' })).toHaveAttribute('aria-selected', 'true')
     expect(await screen.findByText('No todos in this chamber.')).toBeInTheDocument()
     expect(hub.chamberTodos).toHaveBeenCalledTimes(1)
   })
 
-  test('stopped chamber hides next wake and highlights completed plan', async () => {
+  test('stopped chamber highlights completed plan', async () => {
     useAppStore.setState({
       client: makeHub(status({ running: false, next_wake: 'in 2 h', completed: true })),
     })
@@ -157,8 +159,8 @@ describe('ChamberStatusSheet (Top Status — dynamic state + Todos/Feedback)', (
       chamber: makeChamber({ running: true, agentRunning: true, session: 4, nextWakeDisplay: 'in 15 m' }),
     })
     expect(screen.getByText('Working')).toBeInTheDocument()
-    expect(screen.getByText('#4')).toBeInTheDocument()
-    expect(screen.getByText('in 15 m')).toBeInTheDocument()
+    expect(screen.queryByText('#4')).toBeNull()
+    expect(screen.queryByText('in 15 m')).toBeNull()
     expect(hub.chamberStatus).not.toHaveBeenCalled()
     expect(screen.queryByRole('button', { name: 'Stop' })).toBeNull()
     expect(screen.queryByRole('tablist')).toBeNull()
