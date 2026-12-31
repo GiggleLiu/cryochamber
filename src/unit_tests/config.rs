@@ -13,9 +13,9 @@ fn test_load_malformed_toml() {
 fn test_load_partial_toml() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cryo.toml");
-    std::fs::write(&path, "agent = \"claude\"\n").unwrap();
+    std::fs::write(&path, "agent = \"codex\"\n").unwrap();
     let config = load_config(&path).unwrap().unwrap();
-    assert_eq!(config.agent, "claude");
+    assert_eq!(config.agent, "codex");
     assert_eq!(
         config.max_session_duration, 3600,
         "Should use default timeout"
@@ -61,9 +61,9 @@ fn test_save_config_is_owner_readable_only() {
 fn apply_optional_override_replaces_value_when_present() {
     let mut value = "opencode".to_string();
 
-    apply_optional_override(&mut value, &Some("claude".to_string()));
+    apply_optional_override(&mut value, &Some("codex".to_string()));
 
-    assert_eq!(value, "claude");
+    assert_eq!(value, "codex");
 }
 
 #[test]
@@ -81,7 +81,7 @@ fn test_apply_overrides_all_fields() {
     let state = crate::state::CryoState {
         session_number: 1,
         pid: None,
-        agent_override: Some("claude".to_string()),
+        agent_override: Some("codex".to_string()),
         max_session_duration_override: Some(300),
         instance_id: None,
         run_id: None,
@@ -89,7 +89,7 @@ fn test_apply_overrides_all_fields() {
         previous_session_crashed: false,
     };
     config.apply_overrides(&state);
-    assert_eq!(config.agent, "claude");
+    assert_eq!(config.agent, "codex");
     assert_eq!(config.max_session_duration, 300);
 }
 
@@ -126,10 +126,10 @@ fn unknown_config_key_is_ignored() {
 fn legacy_zulip_poll_interval_is_ignored_when_loading_config() {
     let dir = tempfile::tempdir().unwrap();
     let path = config_path(dir.path());
-    std::fs::write(&path, "agent = \"claude\"\nzulip_poll_interval = 30\n").unwrap();
+    std::fs::write(&path, "agent = \"codex\"\nzulip_poll_interval = 30\n").unwrap();
 
     let config = load_config(&path).unwrap().unwrap();
-    assert_eq!(config.agent, "claude");
+    assert_eq!(config.agent, "codex");
     assert!(!toml::to_string(&config)
         .unwrap()
         .contains("zulip_poll_interval"));

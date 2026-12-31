@@ -107,6 +107,8 @@ pub struct AppState {
     pub write_limiter: crate::hub::ratelimit::RateLimiter,
     /// Voice gateway config, provider factory, and single-use WS ticket store.
     pub voice: Arc<crate::hub::voice::VoiceHub>,
+    /// Server-configured worker agent profiles (`~/.config/cryo/cryohub-agents.toml`).
+    pub worker_agents: Arc<crate::hub::agents::WorkerAgentHub>,
     /// Owner Web Push VAPID keys and subscriptions for background call rings.
     pub push: Arc<crate::hub::voice::push::PushHub>,
     /// Live public-mode auth context (when configured), used to bind Web Push
@@ -227,6 +229,7 @@ impl AppState {
                 crate::hub::ratelimit::WRITE_REFILL_PER_MIN,
             ),
             voice: Arc::new(crate::hub::voice::VoiceHub::new()),
+            worker_agents: Arc::new(crate::hub::agents::WorkerAgentHub::new()),
             push: Arc::new(crate::hub::voice::push::PushHub::new()),
             auth_ctx: RwLock::new(None),
             pinned_config_dir_id: RwLock::new(None),
@@ -255,6 +258,7 @@ impl AppState {
             DiscoveryOptions::local_only(),
             config.default_agent.clone(),
         );
+        state.worker_agents = Arc::clone(supervisor.worker_agents());
         let sse_bridge = crate::hub::v2::spawn_hub_event_sse_bridge(
             Arc::clone(&db),
             Arc::clone(&supervisor),
@@ -268,6 +272,14 @@ impl AppState {
 
     pub fn v2(&self) -> Option<Arc<crate::hub::v2::V2Runtime>> {
         self.v2.clone()
+    }
+
+    pub fn with_worker_agents(
+        mut self,
+        worker_agents: Arc<crate::hub::agents::WorkerAgentHub>,
+    ) -> Self {
+        self.worker_agents = worker_agents;
+        self
     }
 
     pub fn auth_ctx(&self) -> Option<Arc<crate::hub::auth::AuthCtx>> {

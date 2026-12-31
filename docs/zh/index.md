@@ -25,7 +25,7 @@ features:
   - title: 10 分钟上手协作
     details: 发送协作者（Collaborator）链接，队友可以语音梳理代码仓库、查看共享聊天与待办，并直接向后台编程智能体排队下达开发任务。
   - title: 按需唤醒与零成本休眠
-    details: 后台编程智能体（Pi、Claude、Codex、OpenCode、Kimi Code 或 Antigravity）在任务间隙零成本休眠，按自主计划、新消息或文件变化唤醒，机器重启后也会自动恢复运行。
+    details: 后台编程智能体（Pi、Codex、OpenCode、Kimi Code 或 Antigravity）在任务间隙零成本休眠，按自主计划、新消息或文件变化唤醒，机器重启后也会自动恢复运行。
   - title: 主动来电与任意浏览器访问
     details: 后台任务卡在关键决策时会直接呼叫你的手机或 macOS 应用，未接听则留下摘要。任何现代浏览器（Windows、macOS、Linux、Android、iOS）均可打开控制台，另有 Android 和 macOS 原生应用。
 ---
@@ -34,7 +34,7 @@ features:
 
 ## 整体架构
 
-Cryochamber 通过全局唯一的自托管后台服务 **`cryohub`** 运行在你的 Linux 或 macOS 机器上。每个接入的项目都会成为一个独立的休眠舱（chamber），拥有专属工作区、编程智能体（Pi、Claude、Codex、OpenCode、Kimi Code 或 Antigravity）、任务计划、消息记录和可选的语音前台。单个 `cryohub` 进程统一管理所有休眠舱，并直接内置网页控制台，支持任意现代浏览器（Windows、macOS、Linux、Android、iOS）以及 macOS 和 Android 原生客户端访问。
+Cryochamber 通过全局唯一的自托管后台服务 **`cryohub`** 运行在你的 Linux 或 macOS 机器上。每个接入的项目都会成为一个独立的休眠舱（chamber），拥有专属工作区、编程智能体（Pi、Codex、OpenCode、Kimi Code 或 Antigravity）、任务计划、消息记录和可选的语音前台。单个 `cryohub` 进程统一管理所有休眠舱，并直接内置网页控制台，支持任意现代浏览器（Windows、macOS、Linux、Android、iOS）以及 macOS 和 Android 原生客户端访问。
 
 ![Cryochamber 插画（标题“Share a project. Call an agent.”）：窗边访客手持共享项目文件夹，开发者通过电话与语音助手共同查看项目蓝图，戴安全帽的执行机器人拿走待办前往工作台，右侧休眠舱内机器人正在休眠](/images/cryochamber-concept.jpg)
 

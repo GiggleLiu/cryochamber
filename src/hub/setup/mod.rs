@@ -74,7 +74,7 @@ use tty::{prompt_line, prompt_yes_no};
 
 /// Built-in worker agent runners probed on `PATH` during `cryohub setup`.
 /// Mirrors `src/agent.rs` (`resolve_agent`) and `console/src/api/agents.ts`.
-pub const KNOWN_AGENT_RUNNERS: &[&str] = &["pi", "claude", "codex", "opencode", "kimi", "agy"];
+pub const KNOWN_AGENT_RUNNERS: &[&str] = &["pi", "codex", "opencode", "kimi", "agy"];
 
 /// Options for [`run_setup`], parsed from `cryohub setup` CLI flags.
 #[derive(Debug, Clone, Default)]

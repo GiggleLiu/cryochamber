@@ -197,7 +197,7 @@ fn test_override_fields_roundtrip() {
     let state = CryoState {
         session_number: 1,
         pid: None,
-        agent_override: Some("claude".to_string()),
+        agent_override: Some("codex".to_string()),
         max_session_duration_override: Some(1800),
         instance_id: None,
         run_id: None,
@@ -206,7 +206,7 @@ fn test_override_fields_roundtrip() {
     };
     save_state(&state_path, &state).unwrap();
     let loaded = load_state(&state_path).unwrap().unwrap();
-    assert_eq!(loaded.agent_override, Some("claude".to_string()));
+    assert_eq!(loaded.agent_override, Some("codex".to_string()));
     assert_eq!(loaded.max_session_duration_override, Some(1800));
 }
 

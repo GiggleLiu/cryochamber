@@ -4,6 +4,7 @@ import { useAppStore } from '../store/appStore'
 import { MemoryHubsBackend, parseHubAccounts, type HubAccount, type HubsBackend } from '../store/hubs'
 import { normalizeHubUrl } from './hubKeys'
 import { parseVoiceAgents } from './voiceAgent'
+import { parseWorkerAgents } from '../api/agents'
 
 /** Everything app mode needs from the shell it runs in, resolved once at start:
  * where the hub list lives, and how to reach a hub. Plan 2 swaps in the Tauri
@@ -112,6 +113,7 @@ export async function refreshAppHubIdentity(
       capabilities: who.capabilities ?? {},
       voiceEnabled: who.voice_enabled === true,
       voiceAgents: parseVoiceAgents(who.voice_agents),
+      workerAgents: parseWorkerAgents(who.worker_agents),
       name: who.name,
       version: who.hub_version ?? null,
     }

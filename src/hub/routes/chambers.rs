@@ -479,14 +479,28 @@ where
     let explicit_agent = trim_option(&payload.agent);
     let chosen_agent = match explicit_agent {
         Some(ref agent) => agent.clone(),
-        None => app
-            .default_agent
-            .read()
-            .map(|agent| agent.clone())
-            .unwrap_or_else(|_| crate::config::default_agent()),
+        None => {
+            let raw_default = app
+                .default_agent
+                .read()
+                .map(|agent| agent.clone())
+                .unwrap_or_else(|_| crate::config::default_agent());
+            app.worker_agents.effective_default_agent(&raw_default)
+        }
+    };
+    let resolved_worker = match app.worker_agents.resolve_spec(&chosen_agent) {
+        Ok(r) => r,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("cannot start chamber: {error:#}")
+                })),
+            );
+        }
     };
     if provider_config.as_ref().is_some_and(|p| p.model.is_some()) {
-        if let Some(error) = model_refusal(&chosen_agent) {
+        if let Some(error) = model_refusal(&resolved_worker.command) {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({ "error": error })),
@@ -499,7 +513,7 @@ where
         // defer only genuinely chamber-relative resolution (`./worker` or
         // relative PATH entries) until after cloning/scaffolding and BEFORE
         // disarming rollback (Round 61 P3-1, Round 62 P3-1).
-        match agent_needs_chamber_dir_resolution(&chosen_agent) {
+        match agent_needs_chamber_dir_resolution(&resolved_worker.command) {
             Err(error) => {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -509,7 +523,9 @@ where
                 );
             }
             Ok(false) => {
-                if let Err(error) = crate::hub::lifecycle::validate_agent_command(&chosen_agent) {
+                if let Err(error) =
+                    crate::hub::lifecycle::validate_agent_command(&resolved_worker.command)
+                {
                     return (
                         StatusCode::BAD_REQUEST,
                         Json(serde_json::json!({
@@ -855,7 +871,6 @@ fn is_valid_provider_id(value: &str) -> bool {
 
 fn api_key_env_for_provider(provider: &str) -> String {
     match provider {
-        "anthropic" => "ANTHROPIC_API_KEY".to_string(),
         "openai" => "OPENAI_API_KEY".to_string(),
         "openrouter" => "OPENROUTER_API_KEY".to_string(),
         "google" | "gemini" => "GOOGLE_GENERATIVE_AI_API_KEY".to_string(),

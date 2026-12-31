@@ -19,7 +19,6 @@ fn test_build_prompt_first_session() {
     assert!(prompt.contains("cryo-agent hibernate"));
     assert!(prompt.contains("cryo-agent send"));
     assert!(prompt.contains("NOTES.md"));
-    assert!(!prompt.contains("CLAUDE.md"));
     assert!(!prompt.contains("AGENTS.md"));
 }
 
@@ -56,7 +55,6 @@ fn test_build_prompt_includes_embedded_protocol() {
     assert!(prompt.contains("cryo-agent hibernate"));
     assert!(prompt.contains("cryo-agent send"));
     assert!(prompt.contains("NOTES.md"));
-    assert!(!prompt.contains("CLAUDE.md"));
     assert!(!prompt.contains("AGENTS.md"));
 }
 
@@ -539,8 +537,8 @@ fn test_agy_agent_program() {
 }
 
 #[test]
-fn test_build_command_claude_p_flag_is_idempotent() {
-    let cmd = cryochamber::agent::build_command("claude -p", "test prompt").unwrap();
+fn test_build_command_pi_p_flag_is_idempotent() {
+    let cmd = cryochamber::agent::build_command("pi -p", "test prompt").unwrap();
     let args: Vec<String> = cmd
         .get_args()
         .map(|arg| arg.to_string_lossy().to_string())

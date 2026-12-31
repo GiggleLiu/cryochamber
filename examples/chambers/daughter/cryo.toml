@@ -1,6 +1,6 @@
 # cryo.toml — Cryochamber project configuration
 
-# Agent command (e.g. "opencode", "claude", "codex")
+# Agent command (e.g. "pi", "opencode", "codex", "agy", "kimi")
 agent = "opencode"
 
 # Session timeout in seconds (0 = no timeout)
@@ -15,4 +15,4 @@ watch_dirs = ["messages/inbox"]
 #
 # [provider]
 # name = "opencode"
-# env = { OPENCODE_PROVIDER = "anthropic", OPENCODE_MODEL = "claude-sonnet-4-20250514", ANTHROPIC_API_KEY = "sk-ant-..." }
+# env = { OPENCODE_PROVIDER = "openai", OPENCODE_MODEL = "gpt-5.4", OPENAI_API_KEY = "sk-..." }

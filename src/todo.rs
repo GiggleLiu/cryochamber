@@ -611,7 +611,7 @@ fn save_items(path: &Path, items: &[TodoItem]) -> Result<()> {
     // Mandatory state transitions (`claim_due`, `complete_claimed`,
     // `reschedule_claimed_after_crash`, `done`, `remove`) are never blocked by
     // the new-TODO admission cap so acknowledged work can always be claimed
-    // and retried (CLAUDE.md invariant 3, Round 81 P1-3).
+    // and retried (AGENTS.md invariant 3, Round 81 P1-3).
     let content = serde_json::to_string(items)?;
     crate::persistence::write_atomic(path, content)
         .with_context(|| format!("Failed to write {}", path.display()))?;

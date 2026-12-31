@@ -10,7 +10,7 @@ If you upgraded from a release with Zulip sync enabled, [stop the legacy sync se
 
 ## 1. Install and set up Cryohub
 
-Install prebuilt binaries (macOS & Linux — no Rust or Node.js required; the web Agent Console is embedded inside `cryohub`), make sure your worker coding agent (such as `pi`, `claude`, or `codex`) is on `PATH`, and run the guided setup:
+Install prebuilt binaries (macOS & Linux — no Rust or Node.js required; the web Agent Console is embedded inside `cryohub`), make sure your worker coding agent (such as `pi`, `codex`, or `agy`) is on `PATH`, and run the guided setup:
 
 ```bash
 (set -o pipefail; curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -LsSf https://giggleliu.github.io/cryochamber/install.sh | sh) \
@@ -56,18 +56,17 @@ Built-in worker runners:
 | Runner | Command | Notes |
 | --- | --- | --- |
 | **Pi** *(default)* | `pi` | `npm install -g @mariozechner/pi-coding-agent` |
-| **Claude Code** | `claude` | Anthropic CLI |
 | **Codex** | `codex` | OpenAI CLI |
 | **OpenCode** | `opencode` | OpenCode CLI |
 | **Kimi Code** | `kimi` | Moonshot CLI |
 | **Antigravity** | `agy` | Antigravity CLI |
 
-Verify that your chosen runner is on `PATH` and authenticated without interactive login prompts (`which claude`, `which pi`, etc.) **before** running `cryohub setup`. Cryohub checks that the executable exists on the service's `PATH` before creating or starting a chamber; if you install a runner or change `PATH` afterward, re-run `cryohub setup` (or `cryohub start`) so the service picks up the updated `PATH`.
+Verify that your chosen runner is on `PATH` and authenticated without interactive login prompts (`which pi`, `which codex`, etc.) **before** running `cryohub setup`. Cryohub checks that the executable exists on the service's `PATH` before creating or starting a chamber; if you install a runner or change `PATH` afterward, re-run `cryohub setup` (or `cryohub start`) so the service picks up the updated `PATH`.
 
-You can set the host-wide default runner via `cryohub setup`, under **Settings → Default agent** in the Console, or with `cryohub start --default-agent claude` — and still override the runner per chamber.
+You can set the host-wide default runner via `cryohub setup`, under **Settings → Default agent** in the Console, or with `cryohub start --default-agent codex` — and still override the runner per chamber.
 
-::: tip Environment & API keys
-If your runner reads model API keys from the environment, export them in the `cryohub` service environment or enter a per-chamber key under **+ New chamber → Provider** in the Console (see [Configuration](/reference/configuration#provider)).
+::: tip Named worker profiles & API keys
+You can define reusable named worker profiles (custom models, flags, and server-only API keys) in `~/.config/cryo/cryohub-agents.toml` (mode `0600`) so the Console offers your configured profiles automatically — see [Configuration](/reference/configuration#cryohub-agents-toml). Without it, Cryohub auto-detects installed runners on `PATH` and also supports per-chamber keys under **+ New chamber → Provider**.
 :::
 
 ### Voice agent (optional, Voice Rooms & calls)
@@ -116,7 +115,7 @@ You do not need to restart the chamber after editing `AGENTS.md`: standing instr
 Create and control chambers over `hub.sock` from any directory with `cryohub ch` (`cryohub chamber`):
 
 ```bash
-cryohub ch create my-chamber --attach ~/code/my-project --agent claude
+cryohub ch create my-chamber --attach ~/code/my-project --agent codex
 cryohub ch status my-chamber
 cryohub ch send my-chamber "Start checking the overnight cluster run"
 ```

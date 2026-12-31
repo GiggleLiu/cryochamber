@@ -102,7 +102,7 @@ fn test_event_logger_with_inbox_filenames() {
         &log_path,
         1,
         "Review PRs",
-        "claude -p",
+        "pi -p",
         &["msg1.md".to_string(), "msg2.md".to_string()],
     )
     .unwrap();

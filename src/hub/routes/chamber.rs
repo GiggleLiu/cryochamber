@@ -704,9 +704,21 @@ async fn post_agent_with_target(
         )
             .into_response();
     }
+    let resolved = match app.worker_agents.resolve_spec(agent) {
+        Ok(r) => r,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid agent command: {error:#}") })),
+            )
+                .into_response();
+        }
+    };
     // `{error:#}` preserves the shell parser's specific reason (for example an
     // unbalanced quote) as well as the missing-executable preflight.
-    if let Err(error) = crate::hub::lifecycle::validate_agent_command_in_dir(&target.path, agent) {
+    if let Err(error) =
+        crate::hub::lifecycle::validate_agent_command_in_dir(&target.path, &resolved.command)
+    {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": format!("invalid agent command: {error:#}") })),

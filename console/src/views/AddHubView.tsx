@@ -4,6 +4,7 @@ import { appRuntime, bootApp, parseInviteLink } from '../lib/appBoot'
 import { makeHubAccount, type HubAccount, type HubTrust } from '../store/hubs'
 import { normalizeHubUrl } from '../lib/hubKeys'
 import { parseVoiceAgents } from '../lib/voiceAgent'
+import { parseWorkerAgents } from '../api/agents'
 import { probeHub } from '../lib/tauriRuntime'
 import { isTauri } from '../lib/env'
 import { useAppStore } from '../store/appStore'
@@ -249,6 +250,7 @@ export function AddHubView({
               capabilities: who.capabilities ?? {},
               voiceEnabled: who.voice_enabled === true,
               voiceAgents: parseVoiceAgents(who.voice_agents),
+              workerAgents: parseWorkerAgents(who.worker_agents),
               version: who.hub_version ?? null,
             },
           )
@@ -297,6 +299,7 @@ export function AddHubView({
               capabilities: who.capabilities ?? {},
               voiceEnabled: who.voice_enabled === true,
               voiceAgents: parseVoiceAgents(who.voice_agents),
+              workerAgents: parseWorkerAgents(who.worker_agents),
               version: who.hub_version ?? null,
             },
           )

@@ -180,10 +180,10 @@ describe('owner-only rows', () => {
 
     const select = await screen.findByRole('combobox', { name: 'Default agent' })
     expect(select).toHaveValue('pi')
-    await userEvent.selectOptions(select, 'claude')
+    await userEvent.selectOptions(select, 'codex')
 
-    expect(client.updateHostConfig).toHaveBeenCalledWith('claude')
-    await waitFor(() => expect(select).toHaveValue('claude'))
+    expect(client.updateHostConfig).toHaveBeenCalledWith('codex')
+    await waitFor(() => expect(select).toHaveValue('codex'))
   })
 
   test('a host default the dropdown does not know stays selectable', async () => {
@@ -197,6 +197,27 @@ describe('owner-only rows', () => {
     expect(Array.from(select.querySelectorAll('option')).map((o) => o.value)).toContain(
       'pi --thinking high',
     )
+  })
+
+  test('server-advertised worker profiles render display names and save by profile id', async () => {
+    const client = ownerHub()
+    vi.mocked(client.hostConfig).mockResolvedValue({
+      default_agent: 'pi-deep',
+      worker_agents: [
+        { id: 'pi-deep', name: 'Pi Deep', runner: 'pi', default: true, configured: true },
+        { id: 'codex-fast', name: 'Codex (GPT-5.5)', runner: 'codex', default: false, configured: true },
+      ],
+    })
+    useAppStore.setState({ hubRole: 'owner', client })
+    render(<SettingsSheet />)
+
+    const select = await screen.findByRole('combobox', { name: 'Default agent' })
+    expect(select).toHaveValue('pi-deep')
+    expect(screen.getByRole('option', { name: 'Codex (GPT-5.5)' })).toHaveValue('codex-fast')
+
+    await userEvent.selectOptions(select, 'codex-fast')
+    expect(client.updateHostConfig).toHaveBeenCalledWith('codex-fast')
+    await waitFor(() => expect(select).toHaveValue('codex-fast'))
   })
 
   test('shows the hub error when the default agent cannot be saved', async () => {
@@ -378,13 +399,13 @@ describe('app mode', () => {
   })
 
   test('the owner rows act on the hub the select names', async () => {
-    enterAppMode([alpha, beta], { agents: { [alpha.id]: 'pi', [beta.id]: 'claude' } })
+    enterAppMode([alpha, beta], { agents: { [alpha.id]: 'pi', [beta.id]: 'codex' } })
     render(<SettingsSheet />)
     const agent = await screen.findByRole('combobox', { name: 'Default agent' })
     expect(agent).toHaveValue('pi')
     await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Hub' }), beta.id)
     await waitFor(() =>
-      expect(screen.getByRole('combobox', { name: 'Default agent' })).toHaveValue('claude'),
+      expect(screen.getByRole('combobox', { name: 'Default agent' })).toHaveValue('codex'),
     )
   })
 

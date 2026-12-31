@@ -1,3 +1,4 @@
+pub mod agents;
 pub mod auth;
 pub mod cli_chamber;
 pub mod config;
@@ -380,7 +381,7 @@ pub fn ensure_owner_token_with_receipt_cancellable_at(
 
 /// Announce a freshly created owner token during `cryohub start`.
 ///
-/// Enforces the terminal-only credential invariant (`CLAUDE.md`): the secret is
+/// Enforces the terminal-only credential invariant (`AGENTS.md`): the secret is
 /// printed ONLY when stdout is an interactive terminal. When stdout is
 /// redirected or captured (such as logs, pipes, or automation), only safe
 /// retrieval instructions are emitted without the token (Round 77 P2-8).

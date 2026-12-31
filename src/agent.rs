@@ -9,8 +9,6 @@ const OPENCODE_DISABLE_FILEWATCHER_ENV: &str = "OPENCODE_EXPERIMENTAL_DISABLE_FI
 
 /// Supported agent types.
 enum AgentKind {
-    /// Claude Code: `claude [flags] -p <prompt>`
-    Claude,
     /// OpenCode: `opencode run [flags] <prompt>`
     Opencode,
     /// Codex: `codex exec [flags] <prompt>`
@@ -33,7 +31,6 @@ enum AgentKind {
 /// Known agents get automatic subcommand injection:
 ///   "opencode"  → "opencode run"   (bare opencode starts interactive TUI)
 ///   "codex"     → "codex exec"     (bare codex starts interactive TUI)
-///   "claude"    → "claude -p"      (needs -p flag for non-interactive mode)
 ///   "pi"        → "pi -p"          (needs -p flag for non-interactive mode)
 ///   "kimi"      → "kimi -p"        (needs -p flag for non-interactive mode)
 ///   "agy"       → "agy --dangerously-skip-permissions -p" (headless auto-approve)
@@ -51,7 +48,6 @@ fn resolve_agent(agent_cmd: &str) -> Result<(AgentKind, String, Vec<String>)> {
     let args = parts[1..].to_vec();
 
     match exe {
-        "claude" => Ok((AgentKind::Claude, program.clone(), args)),
         "opencode" => {
             let mut full_args = args;
             if full_args.first().map(|s| s.as_str()) != Some("run") {
@@ -238,11 +234,6 @@ pub fn build_command(agent_command: &str, prompt: &str) -> Result<Command> {
     cmd.args(&args);
 
     match kind {
-        AgentKind::Claude => {
-            if !args.iter().any(|arg| arg == "-p") {
-                cmd.arg("-p");
-            }
-        }
         AgentKind::Pi => {
             if !args.iter().any(|arg| arg == "-p") {
                 cmd.arg("-p");

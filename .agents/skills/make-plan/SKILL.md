@@ -43,8 +43,7 @@ Resolution rules:
   files in `.cryo/` here? [Y/n]". Default to yes. If accepted, set
   `project_dir = cwd`, `chamber_dir = cwd/.cryo`.
 
-In project-local `.cryo` mode, do not write `AGENTS.md`, `CLAUDE.md`,
-`plan.md`, or `cryo.toml` into the project root.
+In project-local `.cryo` mode, do not write `AGENTS.md`, `plan.md`, or `cryo.toml` into the project root.
 
 When using a project-local `.cryo` chamber, make the generated plan explicit:
 the agent should treat `..` as the project root and use `NOTES.md` in the
@@ -116,14 +115,14 @@ rest of this skill (permission snippet in Q8, smoke test in Phase 3) assumes it.
 Only switch when the user names a different agent.
 
 - **opencode** (default, recommended) — headless coding agent
-- **claude** — Anthropic's Claude CLI
 - **codex** — OpenAI's Codex CLI
 - **pi** — Pi CLI
+- **agy** — Antigravity CLI
 - **kimi** — Kimi Code CLI
 - **custom** — any command
 
-Then: API key configuration. The agent process inherits one provider's env via a `[provider]` block in `cryo.toml`:
-- If the user has an API key now, capture the env var name and value (e.g. `ANTHROPIC_API_KEY=sk-ant-...`) plus any model selection vars (e.g. `OPENCODE_PROVIDER`, `OPENCODE_MODEL`). Phase 2 will write a `[provider]` block that injects them into every spawned agent session.
+Then: API key configuration. The agent process inherits one provider's env via a `[provider]` block in `cryo.toml` (or host-wide `~/.config/cryo/cryohub-agents.toml`):
+- If the user has an API key now, capture the env var name and value (e.g. `OPENAI_API_KEY=sk-...`) plus any model selection vars (e.g. `OPENCODE_PROVIDER`, `OPENCODE_MODEL`). Phase 2 will write a `[provider]` block that injects them into every spawned agent session.
 - If the user wants to configure the provider later: skip for now and in Phase 4 tell them how to add a `[provider]` block to `cryo.toml`.
 - If the agent picks credentials up some other way (e.g. `opencode auth login` keychain), no `[provider]` block is needed.
 
@@ -321,7 +320,7 @@ If the user deferred provider setup in Q7, remind them how to configure it:
   ```toml
   [provider]
   name = "opencode"
-  env = { OPENCODE_PROVIDER = "anthropic", OPENCODE_MODEL = "claude-sonnet-4-20250514", ANTHROPIC_API_KEY = "sk-ant-..." }
+  env = { OPENCODE_PROVIDER = "openai", OPENCODE_MODEL = "gpt-5.4", OPENAI_API_KEY = "sk-..." }
   ```
 - Warn: add `config_path(project_dir)` to `.gitignore` if it contains API keys.
 

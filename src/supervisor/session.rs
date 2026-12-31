@@ -80,6 +80,9 @@ pub struct SupervisorConfig {
     pub retry_max_delay: Duration,
     pub quick_exit_threshold: Duration,
     pub outbound_calls: OutboundCallPolicy,
+    /// Host worker agent profiles (`~/.config/cryo/cryohub-agents.toml`) used
+    /// to resolve named profile IDs into commands and server-side env secrets.
+    pub worker_agents: Arc<crate::hub::agents::WorkerAgentHub>,
     /// Optional directory prepended to spawned worker `PATH` (used by tests so
     /// parallel in-process suites resolve `cryo-agent`/`cryo-mock` without
     /// mutating the global `PATH` environment variable).
@@ -94,6 +97,7 @@ impl Default for SupervisorConfig {
             retry_max_delay: Duration::from_secs(512),
             quick_exit_threshold: Duration::from_secs(5),
             outbound_calls: OutboundCallPolicy::HostVoiceConfig,
+            worker_agents: Arc::new(crate::hub::agents::WorkerAgentHub::new()),
             extra_bin_dir: None,
         }
     }
@@ -815,14 +819,26 @@ impl ChamberRuntime {
             }
         };
 
-        let provider_env: HashMap<String, String> = chamber
-            .provider
-            .as_ref()
-            .map(|p| p.env.clone())
-            .unwrap_or_default();
+        let resolved_worker = match self.config.worker_agents.resolve_spec(&chamber.agent_cmd) {
+            Ok(r) => r,
+            Err(err) => {
+                token_guard.revoke_now();
+                return AttemptOutcome::TerminalCrash {
+                    status: SessionStatus::Crashed,
+                    exit_code: None,
+                    summary: Some(format!("Failed resolving worker agent profile: {err:#}")),
+                    reason: "failed resolving worker agent profile".into(),
+                };
+            }
+        };
+
+        let mut provider_env: HashMap<String, String> = resolved_worker.env;
+        if let Some(ref p) = chamber.provider {
+            provider_env.extend(p.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
 
         let mut cmd = match build_v2_tokio_command(
-            &chamber.agent_cmd,
+            &resolved_worker.command,
             &prompt,
             Some(agent_log),
             &provider_env,

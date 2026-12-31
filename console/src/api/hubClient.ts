@@ -11,6 +11,7 @@ import type {
   InviteAccess,
   MissedCallSummary,
   VoiceAgentInfo,
+  WorkerAgentInfo,
 } from './types'
 
 function parseMissedCallSummary(raw: unknown): MissedCallSummary | null {
@@ -227,6 +228,7 @@ export interface PromoteFeedbackResult {
 
 export interface HostConfig {
   default_agent: string
+  worker_agents?: WorkerAgentInfo[]
 }
 
 /** `POST /api/chambers/{id}/agent`. */
@@ -358,6 +360,7 @@ export interface WhoAmI {
   hub_version?: string
   voice_enabled?: boolean
   voice_agents?: VoiceAgentInfo[]
+  worker_agents?: WorkerAgentInfo[]
   capabilities?: HubCapabilities
 }
 

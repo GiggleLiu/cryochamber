@@ -8,6 +8,7 @@ import type {
   HubCapabilities,
   IncomingCall,
   VoiceAgentInfo,
+  WorkerAgentInfo,
 } from '../api/types'
 import type { HubAccount, HubsBackend } from './hubs'
 
@@ -90,6 +91,7 @@ export interface AppState {
   capabilitiesByHub: Record<string, HubCapabilities>
   voiceEnabledByHub: Record<string, boolean>
   voiceAgentsByHub: Record<string, VoiceAgentInfo[]>
+  workerAgentsByHub: Record<string, WorkerAgentInfo[]>
   /** Preferred voice agent ID per hub (`''` = Auto match client language).
    * Browser mode uses the anonymous `''` hub key. */
   voiceAgentPrefByHub: Record<string, string>
@@ -159,6 +161,7 @@ export interface AppState {
   hubCapabilities: HubCapabilities | null
   voiceEnabled: boolean
   voiceAgents: VoiceAgentInfo[]
+  workerAgents: WorkerAgentInfo[]
   /** Chamber currently hosting an active live voice call overlay, if any. */
   activeCallChamberId: string | null
   /** Optional agent-initiated call request bound to the active voice call. */
@@ -225,6 +228,7 @@ export interface AppState {
       access?: AccessLevel
       voiceEnabled?: boolean
       voiceAgents?: VoiceAgentInfo[]
+      workerAgents?: WorkerAgentInfo[]
       version?: string | null
       capabilities?: HubCapabilities
     },
@@ -243,6 +247,7 @@ export interface AppState {
       access?: AccessLevel
       voiceEnabled?: boolean
       voiceAgents?: VoiceAgentInfo[]
+      workerAgents?: WorkerAgentInfo[]
       name?: string
       version?: string | null
       capabilities?: HubCapabilities
@@ -303,6 +308,7 @@ export interface AppState {
   setHubCapabilities(caps: HubCapabilities | null): void
   setVoiceEnabled(enabled: boolean): void
   setVoiceAgents(agents: VoiceAgentInfo[]): void
+  setWorkerAgents(agents: WorkerAgentInfo[], hubId?: string): void
   setVoiceAgentPref(hubId: string, agentId: string): void
   setHubVersion(v: string | null): void
   /** Queue a send and return its client id; the caller drives the request. */

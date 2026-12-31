@@ -494,7 +494,7 @@ impl ProjectContext {
                         out.push_str(&format!("#### Git Snapshot\n{git_summary}\n\n"));
                     }
                 }
-                for doc in ["README.md", "CLAUDE.md", "AGENTS.md"] {
+                for doc in ["README.md", "AGENTS.md"] {
                     if let Ok(Some((_, resolved))) =
                         check_contained_file(pr, Path::new(doc), false, self.chamber_file_guard())
                     {
@@ -626,7 +626,7 @@ impl ProjectContext {
                         out.push_str(&format!("#### Git Snapshot\n{git_summary}\n\n"));
                     }
                 }
-                for doc in ["README.md", "CLAUDE.md", "AGENTS.md"] {
+                for doc in ["README.md", "AGENTS.md"] {
                     if let Ok(Some((_, resolved))) =
                         check_contained_file(pr, Path::new(doc), false, self.chamber_file_guard())
                     {

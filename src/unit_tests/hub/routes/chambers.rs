@@ -246,7 +246,7 @@ mod post_new {
         let alpha = dir.path().join("alpha");
         assert!(alpha.join("cryo.toml").exists());
         assert!(!alpha.join("AGENTS.md").exists());
-        assert!(!alpha.join("CLAUDE.md").exists());
+        assert!(!alpha.join("AGENTS.md").exists());
         assert!(alpha.join("plan.md").exists());
         assert!(alpha.join("README.md").exists());
         assert!(alpha.join("NOTES.md").exists());
@@ -398,9 +398,9 @@ mod post_new {
             State(app),
             Json(NewChamberPayload {
                 name: "alpha".into(),
-                api_key_provider: Some("anthropic".into()),
+                api_key_provider: Some("openai".into()),
                 api_key: Some("sk-test".into()),
-                model: Some("claude-sonnet".into()),
+                model: Some("gpt-5.4".into()),
                 start: false,
                 ..Default::default()
             }),
@@ -413,29 +413,29 @@ mod post_new {
             .unwrap();
         assert_eq!(cfg.agent, "opencode");
         let env = &cfg.provider.unwrap().env;
-        assert_eq!(env.get("OPENCODE_PROVIDER").unwrap(), "anthropic");
-        assert_eq!(env.get("OPENCODE_MODEL").unwrap(), "claude-sonnet");
+        assert_eq!(env.get("OPENCODE_PROVIDER").unwrap(), "openai");
+        assert_eq!(env.get("OPENCODE_MODEL").unwrap(), "gpt-5.4");
     }
 
     #[tokio::test]
     async fn refuses_a_model_the_host_agent_would_silently_ignore() {
-        // Claude takes its model from its own command line. Accepting the
+        // Codex takes its model from its own command line. Accepting the
         // owner's model and writing it nowhere would scaffold a chamber that
         // quietly runs a different model than the one they picked.
         let dir = tempfile::tempdir().unwrap();
         let app = Arc::new(AppState::with_discovery_options_and_agent(
             dir.path().to_path_buf(),
             crate::hub::discovery::DiscoveryOptions::local_only(),
-            "claude".to_string(),
+            "codex".to_string(),
         ));
 
         let (status, Json(body)) = post_new(
             State(app),
             Json(NewChamberPayload {
                 name: "alpha".into(),
-                api_key_provider: Some("anthropic".into()),
+                api_key_provider: Some("openai".into()),
                 api_key: Some("sk-test".into()),
-                model: Some("claude-sonnet".into()),
+                model: Some("gpt-5.4".into()),
                 start: false,
                 ..Default::default()
             }),
@@ -444,7 +444,7 @@ mod post_new {
 
         assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
         assert!(
-            body["error"].as_str().unwrap().contains("claude"),
+            body["error"].as_str().unwrap().contains("codex"),
             "the error should name the host agent: {body}"
         );
         assert!(
@@ -461,14 +461,14 @@ mod post_new {
         let app = Arc::new(AppState::with_discovery_options_and_agent(
             dir.path().to_path_buf(),
             crate::hub::discovery::DiscoveryOptions::local_only(),
-            "claude".to_string(),
+            "codex".to_string(),
         ));
 
         let (status, Json(_body)) = post_new(
             State(app),
             Json(NewChamberPayload {
                 name: "alpha".into(),
-                api_key_provider: Some("anthropic".into()),
+                api_key_provider: Some("openai".into()),
                 api_key: Some("sk-test".into()),
                 model: None,
                 start: false,
@@ -481,9 +481,9 @@ mod post_new {
         let cfg = crate::config::load_config(&dir.path().join("alpha/cryo.toml"))
             .unwrap()
             .unwrap();
-        assert_eq!(cfg.agent, "claude");
+        assert_eq!(cfg.agent, "codex");
         let env = &cfg.provider.unwrap().env;
-        assert_eq!(env.get("ANTHROPIC_API_KEY").unwrap(), "sk-test");
+        assert_eq!(env.get("OPENAI_API_KEY").unwrap(), "sk-test");
     }
 
     #[tokio::test]
@@ -886,7 +886,7 @@ async fn invite_redacts_config_error_diagnostics() {
     // Invalid TOML containing a secret-looking value.
     std::fs::write(
         alpha.join("cryo.toml"),
-        "agent = \"claude\"\n[provider.env]\nAPI_KEY = \"sk-super-secret-value\" bad syntax\n",
+        "agent = \"codex\"\n[provider.env]\nAPI_KEY = \"sk-super-secret-value\" bad syntax\n",
     )
     .unwrap();
 

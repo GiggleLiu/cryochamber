@@ -187,21 +187,34 @@ pub async fn post_new(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let mut chosen_agent = explicit_agent.clone().unwrap_or_else(|| {
-        app.default_agent
+        let raw_default = app
+            .default_agent
             .read()
             .map(|a| a.clone())
-            .unwrap_or_else(|_| crate::config::default_agent())
+            .unwrap_or_else(|_| crate::config::default_agent());
+        app.worker_agents.effective_default_agent(&raw_default)
     });
+    let resolved_worker = match app.worker_agents.resolve_spec(&chosen_agent) {
+        Ok(r) => r,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid agent command: {err:#}") })),
+            );
+        }
+    };
     if provider_input.as_ref().is_some_and(|p| p.model.is_some()) {
-        if let Some(err) = model_refusal(&chosen_agent) {
+        if let Some(err) = model_refusal(&resolved_worker.command) {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": err })));
         }
     }
-    let provider = match provider_input {
-        Some(ref pi) => match pi.apply_to_agent_and_provider(&chosen_agent) {
+    let (validate_cmd, provider) = match provider_input {
+        Some(ref pi) => match pi.apply_to_agent_and_provider(&resolved_worker.command) {
             Ok((updated_agent, cfg)) => {
-                chosen_agent = updated_agent;
-                Some(cfg)
+                if updated_agent != resolved_worker.command {
+                    chosen_agent = updated_agent.clone();
+                }
+                (updated_agent, Some(cfg))
             }
             Err(e) => {
                 return (
@@ -210,10 +223,13 @@ pub async fn post_new(
                 );
             }
         },
-        None => None,
+        None => (resolved_worker.command.clone(), None),
     };
     if payload.start || explicit_agent.is_some() {
-        if let Err(err) = crate::hub::lifecycle::validate_agent_command(&chosen_agent) {
+        if let Err(err) = crate::lifecycle::validate_agent_command(
+            &validate_cmd,
+            v2.supervisor.effective_extra_bin_dir(),
+        ) {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": format!("cannot start chamber: {err:#}") })),
@@ -536,7 +552,9 @@ pub async fn post_agent(v2: Arc<V2Runtime>, id: String, req: AgentRequest) -> Re
     if agent.is_empty() {
         return HubError::bad_request("agent command is empty").into_response();
     }
-    if let Err(err) = crate::hub::lifecycle::validate_agent_command_in_dir(&chamber.dir_path, agent)
+    if let Err(err) = v2
+        .supervisor
+        .validate_worker_agent_in_dir(&chamber.dir_path, agent)
     {
         return HubError::bad_request(format!("invalid agent command: {err:#}")).into_response();
     }

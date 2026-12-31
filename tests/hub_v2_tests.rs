@@ -83,6 +83,16 @@ struct V2TestHarness {
 
 impl V2TestHarness {
     fn new(with_voice: bool) -> Self {
+        Self::new_with_worker_agents(
+            with_voice,
+            Arc::new(cryochamber::hub::agents::WorkerAgentHub::disabled()),
+        )
+    }
+
+    fn new_with_worker_agents(
+        with_voice: bool,
+        worker_agents: Arc<cryochamber::hub::agents::WorkerAgentHub>,
+    ) -> Self {
         let tmp = TempDir::new().expect("tempdir");
         let cryo_home = tmp.path().join("cryo-home");
         std::fs::create_dir_all(&cryo_home).unwrap();
@@ -97,6 +107,7 @@ impl V2TestHarness {
             .to_path_buf();
         let sup_cfg = SupervisorConfig {
             extra_bin_dir: Some(mock_bin_dir),
+            worker_agents,
             ..Default::default()
         };
         let supervisor = Arc::new(
@@ -1787,5 +1798,150 @@ async fn v2_voice_always_on_summary_and_private_visitor_call_history() {
     assert!(after_reset["calls"].as_array().unwrap().is_empty());
 
     server.abort();
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn worker_agent_profiles_resolve_at_wake_and_inject_server_only_env() {
+    let cfg_tmp = TempDir::new().expect("cfg tempdir");
+    let agents_path = cfg_tmp.path().join("cryohub-agents.toml");
+    let mock_cmd = mock_agent_cmd();
+    std::fs::write(
+        &agents_path,
+        format!(
+            r#"
+default_agent = "mock-fast"
+
+[[agents]]
+id = "mock-fast"
+name = "Mock Fast"
+command = {mock_cmd}
+
+[agents.env]
+WORKER_PROFILE_SECRET = "top-secret-42"
+
+[[agents]]
+id = "mock-alt"
+name = "Mock Alt"
+command = {mock_cmd}
+
+[agents.env]
+WORKER_PROFILE_SECRET = "alt-secret-99"
+"#
+        ),
+    )
+    .unwrap();
+
+    let worker_agents = Arc::new(cryochamber::hub::agents::WorkerAgentHub::with_config_path(
+        agents_path,
+    ));
+    let mut h = V2TestHarness::new_with_worker_agents(false, worker_agents);
+    h.start_ipc();
+
+    // 1. Owner discovery exposes non-secret profiles via /api/whoami and /api/config.
+    let (st, who) = h
+        .req_json(Method::GET, "/api/whoami", &h.owner_token, None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(who["capabilities"]["worker_agent_profiles"], true);
+    let who_str = who.to_string();
+    assert!(!who_str.contains("top-secret-42"));
+    assert!(!who_str.contains("alt-secret-99"));
+    assert_eq!(who["worker_agents"][0]["id"], "mock-fast");
+    assert_eq!(who["worker_agents"][1]["id"], "mock-alt");
+
+    let (st, cfg_json) = h
+        .req_json(Method::GET, "/api/config", &h.owner_token, None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let cfg_str = cfg_json.to_string();
+    assert!(!cfg_str.contains("top-secret-42"));
+    assert!(!cfg_str.contains("alt-secret-99"));
+    assert_eq!(cfg_json["worker_agents"].as_array().unwrap().len(), 2);
+
+    // 2. Create chamber with profile ID "mock-fast"; SQLite stores profile ID, never secrets.
+    let (st, created) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/new",
+            &h.owner_token,
+            Some(json!({ "name": "prof-room", "agent": "mock-fast", "start": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "created={created}");
+    let ch = h.db.resolve_chamber("prof-room").unwrap().unwrap();
+    assert_eq!(ch.agent_cmd, "mock-fast");
+    assert!(ch.provider.is_none());
+
+    // 3. Switch chamber to profile ID "mock-alt" via POST /api/chambers/{id}/agent.
+    let (st, updated) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/prof-room/agent",
+            &h.owner_token,
+            Some(json!({ "agent": "mock-alt" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "updated={updated}");
+    assert_eq!(updated["agent"], "mock-alt");
+    let ch = h.db.resolve_chamber("prof-room").unwrap().unwrap();
+    assert_eq!(ch.agent_cmd, "mock-alt");
+    assert!(ch.provider.is_none());
+
+    // 4. Wake the chamber and verify cryo-mock receives WORKER_PROFILE_SECRET from "mock-alt".
+    write_mock_scenario(
+        &ch.dir_path,
+        r#"
+[[actions]]
+kind = "write_file"
+path = "env-seen.txt"
+content = "$WORKER_PROFILE_SECRET"
+
+[[actions]]
+kind = "hibernate"
+summary = "checked profile env"
+linger = 0
+"#,
+    );
+    let (st, started) = h
+        .req_json(
+            Method::POST,
+            "/api/chambers/prof-room/start",
+            &h.owner_token,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "started={started}");
+
+    let marker = ch.dir_path.join("env-seen.txt");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Ok(content) = std::fs::read_to_string(&marker) {
+            if !content.is_empty() {
+                assert_eq!(content, "alt-secret-99");
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for worker to write env-seen.txt"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 5. Status endpoint must not leak server-side profile env secrets.
+    let (st, status_json) = h
+        .req_json(
+            Method::GET,
+            "/api/chambers/prof-room/status",
+            &h.owner_token,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let status_str = status_json.to_string();
+    assert!(!status_str.contains("alt-secret-99"));
+    assert!(!status_str.contains("top-secret-42"));
+
     h.shutdown().await;
 }

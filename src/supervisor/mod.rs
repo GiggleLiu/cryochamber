@@ -175,6 +175,19 @@ impl Supervisor {
         &self.session_tokens
     }
 
+    pub fn worker_agents(&self) -> &Arc<crate::hub::agents::WorkerAgentHub> {
+        &self.config.worker_agents
+    }
+
+    pub fn validate_worker_agent_in_dir(&self, dir: &Path, spec: &str) -> Result<()> {
+        let resolved = self.config.worker_agents.resolve_spec(spec)?;
+        crate::lifecycle::validate_agent_command_in_dir(
+            dir,
+            &resolved.command,
+            self.effective_extra_bin_dir(),
+        )
+    }
+
     fn ensure_not_shutting_down(&self) -> Result<()> {
         if self.shutting_down.load(Ordering::Acquire) {
             bail!("cryohub is shutting down");
@@ -193,7 +206,7 @@ impl Supervisor {
         )
     }
 
-    fn effective_extra_bin_dir(&self) -> Option<&Path> {
+    pub(crate) fn effective_extra_bin_dir(&self) -> Option<&Path> {
         self.config
             .extra_bin_dir
             .as_deref()
@@ -365,10 +378,18 @@ impl Supervisor {
     ) -> Result<ChamberRecord> {
         self.ensure_not_shutting_down()?;
         validate_slug(&input.slug).map_err(anyhow::Error::new)?;
-        let agent_cmd = input.agent_cmd.unwrap_or_else(|| DEFAULT_AGENT.to_string());
+        let agent_cmd = input.agent_cmd.unwrap_or_else(|| {
+            self.config
+                .worker_agents
+                .effective_default_agent(DEFAULT_AGENT)
+        });
 
         // Preflight runner executable BEFORE creating any directories (P2-15).
-        crate::lifecycle::validate_agent_command(&agent_cmd, self.effective_extra_bin_dir())?;
+        let resolved = self.config.worker_agents.resolve_spec(&agent_cmd)?;
+        crate::lifecycle::validate_agent_command(
+            &resolved.command,
+            self.effective_extra_bin_dir(),
+        )?;
 
         for dir in &input.project_dirs {
             if !dir.is_absolute() {
@@ -500,11 +521,7 @@ impl Supervisor {
         self.ensure_not_shutting_down()?;
 
         let chamber = self.resolve_chamber(&initial.id).await?;
-        crate::lifecycle::validate_agent_command_in_dir(
-            &chamber.dir_path,
-            &chamber.agent_cmd,
-            self.effective_extra_bin_dir(),
-        )?;
+        self.validate_worker_agent_in_dir(&chamber.dir_path, &chamber.agent_cmd)?;
 
         let cid = chamber.id.clone();
         let updated = self
@@ -559,11 +576,7 @@ impl Supervisor {
         self.ensure_not_shutting_down()?;
 
         let chamber = self.resolve_chamber(&initial.id).await?;
-        crate::lifecycle::validate_agent_command_in_dir(
-            &chamber.dir_path,
-            &chamber.agent_cmd,
-            self.effective_extra_bin_dir(),
-        )?;
+        self.validate_worker_agent_in_dir(&chamber.dir_path, &chamber.agent_cmd)?;
 
         self.stop_chamber_task_locked(&chamber.id).await;
 

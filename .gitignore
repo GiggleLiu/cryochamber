@@ -32,7 +32,6 @@ examples/chambers/.cryo-archive/
 examples/chambers/*/messages
 examples/chambers/*/*.log
 examples/chambers/*/*.json
-examples/chambers/*/CLAUDE.md
 examples/chambers/*/AGENTS.md
 examples/chambers/*/Makefile
 examples/chambers/chess-by-mail/game_state.txt

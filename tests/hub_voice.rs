@@ -278,7 +278,7 @@ fn project_context_enforces_containment_and_blocks_secrets() {
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(&outside, repo.join("escape.txt")).unwrap();
-        std::os::unix::fs::symlink(&outside, repo.join("CLAUDE.md")).unwrap();
+        std::os::unix::fs::symlink(&outside, repo.join("AGENTS.md")).unwrap();
     }
 
     // Relative paths loaded from cryo.toml must be ignored.
@@ -1446,7 +1446,7 @@ fn overlapping_project_dir_blocks_private_chamber_docs_for_non_owners() {
     std::fs::write(chamber.join("plan.md"), "TOP SECRET OWNER PLAN").unwrap();
     std::fs::write(chamber.join("NOTES.md"), "TOP SECRET NOTES").unwrap();
     std::fs::write(chamber.join("README.md"), "Public overview").unwrap();
-    std::fs::write(chamber.join("cryo.toml"), "agent = \"claude\"\n").unwrap();
+    std::fs::write(chamber.join("cryo.toml"), "agent = \"pi\"\n").unwrap();
 
     // Project dir overlaps the chamber directory itself.
     let guest_ctx =
@@ -1505,7 +1505,7 @@ async fn chamber_reset_prevents_stale_voice_summary_publication() {
     let tmp = tempfile::tempdir().unwrap();
     let chamber = tmp.path().join("alpha");
     std::fs::create_dir_all(&chamber).unwrap();
-    std::fs::write(chamber.join("cryo.toml"), "agent = \"claude\"\n").unwrap();
+    std::fs::write(chamber.join("cryo.toml"), "agent = \"pi\"\n").unwrap();
 
     let gen_before = cryochamber::lifecycle::chamber_generation(&chamber);
 

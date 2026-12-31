@@ -50,17 +50,15 @@ fn scaffold_chamber_creates_all_artifacts_in_empty_dir() {
         ".gitignore must ignore .cryo/: {gitignore}"
     );
     assert!(!dir.path().join("AGENTS.md").exists());
-    assert!(!dir.path().join("CLAUDE.md").exists());
     assert!(dir.path().join("messages/inbox").exists());
     assert!(dir.path().join("messages/outbox").exists());
     assert!(dir.path().join("messages/inbox/archive").exists());
 }
 
 #[test]
-fn scaffold_chamber_with_claude_does_not_write_agent_protocol_file() {
+fn scaffold_chamber_with_codex_does_not_write_agent_protocol_file() {
     let dir = tempfile::tempdir().unwrap();
-    crate::protocol::scaffold_chamber(dir.path(), "claude").unwrap();
-    assert!(!dir.path().join("CLAUDE.md").exists());
+    crate::protocol::scaffold_chamber(dir.path(), "codex").unwrap();
     assert!(!dir.path().join("AGENTS.md").exists());
 }
 

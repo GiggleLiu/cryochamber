@@ -43,31 +43,57 @@ pub async fn get_whoami(
     let version = env!("CARGO_PKG_VERSION");
     let voice_agents = app.voice.list_agents();
     let voice_enabled = app.voice_enabled();
-    let capabilities = json!({
-        "visitor_isolated": true,
-        "collaborator_todos": true,
-        "visitor_call_history": app.v2().is_some(),
-        "voice_agent_switching": true,
-    });
     match role {
         Some(Extension(Role::Invite {
             name,
             chambers,
             access,
-        })) => Json(json!({
-            "role": "invite",
-            "access": access.as_str(),
-            "name": name,
-            "chambers": chambers,
-            "hub_version": version,
-            "voice_enabled": voice_enabled,
-            "voice_agents": voice_agents,
-            "capabilities": capabilities,
-        })),
+        })) => {
+            let capabilities = json!({
+                "visitor_isolated": true,
+                "collaborator_todos": true,
+                "visitor_call_history": app.v2().is_some(),
+                "voice_agent_switching": true,
+            });
+            Json(json!({
+                "role": "invite",
+                "access": access.as_str(),
+                "name": name,
+                "chambers": chambers,
+                "hub_version": version,
+                "voice_enabled": voice_enabled,
+                "voice_agents": voice_agents,
+                "capabilities": capabilities,
+            }))
+        }
         _ => {
             let name = owner_name
                 .map(|Extension(crate::hub::config::OwnerName(n))| n)
                 .unwrap_or_else(|| "human".into());
+            let raw_default = app
+                .default_agent
+                .read()
+                .map(|agent| agent.clone())
+                .unwrap_or_else(|_| crate::config::default_agent());
+            let default_agent = app.worker_agents.effective_default_agent(&raw_default);
+            let extra_bin = app
+                .v2()
+                .and_then(|v2| {
+                    v2.supervisor
+                        .effective_extra_bin_dir()
+                        .map(std::path::Path::to_path_buf)
+                })
+                .or_else(crate::hub::lifecycle::cryo_bin_dir);
+            let worker_agents = app
+                .worker_agents
+                .list_infos(&default_agent, extra_bin.as_deref());
+            let capabilities = json!({
+                "visitor_isolated": true,
+                "collaborator_todos": true,
+                "visitor_call_history": app.v2().is_some(),
+                "voice_agent_switching": true,
+                "worker_agent_profiles": true,
+            });
             Json(json!({
                 "role": "owner",
                 "access": "owner",
@@ -75,6 +101,7 @@ pub async fn get_whoami(
                 "hub_version": version,
                 "voice_enabled": voice_enabled,
                 "voice_agents": voice_agents,
+                "worker_agents": worker_agents,
                 "capabilities": capabilities,
             }))
         }

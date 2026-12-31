@@ -21,7 +21,7 @@ fn test_config_roundtrip() {
     let path = config_path(dir.path());
 
     let config = CryoConfig {
-        agent: "claude".to_string(),
+        agent: "codex".to_string(),
         max_session_duration: 3600,
         watch_dirs: vec![],
         ..Default::default()
@@ -30,7 +30,7 @@ fn test_config_roundtrip() {
     save_config(&path, &config).unwrap();
     let loaded = load_config(&path).unwrap().unwrap();
 
-    assert_eq!(loaded.agent, "claude");
+    assert_eq!(loaded.agent, "codex");
     assert_eq!(loaded.max_session_duration, 3600);
     assert!(loaded.watch_dirs.is_empty());
 }
@@ -62,7 +62,7 @@ fn test_apply_overrides_all() {
     let state = CryoState {
         session_number: 0,
         pid: None,
-        agent_override: Some("claude".to_string()),
+        agent_override: Some("codex".to_string()),
         max_session_duration_override: Some(7200),
         instance_id: None,
         run_id: None,
@@ -72,7 +72,7 @@ fn test_apply_overrides_all() {
 
     config.apply_overrides(&state);
 
-    assert_eq!(config.agent, "claude");
+    assert_eq!(config.agent, "codex");
     assert_eq!(config.max_session_duration, 7200);
 }
 
@@ -116,7 +116,7 @@ fn test_apply_overrides_partial() {
     let state = CryoState {
         session_number: 0,
         pid: None,
-        agent_override: Some("claude".to_string()),
+        agent_override: Some("codex".to_string()),
         max_session_duration_override: None,
         instance_id: None,
         run_id: None,
@@ -126,7 +126,7 @@ fn test_apply_overrides_partial() {
 
     config.apply_overrides(&state);
 
-    assert_eq!(config.agent, "claude"); // overridden
+    assert_eq!(config.agent, "codex"); // overridden
     assert_eq!(config.max_session_duration, 1800); // unchanged
     assert_eq!(config.watch_dirs, default_watch_dirs()); // unchanged
 }
@@ -194,11 +194,11 @@ fn test_multiple_watch_dirs_roundtrip() {
 #[test]
 fn test_config_template_substitution() {
     let dir = tempfile::tempdir().unwrap();
-    let wrote = cryochamber::protocol::write_config_file(dir.path(), "claude").unwrap();
+    let wrote = cryochamber::protocol::write_config_file(dir.path(), "codex").unwrap();
     assert!(wrote);
 
     let content = std::fs::read_to_string(dir.path().join("cryo.toml")).unwrap();
-    assert!(content.contains("agent = \"claude\""));
+    assert!(content.contains("agent = \"codex\""));
     assert!(!content.contains("{{agent}}"));
 }
 
@@ -207,7 +207,7 @@ fn test_config_template_no_clobber() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cryo.toml");
     std::fs::write(&path, "custom config").unwrap();
-    let wrote = cryochamber::protocol::write_config_file(dir.path(), "claude").unwrap();
+    let wrote = cryochamber::protocol::write_config_file(dir.path(), "codex").unwrap();
     assert!(!wrote);
     let content = std::fs::read_to_string(&path).unwrap();
     assert_eq!(content, "custom config");

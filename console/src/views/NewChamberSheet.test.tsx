@@ -114,13 +114,13 @@ test('buildNewChamberPayload and git URL helpers validate every branch', () => {
   expect(
     buildNewChamberPayload({
       name: 'gamma',
-      agent: 'claude',
+      agent: 'codex',
       gitUrl: 'git@github.com:org/gamma.git',
     }),
   ).toEqual({
     name: 'gamma',
     start: true,
-    agent: 'claude',
+    agent: 'codex',
     git_url: 'git@github.com:org/gamma.git',
   })
 })
@@ -181,7 +181,7 @@ describe('app mode', () => {
     for (const h of hubs) {
       const client = new HubClient({ token: h.token, baseUrl: h.url, fetch: vi.fn() })
       vi.spyOn(client, 'hostConfig').mockResolvedValue({
-        default_agent: h.id === beta.id ? 'claude' : 'pi',
+        default_agent: h.id === beta.id ? 'codex' : 'pi',
       })
       vi.spyOn(client, 'createChamber').mockResolvedValue({
         id: 'cham-new', started: true, start_error: null,
@@ -199,7 +199,7 @@ describe('app mode', () => {
     render(<NewChamberSheet onClose={() => {}} />)
     await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Hub' }), beta.id)
     await waitFor(() =>
-      expect(screen.getByRole('combobox', { name: 'Agent' })).toHaveValue('claude'),
+      expect(screen.getByRole('combobox', { name: 'Agent' })).toHaveValue('codex'),
     )
     await userEvent.type(screen.getByLabelText('Name'), 'gamma')
     await userEvent.click(screen.getByRole('button', { name: 'Create and start' }))
@@ -207,7 +207,7 @@ describe('app mode', () => {
     expect(clients.get(beta.id)!.createChamber).toHaveBeenCalledWith({
       name: 'gamma',
       start: true,
-      agent: 'claude',
+      agent: 'codex',
     })
     expect(clients.get(alpha.id)!.createChamber).not.toHaveBeenCalled()
     const key = chamberKey(beta.id, 'cham-new')
@@ -257,4 +257,31 @@ test('a launch failure opens the created chamber with a persistent warning', asy
   })
   expect(useAppStore.getState().accessNotice).toContain('created but could not start')
   expect(useAppStore.getState().accessNotice).toContain("Agent command 'missing' not found")
+})
+
+test('server-advertised worker profiles show display names and submit the profile id', async () => {
+  const hub = useAppStore.getState().client as HubClient
+  vi.mocked(hub.hostConfig).mockResolvedValue({
+    default_agent: 'codex-fast',
+    worker_agents: [
+      { id: 'codex-fast', name: 'Codex (GPT-5.5)', runner: 'codex', default: true, configured: true },
+      { id: 'pi-deep', name: 'Pi Deep', runner: 'pi', default: false, configured: true },
+    ],
+  })
+  render(<NewChamberSheet onClose={() => {}} />)
+
+  const select = screen.getByRole('combobox', { name: 'Agent' })
+  await waitFor(() => expect(select).toHaveValue('codex-fast'))
+  expect(screen.getByRole('option', { name: 'Codex (GPT-5.5)' })).toHaveValue('codex-fast')
+  expect(screen.getByRole('option', { name: 'Pi Deep' })).toHaveValue('pi-deep')
+
+  await userEvent.selectOptions(select, 'pi-deep')
+  await userEvent.type(screen.getByLabelText('Name'), 'gamma')
+  await userEvent.click(screen.getByRole('button', { name: 'Create and start' }))
+
+  expect(hub.createChamber).toHaveBeenCalledWith({
+    name: 'gamma',
+    start: true,
+    agent: 'pi-deep',
+  })
 })

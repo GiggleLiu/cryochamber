@@ -95,7 +95,7 @@ pub(crate) fn resolve_relative_executable_path(rel_path: &Path) -> Result<PathBu
     let joined = cwd.join(rel_path);
     // Canonicalize the parent directory (resolving `.` / `..` accurately) while
     // keeping the final file name intact so symlinked wrapper names like
-    // `./claude` still match Cryochamber's runner detection by basename.
+    // `./codex` still match Cryochamber's runner detection by basename.
     Ok(match (joined.parent(), joined.file_name()) {
         (Some(parent), Some(name)) => match std::fs::canonicalize(parent) {
             Ok(canon_parent) => canon_parent.join(name),
