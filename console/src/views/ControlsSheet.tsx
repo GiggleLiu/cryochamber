@@ -9,6 +9,7 @@ import { TodosTab } from './controls/TodosTab'
 import { CallsTab } from './controls/CallsTab'
 import { FeedbackTab } from './controls/FeedbackTab'
 import { SettingsTab } from './controls/SettingsTab'
+import { AgentSettingsFold } from './controls/AgentSettingsFold'
 import { LogTab } from './controls/LogTab'
 import {
   renderUiMessage,
@@ -221,10 +222,14 @@ export function ChamberStatusSheet({
   const [notice, setNotice] = useState<UiMessage | null>(null)
   const [actionError, setActionError] = useState<ActionErrorState | null>(null)
   const [pending, setPending] = useState(false)
+  const [agentSaving, setAgentSaving] = useState(false)
+  const [lifecycleGeneration, setLifecycleGeneration] = useState(0)
   const [confirmStop, setConfirmStop] = useState(false)
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false)
+  const lifecycleBusy = pending || agentSaving
 
   async function act(action: LifecycleAction) {
-    if (!client || pending) return
+    if (!client || lifecycleBusy) return
     setPending(true)
     setNotice(null)
     setActionError(null)
@@ -232,6 +237,9 @@ export function ChamberStatusSheet({
     try {
       const result = await client.lifecycle(chamber.id, action)
       await load()
+      if (action === 'restart' || action === 'start') {
+        setLifecycleGeneration((n) => n + 1)
+      }
       setNotice(lifecycleNoticeMessage(action, result.message))
     } catch (e) {
       if (isUnauthorized(e)) return
@@ -259,6 +267,8 @@ export function ChamberStatusSheet({
     : null
   const alert = renderedActionError ?? renderUiMessage(loadError, locale)
   const renderedNotice = renderLifecycleNotice(notice, locale)
+  const isV2 = status ? isV2ChamberStatus(status) : false
+  const diagnosticsTitle = t(isV2 ? 'controls.diagnostics' : 'controls.diagnosticsV1')
 
   return (
     <Sheet
@@ -305,7 +315,7 @@ export function ChamberStatusSheet({
                 <button
                   type="button"
                   className="action-pill"
-                  disabled={pending}
+                  disabled={lifecycleBusy}
                   onClick={() => act('unarchive')}
                 >
                   {t('controls.unarchive')}
@@ -315,7 +325,7 @@ export function ChamberStatusSheet({
                   <button
                     type="button"
                     className="action-pill"
-                    disabled={pending}
+                    disabled={lifecycleBusy}
                     onClick={() => (status.agent_running ? setConfirmStop(true) : void act('stop'))}
                   >
                     {t('controls.stop')}
@@ -323,7 +333,7 @@ export function ChamberStatusSheet({
                   <button
                     type="button"
                     className="action-pill"
-                    disabled={pending}
+                    disabled={lifecycleBusy}
                     onClick={() => act('restart')}
                   >
                     {t('controls.restart')}
@@ -334,7 +344,7 @@ export function ChamberStatusSheet({
                   <button
                     type="button"
                     className="action-pill is-primary"
-                    disabled={pending}
+                    disabled={lifecycleBusy}
                     onClick={() => act('start')}
                   >
                     {t('controls.start')}
@@ -342,7 +352,7 @@ export function ChamberStatusSheet({
                   <button
                     type="button"
                     className="action-pill"
-                    disabled={pending}
+                    disabled={lifecycleBusy}
                     onClick={() => act('archive')}
                   >
                     {t('controls.archive')}
@@ -366,7 +376,7 @@ export function ChamberStatusSheet({
             <button
               type="button"
               className="row-action row-action-danger"
-              disabled={pending}
+              disabled={lifecycleBusy}
               onClick={() => act('stop')}
             >
               {t('controls.stopNamed', { name: chamber.name })}
@@ -374,6 +384,17 @@ export function ChamberStatusSheet({
           </div>
         </div>
       )}
+
+      <AgentSettingsFold
+        chamberId={chamber.id}
+        isOwner={isOwner}
+        status={status}
+        disabled={pending}
+        lifecycleGeneration={lifecycleGeneration}
+        onBusyChange={setAgentSaving}
+        onAgentChanged={load}
+        onOpenDiagnostics={isOwner ? () => setDiagnosticsOpen(true) : undefined}
+      />
 
       <div className="workspace-tabs" role="tablist" aria-label={t('controls.workspaceSections')}>
         {tabs.map((item) => (
@@ -429,17 +450,34 @@ export function ChamberStatusSheet({
         )}
         {isOwner && activeTab === 'Feedback' && <FeedbackTab chamberId={chamber.id} />}
       </div>
+
+      {isOwner && diagnosticsOpen && status !== null && (
+        <Sheet
+          title={diagnosticsTitle}
+          label={`${chamber.name} ${diagnosticsTitle}`}
+          onClose={() => setDiagnosticsOpen(false)}
+        >
+          <LogTab
+            chamberId={chamber.id}
+            session={status.session}
+            sessionSummary={status.session_summary}
+            digests={status.daily_digests}
+            logTail={status.log_tail}
+          />
+        </Sheet>
+      )}
     </Sheet>
   )
 }
 
 /**
  * Flat top-level Chamber Settings sheet opened by the Owner-only `⋯` button:
- * Agent runner, linked Project folders, Diagnostics (`agent.log`), Config
- * details, and Danger zone (`Reset chamber…`, `Delete chamber…`).
+ * linked Project folders, Config details, and Danger zone (`Reset chamber…`,
+ * `Delete chamber…`).
  *
- * Dynamic runtime state (Working/Asleep/Stopped, Start/Stop/Restart, Todos,
- * Calls, Feedback) lives exclusively in `ChamberStatusSheet` via the top header.
+ * Dynamic runtime state (Working/Asleep/Stopped, Start/Stop/Restart, Agent
+ * settings, Diagnostics, Todos, Calls, Feedback) lives in `ChamberStatusSheet`
+ * via the top header.
  */
 export function ChamberSettingsSheet({
   chamberId,
@@ -460,7 +498,6 @@ export function ChamberSettingsSheet({
   const [actionError, setActionError] = useState<ActionErrorState | null>(null)
   const [pending, setPending] = useState(false)
   const [confirmAction, setConfirmAction] = useState<'reset' | 'delete' | null>(null)
-  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false)
 
   async function act(action: 'reset' | 'delete') {
     if (!client || pending) return
@@ -502,7 +539,6 @@ export function ChamberSettingsSheet({
   const renderedNotice = renderLifecycleNotice(notice, locale)
   const inActiveCall = activeCallChamberId === chamberId
   const isV2 = status ? isV2ChamberStatus(status) : false
-  const diagnosticsTitle = t(isV2 ? 'controls.diagnostics' : 'controls.diagnosticsV1')
 
   return (
     <Sheet title={t('controls.settings')} label={t('controls.settingsLabel')} onClose={onClose}>
@@ -517,12 +553,7 @@ export function ChamberSettingsSheet({
         loadError ? null : <p className="tab-empty">{t('common.loading')}</p>
       ) : (
         <>
-          <SettingsTab
-            status={status}
-            chamberId={chamberId}
-            onAgentChanged={load}
-            onOpenDiagnostics={() => setDiagnosticsOpen(true)}
-          />
+          <SettingsTab status={status} />
 
           <details className="group group-spaced settings-disclosure">
             <summary className="row">{t('controls.dangerZone')}</summary>
@@ -605,22 +636,6 @@ export function ChamberSettingsSheet({
             )}
           </details>
         </>
-      )}
-
-      {diagnosticsOpen && status !== null && (
-        <Sheet
-          title={diagnosticsTitle}
-          label={`${chamberName} ${diagnosticsTitle}`}
-          onClose={() => setDiagnosticsOpen(false)}
-        >
-          <LogTab
-            chamberId={chamberId}
-            session={status.session}
-            sessionSummary={status.session_summary}
-            digests={status.daily_digests}
-            logTail={status.log_tail}
-          />
-        </Sheet>
       )}
     </Sheet>
   )

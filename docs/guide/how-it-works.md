@@ -87,9 +87,9 @@ When Voice Rooms are enabled, each chamber separates **low-latency conversation*
 
 Inside any chamber, dynamic runtime state and static settings live cleanly in two places:
 
-- **Top status header (Owner & Collaborator):** tap the chamber title/status in the header (badged for Owners when visitor feedback is waiting) to view live **State** (`Working` / `Asleep` / `Stopped` / `Archived`, session number, next wake), Owner-only lifecycle buttons (**Start**, **Stop**, **Restart**, **Archive**, **Unarchive**), and tabs directly below:
+- **Top status header (Owner & Collaborator):** tap the chamber title/status in the header (badged for Owners when visitor feedback is waiting) to view live **State** (`Working` / `Asleep` / `Stopped` / `Archived`, session number, next wake), Owner-only lifecycle buttons (**Start**, **Stop**, **Restart**, **Archive**, **Unarchive**), a collapsible **Agent settings** fold (Owner: **Worker agent**, per-chamber **Voice model** when `>= 2` voice agents exist, and **Diagnostics (`agent.log`)**; Collaborator: **Voice model** when `>= 2` voice agents exist), and tabs directly below:
   - **Todos** (active in-progress tasks, future scheduled TODOs, and done history),
   - **Calls** (recorded voice call summaries & call requests newest-first with full transcripts and **"Follow up in Chat"**), and
   - **Feedback** (Owner-only visitor suggestions with atomic one-click promote to TODO or dismiss).
-- **⋯ Chamber settings (Owner-only, flat top-level):** switch the chamber's **Agent** runner (takes effect on next restart), inspect linked **Project folders** (`project_dirs`), open maintainer **Diagnostics (`agent.log`)**, inspect **Config details**, or open **Danger zone** (**Reset**, **Delete**).
-- **Discuss (Visitor):** dedicated **Voice + Feedback + Your calls** guest room with no internal dev chat or workspace controls.
+- **⋯ Chamber settings (Owner-only, room & storage):** inspect linked **Project folders** (`project_dirs`), inspect **Config details**, or open **Danger zone** (**Reset**, **Delete**).
+- **Discuss (Visitor):** dedicated **Voice + Feedback + Your calls** guest room with no internal dev chat or workspace controls (when `>= 2` voice agents are configured, tapping the chamber header opens a minimal **Agent settings** sheet with only **Voice model**).

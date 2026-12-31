@@ -1,8 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { HubRouter } from '../api/hubRouter'
-import { AgentSelect } from '../components/AgentSelect'
-import { parseWorkerAgents } from '../api/agents'
-import type { WorkerAgentInfo } from '../api/types'
 import { useAppStore } from '../store/appStore'
 import { useOwnerHub } from '../hooks/useOwnerHub'
 import type { HubAccount } from '../store/hubs'
@@ -22,11 +19,6 @@ import { AddHubView } from './AddHubView'
 import { appAccessLink } from '../lib/appBoot'
 import { isAndroidTauri, isMacosTauri, supportsNativeBgRing } from '../lib/env'
 import { normalizeHubUrl } from '../lib/hubKeys'
-import {
-  formatVoiceAgentOptionLabel,
-  pickSuitedVoiceAgent,
-  preferredClientLanguages,
-} from '../lib/voiceAgent'
 import {
   disableWebPush,
   enableWebPush,
@@ -117,23 +109,10 @@ export function SettingsSheet() {
   const showCompletedArchived = useAppStore((s) => s.showCompletedArchived)
   const setShowCompletedArchived = useAppStore((s) => s.setShowCompletedArchived)
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen)
-  const voiceAgents = useAppStore((s) => s.voiceAgents)
-  const voiceAgentsByHub = useAppStore((s) => s.voiceAgentsByHub)
-  const workerAgentsStore = useAppStore((s) =>
-    ownerHubId !== '' ? s.workerAgentsByHub[ownerHubId] : s.workerAgents,
-  )
-  const setWorkerAgents = useAppStore((s) => s.setWorkerAgents)
-  const voiceAgentPrefByHub = useAppStore((s) => s.voiceAgentPrefByHub)
-  const setVoiceAgentPref = useAppStore((s) => s.setVoiceAgentPref)
   const logout = useAppStore((s) => s.logout)
   const [theme, setTheme] = useState<Theme>(readTheme)
   const [refreshing, setRefreshing] = useState(false)
   const [refreshError, setRefreshError] = useState<UiMessage | null>(null)
-  const [defaultAgent, setDefaultAgent] = useState('')
-  const [loadedWorkerAgents, setLoadedWorkerAgents] = useState<WorkerAgentInfo[] | null>(null)
-  const [workerCatalogError, setWorkerCatalogError] = useState<string | null>(null)
-  const [agentBusy, setAgentBusy] = useState(false)
-  const [agentError, setAgentError] = useState<UiMessage | null>(null)
   const [copyNote, setCopyNote] = useState<UiMessage | null>(null)
   const [bgRingEnabled, setBgRingEnabled] = useState(false)
   const [bgRingBusy, setBgRingBusy] = useState(false)
@@ -152,46 +131,6 @@ export function SettingsSheet() {
   useLayoutEffect(() => {
     selectedRef.current = ownerHubId
   })
-
-  useEffect(() => {
-    if (!ownerHub || !isOwner) return
-    // Whatever the last hub answered is not this hub's answer: the field goes
-    // blank until this one speaks, rather than showing another host's runner —
-    // and the last hub's load failure is not this hub's failure either.
-    setDefaultAgent('')
-    setLoadedWorkerAgents(null)
-    setWorkerCatalogError(null)
-    setAgentError(null)
-    let cancelled = false
-    void ownerHub.hostConfig().then(
-      (config) => {
-        if (cancelled || useAppStore.getState().client !== client) return
-        setDefaultAgent(typeof config.default_agent === 'string' ? config.default_agent : '')
-        const catalogErr =
-          typeof config.worker_agents_error === 'string' && config.worker_agents_error.trim()
-            ? config.worker_agents_error.trim()
-            : null
-        setWorkerCatalogError(catalogErr)
-        if (catalogErr) {
-          setLoadedWorkerAgents([])
-          setWorkerAgents([], ownerHubId)
-          return
-        }
-        const parsed = parseWorkerAgents(config.worker_agents)
-        if (parsed.length > 0) {
-          setLoadedWorkerAgents(parsed)
-          setWorkerAgents(parsed, ownerHubId)
-        }
-      },
-      (error) => {
-        if (cancelled || useAppStore.getState().client !== client || isUnauthorized(error)) return
-        setAgentError({ key: 'settings.agentLoadError' })
-      },
-    )
-    return () => {
-      cancelled = true
-    }
-  }, [ownerHub, ownerHubId, isOwner, client, setWorkerAgents])
 
   const showCallsSection = !app || supportsNativeBgRing()
 
@@ -287,39 +226,6 @@ export function SettingsSheet() {
     }
   }
 
-  /** The dropdown saves on change, and the field shows the chosen runner
-   * straight away: a select that snapped back while the request was in flight
-   * would read as the hub having refused it. A real refusal restores the value
-   * the hub still holds, next to the reason it gave. */
-  async function chooseDefaultAgent(next: string) {
-    const hub = ownerHub
-    const hubId = ownerHubId
-    const previous = defaultAgent
-    if (!hub || agentBusy || !next.trim() || next === previous) return
-    setDefaultAgent(next)
-    setAgentBusy(true)
-    setAgentError(null)
-    try {
-      const config = await hub.updateHostConfig(next)
-      if (stale(hubId)) return
-      setDefaultAgent(config.default_agent)
-      const parsed = parseWorkerAgents(config.worker_agents)
-      if (parsed.length > 0) {
-        setLoadedWorkerAgents(parsed)
-        setWorkerAgents(parsed, hubId)
-      }
-    } catch (error) {
-      if (stale(hubId)) return
-      setDefaultAgent(previous)
-      if (isUnauthorized(error)) return
-      setAgentError(
-        error instanceof Error ? { raw: error.message } : { key: 'settings.agentSaveError' },
-      )
-    } finally {
-      setAgentBusy(false)
-    }
-  }
-
   /** Forgetting a hub throws away conversations, watermarks and unsent
    * messages that only exist on this device, so it asks first. */
   function forgetHub(hub: HubAccount) {
@@ -354,14 +260,6 @@ export function SettingsSheet() {
         : t('role.collaborator')
 
   const webPushSupport = !app ? getWebPushSupport() : 'ready'
-  const preferredLangs = preferredClientLanguages(languagePref)
-  const multiVoiceHubs = app
-    ? hubs
-        .filter((h) => (voiceAgentsByHub[h.id]?.length ?? 0) > 1)
-        .map((h) => ({ id: h.id, label: h.label, agents: voiceAgentsByHub[h.id] ?? [] }))
-    : voiceAgents.length > 1
-      ? [{ id: '', label: '', agents: voiceAgents }]
-      : []
 
   async function toggleBackgroundRing(next: boolean) {
     if (bgRingBusy) return
@@ -580,77 +478,22 @@ export function SettingsSheet() {
             ))}
           </div>
         </div>
-        {multiVoiceHubs.map((entry) => {
-          const savedPref = voiceAgentPrefByHub[entry.id] ?? ''
-          const effectiveValue = entry.agents.some((a) => a.id === savedPref) ? savedPref : ''
-          const autoPicked = pickSuitedVoiceAgent(entry.agents, preferredLangs)
-          const rowLabel =
-            multiVoiceHubs.length > 1 && entry.label
-              ? t('settings.voiceAgentForHub', { label: entry.label })
-              : t('settings.voiceAgent')
-          return (
-            <label className="row" key={`voice-agent-${entry.id || 'browser'}`}>
-              {rowLabel}
-              <select
-                className="row-input is-select"
-                aria-label={rowLabel}
-                value={effectiveValue}
-                onChange={(e) => setVoiceAgentPref(entry.id, e.target.value)}
-              >
-                <option value="">
-                  {autoPicked
-                    ? t('voice.agentAutoOption', { name: autoPicked.name })
-                    : t('voice.agentAuto')}
-                </option>
-                {entry.agents.map((agent) => (
-                  <option key={agent.id} value={agent.id}>
-                    {formatVoiceAgentOptionLabel(agent)}
-                  </option>
-                ))}
-              </select>
-            </label>
-          )
-        })}
       </div>
 
       {isOwner && (
         <>
           <p className="group-label">{t('settings.chambers')}</p>
           <div className="group">
-            {ownedHubs.length > 1 && (
-              <label className="row">
-                {t('settings.hub')}
-                <select
-                  className="row-input is-select"
-                  aria-label={t('settings.hub')}
-                  value={ownerHubId}
-                  onChange={(e) => chooseHub(e.target.value)}
-                >
-                  {ownedHubs.map((h) => (
-                    <option key={h.id} value={h.id}>
-                      {h.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-            <AgentSelect
-              label={t('settings.defaultAgent')}
-              value={defaultAgent}
-              agents={workerCatalogError ? [] : (loadedWorkerAgents ?? workerAgentsStore)}
-              disabled={agentBusy}
-              onChange={chooseDefaultAgent}
-            />
+            <label className="row">
+              {t('settings.showCompletedArchived')}
+              <input
+                type="checkbox"
+                className="switch"
+                checked={showCompletedArchived}
+                onChange={(e) => setShowCompletedArchived(e.target.checked)}
+              />
+            </label>
           </div>
-          {agentError ? (
-            <p className="group-hint" role="alert">
-              {renderUiMessage(agentError, locale)}
-            </p>
-          ) : workerCatalogError ? (
-            <p className="group-hint" role="alert">
-              {workerCatalogError}
-            </p>
-          ) : null}
 
           {showCallsSection && (
             <>
@@ -704,15 +547,23 @@ export function SettingsSheet() {
 
           <details className="group group-spaced settings-disclosure">
             <summary className="row">{t('settings.advanced')}</summary>
-            <label className="row">
-              {t('settings.showCompletedArchived')}
-              <input
-                type="checkbox"
-                className="switch"
-                checked={showCompletedArchived}
-                onChange={(e) => setShowCompletedArchived(e.target.checked)}
-              />
-            </label>
+            {ownedHubs.length > 1 && (
+              <label className="row">
+                {t('settings.hub')}
+                <select
+                  className="row-input is-select"
+                  aria-label={t('settings.hub')}
+                  value={ownerHubId}
+                  onChange={(e) => chooseHub(e.target.value)}
+                >
+                  {ownedHubs.map((h) => (
+                    <option key={h.id} value={h.id}>
+                      {h.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
             <button className="row" onClick={refreshChambers} disabled={refreshing}>
               {t('settings.refreshChambers')}
               <span className="row-value" aria-hidden="true">

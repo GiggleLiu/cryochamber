@@ -173,78 +173,26 @@ describe('owner-only rows', () => {
     confirm.mockRestore()
   })
 
-  test('the default agent dropdown loads the host setting and saves on change', async () => {
+  test('omits Default agent and Voice model from hub-level Settings and puts Show completed & archived under Chambers', () => {
     const client = ownerHub()
-    useAppStore.setState({ hubRole: 'owner', client })
-    render(<SettingsSheet />)
-
-    const select = await screen.findByRole('combobox', { name: 'Default agent' })
-    expect(select).toHaveValue('pi')
-    await userEvent.selectOptions(select, 'codex')
-
-    expect(client.updateHostConfig).toHaveBeenCalledWith('codex')
-    await waitFor(() => expect(select).toHaveValue('codex'))
-  })
-
-  test('a host default the dropdown does not know stays selectable', async () => {
-    const client = ownerHub()
-    vi.mocked(client.hostConfig).mockResolvedValue({ default_agent: 'pi --thinking high' })
-    useAppStore.setState({ hubRole: 'owner', client })
-    render(<SettingsSheet />)
-
-    const select = await screen.findByRole('combobox', { name: 'Default agent' })
-    expect(select).toHaveValue('pi --thinking high')
-    expect(Array.from(select.querySelectorAll('option')).map((o) => o.value)).toContain(
-      'pi --thinking high',
-    )
-  })
-
-  test('server-advertised worker profiles render display names and save by profile id', async () => {
-    const client = ownerHub()
-    vi.mocked(client.hostConfig).mockResolvedValue({
-      default_agent: 'profile:pi-deep',
-      worker_agents: [
-        { id: 'profile:pi-deep', name: 'Pi Deep', runner: 'pi', default: true, configured: true },
-        { id: 'profile:codex-fast', name: 'Codex (GPT-5.5)', runner: 'codex', default: false, configured: true },
+    useAppStore.setState({
+      hubRole: 'owner',
+      client,
+      voiceEnabled: true,
+      voiceAgents: [
+        { id: 'doubao-zh', name: 'Doubao', provider: 'doubao-seed-realtime', languages: ['zh'], default: true },
+        { id: 'qwen-en', name: 'Jennifer', provider: 'qwen-omni-realtime', languages: ['en'], default: false },
       ],
     })
-    useAppStore.setState({ hubRole: 'owner', client })
     render(<SettingsSheet />)
 
-    const select = await screen.findByRole('combobox', { name: 'Default agent' })
-    expect(select).toHaveValue('profile:pi-deep')
-    expect(screen.getByRole('option', { name: 'Codex (GPT-5.5)' })).toHaveValue('profile:codex-fast')
+    expect(screen.queryByRole('combobox', { name: 'Default agent' })).toBeNull()
+    expect(screen.queryByRole('combobox', { name: /Voice (agent|model)/i })).toBeNull()
+    expect(client.hostConfig).not.toHaveBeenCalled()
 
-    await userEvent.selectOptions(select, 'profile:codex-fast')
-    expect(client.updateHostConfig).toHaveBeenCalledWith('profile:codex-fast')
-    await waitFor(() => expect(select).toHaveValue('profile:codex-fast'))
-  })
-
-  test('invalid worker profile catalog shows the sanitized server error', async () => {
-    const client = ownerHub()
-    vi.mocked(client.hostConfig).mockResolvedValue({
-      default_agent: 'pi',
-      worker_agents: [],
-      worker_agents_error: 'refusing to load cryohub-agents.toml: group/world-writable',
-    })
-    useAppStore.setState({ hubRole: 'owner', client })
-    render(<SettingsSheet />)
-
-    expect(await screen.findByRole('alert')).toHaveTextContent('group/world-writable')
-  })
-
-  test('shows the hub error when the default agent cannot be saved', async () => {
-    const client = ownerHub()
-    vi.mocked(client.updateHostConfig).mockRejectedValue(new ApiError(400, 'invalid default agent'))
-    useAppStore.setState({ hubRole: 'owner', client })
-    render(<SettingsSheet />)
-
-    const select = await screen.findByRole('combobox', { name: 'Default agent' })
-    await userEvent.selectOptions(select, 'codex')
-
-    expect(await screen.findByRole('alert')).toHaveTextContent('invalid default agent')
-    // The dropdown goes back to the runner the hub still holds.
-    expect(select).toHaveValue('pi')
+    const showCompleted = screen.getByRole('checkbox', { name: 'Show completed & archived' })
+    expect(showCompleted.closest('details')).toBeNull()
+    expect(screen.getByText('Chambers')).toBeInTheDocument()
   })
 
   test('refresh chambers re-scans the hub and re-registers', async () => {
@@ -411,15 +359,15 @@ describe('app mode', () => {
     expect(await screen.findByRole('heading', { name: 'Add a chamber' })).toBeInTheDocument()
   })
 
-  test('the owner rows act on the hub the select names', async () => {
-    enterAppMode([alpha, beta], { agents: { [alpha.id]: 'pi', [beta.id]: 'codex' } })
+  test('Advanced actions act on the hub the select names', async () => {
+    const clients = enterAppMode([alpha, beta])
     render(<SettingsSheet />)
-    const agent = await screen.findByRole('combobox', { name: 'Default agent' })
-    expect(agent).toHaveValue('pi')
-    await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Hub' }), beta.id)
-    await waitFor(() =>
-      expect(screen.getByRole('combobox', { name: 'Default agent' })).toHaveValue('codex'),
-    )
+    const hubSelect = screen.getByRole('combobox', { name: 'Hub' })
+    expect(hubSelect.closest('details')).not.toBeNull()
+    await userEvent.selectOptions(hubSelect, beta.id)
+    await userEvent.click(screen.getByRole('button', { name: 'Refresh chambers' }))
+    await waitFor(() => expect(clients.get(beta.id)!.refreshIndex).toHaveBeenCalledTimes(1))
+    expect(clients.get(alpha.id)!.refreshIndex).not.toHaveBeenCalled()
   })
 
   test('the selected owner hub is the one copied', async () => {
@@ -601,52 +549,5 @@ describe('macOS native background call ringing', () => {
     await waitFor(() => {
       expect(useAppStore.getState().bgRingPref).toBe(false)
     })
-  })
-})
-
-describe('Voice agent preference in Settings', () => {
-  const agents = [
-    {
-      id: 'doubao-zh',
-      name: 'Doubao',
-      provider: 'doubao-seed-realtime',
-      languages: ['zh'],
-      default: true,
-    },
-    {
-      id: 'qwen-en',
-      name: 'Jennifer',
-      provider: 'qwen-omni-realtime',
-      languages: ['en'],
-      default: false,
-    },
-  ]
-
-  test('hides voice agent selector when <= 1 agent and persists selection when multiple agents exist', async () => {
-    const langSpy = vi.spyOn(navigator, 'languages', 'get').mockReturnValue(['en-US'])
-    try {
-      useAppStore.setState({
-        creds: { token: 'guest-tok', name: 'Guest', role: 'invite' },
-        hubRole: 'invite',
-        voiceEnabled: true,
-        voiceAgents: [agents[0]],
-      })
-      const { rerender } = render(<SettingsSheet />)
-      expect(screen.queryByLabelText('Voice agent')).toBeNull()
-
-      useAppStore.setState({ voiceAgents: agents })
-      rerender(<SettingsSheet />)
-      const select = screen.getByLabelText('Voice agent') as HTMLSelectElement
-      expect(select.value).toBe('')
-      expect(screen.getByRole('option', { name: 'Auto (Jennifer)' })).toBeInTheDocument()
-      expect(screen.getByRole('option', { name: 'Doubao (中文)' })).toBeInTheDocument()
-      expect(screen.getByRole('option', { name: 'Jennifer (English)' })).toBeInTheDocument()
-
-      await userEvent.selectOptions(select, 'doubao-zh')
-      expect(useAppStore.getState().voiceAgentPrefByHub['']).toBe('doubao-zh')
-      expect(localStorage.getItem('agent-console.voice-agent.browser')).toBe('doubao-zh')
-    } finally {
-      langSpy.mockRestore()
-    }
   })
 })

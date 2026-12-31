@@ -2,9 +2,12 @@ import { beforeEach, describe, expect, test } from 'vitest'
 import type { VoiceAgentInfo } from '../api/types'
 import {
   clearAllVoiceAgentPrefs,
+  clearVoiceAgentPref,
+  clearVoiceAgentPrefsForHub,
   formatVoiceAgentLanguage,
   formatVoiceAgentLanguages,
   formatVoiceAgentOptionLabel,
+  loadAllVoiceAgentPrefs,
   loadVoiceAgentPref,
   parseVoiceAgents,
   pickSuitedVoiceAgent,
@@ -79,19 +82,39 @@ describe('voiceAgent language matching & preferences', () => {
     expect(stale.agent?.id).toBe('qwen-en')
   })
 
-  test('persists preferences per hub and clears cleanly', () => {
-    expect(loadVoiceAgentPref('')).toBe('')
-    saveVoiceAgentPref('', 'qwen-en')
-    saveVoiceAgentPref('hub-1', 'doubao-zh')
-    expect(loadVoiceAgentPref('')).toBe('qwen-en')
-    expect(loadVoiceAgentPref('hub-1')).toBe('doubao-zh')
+  test('persists preferences per chamber and clears cleanly', () => {
+    expect(loadVoiceAgentPref('cham-a')).toBe('')
+    saveVoiceAgentPref('cham-a', 'qwen-en')
+    saveVoiceAgentPref('cham-b', 'doubao-zh')
+    saveVoiceAgentPref('deadbeef:cham-a', 'cantonese')
+    saveVoiceAgentPref('deadbeef:cham-b', 'qwen-en')
+    saveVoiceAgentPref('cafebabe:cham-a', 'doubao-zh')
 
-    saveVoiceAgentPref('', '')
-    expect(loadVoiceAgentPref('')).toBe('')
-    expect(loadVoiceAgentPref('hub-1')).toBe('doubao-zh')
+    expect(loadVoiceAgentPref('cham-a')).toBe('qwen-en')
+    expect(loadVoiceAgentPref('cham-b')).toBe('doubao-zh')
+    expect(loadVoiceAgentPref('deadbeef:cham-a')).toBe('cantonese')
+    expect(loadVoiceAgentPref('deadbeef:cham-b')).toBe('qwen-en')
+    expect(loadVoiceAgentPref('cafebabe:cham-a')).toBe('doubao-zh')
+    expect(loadAllVoiceAgentPrefs()).toEqual({ 'cham-a': 'qwen-en', 'cham-b': 'doubao-zh' })
+    expect(loadAllVoiceAgentPrefs(['deadbeef'])).toEqual({
+      'deadbeef:cham-a': 'cantonese',
+      'deadbeef:cham-b': 'qwen-en',
+    })
+
+    saveVoiceAgentPref('cham-a', '')
+    expect(loadVoiceAgentPref('cham-a')).toBe('')
+    expect(loadVoiceAgentPref('cham-b')).toBe('doubao-zh')
+
+    clearVoiceAgentPref('cham-b')
+    expect(loadVoiceAgentPref('cham-b')).toBe('')
+
+    clearVoiceAgentPrefsForHub('deadbeef')
+    expect(loadVoiceAgentPref('deadbeef:cham-a')).toBe('')
+    expect(loadVoiceAgentPref('deadbeef:cham-b')).toBe('')
+    expect(loadVoiceAgentPref('cafebabe:cham-a')).toBe('doubao-zh')
 
     clearAllVoiceAgentPrefs()
-    expect(loadVoiceAgentPref('hub-1')).toBe('')
+    expect(loadVoiceAgentPref('cafebabe:cham-a')).toBe('')
   })
 
   test('parses wire voice agents safely and formats native language badges', () => {

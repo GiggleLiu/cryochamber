@@ -16,7 +16,8 @@ import {
 import {
   clearAllVoiceAgentPrefs,
   clearVoiceAgentPref,
-  loadVoiceAgentPref,
+  clearVoiceAgentPrefsForHub,
+  loadAllVoiceAgentPrefs,
   saveVoiceAgentPref,
 } from '../lib/voiceAgent'
 import { splitChamberKey } from '../lib/hubKeys'
@@ -109,7 +110,7 @@ const initialData = {
   voiceEnabledByHub: {} as Record<string, boolean>,
   voiceAgentsByHub: {} as Record<string, VoiceAgentInfo[]>,
   workerAgentsByHub: {} as Record<string, WorkerAgentInfo[]>,
-  voiceAgentPrefByHub: {} as Record<string, string>,
+  voiceAgentPrefByChamber: {} as Record<string, string>,
   identityStatusByHub: {} as Record<string, HubIdentityStatus>,
   selfNameByHub: {} as Record<string, string>,
   versionByHub: {} as Record<string, string | null>,
@@ -264,7 +265,7 @@ export const useAppStore = create<AppState>()((set, get) => {
         incomingCalls: [],
         resolvedCallIds: {},
         callRequestStatusById: {},
-        voiceAgentPrefByHub: { '': loadVoiceAgentPref('') },
+        voiceAgentPrefByChamber: loadAllVoiceAgentPrefs(),
         showCompletedArchived: loadShowCompleted(c),
         ...(cached
           ? {
@@ -348,7 +349,7 @@ export const useAppStore = create<AppState>()((set, get) => {
         voiceEnabledByHub: {},
         voiceAgentsByHub: {},
         workerAgentsByHub: {},
-        voiceAgentPrefByHub: Object.fromEntries(hubs.map((h) => [h.id, loadVoiceAgentPref(h.id)])),
+        voiceAgentPrefByChamber: loadAllVoiceAgentPrefs(hubs.map((h) => h.id)),
         identityStatusByHub: Object.fromEntries(
           hubs.map((h) => [h.id, 'pending' as HubIdentityStatus]),
         ),
@@ -419,10 +420,6 @@ export const useAppStore = create<AppState>()((set, get) => {
                 Object.entries(state.workerAgentsByHub).filter(([id]) => id !== hub.id),
               )
             : state.workerAgentsByHub
-      const voiceAgentPrefByHub =
-        hub.id in state.voiceAgentPrefByHub
-          ? state.voiceAgentPrefByHub
-          : { ...state.voiceAgentPrefByHub, [hub.id]: loadVoiceAgentPref(hub.id) }
       const identityStatusByHub = {
         ...state.identityStatusByHub,
         [hub.id]:
@@ -448,7 +445,10 @@ export const useAppStore = create<AppState>()((set, get) => {
         voiceEnabledByHub,
         voiceAgentsByHub,
         workerAgentsByHub,
-        voiceAgentPrefByHub,
+        voiceAgentPrefByChamber: {
+          ...loadAllVoiceAgentPrefs([hub.id]),
+          ...state.voiceAgentPrefByChamber,
+        },
         identityStatusByHub,
         selfNameByHub: { ...state.selfNameByHub, [hub.id]: hub.name },
         versionByHub,
@@ -498,7 +498,6 @@ export const useAppStore = create<AppState>()((set, get) => {
       const voiceEnabledByHub = { ...state.voiceEnabledByHub }
       const voiceAgentsByHub = { ...state.voiceAgentsByHub }
       const workerAgentsByHub = { ...state.workerAgentsByHub }
-      const voiceAgentPrefByHub = { ...state.voiceAgentPrefByHub }
       const identityStatusByHub = { ...state.identityStatusByHub }
       const selfNameByHub = { ...state.selfNameByHub }
       const versionByHub = { ...state.versionByHub }
@@ -509,8 +508,7 @@ export const useAppStore = create<AppState>()((set, get) => {
       delete voiceEnabledByHub[hubId]
       delete voiceAgentsByHub[hubId]
       delete workerAgentsByHub[hubId]
-      delete voiceAgentPrefByHub[hubId]
-      clearVoiceAgentPref(hubId)
+      clearVoiceAgentPrefsForHub(hubId)
       delete identityStatusByHub[hubId]
       delete selfNameByHub[hubId]
       delete versionByHub[hubId]
@@ -560,7 +558,7 @@ export const useAppStore = create<AppState>()((set, get) => {
         voiceEnabledByHub,
         voiceAgentsByHub,
         workerAgentsByHub,
-        voiceAgentPrefByHub,
+        voiceAgentPrefByChamber: withoutHub(state.voiceAgentPrefByChamber, hubId),
         identityStatusByHub,
         selfNameByHub,
         versionByHub,
@@ -1328,6 +1326,7 @@ export const useAppStore = create<AppState>()((set, get) => {
         const verifiedHistoryIdsByChamber = { ...state.verifiedHistoryIdsByChamber }
         const liveMsgSeqByChamber = { ...state.liveMsgSeqByChamber }
         const unconfirmedSentSeqByChamber = { ...state.unconfirmedSentSeqByChamber }
+        const voiceAgentPrefByChamber = { ...state.voiceAgentPrefByChamber }
         delete messagesByChamber[chamberId]
         delete lastReadByChamber[chamberId]
         delete outboxByChamber[chamberId]
@@ -1336,6 +1335,8 @@ export const useAppStore = create<AppState>()((set, get) => {
         delete verifiedHistoryIdsByChamber[chamberId]
         delete liveMsgSeqByChamber[chamberId]
         delete unconfirmedSentSeqByChamber[chamberId]
+        delete voiceAgentPrefByChamber[chamberId]
+        clearVoiceAgentPref(chamberId)
         redirected = state.view.name === 'conversation' && state.view.chamberId === chamberId
         return {
           chambers: state.chambers.filter((c) => c.id !== chamberId),
@@ -1349,6 +1350,7 @@ export const useAppStore = create<AppState>()((set, get) => {
           verifiedHistoryIdsByChamber,
           liveMsgSeqByChamber,
           unconfirmedSentSeqByChamber,
+          voiceAgentPrefByChamber,
           view:
             state.view.name === 'conversation' && state.view.chamberId === chamberId
               ? { name: 'projects' as const }
@@ -1430,11 +1432,11 @@ export const useAppStore = create<AppState>()((set, get) => {
         set({ workerAgents: agents })
       }
     },
-    setVoiceAgentPref: (hubId, agentId) => {
+    setVoiceAgentPref: (chamberId, agentId) => {
       const trimmed = agentId.trim()
-      saveVoiceAgentPref(hubId, trimmed)
+      saveVoiceAgentPref(chamberId, trimmed)
       set((state) => ({
-        voiceAgentPrefByHub: { ...state.voiceAgentPrefByHub, [hubId]: trimmed },
+        voiceAgentPrefByChamber: { ...state.voiceAgentPrefByChamber, [chamberId]: trimmed },
       }))
     },
     setHubVersion: (v) => set({ hubVersion: v }),
@@ -1661,15 +1663,15 @@ export function useWorkerAgents(scope?: string): WorkerAgentInfo[] {
 }
 
 export function voiceAgentPrefFor(
-  s: Pick<AppState, 'voiceAgentPrefByHub'>,
-  scope?: string,
+  s: Pick<AppState, 'voiceAgentPrefByChamber'>,
+  chamberId?: string,
 ): string {
-  const hubId = scope === undefined ? '' : splitChamberKey(scope).hubId
-  return s.voiceAgentPrefByHub[hubId] ?? ''
+  if (!chamberId) return ''
+  return s.voiceAgentPrefByChamber[chamberId] ?? ''
 }
 
-export function useVoiceAgentPref(scope?: string): string {
-  return useAppStore((s) => voiceAgentPrefFor(s, scope))
+export function useVoiceAgentPref(chamberId?: string): string {
+  return useAppStore((s) => voiceAgentPrefFor(s, chamberId))
 }
 
 export type VoiceUnavailableReason = 'not_configured' | 'offline'

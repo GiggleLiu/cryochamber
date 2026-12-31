@@ -63,7 +63,7 @@ Built-in worker runners:
 
 Verify that your chosen runner is on `PATH` and authenticated without interactive login prompts (`which pi`, `which codex`, etc.) **before** running `cryohub setup`. Cryohub checks that the executable exists on the service's `PATH` before creating or starting a chamber; if you install a runner or change `PATH` afterward, re-run `cryohub setup` (or `cryohub start`) so the service picks up the updated `PATH`.
 
-You can set the host-wide default runner via `cryohub setup`, under **Settings → Default agent** in the Console, or with `cryohub start --default-agent codex` — and still override the runner per chamber.
+You can set the host-wide default runner via `cryohub setup`, `~/.config/cryo/cryohub-agents.toml` (`default = true` / `default_agent`), `~/.config/cryo/cryohub.toml`, or `cryohub start --default-agent codex` — and still override the runner per chamber in **+ New chamber** or the chamber's **top status header → Agent settings**.
 
 ::: tip Named worker profiles & API keys
 You can define reusable named worker profiles (custom models, flags, and server-only API keys) in `~/.config/cryo/cryohub-agents.toml` (mode `0600`) so the Console offers your configured profiles automatically — see [Configuration](/reference/configuration#cryohub-agents-toml). Without it, Cryohub auto-detects installed runners on `PATH` and also supports per-chamber keys under **+ New chamber → Provider**.

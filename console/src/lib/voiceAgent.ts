@@ -1,38 +1,74 @@
 /**
  * Client-side voice agent discovery parsing, BCP-47 language matching,
- * self-identifying language formatting, and per-hub preference persistence.
+ * self-identifying language formatting, and per-chamber preference persistence.
  */
 
 import type { VoiceAgentInfo } from '../api/types'
+import { splitChamberKey } from './hubKeys'
 import type { LanguagePref } from './i18n'
 
-export const VOICE_AGENT_PREF_PREFIX = 'agent-console.voice-agent.'
+export const VOICE_AGENT_PREF_PREFIX = 'agent-console.voice-agent.chamber.'
+const LEGACY_VOICE_AGENT_PREF_PREFIX = 'agent-console.voice-agent.'
 
-function prefStorageKey(hubId: string): string {
-  return `${VOICE_AGENT_PREF_PREFIX}${hubId || 'browser'}`
+function prefStorageKey(chamberId: string): string {
+  return `${VOICE_AGENT_PREF_PREFIX}${chamberId.trim() || 'default'}`
 }
 
-export function loadVoiceAgentPref(hubId: string): string {
+export function loadVoiceAgentPref(chamberId: string): string {
   try {
-    return (localStorage.getItem(prefStorageKey(hubId)) ?? '').trim()
+    return (localStorage.getItem(prefStorageKey(chamberId)) ?? '').trim()
   } catch {
     return ''
   }
 }
 
-export function saveVoiceAgentPref(hubId: string, agentId: string): void {
+/** Hydrate persisted per-chamber voice model preferences once at session/hub
+ * boot. Pass `hubIds` in app mode to load only chambers belonging to those
+ * hubs; omit in browser mode to load only single-hub chamber keys. */
+export function loadAllVoiceAgentPrefs(hubIds?: readonly string[]): Record<string, string> {
+  const out: Record<string, string> = {}
+  const allowedHubs = hubIds ? new Set(hubIds) : null
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (!key.startsWith(VOICE_AGENT_PREF_PREFIX)) continue
+      const chamberId = key.slice(VOICE_AGENT_PREF_PREFIX.length)
+      if (!chamberId || chamberId === 'default') continue
+      const hubId = splitChamberKey(chamberId).hubId
+      if (allowedHubs ? !allowedHubs.has(hubId) : hubId !== '') continue
+      const value = (localStorage.getItem(key) ?? '').trim()
+      if (value) out[chamberId] = value
+    }
+  } catch {
+    /* storage unavailable */
+  }
+  return out
+}
+
+export function saveVoiceAgentPref(chamberId: string, agentId: string): void {
   const trimmed = agentId.trim()
   try {
-    if (trimmed) localStorage.setItem(prefStorageKey(hubId), trimmed)
-    else localStorage.removeItem(prefStorageKey(hubId))
+    if (trimmed) localStorage.setItem(prefStorageKey(chamberId), trimmed)
+    else localStorage.removeItem(prefStorageKey(chamberId))
   } catch {
     /* storage unavailable: preference still applies for this session */
   }
 }
 
-export function clearVoiceAgentPref(hubId: string): void {
+export function clearVoiceAgentPref(chamberId: string): void {
   try {
-    localStorage.removeItem(prefStorageKey(hubId))
+    localStorage.removeItem(prefStorageKey(chamberId))
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+export function clearVoiceAgentPrefsForHub(hubId: string): void {
+  if (!hubId) return
+  const prefix = `${VOICE_AGENT_PREF_PREFIX}${hubId}:`
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (key.startsWith(prefix)) localStorage.removeItem(key)
+    }
   } catch {
     /* storage unavailable */
   }
@@ -41,7 +77,7 @@ export function clearVoiceAgentPref(hubId: string): void {
 export function clearAllVoiceAgentPrefs(): void {
   try {
     for (const key of Object.keys(localStorage)) {
-      if (key.startsWith(VOICE_AGENT_PREF_PREFIX)) localStorage.removeItem(key)
+      if (key.startsWith(LEGACY_VOICE_AGENT_PREF_PREFIX)) localStorage.removeItem(key)
     }
   } catch {
     /* storage unavailable */

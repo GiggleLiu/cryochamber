@@ -92,9 +92,9 @@ export interface AppState {
   voiceEnabledByHub: Record<string, boolean>
   voiceAgentsByHub: Record<string, VoiceAgentInfo[]>
   workerAgentsByHub: Record<string, WorkerAgentInfo[]>
-  /** Preferred voice agent ID per hub (`''` = Auto match client language).
-   * Browser mode uses the anonymous `''` hub key. */
-  voiceAgentPrefByHub: Record<string, string>
+  /** Preferred voice agent ID per chamber (`''` = Auto match client language).
+   * Keyed by chamber key (`cham-a` in browser mode, `<hubId>:cham-a` in app mode). */
+  voiceAgentPrefByChamber: Record<string, string>
   identityStatusByHub: Record<string, HubIdentityStatus>
   selfNameByHub: Record<string, string>
   versionByHub: Record<string, string | null>
@@ -309,7 +309,7 @@ export interface AppState {
   setVoiceEnabled(enabled: boolean): void
   setVoiceAgents(agents: VoiceAgentInfo[]): void
   setWorkerAgents(agents: WorkerAgentInfo[], hubId?: string): void
-  setVoiceAgentPref(hubId: string, agentId: string): void
+  setVoiceAgentPref(chamberId: string, agentId: string): void
   setHubVersion(v: string | null): void
   /** Queue a send and return its client id; the caller drives the request. */
   enqueueOutbox(chamberId: string, body: string): number

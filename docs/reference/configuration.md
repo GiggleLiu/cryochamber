@@ -13,7 +13,7 @@ When creating a chamber via the Console's **+ New chamber** sheet (`agent`, opti
 
 | Field | Default | Description |
 | --- | --- | --- |
-| `agent` | host `default_agent` (`"pi"`) | Agent runner command on `PATH` (or custom command string). Set via Console **+ New chamber** or `cryohub ch create --agent`, and changeable anytime from **⋯ Chamber settings → Agent** (applies on next restart). |
+| `agent` | host `default_agent` (`"pi"`) | Agent runner command on `PATH` (or named `profile:<id>` from `cryohub-agents.toml`). Set via Console **+ New chamber** or `cryohub ch create --agent`, and changeable anytime from the chamber's **top status header → Agent settings → Worker agent** (applies on next restart). |
 | `max_session_duration` | `3600` | Maximum duration in seconds per session (`0` disables timeout; inherited from migrated v0.4 `cryo.toml`). Paused while a `hibernate --linger` reply window is parked. |
 | `project_dirs` | `[]` | Attached external codebases (`cryohub ch create --attach <dir>` or cloned repo). Visible to the chamber agent prompt and exposed strictly read-only (`.gitignore` + secret-file filtered) to the Voice Room assistant for both owners and invited guests (Git snapshots remain owner-only). |
 | `watch_dirs` | `[]` | Optional external directories (`cryohub ch create --watch <dir>`) monitored via OS filesystem notifications to wake the agent reactively. Internal messages and TODOs wake via in-process SQLite notifications without filesystem watchers. |
@@ -39,7 +39,7 @@ public_hosts = ["agents.example.com"]
 | `host` | `"127.0.0.1"` | Bind address. Open mode (`public = false`) refuses non-loopback binds. |
 | `port` | `8765` | TCP port. |
 | `chamber_root` | `~/.cryo/chambers` | Directory where chambers created via the Console's **+ New chamber** sheet live. |
-| `default_agent` | `"pi"` | Host-wide default runner for new chambers (Console and `cryohub ch create`). Existing chambers keep their saved runner in `cryohub.db`. Updating it in Console Settings takes effect immediately without a hub restart. |
+| `default_agent` | `"pi"` | Host-wide default runner for new chambers (Console and `cryohub ch create`). Existing chambers keep their saved runner in `cryohub.db`. Set via `cryohub.toml`, `cryohub-agents.toml` (`default = true` / `default_agent`), `cryohub setup`, `cryohub start --default-agent`, or `POST /api/config`. |
 | `public` | `true` | Enforce bearer-token auth on REST/SSE `/api` routes (browser Voice Room WebSocket upgrades use a 30-second single-use ticket minted over `/api`). Only cleared explicitly via `cryohub start --no-public`. |
 | `owner_name` | `"human"` | Sender name stamped on owner messages in public mode. |
 | `public_hosts` | `[]` | Additional `Host` header values accepted by Cryohub's DNS-rebinding guard (required for Tailscale Serve or Caddy hostnames). |
