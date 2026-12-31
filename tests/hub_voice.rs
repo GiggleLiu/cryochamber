@@ -57,6 +57,7 @@ enum MockScenario {
     VisitorToolAndDeniedDelegate,
     CollaboratorDelegateAndLiveUpdate,
     ReadyOnly,
+    PartialUserSpeechOnly,
 }
 
 impl VoiceProviderFactory for MockVoiceFactory {
@@ -204,6 +205,20 @@ impl VoiceProviderFactory for MockVoiceFactory {
                         }
                     }
                     MockScenario::ReadyOnly => {
+                        while let Some(cmd) = cmd_rx.recv().await {
+                            if matches!(cmd, ProviderCommand::Close) {
+                                break;
+                            }
+                        }
+                    }
+                    MockScenario::PartialUserSpeechOnly => {
+                        let _ = event_tx
+                            .send(ProviderEvent::UserTranscript {
+                                text: "Got it, thanks".into(),
+                                is_final: false,
+                                utterance_id: Some("u-partial".into()),
+                            })
+                            .await;
                         while let Some(cmd) = cmd_rx.recv().await {
                             if matches!(cmd, ProviderCommand::Close) {
                                 break;
@@ -5253,6 +5268,107 @@ async fn mid_call_voice_switch_isolates_asr_and_preserves_inflight_mutations() {
     assert!(text.contains("Unfinished pre-switch phrase"));
     assert!(text.contains("Fresh unidentified turn after switch"));
     assert!(text.contains("Second provider reused id u1"));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn outbound_call_partial_streaming_asr_hangup_marks_completed() {
+    use cryochamber::call_request::{
+        create_call_request, peek_call_request, CallRequestStatus, CallUrgency,
+    };
+    use cryochamber::hub::voice::config::OutboundCallConfig;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let alpha = make_chamber(tmp.path(), "alpha", vec![]);
+    let chamber_dir = tmp.path().join("alpha");
+    let now = chrono::Local::now().naive_local();
+    let cfg = OutboundCallConfig {
+        min_interval_secs: 0,
+        ring_timeout_secs: 120,
+        ..Default::default()
+    };
+    let req = create_call_request(
+        &chamber_dir,
+        "Quick status update",
+        "Check build green status.",
+        &[],
+        CallUrgency::Normal,
+        now,
+        &cfg,
+    )
+    .unwrap();
+
+    let recorded = Arc::new(MockRecorded::default());
+    let voice = Arc::new(VoiceHub::with_factory(
+        Arc::new(MockVoiceFactory {
+            recorded: recorded.clone(),
+            scenario: MockScenario::PartialUserSpeechOnly,
+        }),
+        VoiceConfig::default(),
+    ));
+    let app = Arc::new(AppState::local_only(tmp.path().to_path_buf()).with_voice(voice));
+    app.refresh();
+
+    let mut tf = TokenFile::default();
+    tf.ensure_owner().unwrap();
+    let owner = tf.owner.clone().unwrap();
+    let tok_path = tmp.path().join("tokens.json");
+    save_tokens(&tok_path, &tf).unwrap();
+    let ctx = AuthCtx::load(&tok_path).unwrap();
+    let router =
+        cryochamber::hub::build_router_public_with_config(app.clone(), ctx, HubConfig::default());
+
+    let ticket_url = format!("/api/chambers/{alpha}/voice/ticket");
+    let (status, ticket_body) = http_req(
+        &router,
+        "POST",
+        &ticket_url,
+        Some(&owner),
+        Some(json!({ "call_request_id": req.id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "owner answer failed: {ticket_body}");
+    let ws_path = ticket_body["ws_path"].as_str().unwrap().to_string();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let ws_url = format!("ws://{addr}{ws_path}");
+    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let mut saw_partial = false;
+    while let Some(Ok(msg)) = ws.next().await {
+        if let WsMsg::Text(t) = msg {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v["type"] == "caption" && v["text"] == "Got it, thanks" && v["final"] == false {
+                saw_partial = true;
+                ws.send(WsMsg::Text(json!({"type": "hangup"}).to_string().into()))
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
+    }
+    assert!(saw_partial, "expected partial ASR caption before hangup");
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(_)) = ws.next().await {}
+    })
+    .await;
+
+    assert!(
+        common::wait_until(Duration::from_secs(2), || {
+            peek_call_request(&chamber_dir, &req.id, chrono::Local::now().naive_local())
+                .is_some_and(|r| r.status == CallRequestStatus::Completed)
+        }),
+        "outbound call with flushed partial user ASR turn must finalize as Completed"
+    );
+    assert!(
+        !cryochamber::chamber_status::overview(&chamber_dir).has_missed_call,
+        "completed outbound call must not flag has_missed_call"
+    );
 
     server.abort();
 }

@@ -897,7 +897,6 @@ pub async fn run_voice_session(
     let mut switch_downtime = Duration::ZERO;
     let mut provider_epoch: u64 = 0;
     let mut current_speaking_gen: Option<u64> = None;
-    let mut completed_greeting_gens: Vec<u64> = Vec::new();
     let mut retained_transcript_chars = 0usize;
     let mut notes_sent = 0usize;
     let record_call = can_act;
@@ -1373,14 +1372,9 @@ pub async fn run_voice_session(
                         downlink_odd_byte = None;
                         let was_suppressed = suppress_audio_until_next_speaking;
                         suppress_audio_until_next_speaking = false;
-                        let turn_gen = current_speaking_gen
-                            .take()
-                            .unwrap_or_else(|| client_out.current_audio_gen());
+                        current_speaking_gen = None;
                         pending_user.on_agent_turn_finished();
                         if !pending_agent_text.trim().is_empty() {
-                            if !was_suppressed {
-                                completed_greeting_gens.push(turn_gen);
-                            }
                             push_turn(
                                 &mut record,
                                 &mut retained_transcript_chars,
@@ -1683,9 +1677,7 @@ pub async fn run_voice_session(
         .elapsed()
         .saturating_sub(switch_downtime)
         .as_secs();
-    let greeting_delivered = completed_greeting_gens
-        .iter()
-        .any(|&gen| client_out.has_delivered_pcm_for_gen(gen));
+    let delivered_any_pcm = client_out.has_delivered_any_pcm();
 
     // Immediately drop any queued downlink audio on loop exit so a client that
     // just hung up never keeps receiving buffered PCM during teardown/summary.
@@ -1745,10 +1737,13 @@ pub async fn run_voice_session(
     // (which can take up to 60s) so disk state, missed-call badges, and the
     // chamber agent's text-summary fallback are immediately consistent.
     //
-    // Count the call as answered/completed when the operator spoke/acted OR
-    // stayed on the line long enough to hear the opening briefing complete
-    // (e.g., answering a reminder call and hanging up once delivered).
-    if !record.created_todos.is_empty() || (greeting_delivered && briefing_elapsed_secs >= 5) {
+    // Count the call as answered/completed when the operator spoke (including a
+    // partial streaming ASR turn flushed above), created a TODO, OR listened
+    // for at least 5 seconds after actual downlink briefing audio was delivered
+    // to the client socket (even if they hung up mid-paragraph).
+    let operator_spoke = record.turns.iter().any(|t| t.speaker != "Agent");
+    let heard_briefing = delivered_any_pcm && briefing_elapsed_secs >= 5;
+    if operator_spoke || !record.created_todos.is_empty() || heard_briefing {
         if let Some(ref mut g) = outbound_guard {
             g.mark_operator_responded();
         }

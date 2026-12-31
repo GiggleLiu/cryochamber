@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { formatWorkerAgentLabel } from '../../api/agents'
 import { isV2ChamberStatus, type ChamberStatus } from '../../api/hubClient'
 import { AgentSelect } from '../../components/AgentSelect'
 import {
@@ -159,7 +160,8 @@ export function AgentSettingsFold({
     )
   }
 
-  const showWorker = Boolean(status?.has_config)
+  const currentWorkerLabel = agent.trim() || workerAgents[0]?.id || ''
+  const showWorker = Boolean(status?.has_config && (workerAgents.length >= 2 || currentWorkerLabel))
   const showVoice = voiceAgents.length > 0
   const showDiagnostics = Boolean(status && onOpenDiagnostics)
   if (!showWorker && !showVoice && !showDiagnostics) return null
@@ -169,15 +171,23 @@ export function AgentSettingsFold({
   return (
     <>
       <div className="group group-spaced">
-        {showWorker && (
-          <AgentSelect
-            label={t('controls.workerAgent')}
-            value={agent}
-            agents={workerAgents}
-            disabled={!client || busy || disabled}
-            onChange={chooseAgent}
-          />
-        )}
+        {showWorker &&
+          (workerAgents.length >= 2 ? (
+            <AgentSelect
+              label={t('controls.workerAgent')}
+              value={agent}
+              agents={workerAgents}
+              disabled={!client || busy || disabled}
+              onChange={chooseAgent}
+            />
+          ) : (
+            <div className="row">
+              {t('controls.workerAgent')}
+              <span className="row-value">
+                {formatWorkerAgentLabel(currentWorkerLabel, workerAgents)}
+              </span>
+            </div>
+          ))}
         <VoiceModelRow chamberId={chamberId} />
         {showDiagnostics && onOpenDiagnostics && (
           <button type="button" className="row row-nav" onClick={onOpenDiagnostics}>

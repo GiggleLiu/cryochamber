@@ -537,9 +537,13 @@ pub fn overview(dir: &Path) -> ChamberOverview {
     let (running, agent_running) = runtime_flags(state.as_ref());
 
     let mailbox = scan_mailbox_overview(dir);
+    let last_human_activity = match (mailbox.last_human_reply, mailbox.last_call_summary) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
     let latest_missed_call = crate::call_request::latest_unhandled_missed_call(
         dir,
-        mailbox.last_human_reply,
+        last_human_activity,
         chrono::Local::now().naive_local(),
     );
 
@@ -568,12 +572,13 @@ pub fn overview(dir: &Path) -> ChamberOverview {
 /// rather than answers from the user.
 pub fn has_open_question(dir: &Path) -> bool {
     let (last_human_reply, _) = scan_inbox_overview(dir, false);
-    let (has_question, _) = scan_outbox_overview(dir, last_human_reply, None, false);
+    let (has_question, _, _) = scan_outbox_overview(dir, last_human_reply, None, false, false);
     has_question
 }
 
 struct MailboxOverview {
     last_human_reply: Option<chrono::NaiveDateTime>,
+    last_call_summary: Option<chrono::NaiveDateTime>,
     has_open_question: bool,
     last_message_preview: Option<String>,
 }
@@ -714,16 +719,23 @@ fn scan_inbox_overview(
 }
 
 /// Scan `outbox/` and `outbox/archive/` newest-first in a single pass to check
-/// for open questions newer than (or at the same second as) `last_human_reply`
-/// and refine `best_preview`.
+/// for open questions newer than (or at the same second as) `last_human_reply`,
+/// optionally track the latest completed room `call_summary` timestamp, and
+/// refine `best_preview`.
 fn scan_outbox_overview(
     dir: &Path,
     last_human_reply: Option<chrono::NaiveDateTime>,
     mut best_preview: Option<PreviewCandidate>,
     need_preview: bool,
-) -> (bool, Option<PreviewCandidate>) {
+    need_call_summary: bool,
+) -> (
+    bool,
+    Option<chrono::NaiveDateTime>,
+    Option<PreviewCandidate>,
+) {
     let (nonstandard, standard) = collect_box_files(dir, &["outbox", "outbox/archive"]);
     let mut has_question = false;
+    let mut best_call_summary: Option<chrono::NaiveDateTime> = None;
 
     for (subdir, file) in nonstandard {
         let Some(msg) = parse_box_file_stable(dir, &subdir, &file) else {
@@ -735,6 +747,13 @@ fn scan_outbox_overview(
         {
             has_question = true;
         }
+        if need_call_summary && msg.metadata.get("kind").map(String::as_str) == Some("call_summary")
+        {
+            best_call_summary = Some(match best_call_summary {
+                Some(prev) => prev.max(msg.timestamp),
+                None => msg.timestamp,
+            });
+        }
         if need_preview {
             consider_preview(&mut best_preview, &file.filename, &msg);
         }
@@ -743,11 +762,13 @@ fn scan_outbox_overview(
     for (file_ts, subdir, file) in standard {
         let question_settled =
             has_question || last_human_reply.is_some_and(|reply_ts| file_ts < reply_ts);
+        let summary_settled =
+            !need_call_summary || best_call_summary.is_some_and(|ts| file_ts < ts);
         let preview_settled = !need_preview
             || best_preview
                 .as_ref()
                 .is_some_and(|(best_ts, _, _)| file_ts < *best_ts);
-        if question_settled && preview_settled {
+        if question_settled && summary_settled && preview_settled {
             break;
         }
         let Some(msg) = parse_box_file_stable(dir, &subdir, &file) else {
@@ -759,20 +780,28 @@ fn scan_outbox_overview(
         {
             has_question = true;
         }
+        if need_call_summary && msg.metadata.get("kind").map(String::as_str) == Some("call_summary")
+        {
+            best_call_summary = Some(match best_call_summary {
+                Some(prev) => prev.max(msg.timestamp),
+                None => msg.timestamp,
+            });
+        }
         if need_preview {
             consider_preview(&mut best_preview, &file.filename, &msg);
         }
     }
 
-    (has_question, best_preview)
+    (has_question, best_call_summary, best_preview)
 }
 
 fn scan_mailbox_overview(dir: &Path) -> MailboxOverview {
     let (last_human_reply, inbox_preview) = scan_inbox_overview(dir, true);
-    let (has_open_question, best_preview) =
-        scan_outbox_overview(dir, last_human_reply, inbox_preview, true);
+    let (has_open_question, last_call_summary, best_preview) =
+        scan_outbox_overview(dir, last_human_reply, inbox_preview, true, true);
     MailboxOverview {
         last_human_reply,
+        last_call_summary,
         has_open_question,
         last_message_preview: best_preview.and_then(|(_, _, preview)| preview),
     }

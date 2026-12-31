@@ -715,6 +715,104 @@ pub async fn open_notification_settings(_app: tauri::AppHandle) -> Result<(), St
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedInboundFileMeta {
+    pub file_id: String,
+    pub filename: String,
+    pub mime: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedInboundBatch {
+    pub batch_id: String,
+    pub text: String,
+    pub files: Vec<SharedInboundFileMeta>,
+    pub oversized_files: Vec<String>,
+    pub truncated_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SharedFilePayload {
+    pub filename: String,
+    pub mime: String,
+    pub data_b64: String,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Debug, serde::Deserialize)]
+struct PendingSharedItemsResponse {
+    #[serde(default)]
+    batches: Vec<SharedInboundBatch>,
+}
+
+#[tauri::command]
+pub async fn drain_pending_shared_items(
+    _app: tauri::AppHandle,
+) -> Result<Vec<SharedInboundBatch>, String> {
+    #[cfg(target_os = "android")]
+    {
+        let resp = _app
+            .state::<ShellBridge>()
+            .0
+            .run_mobile_plugin::<PendingSharedItemsResponse>("drainPendingSharedItems", ())
+            .map_err(|e| e.to_string())?;
+        Ok(resp.batches)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+#[tauri::command]
+pub async fn take_shared_file(
+    _app: tauri::AppHandle,
+    batch_id: String,
+    file_id: String,
+) -> Result<SharedFilePayload, String> {
+    #[cfg(target_os = "android")]
+    {
+        _app.state::<ShellBridge>()
+            .0
+            .run_mobile_plugin::<SharedFilePayload>(
+                "takeSharedFile",
+                serde_json::json!({
+                    "batch_id": batch_id,
+                    "file_id": file_id,
+                }),
+            )
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (batch_id, file_id);
+        Err("Inbound file sharing is only available on Android.".to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn discard_shared_batch(_app: tauri::AppHandle, batch_id: String) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        _app.state::<ShellBridge>()
+            .0
+            .run_mobile_plugin::<serde_json::Value>(
+                "discardSharedBatch",
+                serde_json::json!({ "batch_id": batch_id }),
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = batch_id;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

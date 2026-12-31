@@ -1,15 +1,8 @@
-import { messageKey, type Chamber, type ChamberMessage, type Credentials } from '../api/types'
-import { accountKey } from '../lib/account'
+import { messageKey, type Chamber, type ChamberMessage } from '../api/types'
 import { chamberKey, legacyHubIdFor, splitChamberKey } from '../lib/hubKeys'
 import type { CachedState } from './cache'
 import type { HubAccount } from './hubs'
-import {
-  APP_SHOW_COMPLETED_KEY,
-  SHOW_COMPLETED_PREFIX,
-  type AppState,
-  type Connection,
-  type OutboxItem,
-} from './types'
+import { type AppState, type Connection, type OutboxItem } from './types'
 
 export function byKey(a: ChamberMessage, b: ChamberMessage): number {
   const ka = messageKey(a)
@@ -71,11 +64,50 @@ export function aggregateConnection(byHub: Record<string, Connection>): Connecti
   return values.length === 0 ? 'connecting' : 'offline'
 }
 
+/** Return a shallow copy of `map` with `key` omitted (or `map` unchanged when absent). */
+export function withoutKey<T>(map: Record<string, T>, key: string): Record<string, T> {
+  if (!(key in map)) return map
+  const next = { ...map }
+  delete next[key]
+  return next
+}
+
 /** Drop every entry whose chamber key belongs to `hubId`. */
 export function withoutHub<T>(map: Record<string, T>, hubId: string): Record<string, T> {
   return Object.fromEntries(
     Object.entries(map).filter(([key]) => splitChamberKey(key).hubId !== hubId),
   )
+}
+
+/** Drop every message, watermark, pagination, and outbox record belonging to `hubId`.
+ * Works for both app-mode hub IDs and browser mode (`hubId === ''`). */
+export function purgeHubMessages(
+  state: Pick<
+    AppState,
+    | 'messagesByChamber'
+    | 'lastReadByChamber'
+    | 'outboxByChamber'
+    | 'loadedChambers'
+    | 'nextPageByChamber'
+    | 'loadedOlderChambers'
+    | 'verifiedHistoryIdsByChamber'
+    | 'liveMsgSeqByChamber'
+    | 'unconfirmedSentSeqByChamber'
+  >,
+  hubId: string,
+) {
+  const keep = (key: string) => splitChamberKey(key).hubId !== hubId
+  return {
+    messagesByChamber: withoutHub(state.messagesByChamber, hubId),
+    lastReadByChamber: withoutHub(state.lastReadByChamber, hubId),
+    outboxByChamber: withoutHub(state.outboxByChamber, hubId),
+    loadedChambers: state.loadedChambers.filter(keep),
+    nextPageByChamber: withoutHub(state.nextPageByChamber, hubId),
+    loadedOlderChambers: state.loadedOlderChambers.filter(keep),
+    verifiedHistoryIdsByChamber: withoutHub(state.verifiedHistoryIdsByChamber, hubId),
+    liveMsgSeqByChamber: withoutHub(state.liveMsgSeqByChamber, hubId),
+    unconfirmedSentSeqByChamber: withoutHub(state.unconfirmedSentSeqByChamber, hubId),
+  }
 }
 
 /** Keep only the entries whose chamber key belongs to one of `hubIds`. */
@@ -132,26 +164,6 @@ export function setOutboxState(
       ),
     },
   })
-}
-
-export function showCompletedKey(creds: Pick<Credentials, 'token'>): string {
-  return SHOW_COMPLETED_PREFIX + accountKey(creds)
-}
-
-export function loadShowCompleted(creds: Pick<Credentials, 'token'>): boolean {
-  try {
-    return localStorage.getItem(showCompletedKey(creds)) === 'true'
-  } catch {
-    return false
-  }
-}
-
-export function loadAppShowCompleted(): boolean {
-  try {
-    return localStorage.getItem(APP_SHOW_COMPLETED_KEY) === 'true'
-  } catch {
-    return false
-  }
 }
 
 /** Match the hub's `MessageStore::page` cursor ordering (`"{filename}|{mailbox}"`)

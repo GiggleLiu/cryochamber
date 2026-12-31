@@ -66,18 +66,8 @@ function resolveMissedTarget(
   return null
 }
 
-/** How the folded chambers are counted on the reveal row. Naming both kinds
- * only when both exist keeps the row from claiming an archive that is empty. */
-export function foldedLabel(
-  completed: number,
-  archived: number,
-  locale: Locale = getLocale(),
-): string {
-  const parts: string[] = []
-  if (completed > 0) parts.push(tr('projects.completedCount', { count: completed }, locale))
-  if (archived > 0) parts.push(tr('projects.archivedCount', { count: archived }, locale))
-  return parts.join(' · ')
-}
+/** How the folded chambers are counted is shown directly in each collapsed
+ * `<details>` group below, so no extra show/hide setting is needed. */
 
 function credentialRank(
   hubId: string,
@@ -210,24 +200,18 @@ export function ProjectsView() {
     setGuestAddAttempt(null)
     setGuestAddNotice(false)
   }
-  const showCompletedArchived = useAppStore((s) => s.showCompletedArchived)
-  const setShowCompletedArchived = useAppStore((s) => s.setShowCompletedArchived)
-  // Every chamber this token can reach. The Completed/Archived fold below is
-  // the only filing there is — a second, per-project hide switch used to live
-  // in Settings and could leave a guest staring at an empty list.
+  // Every chamber this token can reach. Completed and archived owned chambers
+  // stay collapsed inside their own `<details>` folds directly below active rows.
   const visible = isApp ? dedupeChambers(chambers, hubs, roleByHub, accessByHub) : chambers
   // The folds are an owner's filing system, never a filter on anyone else's
-  // list: a guest scoped to a finished chamber still sees it as a plain row,
-  // so their whole list can never disappear behind a preference they cannot
-  // reach. Archived wins over completed: the operator put it away on purpose,
-  // and one chamber must never appear in two groups.
+  // list: a guest scoped to a finished chamber still sees it as a plain row.
+  // Archived wins over completed: one chamber must never appear in two groups.
   const owned = visible.filter(ownerFor)
   const joined = visible.filter((c) => !ownerFor(c))
   const archivedList = owned.filter((c) => c.archived)
   const completedList = owned.filter((c) => !c.archived && c.completed)
   const ownedActive = owned.filter((c) => !c.archived && !c.completed)
   const active = visible.filter((c) => !ownerFor(c) || (!c.archived && !c.completed))
-  const showGroups = showCompletedArchived
   const loading = chambers.length === 0 && connection === 'connecting'
   const showHubs = isApp && hubs.length > 1
   // Resolve the hub in app mode regardless of whether multiple hubs are
@@ -450,23 +434,15 @@ export function ProjectsView() {
 
         {(() => {
           if (loading) return null
-          const foldedCount = completedList.length + archivedList.length
           const foldedControls = (
             <>
-              {!showGroups && foldedCount > 0 && (isApp || active.length > 0) && (
-                <button className="stream-reveal" onClick={() => setShowCompletedArchived(true)}>
-                  {t('projects.showFolded', {
-                    label: foldedLabel(completedList.length, archivedList.length, locale),
-                  })}
-                </button>
-              )}
-              {showGroups && completedList.length > 0 && (
+              {completedList.length > 0 && (
                 <details className="stream-group">
                   <summary>{t('projects.completedGroup', { count: completedList.length })}</summary>
                   <ul className="stream-list">{completedList.map(card)}</ul>
                 </details>
               )}
-              {showGroups && archivedList.length > 0 && (
+              {archivedList.length > 0 && (
                 <details className="stream-group">
                   <summary>{t('projects.archivedGroup', { count: archivedList.length })}</summary>
                   <ul className="stream-list">{archivedList.map(card)}</ul>
@@ -474,22 +450,12 @@ export function ProjectsView() {
               )}
             </>
           )
-          const showEmpty = isApp
-            ? visible.length === 0
-            : active.length === 0 && (!showGroups || foldedCount === 0)
-          if (showEmpty) {
-            const allFolded = !isApp && !showGroups && foldedCount > 0
+          if (visible.length === 0) {
             return (
               <div className="empty-state">
                 <Inbox size={40} />
-                <h2>{allFolded ? t('projects.noActiveTitle') : t('projects.emptyTitle')}</h2>
-                <p>
-                  {allFolded
-                    ? t('projects.noActiveBody', { count: foldedCount })
-                    : isApp
-                      ? t('projects.emptyApp')
-                      : t('projects.emptyBrowser')}
-                </p>
+                <h2>{t('projects.emptyTitle')}</h2>
+                <p>{isApp ? t('projects.emptyApp') : t('projects.emptyBrowser')}</p>
               </div>
             )
           }

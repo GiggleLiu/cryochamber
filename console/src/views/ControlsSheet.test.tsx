@@ -173,22 +173,27 @@ describe('ChamberStatusSheet (Top Status — dynamic state + Todos/Feedback)', (
       { id: 'doubao-zh', name: 'Doubao', provider: 'doubao-seed-realtime', languages: ['zh'], default: true },
       { id: 'qwen-en', name: 'Jennifer', provider: 'qwen-omni-realtime', languages: ['en'], default: false },
     ]
+    const workerAgents = [
+      { id: 'profile:codex', name: 'Codex', runner: 'codex', default: true, configured: true },
+      { id: 'profile:pi', name: 'Pi', runner: 'pi', default: false, configured: true },
+    ]
     useAppStore.setState({
       client: makeHub(
         status({
           has_config: true,
-          config_agent: 'codex',
+          config_agent: 'profile:codex',
           log_tail: 'boot line one',
           instructions_content: '# standing',
         }),
       ),
       voiceAgents,
+      workerAgents,
     })
     renderStatusSheet()
     await screen.findByText('Stopped')
     expect(screen.queryByText('Agent settings')).toBeNull()
     expect(screen.queryByRole('tab', { name: 'Calls' })).toBeNull()
-    expect(screen.getByRole('combobox', { name: 'Worker agent' })).toHaveValue('codex')
+    expect(screen.getByRole('combobox', { name: 'Worker agent' })).toHaveValue('profile:codex')
     expect(screen.getByRole('combobox', { name: 'Voice model' })).toHaveValue('')
     await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Voice model' }), 'doubao-zh')
     expect(useAppStore.getState().voiceAgentPrefByChamber['cham-a']).toBe('doubao-zh')
@@ -218,21 +223,27 @@ describe('ChamberStatusSheet (Top Status — dynamic state + Todos/Feedback)', (
   })
 
   test('Worker agent save disables Restart while in flight, and Restart clears the restart reminder', async () => {
-    const hub = makeHub(status({ running: true, has_config: true, config_agent: 'opencode' }))
+    const hub = makeHub(status({ running: true, has_config: true, config_agent: 'profile:pi' }))
     const saveReq = deferred<{ agent: string; restart_required: boolean; override_active: boolean }>()
     vi.spyOn(hub, 'setChamberAgent').mockReturnValue(saveReq.promise)
     vi.mocked(hub.lifecycle).mockResolvedValue({ ok: true, message: 'Restarted' })
-    useAppStore.setState({ client: hub })
+    useAppStore.setState({
+      client: hub,
+      workerAgents: [
+        { id: 'profile:pi', name: 'Pi', runner: 'pi', default: true, configured: true },
+        { id: 'profile:codex', name: 'Codex', runner: 'codex', default: false, configured: true },
+      ],
+    })
 
     renderStatusSheet()
     await screen.findByText('Asleep')
 
     const select = screen.getByRole('combobox', { name: 'Worker agent' })
     const restartBtn = screen.getByRole('button', { name: 'Restart' })
-    const changePromise = userEvent.selectOptions(select, 'codex')
+    const changePromise = userEvent.selectOptions(select, 'profile:codex')
     await waitFor(() => expect(restartBtn).toBeDisabled())
 
-    saveReq.resolve({ agent: 'codex', restart_required: true, override_active: false })
+    saveReq.resolve({ agent: 'profile:codex', restart_required: true, override_active: false })
     await changePromise
     expect(await screen.findByText(/Restart this chamber/)).toBeInTheDocument()
     expect(restartBtn).not.toBeDisabled()
@@ -486,10 +497,18 @@ describe('app mode', () => {
       status({
         running: false,
         has_config: true,
-        config_agent: 'codex',
+        config_agent: 'profile:codex',
         settings_rows: [{ key: 'watch_dirs', value: '["messages/inbox"]', kind: 'scalar' }],
       }),
     )
+    useAppStore.setState({
+      workerAgentsByHub: {
+        [hubA.id]: [
+          { id: 'profile:codex', name: 'Codex', runner: 'codex', default: true, configured: true },
+          { id: 'profile:pi', name: 'Pi', runner: 'pi', default: false, configured: true },
+        ],
+      },
+    })
     const { unmount } = render(
       <ChamberStatusSheet
         chamber={makeChamber({ id: keyA, hubId: hubA.id })}
@@ -500,7 +519,7 @@ describe('app mode', () => {
     expect(await screen.findByText('sweep the decoders')).toBeInTheDocument()
     await userEvent.click(screen.getByRole('button', { name: 'Start' }))
     expect(await screen.findByText('Started')).toBeInTheDocument()
-    await userEvent.selectOptions(await screen.findByRole('combobox', { name: 'Worker agent' }), 'pi')
+    await userEvent.selectOptions(await screen.findByRole('combobox', { name: 'Worker agent' }), 'profile:pi')
     await waitFor(() => expect(calls).toContain('POST http://a.local:1/api/chambers/cham-a/agent'))
     expect(calls).toContain('GET http://a.local:1/api/chambers/cham-a/status')
     expect(calls).toContain('GET http://a.local:1/api/chambers/cham-a/todos')

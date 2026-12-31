@@ -80,6 +80,17 @@ class SetAudioOutputArgs {
     var device_id: String = ""
 }
 
+@InvokeArg
+class TakeSharedFileArgs {
+    var batch_id: String = ""
+    var file_id: String = ""
+}
+
+@InvokeArg
+class DiscardSharedBatchArgs {
+    var batch_id: String = ""
+}
+
 /** Native Android bridge for external browser links, FileProvider downloads,
  *  root-screen minimize on hardware/gesture Back, and incoming-call ringing. */
 @TauriPlugin
@@ -267,12 +278,19 @@ class ShellPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    private fun buildMonitorStatus(fgsStarted: Boolean): JSObject {
+    private fun buildMonitorStatus(fgsStartedOrArmed: Boolean): JSObject {
         val notificationsEnabled = NotificationManagerCompat.from(activity).areNotificationsEnabled()
         val callChannelEnabled = CallNotifier.isCallChannelEnabled(activity)
         val fullScreenAllowed = CallNotifier.canUseFullScreenIntent(activity)
+        val armedInForeground = CallMonitorService.isWanted &&
+            MainActivity.isForeground &&
+            notificationsEnabled &&
+            callChannelEnabled
         return JSObject().apply {
-            put("fgs_running", fgsStarted || CallMonitorService.isRunning)
+            put(
+                "fgs_running",
+                fgsStartedOrArmed || CallMonitorService.isRunning || armedInForeground
+            )
             put("notifications_enabled", notificationsEnabled)
             put("call_channel_enabled", callChannelEnabled)
             put("full_screen_allowed", fullScreenAllowed)
@@ -292,22 +310,14 @@ class ShellPlugin(private val activity: Activity) : Plugin(activity) {
             val args = invoke.parseArgs(BgMonitorArgs::class.java)
             activity.runOnUiThread {
                 if (!args.enabled) {
-                    CallMonitorService.stop(activity)
+                    CallMonitorService.setWanted(activity.applicationContext, false)
                     invoke.resolve(buildMonitorStatus(false))
                     return@runOnUiThread
                 }
 
                 val finishStart = {
-                    val notificationsEnabled =
-                        NotificationManagerCompat.from(activity).areNotificationsEnabled()
-                    val callChannelEnabled = CallNotifier.isCallChannelEnabled(activity)
-                    val fgsStarted = if (notificationsEnabled && callChannelEnabled) {
-                        CallMonitorService.start(activity)
-                    } else {
-                        CallMonitorService.stop(activity)
-                        false
-                    }
-                    invoke.resolve(buildMonitorStatus(fgsStarted))
+                    val armed = CallMonitorService.setWanted(activity.applicationContext, true)
+                    invoke.resolve(buildMonitorStatus(armed))
                 }
 
                 val mainAct = activity as? MainActivity
@@ -508,6 +518,44 @@ class ShellPlugin(private val activity: Activity) : Plugin(activity) {
             invoke.resolve()
         } catch (err: Exception) {
             invoke.reject(err.message ?: "Could not reset audio output routing.")
+        }
+    }
+
+    @Command
+    fun drainPendingSharedItems(invoke: Invoke) {
+        try {
+            val res = JSObject().apply {
+                put("batches", SharedInboundQueue.peekAll())
+            }
+            invoke.resolve(res)
+        } catch (err: Exception) {
+            invoke.reject(err.message ?: "Could not read pending shared items.")
+        }
+    }
+
+    @Command
+    fun takeSharedFile(invoke: Invoke) {
+        try {
+            val args = invoke.parseArgs(TakeSharedFileArgs::class.java)
+            val payload = SharedInboundQueue.takeFile(
+                activity.applicationContext,
+                args.batch_id,
+                args.file_id
+            )
+            invoke.resolve(payload)
+        } catch (err: Exception) {
+            invoke.reject(err.message ?: "Could not read shared file.")
+        }
+    }
+
+    @Command
+    fun discardSharedBatch(invoke: Invoke) {
+        try {
+            val args = invoke.parseArgs(DiscardSharedBatchArgs::class.java)
+            SharedInboundQueue.discardBatch(activity.applicationContext, args.batch_id)
+            invoke.resolve()
+        } catch (err: Exception) {
+            invoke.reject(err.message ?: "Could not discard shared batch.")
         }
     }
 }

@@ -17,6 +17,8 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.Person
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
@@ -54,7 +56,8 @@ class CallMonitorService : Service() {
             .setContentText("Listening for incoming agent calls")
             .setOngoing(true)
             .setSilent(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_DEFERRED)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setContentIntent(openPi)
             .build()
@@ -87,6 +90,20 @@ class CallMonitorService : Service() {
         var isRunning: Boolean = false
             private set
 
+        @Volatile
+        var isWanted: Boolean = false
+            private set
+
+        fun canRunMonitor(context: Context): Boolean {
+            return NotificationManagerCompat.from(context).areNotificationsEnabled() &&
+                CallNotifier.isCallChannelEnabled(context)
+        }
+
+        private fun stopServiceOnly(context: Context) {
+            isRunning = false
+            context.stopService(Intent(context, CallMonitorService::class.java))
+        }
+
         fun start(context: Context): Boolean {
             return try {
                 val intent = Intent(context, CallMonitorService::class.java)
@@ -99,8 +116,44 @@ class CallMonitorService : Service() {
         }
 
         fun stop(context: Context) {
-            isRunning = false
-            context.stopService(Intent(context, CallMonitorService::class.java))
+            isWanted = false
+            stopServiceOnly(context)
+        }
+
+        /** Arm or disarm background call monitoring. When Cryochamber is
+         *  currently foregrounded, keep [isWanted] armed without showing the
+         *  foreground-service notification until [onAppBackgrounded] runs. */
+        fun setWanted(context: Context, wanted: Boolean): Boolean {
+            val appCtx = context.applicationContext
+            if (!wanted || !canRunMonitor(appCtx)) {
+                isWanted = false
+                stopServiceOnly(appCtx)
+                return false
+            }
+            isWanted = true
+            if (MainActivity.isForeground) {
+                stopServiceOnly(appCtx)
+                return true
+            }
+            return start(appCtx)
+        }
+
+        /** Hide the background listener notification while the app is open. */
+        fun onAppForegrounded(context: Context) {
+            stopServiceOnly(context.applicationContext)
+        }
+
+        /** Promote the background listener synchronously inside `onPause()`
+         *  (within Android 12+'s foreground-transition exemption window). */
+        fun onAppBackgrounded(context: Context) {
+            val appCtx = context.applicationContext
+            if (!isWanted) return
+            if (canRunMonitor(appCtx)) {
+                start(appCtx)
+            } else {
+                isWanted = false
+                stopServiceOnly(appCtx)
+            }
         }
     }
 }
@@ -247,7 +300,8 @@ object CallActionQueue {
  * unique PendingIntent URIs, bounded ring timeout, and native Decline handoff.
  */
 object CallNotifier {
-    const val MONITOR_CHANNEL_ID = "cryo_bg_monitor_v2"
+    const val MONITOR_CHANNEL_ID = "cryo_bg_monitor_v3"
+    private const val LEGACY_MONITOR_CHANNEL_ID = "cryo_bg_monitor_v2"
     const val CALL_CHANNEL_ID = "cryo_incoming_calls_v2"
     private const val CALL_NOTIFICATION_ID = 42001
 
@@ -339,11 +393,13 @@ object CallNotifier {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
+        nm.deleteNotificationChannel(LEGACY_MONITOR_CHANNEL_ID)
+
         if (nm.getNotificationChannel(MONITOR_CHANNEL_ID) == null) {
             val monitorChannel = NotificationChannel(
                 MONITOR_CHANNEL_ID,
                 "Background call listener",
-                NotificationManager.IMPORTANCE_LOW
+                NotificationManager.IMPORTANCE_MIN
             ).apply {
                 description = "Keeps Cryochamber connected to receive incoming agent calls."
                 setShowBadge(false)
@@ -519,7 +575,6 @@ object CallNotifier {
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(title)
             .setContentText(text)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
@@ -530,8 +585,23 @@ object CallNotifier {
             .setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE))
             .setVibrate(longArrayOf(0, 400, 300, 400, 300, 400))
             .setContentIntent(openPi)
-            .addAction(0, "Decline", declinePi)
-            .addAction(0, "Answer", answerPi)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val callerLabel = if (urgency == "urgent") "$chamberName · Urgent" else chamberName
+            val caller = Person.Builder()
+                .setName(callerLabel.ifBlank { "Cryochamber" })
+                .setImportant(true)
+                .build()
+            builder.setStyle(
+                NotificationCompat.CallStyle.forIncomingCall(caller, declinePi, answerPi)
+                    .setIsVideo(false)
+            )
+        } else {
+            builder
+                .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+                .addAction(0, "Decline", declinePi)
+                .addAction(0, "Answer", answerPi)
+        }
 
         // Never launch a full-screen activity for a synthetic test ring.
         if (!isTest) {

@@ -323,12 +323,22 @@ impl OutboundQueue {
             .insert(gen);
     }
 
+    #[cfg(test)]
     pub(super) fn has_delivered_pcm_for_gen(&self, gen: u64) -> bool {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .delivered_pcm_gens
             .contains(&gen)
+    }
+
+    pub(super) fn has_delivered_any_pcm(&self) -> bool {
+        !self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .delivered_pcm_gens
+            .is_empty()
     }
 
     #[cfg(test)]
@@ -500,8 +510,13 @@ impl OutboundClient {
         self.queue.current_audio_gen()
     }
 
+    #[cfg(test)]
     pub(super) fn has_delivered_pcm_for_gen(&self, gen: u64) -> bool {
         self.queue.has_delivered_pcm_for_gen(gen)
+    }
+
+    pub(super) fn has_delivered_any_pcm(&self) -> bool {
+        self.queue.has_delivered_any_pcm()
     }
 
     /// Best-effort bounded audio send: absorbs fast TTS bursts without dropping

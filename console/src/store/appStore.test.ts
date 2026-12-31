@@ -4,7 +4,6 @@ import {
   resetAppStore,
   unreadCount,
   useIsOwner,
-  showCompletedKey,
   selfNameFor,
   isOwnerFor,
 } from './appStore'
@@ -292,10 +291,9 @@ test('the update banner flag is transient and never persisted', () => {
   expect(JSON.stringify(loadCachedState(creds))).not.toContain('updateAvailable')
 })
 
-test('useIsOwner reflects role; showCompletedKey is per account', () => {
+test('useIsOwner reflects role', () => {
   useAppStore.getState().setCreds(creds)
   expect(renderHook(() => useIsOwner()).result.current).toBe(true)
-  expect(showCompletedKey(creds)).toContain('agent-console.show-archived.')
 })
 
 describe('updateChamberStatus identity', () => {
@@ -378,15 +376,6 @@ describe('app mode (multi-hub)', () => {
     expect(s.creds).toBeNull()
     expect(s.roleByHub).toEqual({ [a.id]: a.role, [b.id]: b.role })
     expect(s.connectionByHub).toEqual({ [a.id]: 'connecting', [b.id]: 'connecting' })
-  })
-
-  test('the app show-completed choice survives another init', () => {
-    const { a } = twoHubs()
-    enterAppMode(a)
-    useAppStore.getState().setShowCompletedArchived(true)
-    resetAppStore()
-    enterAppMode(a)
-    expect(useAppStore.getState().showCompletedArchived).toBe(true)
   })
 
   test('setChambersForHub merges per hub without clobbering the other hub', () => {

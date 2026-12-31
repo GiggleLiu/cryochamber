@@ -686,8 +686,9 @@ fn call_requests_card_atomicity_deadlines_contention_watermarks_and_lifecycle() 
     assert_eq!(released.ended_at, cr3_done.ended_at);
     assert!(released.dismissed);
 
-    // Abandoning a committed callback on a previously `Completed` call MUST reset `dismissed = false`
-    // and surface `has_missed_call == true`!
+    // Abandoning a committed callback on a previously `Completed` call MUST NOT
+    // regress it back to `Missed` — restore its prior `Completed` status,
+    // timestamps, and `dismissed = true` so `has_missed_call` stays false.
     db.reserve_call_request(
         &cid,
         &cr3.id,
@@ -702,13 +703,94 @@ fn call_requests_card_atomicity_deadlines_contention_watermarks_and_lifecycle() 
     let cb_abandoned = db
         .abandon_call_request(&cid, &cr3.id, "res-cb-abandon", dt("2026-12-21T10:07:20"))
         .unwrap();
-    assert_eq!(cb_abandoned.status, CallRequestStatus::Missed);
-    assert!(!cb_abandoned.dismissed);
+    assert_eq!(cb_abandoned.status, CallRequestStatus::Completed);
+    assert_eq!(cb_abandoned.unanswered_reason, None);
+    assert_eq!(cb_abandoned.claimed_at, cr3_done.claimed_at);
+    assert_eq!(cb_abandoned.ended_at, cr3_done.ended_at);
+    assert!(cb_abandoned.dismissed);
     assert!(
-        db.list_chamber_summaries_at(dt("2026-12-21T10:07:25"))
+        !db.list_chamber_summaries_at(dt("2026-12-21T10:07:25"))
             .unwrap()[0]
             .has_missed_call,
-        "abandoned callback on previously completed call must surface has_missed_call"
+        "abandoned callback on previously completed call must preserve completed status"
+    );
+
+    // Abandoning a committed callback on a previously `Missed` call still marks
+    // it `Missed` with `HungUpEarly` and `dismissed = false`.
+    let cr4 = db
+        .create_call_request(
+            &cid,
+            None,
+            "Need approval",
+            "Brief",
+            &[],
+            CallUrgency::Normal,
+            60,
+            0,
+            dt("2026-12-21T10:08:00"),
+        )
+        .unwrap();
+    db.reserve_call_request(
+        &cid,
+        &cr4.id,
+        "res-cr4-miss",
+        30,
+        false,
+        dt("2026-12-21T10:08:05"),
+    )
+    .unwrap();
+    db.commit_call_reservation(&cid, &cr4.id, "res-cr4-miss", dt("2026-12-21T10:08:06"))
+        .unwrap();
+    let cr4_missed = db
+        .abandon_call_request(&cid, &cr4.id, "res-cr4-miss", dt("2026-12-21T10:08:10"))
+        .unwrap();
+    assert_eq!(cr4_missed.status, CallRequestStatus::Missed);
+    assert_eq!(
+        cr4_missed.unanswered_reason,
+        Some(UnansweredReason::HungUpEarly)
+    );
+    assert!(!cr4_missed.dismissed);
+    assert!(
+        db.list_chamber_summaries_at(dt("2026-12-21T10:08:15"))
+            .unwrap()[0]
+            .has_missed_call
+    );
+
+    // A failed-delivery call_summary does NOT clear it.
+    let mut failed_summary = NewMessage::outbound(&cid, "voice", "failed summary");
+    failed_summary.subject = "Voice call".into();
+    failed_summary.kind = MessageKind::CallSummary;
+    failed_summary.delivery_failed = true;
+    failed_summary.created_at = Some("2026-12-21T10:08:20".into());
+    db.insert_message(&failed_summary).unwrap();
+    assert!(
+        db.list_chamber_summaries_at(dt("2026-12-21T10:08:25"))
+            .unwrap()[0]
+            .has_missed_call
+    );
+    assert!(db
+        .latest_unhandled_missed_call(&cid, dt("2026-12-21T10:08:25"))
+        .unwrap()
+        .is_some());
+
+    // A delivered room voice call summary (`kind = 'call_summary'`) newer than
+    // the missed call clears both `has_missed_call` and `latest_unhandled_missed_call`.
+    let mut ok_summary = NewMessage::outbound(&cid, "voice", "Discussed approval on call");
+    ok_summary.subject = "Voice call".into();
+    ok_summary.kind = MessageKind::CallSummary;
+    ok_summary.created_at = Some("2026-12-21T10:08:30".into());
+    db.insert_message(&ok_summary).unwrap();
+    assert!(
+        !db.list_chamber_summaries_at(dt("2026-12-21T10:08:35"))
+            .unwrap()[0]
+            .has_missed_call,
+        "completed room call_summary must clear older missed-call badge"
+    );
+    assert!(
+        db.latest_unhandled_missed_call(&cid, dt("2026-12-21T10:08:35"))
+            .unwrap()
+            .is_none(),
+        "completed room call_summary must clear latest_unhandled_missed_call"
     );
 }
 

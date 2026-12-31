@@ -651,8 +651,9 @@ impl Db {
 
     /// Reservation-scoped transition for an active committed call where the
     /// owner hung up before speaking (`Missed` + `UnansweredReason::HungUpEarly`).
-    /// Resets `dismissed = 0` so abandoning a callback on a previously completed
-    /// call properly surfaces as unhandled.
+    /// Never regresses a previously `Completed` call back to `Missed`: if the
+    /// user started a callback on an already-completed call and hung up early,
+    /// its original completed state and timestamps are restored.
     pub fn abandon_call_request(
         &self,
         chamber_id: &str,
@@ -664,17 +665,18 @@ impl Db {
         self.write_tx(|tx| {
             let changed = tx.execute(
                 "UPDATE call_requests
-                 SET status = 'missed',
+                 SET status = CASE WHEN prior_status = 'completed' THEN 'completed' ELSE 'missed' END,
                      committed = 0,
                      reservation_id = NULL,
                      reservation_expires_at = NULL,
+                     unanswered_reason = CASE WHEN prior_status = 'completed' THEN NULL ELSE ?1 END,
+                     dismissed = CASE WHEN prior_status = 'completed' THEN COALESCE(prior_dismissed, 1) ELSE 0 END,
+                     claimed_at = CASE WHEN prior_status = 'completed' THEN COALESCE(prior_claimed_at, claimed_at) ELSE claimed_at END,
+                     ended_at = CASE WHEN prior_status = 'completed' THEN COALESCE(prior_ended_at, ?2) ELSE ?2 END,
                      prior_status = NULL,
                      prior_claimed_at = NULL,
                      prior_ended_at = NULL,
-                     prior_dismissed = NULL,
-                     unanswered_reason = ?1,
-                     dismissed = 0,
-                     ended_at = ?2
+                     prior_dismissed = NULL
                  WHERE chamber_id = ?3
                    AND id = ?4
                    AND status = 'claimed'
@@ -1046,38 +1048,10 @@ impl Db {
     ) -> DbResult<Option<CallRequestRecord>> {
         let now_str = now.format(CALL_TIMESTAMP_FMT).to_string();
         self.read(|conn| {
+            let predicate = unhandled_missed_call_where_sql("?1", "?2");
             let sql = format!(
                 "SELECT {CALL_COLUMNS} FROM call_requests cr
-                 WHERE cr.chamber_id = ?1
-                   AND cr.dismissed = 0
-                   AND (
-                       cr.status IN ('missed', 'declined')
-                       OR (cr.status = 'ringing' AND cr.expires_at <= ?2)
-                       OR (cr.status = 'claimed'
-                           AND cr.committed = 0
-                           AND cr.reservation_expires_at IS NOT NULL
-                           AND cr.reservation_expires_at <= ?2
-                           AND COALESCE(cr.prior_status, 'ringing') = 'ringing'
-                           AND cr.expires_at <= ?2)
-                   )
-                   AND NOT EXISTS(
-                       SELECT 1 FROM call_requests ans
-                       WHERE ans.chamber_id = cr.chamber_id
-                         AND ans.status IN ('claimed', 'completed')
-                         AND (ans.status = 'completed'
-                              OR ans.committed = 1
-                              OR ans.reservation_expires_at IS NULL
-                              OR ans.reservation_expires_at > ?2)
-                         AND COALESCE(ans.claimed_at, ans.created_at)
-                             > COALESCE(cr.ended_at, cr.expires_at, cr.created_at)
-                   )
-                   AND NOT EXISTS(
-                       SELECT 1 FROM messages hum
-                       WHERE hum.chamber_id = cr.chamber_id
-                         AND hum.direction = 'in'
-                         AND hum.from_name NOT IN ('operator', 'cryochamber', 'agent')
-                         AND hum.created_at > COALESCE(cr.ended_at, cr.expires_at, cr.created_at)
-                   )
+                 WHERE {predicate}
                  ORDER BY COALESCE(cr.ended_at, cr.expires_at, cr.created_at) DESC, cr.rowid DESC
                  LIMIT 1"
             );
@@ -1086,6 +1060,51 @@ impl Db {
                 .optional()?)
         })
     }
+}
+
+/// Shared SQL `WHERE` predicate identifying unhandled missed/declined call
+/// requests on alias `cr`. Reused by both [`Db::latest_unhandled_missed_call`]
+/// and [`Db::list_chamber_summaries_at`] so missed-call badges and callback
+/// targets never diverge.
+///
+/// Either a newer human inbound message OR a newer non-failed room
+/// `call_summary` clears older missed calls (Discuss Visitor calls live
+/// strictly in `visitor_calls`, never `messages`).
+pub(super) fn unhandled_missed_call_where_sql(chamber_expr: &str, now_param: &str) -> String {
+    format!(
+        "cr.chamber_id = {chamber_expr}
+           AND cr.dismissed = 0
+           AND (
+               cr.status IN ('missed', 'declined')
+               OR (cr.status = 'ringing' AND cr.expires_at <= {now_param})
+               OR (cr.status = 'claimed'
+                   AND cr.committed = 0
+                   AND cr.reservation_expires_at IS NOT NULL
+                   AND cr.reservation_expires_at <= {now_param}
+                   AND COALESCE(cr.prior_status, 'ringing') = 'ringing'
+                   AND cr.expires_at <= {now_param})
+           )
+           AND NOT EXISTS(
+               SELECT 1 FROM call_requests ans
+               WHERE ans.chamber_id = cr.chamber_id
+                 AND ans.status IN ('claimed', 'completed')
+                 AND (ans.status = 'completed'
+                      OR ans.committed = 1
+                      OR ans.reservation_expires_at IS NULL
+                      OR ans.reservation_expires_at > {now_param})
+                 AND COALESCE(ans.claimed_at, ans.created_at)
+                     > COALESCE(cr.ended_at, cr.expires_at, cr.created_at)
+           )
+           AND NOT EXISTS(
+               SELECT 1 FROM messages hum
+               WHERE hum.chamber_id = cr.chamber_id
+                 AND (
+                     (hum.direction = 'in' AND hum.from_name NOT IN ('operator', 'cryochamber', 'agent'))
+                     OR (hum.kind = 'call_summary' AND hum.delivery_failed = 0)
+                 )
+                 AND hum.created_at > COALESCE(cr.ended_at, cr.expires_at, cr.created_at)
+           )"
+    )
 }
 
 fn expire_stale_in_tx(

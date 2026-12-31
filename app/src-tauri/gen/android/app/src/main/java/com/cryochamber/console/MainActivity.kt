@@ -56,22 +56,27 @@ class MainActivity : TauriActivity() {
     })
 
     handleCallIntent(intent)
+    SharedInboundQueue.maybeCaptureIntent(this, intent)
   }
 
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
     setIntent(intent)
     handleCallIntent(intent)
+    SharedInboundQueue.maybeCaptureIntent(this, intent)
   }
 
   override fun onResume() {
     super.onResume()
     isForeground = true
+    CallMonitorService.onAppForegrounded(applicationContext)
     notifyPendingCallActions()
+    notifyPendingSharedItems()
   }
 
   override fun onPause() {
     isForeground = false
+    CallMonitorService.onAppBackgrounded(applicationContext)
     super.onPause()
   }
 
@@ -191,33 +196,30 @@ class MainActivity : TauriActivity() {
     @Volatile
     private var sharedWebView: WeakReference<WebView>? = null
 
-    /**
-     * Wake a mounted WebView to pull queued actions via `drain_pending_call_actions`.
-     * Safe if WebView is not yet ready: actions remain durably queued until React
-     * drains and explicitly acknowledges them after authenticated boot.
-     */
-    fun notifyPendingCallActions() {
+    private fun dispatchWebViewEvent(eventName: String) {
       val wv = sharedWebView?.get() ?: return
       wv.post {
         wv.evaluateJavascript(
-          "window.dispatchEvent(new CustomEvent('cryo:call-action-pending'));",
+          "window.dispatchEvent(new CustomEvent('$eventName'));",
           null
         )
       }
     }
 
     /**
+     * Wake a mounted WebView to pull queued actions via `drain_pending_call_actions`.
+     * Safe if WebView is not yet ready: actions remain durably queued until React
+     * drains and explicitly acknowledges them after authenticated boot.
+     */
+    fun notifyPendingCallActions() = dispatchWebViewEvent("cryo:call-action-pending")
+
+    /** Wake a mounted WebView to inspect queued Android share-in batches. */
+    fun notifyPendingSharedItems() = dispatchWebViewEvent("cryo:shared-items-pending")
+
+    /**
      * Notify the mounted WebView that available Android audio output routes or
      * the active communication device changed.
      */
-    fun notifyAudioOutputsChanged() {
-      val wv = sharedWebView?.get() ?: return
-      wv.post {
-        wv.evaluateJavascript(
-          "window.dispatchEvent(new CustomEvent('cryo:audio-outputs-changed'));",
-          null
-        )
-      }
-    }
+    fun notifyAudioOutputsChanged() = dispatchWebViewEvent("cryo:audio-outputs-changed")
   }
 }

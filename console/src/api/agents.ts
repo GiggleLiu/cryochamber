@@ -1,13 +1,5 @@
 import type { WorkerAgentInfo } from './types'
 
-/**
- * Fallback agent commands the Console offers in its runner dropdowns when
- * talking to an older hub that does not advertise `worker_agents`. Mirrors
- * the built-in runners `resolve_agent` in `src/agent.rs` knows how to launch,
- * minus `mock`.
- */
-export const AGENT_CHOICES = ['pi', 'agy', 'opencode', 'codex', 'kimi'] as const
-
 export interface AgentSelectOption {
   value: string
   label: string
@@ -40,35 +32,32 @@ export function parseWorkerAgents(raw: unknown): WorkerAgentInfo[] {
   return out
 }
 
-/**
- * The dropdown's options for a field currently holding `current` (legacy
- * bare-string helper).
- */
-export function agentOptions(current: string): string[] {
-  const value = current.trim()
-  const known: string[] = [...AGENT_CHOICES]
-  if (value === '' || known.includes(value)) return known
-  return [value, ...known]
+/** Human-readable display label for a saved chamber worker agent spec or
+ * configured `profile:<id>` entry. */
+export function formatWorkerAgentLabel(value: string, profiles?: WorkerAgentInfo[]): string {
+  const trimmed = value.trim()
+  if (!trimmed) return '—'
+  const match = profiles?.find((p) => p.id === trimmed)
+  if (match) return match.name && match.name !== match.id ? match.name : match.id
+  if (trimmed.startsWith('profile:')) return trimmed.slice('profile:'.length) || trimmed
+  return trimmed
 }
 
 /**
- * Build labeled `<select>` options from server-advertised `worker_agents` (or
- * fall back to `AGENT_CHOICES` when talking to an older hub), always keeping a
- * custom saved command selectable at the top.
+ * Build labeled `<select>` options strictly from server-configured
+ * `worker_agents` profiles, keeping a chamber's existing custom/legacy command
+ * selectable at the top when it is not yet one of the configured profiles.
  */
 export function workerAgentSelectOptions(
   current: string,
   profiles?: WorkerAgentInfo[],
 ): AgentSelectOption[] {
   const value = current.trim()
-  const base: AgentSelectOption[] =
-    profiles && profiles.length > 0
-      ? profiles.map((p) => ({
-          value: p.id,
-          label: p.configured && p.name && p.name !== p.id ? p.name : p.id,
-        }))
-      : AGENT_CHOICES.map((agent) => ({ value: agent, label: agent }))
+  const base: AgentSelectOption[] = (profiles ?? []).map((p) => ({
+    value: p.id,
+    label: p.name && p.name !== p.id ? p.name : p.id,
+  }))
 
   if (value === '' || base.some((opt) => opt.value === value)) return base
-  return [{ value, label: value }, ...base]
+  return [{ value, label: formatWorkerAgentLabel(value, profiles) }, ...base]
 }
