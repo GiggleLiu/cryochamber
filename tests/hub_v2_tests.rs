@@ -122,12 +122,12 @@ impl V2TestHarness {
 
         let hub_cfg = HubConfig {
             chamber_root: cryo_home.join("chambers"),
-            legacy_default_agent: Some(mock_agent_cmd()),
             public: true,
             ..Default::default()
         };
 
-        let mut app_state = AppState::from_v2(Arc::clone(&db), Arc::clone(&supervisor), &hub_cfg);
+        let mut app_state = AppState::from_v2(Arc::clone(&db), Arc::clone(&supervisor), &hub_cfg)
+            .with_fallback_agent(mock_agent_cmd());
         if with_voice {
             let voice_cfg = VoiceConfig {
                 provider: "dummy".into(),

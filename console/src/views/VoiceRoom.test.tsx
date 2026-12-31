@@ -3195,4 +3195,44 @@ describe('Multi-voice-agent language matching & switching', () => {
       disposeSpy.mockRestore()
     }
   })
+
+  test('CallOverlay honors a saved chamber voice preference even before /api/whoami populates voiceAgents', async () => {
+    const startSpy = vi
+      .spyOn(VoiceSession.prototype, 'start')
+      .mockImplementation(async (_resolveWsUrl) => {
+        if (typeof _resolveWsUrl === 'function') await _resolveWsUrl()
+      })
+    const disposeSpy = vi.spyOn(VoiceSession.prototype, 'dispose').mockImplementation(() => {})
+    try {
+      const createVoiceTicket = vi.fn(async () => ({
+        ticket: 't',
+        expires_in: 30,
+        ws_path: '/api/chambers/cham-a/voice?ticket=t',
+        access: 'owner' as const,
+        can_act: true,
+        max_secs: null,
+        agent: polyglotAgents[0],
+        voice_agents: polyglotAgents,
+      }))
+      const client = fakeClient({ createVoiceTicket })
+      useAppStore.setState({
+        creds: ownerCreds,
+        selfName: ownerCreds.name,
+        hubRole: 'owner',
+        hubAccess: 'owner',
+        voiceAgents: [],
+        voiceAgentPrefByChamber: { 'cham-a': 'doubao-zh' },
+        client,
+        chambers: [makeChamber()],
+        activeCallChamberId: 'cham-a',
+      })
+      render(<CallOverlay chamberId="cham-a" />)
+      await waitFor(() =>
+        expect(createVoiceTicket).toHaveBeenCalledWith('cham-a', { agentId: 'doubao-zh' }),
+      )
+    } finally {
+      startSpy.mockRestore()
+      disposeSpy.mockRestore()
+    }
+  })
 })

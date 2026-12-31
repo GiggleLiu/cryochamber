@@ -258,12 +258,12 @@ impl AppState {
     pub fn from_v2(
         db: Arc<crate::db::Db>,
         supervisor: Arc<crate::supervisor::Supervisor>,
-        config: &crate::hub::config::HubConfig,
+        _config: &crate::hub::config::HubConfig,
     ) -> Self {
         let mut state = Self::with_discovery_options_and_fallback(
             supervisor.chambers_root().to_path_buf(),
             DiscoveryOptions::local_only(),
-            config.legacy_default_agent.clone(),
+            None,
         );
         state.worker_agents = Arc::clone(supervisor.worker_agents());
         let sse_bridge = crate::hub::v2::spawn_hub_event_sse_bridge(
@@ -286,6 +286,15 @@ impl AppState {
         worker_agents: Arc<crate::hub::agents::WorkerAgentHub>,
     ) -> Self {
         self.worker_agents = worker_agents;
+        self
+    }
+
+    /// Test-only fallback runner used when `cryohub-agents.toml` is absent
+    /// (keeps integration tests deterministic regardless of host `PATH`).
+    pub fn with_fallback_agent(mut self, fallback_agent: impl Into<String>) -> Self {
+        let trimmed = fallback_agent.into();
+        let trimmed = trimmed.trim();
+        self.fallback_agent = (!trimmed.is_empty()).then(|| trimmed.to_string());
         self
     }
 

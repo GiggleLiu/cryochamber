@@ -73,8 +73,8 @@ use tty::prompt_yes_no;
 use tty::read_hidden_line_on_fd;
 
 /// Built-in worker agent runners probed on `PATH` during `cryohub setup`.
-/// Mirrors `src/agent.rs` (`resolve_agent`) and `console/src/api/agents.ts`.
-pub const KNOWN_AGENT_RUNNERS: &[&str] = &["pi", "codex", "opencode", "kimi", "agy"];
+/// Shares the exact priority order of [`crate::hub::agents::AUTO_DISCOVER_RUNNERS`].
+pub const KNOWN_AGENT_RUNNERS: &[&str] = crate::hub::agents::AUTO_DISCOVER_RUNNERS;
 
 /// Options for [`run_setup`], parsed from `cryohub setup` CLI flags.
 #[derive(Debug, Clone, Default)]
@@ -131,6 +131,7 @@ fn report_worker_agents(env: &dyn SetupEnv, output: &mut dyn Write) -> Result<St
                 output,
                 "Warning: cryohub-agents.toml could not be loaded ({err:#}); leaving it untouched."
             )?;
+            return Ok("unavailable (fix cryohub-agents.toml)".to_string());
         }
     }
 

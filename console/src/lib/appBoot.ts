@@ -80,10 +80,23 @@ let nextIdentityProbeSeq = 0
 const latestIdentityProbeByFp = new Map<string, number>()
 const syncedIdentityFps = new Set<string>()
 
+/** Non-reversible 64-bit FNV-1a token digest so module-level sync sets never
+ * retain raw bearer credentials in memory. */
+function digestSecret(secret: string): string {
+  let h1 = 0x811c9dc5
+  let h2 = 0x9e3779b1
+  for (let i = 0; i < secret.length; i++) {
+    const c = secret.charCodeAt(i)
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0
+  }
+  return `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`
+}
+
 /** Identity fingerprint for a remembered hub account so delayed `/api/whoami`
  * responses from a removed, re-pinned, or token-rotated entry are ignored. */
 export function hubIdentityFingerprint(hub: HubAccount): string {
-  return `${hub.id}\0${hub.url}\0${hub.token}\0${JSON.stringify(hub.trust)}`
+  return `${hub.id}\0${hub.url}\0${digestSecret(hub.token)}\0${JSON.stringify(hub.trust)}`
 }
 
 export function isHubIdentitySynced(hub: HubAccount): boolean {
@@ -92,6 +105,17 @@ export function isHubIdentitySynced(hub: HubAccount): boolean {
 
 export function isHubIdentityProbeInFlight(hub: HubAccount): boolean {
   return latestIdentityProbeByFp.has(hubIdentityFingerprint(hub))
+}
+
+/** Drop cached sync/probe entries for hubs that were removed or replaced. */
+export function pruneSyncedHubIdentities(activeHubs: HubAccount[]): void {
+  const active = new Set(activeHubs.map(hubIdentityFingerprint))
+  for (const fp of Array.from(syncedIdentityFps)) {
+    if (!active.has(fp)) syncedIdentityFps.delete(fp)
+  }
+  for (const fp of Array.from(latestIdentityProbeByFp.keys())) {
+    if (!active.has(fp)) latestIdentityProbeByFp.delete(fp)
+  }
 }
 
 export function clearSyncedHubIdentities(): void {

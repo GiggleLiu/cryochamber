@@ -3,6 +3,14 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+fn deserialize_ignored<'de, D>(deserializer: D) -> std::result::Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
+    Ok(())
+}
+
 /// Persisted hub configuration (`cryohub.toml`).
 ///
 /// Unknown keys are an error, not a warning: a misspelled key that loads
@@ -18,11 +26,17 @@ pub struct HubConfig {
     pub port: u16,
     #[serde(default = "default_chamber_root")]
     pub chamber_root: PathBuf,
-    /// Legacy `default_agent` key accepted on deserialize so existing
-    /// `cryohub.toml` files never fail `deny_unknown_fields` on upgrade;
-    /// ignored and never serialized back.
-    #[serde(default, skip_serializing, rename = "default_agent")]
-    pub legacy_default_agent: Option<String>,
+    /// Legacy `default_agent` key accepted and discarded on deserialize so
+    /// existing `cryohub.toml` files never fail `deny_unknown_fields` on
+    /// upgrade; ignored at runtime and never serialized back.
+    #[doc(hidden)]
+    #[serde(
+        default,
+        skip_serializing,
+        rename = "default_agent",
+        deserialize_with = "deserialize_ignored"
+    )]
+    pub legacy_default_agent: (),
     /// Sender name stamped on messages the owner sends in public mode. The
     /// owner's identity is the server's to decide, not the browser's.
     #[serde(default = "default_owner_name")]
@@ -125,7 +139,7 @@ impl Default for HubConfig {
             host: default_host(),
             port: default_port(),
             chamber_root: default_chamber_root(),
-            legacy_default_agent: None,
+            legacy_default_agent: (),
             owner_name: default_owner_name(),
             public_hosts: Vec::new(),
             public: default_public(),

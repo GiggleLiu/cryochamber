@@ -20,7 +20,7 @@ import {
   loadAllVoiceAgentPrefs,
   saveVoiceAgentPref,
 } from '../lib/voiceAgent'
-import { clearSyncedHubIdentities } from '../lib/appBoot'
+import { clearSyncedHubIdentities, pruneSyncedHubIdentities } from '../lib/appBoot'
 import { splitChamberKey } from '../lib/hubKeys'
 import type { HubAccount, HubsBackend } from './hubs'
 import { saveCredentials, clearCredentials } from './auth'
@@ -288,6 +288,7 @@ export const useAppStore = create<AppState>()((set, get) => {
 
     initApp: (hubs, backend, makeClient, loadFailed = false) => {
       hubClientFactory = makeClient
+      pruneSyncedHubIdentities(hubs)
       // Hydrate from every hub's cache before a single round-trip, as browser
       // mode does at sign-in: the list and recent messages paint immediately,
       // and each hub's index read merges its own rows on top. The keys are
@@ -364,6 +365,7 @@ export const useAppStore = create<AppState>()((set, get) => {
       const state = get()
       const known = state.hubs.find((h) => h.id === hub.id)
       const hubs = known ? state.hubs.map((h) => (h.id === hub.id ? hub : h)) : [...state.hubs, hub]
+      pruneSyncedHubIdentities(hubs)
       const identityChanged = Boolean(
         known &&
           (known.token !== hub.token || JSON.stringify(known.trust) !== JSON.stringify(hub.trust)),
@@ -458,6 +460,7 @@ export const useAppStore = create<AppState>()((set, get) => {
       const hub = state.hubs.find((h) => h.id === hubId)
       if (!hub) return
       const hubs = state.hubs.filter((h) => h.id !== hubId)
+      pruneSyncedHubIdentities(hubs)
       // Order matters, as in logout: a pending debounced write would otherwise
       // land after the clear and put the forgotten hub's cache back.
       cancelPendingCachedState()

@@ -232,8 +232,8 @@ impl VoiceHub {
 
     /// Test / embedded voice hub backed by multiple named [`InjectedVoiceAgent`]s.
     pub fn with_agents(mut agents: Vec<InjectedVoiceAgent>, config: VoiceConfig) -> Self {
-        if !agents.is_empty() && !agents.iter().any(|a| a.info.default) {
-            agents[0].info.default = true;
+        for (idx, agent) in agents.iter_mut().enumerate() {
+            agent.info.default = idx == 0;
         }
         Self {
             config_path: None,

@@ -37,7 +37,7 @@ const MAX_AGENT_NAME_CHARS: usize = 120;
 pub const WORKER_PROFILE_PREFIX: &str = "profile:";
 
 /// UI display order when synthesizing fallback entries from `PATH` auto-discovery.
-const AUTO_DISCOVER_RUNNERS: &[&str] = &["pi", "agy", "opencode", "codex", "kimi"];
+pub(crate) const AUTO_DISCOVER_RUNNERS: &[&str] = &["pi", "agy", "opencode", "codex", "kimi"];
 
 /// Reserved Cryochamber runtime environment variables that `[agents.env]`
 /// profiles may never override.
@@ -507,6 +507,23 @@ impl WorkerAgentHub {
         })
     }
 
+    /// Whether a built-in runner is executable from an absolute `PATH` (or
+    /// absolute `extra_bin_dir`) entry, excluding cwd-relative entries such as
+    /// `.` so auto-discovered runners stay valid inside every chamber dir.
+    fn is_discoverable_runner(runner: &str, extra_bin_dir: Option<&Path>) -> bool {
+        let abs_extra = extra_bin_dir.filter(|p| p.is_absolute());
+        let abs_path = std::env::var_os("PATH").and_then(|raw| {
+            let dirs: Vec<PathBuf> = std::env::split_paths(&raw)
+                .filter(|d| d.is_absolute())
+                .collect();
+            (!dirs.is_empty())
+                .then(|| std::env::join_paths(dirs).ok())
+                .flatten()
+        });
+        crate::lifecycle::resolve_agent_executable_in_path(runner, abs_extra, abs_path.as_deref())
+            .is_ok()
+    }
+
     /// Initial worker agent spec for a newly created chamber when the caller
     /// does not specify an agent: first entry in `cryohub-agents.toml`, else
     /// optional test fallback override, else first installed runner on `PATH`
@@ -527,7 +544,7 @@ impl WorkerAgentHub {
         }
         if let Some(&runner) = AUTO_DISCOVER_RUNNERS
             .iter()
-            .find(|runner| crate::lifecycle::validate_agent_command(runner, extra_bin_dir).is_ok())
+            .find(|runner| Self::is_discoverable_runner(runner, extra_bin_dir))
         {
             return Ok(runner.to_string());
         }
@@ -552,9 +569,7 @@ impl WorkerAgentHub {
                 let installed: Vec<&str> = AUTO_DISCOVER_RUNNERS
                     .iter()
                     .copied()
-                    .filter(|runner| {
-                        crate::lifecycle::validate_agent_command(runner, extra_bin_dir).is_ok()
-                    })
+                    .filter(|runner| Self::is_discoverable_runner(runner, extra_bin_dir))
                     .collect();
                 let base_runners: &[&str] = if installed.is_empty() {
                     AUTO_DISCOVER_RUNNERS
@@ -795,5 +810,18 @@ CRYO_SESSION_TOKEN = "forged"
             .agents
             .iter()
             .any(|a| a.id == "codex" && !a.configured));
+        // Relative extra_bin_dir must NOT be treated as a cwd-independent runner.
+        assert!(!WorkerAgentHub::is_discoverable_runner(
+            "definitely-not-a-real-runner",
+            Some(Path::new("."))
+        ));
+    }
+
+    #[test]
+    fn voice_and_worker_priority_order_matches_setup() {
+        assert_eq!(
+            crate::hub::setup::KNOWN_AGENT_RUNNERS,
+            AUTO_DISCOVER_RUNNERS
+        );
     }
 }

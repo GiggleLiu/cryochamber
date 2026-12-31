@@ -311,6 +311,7 @@ describe('app mode', () => {
     expect(hubRow('Alpha hub')).not.toHaveTextContent('unreachable')
     await userEvent.click(hubRow('Alpha hub'))
     expect(screen.getByRole('button', { name: 'Re-pin Alpha hub' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Update token for Alpha hub' })).toBeNull()
   })
 
   test('a hub we have not heard from yet says connecting, not unreachable', () => {

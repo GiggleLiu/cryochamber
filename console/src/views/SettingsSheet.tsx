@@ -245,14 +245,16 @@ function HubSettingsSheet({
               {t('settings.repin')}
             </button>
           )}
-          <button
-            type="button"
-            className="row"
-            aria-label={t('settings.updateTokenAria', { label: hub.label })}
-            onClick={() => onRepair('token', hub)}
-          >
-            {t('settings.updateToken')}
-          </button>
+          {!pinFailed && (
+            <button
+              type="button"
+              className="row"
+              aria-label={t('settings.updateTokenAria', { label: hub.label })}
+              onClick={() => onRepair('token', hub)}
+            >
+              {t('settings.updateToken')}
+            </button>
+          )}
           <button
             type="button"
             className="row row-danger"
@@ -751,6 +753,7 @@ export function SettingsSheet() {
             initialUrl={repairHub.hub.url}
             initialToken={repairHub.mode === 'repin' ? repairHub.hub.token : ''}
             initialLabel={repairHub.hub.label}
+            initialTrust={repairHub.hub.trust}
             onAdded={(added) => {
               const previous = repairHub.hub
               const repairKind = repairHub.mode

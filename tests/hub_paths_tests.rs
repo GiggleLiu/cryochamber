@@ -110,11 +110,11 @@ fn hub_config_save_round_trips_config_file() {
         host: "0.0.0.0".to_string(),
         port: 9876,
         chamber_root: custom_root.path().to_path_buf(),
-        legacy_default_agent: None,
         owner_name: "ops-desk".to_string(),
         public_hosts: vec!["agents.example.com".to_string()],
         public: true,
         console_dir: Some(custom_root.path().join("console/dist")),
+        ..Default::default()
     };
 
     cryochamber::hub::config::save_config(&cfg).unwrap();
@@ -183,7 +183,8 @@ fn hub_config_accepts_legacy_default_agent_and_omits_it_on_save() {
     .unwrap();
 
     let cfg = cryochamber::hub::config::load_config().unwrap();
-    assert_eq!(cfg.legacy_default_agent.as_deref(), Some("pi"));
+    assert_eq!(cfg.host, "127.0.0.1");
+    assert_eq!(cfg.port, 8765);
     cryochamber::hub::config::save_config(&cfg).unwrap();
     let saved = std::fs::read_to_string(&path).unwrap();
     assert!(
