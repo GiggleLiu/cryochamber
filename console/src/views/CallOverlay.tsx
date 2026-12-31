@@ -164,8 +164,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   const voiceAgentPref = useVoiceAgentPref(chamberId)
   const hubId = useMemo(() => splitChamberKey(chamberId).hubId, [chamberId])
 
-  const [liveVoiceAgents, setLiveVoiceAgents] = useState<VoiceAgentInfo[] | null>(null)
-  const availableAgents = liveVoiceAgents !== null ? liveVoiceAgents : storeVoiceAgents
+  const availableAgents = storeVoiceAgents
   const preferredLangs = useMemo(() => preferredClientLanguages(languagePref), [languagePref])
   const resolvedPrefAgent = useMemo(
     () => resolveVoiceAgent(availableAgents, voiceAgentPref, preferredLangs),
@@ -223,7 +222,7 @@ export function CallOverlay({ chamberId }: { chamberId: string }) {
   const syncHubVoiceAgents = useCallback(
     (agents: VoiceAgentInfo[], allowEmpty = false) => {
       if (agents.length === 0 && !allowEmpty) return
-      setLiveVoiceAgents(agents)
+      availableAgentsRef.current = agents
       if (hubId === '') {
         useAppStore.getState().setVoiceAgents(agents)
       } else {

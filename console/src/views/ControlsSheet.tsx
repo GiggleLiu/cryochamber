@@ -222,11 +222,14 @@ export function ChamberStatusSheet({
   const [notice, setNotice] = useState<UiMessage | null>(null)
   const [actionError, setActionError] = useState<ActionErrorState | null>(null)
   const [pending, setPending] = useState(false)
+  const [agentSaving, setAgentSaving] = useState(false)
+  const [lifecycleGeneration, setLifecycleGeneration] = useState(0)
   const [confirmStop, setConfirmStop] = useState(false)
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false)
+  const lifecycleBusy = pending || agentSaving
 
   async function act(action: LifecycleAction) {
-    if (!client || pending) return
+    if (!client || lifecycleBusy) return
     setPending(true)
     setNotice(null)
     setActionError(null)
@@ -234,6 +237,9 @@ export function ChamberStatusSheet({
     try {
       const result = await client.lifecycle(chamber.id, action)
       await load()
+      if (action === 'restart' || action === 'start') {
+        setLifecycleGeneration((n) => n + 1)
+      }
       setNotice(lifecycleNoticeMessage(action, result.message))
     } catch (e) {
       if (isUnauthorized(e)) return
@@ -309,7 +315,7 @@ export function ChamberStatusSheet({
                 <button
                   type="button"
                   className="action-pill"
-                  disabled={pending}
+                  disabled={lifecycleBusy}
                   onClick={() => act('unarchive')}
                 >
                   {t('controls.unarchive')}
@@ -319,7 +325,7 @@ export function ChamberStatusSheet({
                   <button
                     type="button"
                     className="action-pill"
-                    disabled={pending}
+                    disabled={lifecycleBusy}
                     onClick={() => (status.agent_running ? setConfirmStop(true) : void act('stop'))}
                   >
                     {t('controls.stop')}
@@ -327,7 +333,7 @@ export function ChamberStatusSheet({
                   <button
                     type="button"
                     className="action-pill"
-                    disabled={pending}
+                    disabled={lifecycleBusy}
                     onClick={() => act('restart')}
                   >
                     {t('controls.restart')}
@@ -338,7 +344,7 @@ export function ChamberStatusSheet({
                   <button
                     type="button"
                     className="action-pill is-primary"
-                    disabled={pending}
+                    disabled={lifecycleBusy}
                     onClick={() => act('start')}
                   >
                     {t('controls.start')}
@@ -346,7 +352,7 @@ export function ChamberStatusSheet({
                   <button
                     type="button"
                     className="action-pill"
-                    disabled={pending}
+                    disabled={lifecycleBusy}
                     onClick={() => act('archive')}
                   >
                     {t('controls.archive')}
@@ -370,7 +376,7 @@ export function ChamberStatusSheet({
             <button
               type="button"
               className="row-action row-action-danger"
-              disabled={pending}
+              disabled={lifecycleBusy}
               onClick={() => act('stop')}
             >
               {t('controls.stopNamed', { name: chamber.name })}
@@ -379,15 +385,16 @@ export function ChamberStatusSheet({
         </div>
       )}
 
-      {!loading && (
-        <AgentSettingsFold
-          chamberId={chamber.id}
-          isOwner={isOwner}
-          status={status}
-          onAgentChanged={load}
-          onOpenDiagnostics={isOwner ? () => setDiagnosticsOpen(true) : undefined}
-        />
-      )}
+      <AgentSettingsFold
+        chamberId={chamber.id}
+        isOwner={isOwner}
+        status={status}
+        disabled={pending}
+        lifecycleGeneration={lifecycleGeneration}
+        onBusyChange={setAgentSaving}
+        onAgentChanged={load}
+        onOpenDiagnostics={isOwner ? () => setDiagnosticsOpen(true) : undefined}
+      />
 
       <div className="workspace-tabs" role="tablist" aria-label={t('controls.workspaceSections')}>
         {tabs.map((item) => (

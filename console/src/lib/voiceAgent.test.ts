@@ -7,6 +7,7 @@ import {
   formatVoiceAgentLanguage,
   formatVoiceAgentLanguages,
   formatVoiceAgentOptionLabel,
+  loadAllVoiceAgentPrefs,
   loadVoiceAgentPref,
   parseVoiceAgents,
   pickSuitedVoiceAgent,
@@ -94,6 +95,11 @@ describe('voiceAgent language matching & preferences', () => {
     expect(loadVoiceAgentPref('deadbeef:cham-a')).toBe('cantonese')
     expect(loadVoiceAgentPref('deadbeef:cham-b')).toBe('qwen-en')
     expect(loadVoiceAgentPref('cafebabe:cham-a')).toBe('doubao-zh')
+    expect(loadAllVoiceAgentPrefs()).toEqual({ 'cham-a': 'qwen-en', 'cham-b': 'doubao-zh' })
+    expect(loadAllVoiceAgentPrefs(['deadbeef'])).toEqual({
+      'deadbeef:cham-a': 'cantonese',
+      'deadbeef:cham-b': 'qwen-en',
+    })
 
     saveVoiceAgentPref('cham-a', '')
     expect(loadVoiceAgentPref('cham-a')).toBe('')

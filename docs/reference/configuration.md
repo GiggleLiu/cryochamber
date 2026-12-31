@@ -39,7 +39,7 @@ public_hosts = ["agents.example.com"]
 | `host` | `"127.0.0.1"` | Bind address. Open mode (`public = false`) refuses non-loopback binds. |
 | `port` | `8765` | TCP port. |
 | `chamber_root` | `~/.cryo/chambers` | Directory where chambers created via the Console's **+ New chamber** sheet live. |
-| `default_agent` | `"pi"` | Host-wide default runner for new chambers (Console and `cryohub ch create`). Existing chambers keep their saved runner in `cryohub.db`. Set via `cryohub.toml`, `cryohub-agents.toml` (`default = true` / `default_agent`), `cryohub setup`, `cryohub start --default-agent`, or `PUT /api/config`. |
+| `default_agent` | `"pi"` | Host-wide default runner for new chambers (Console and `cryohub ch create`). Existing chambers keep their saved runner in `cryohub.db`. Set via `cryohub.toml`, `cryohub-agents.toml` (`default = true` / `default_agent`), `cryohub setup`, `cryohub start --default-agent`, or `POST /api/config`. |
 | `public` | `true` | Enforce bearer-token auth on REST/SSE `/api` routes (browser Voice Room WebSocket upgrades use a 30-second single-use ticket minted over `/api`). Only cleared explicitly via `cryohub start --no-public`. |
 | `owner_name` | `"human"` | Sender name stamped on owner messages in public mode. |
 | `public_hosts` | `[]` | Additional `Host` header values accepted by Cryohub's DNS-rebinding guard (required for Tailscale Serve or Caddy hostnames). |

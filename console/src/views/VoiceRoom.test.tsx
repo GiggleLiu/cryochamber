@@ -3284,4 +3284,97 @@ describe('Multi-voice-agent language matching & switching', () => {
       disposeSpy.mockRestore()
     }
   })
+
+  test('CallOverlay resolves live switches against refreshed store voiceAgents and ignores passive localStorage writes from other tabs', async () => {
+    const langSpy = vi.spyOn(navigator, 'languages', 'get').mockReturnValue(['en-US'])
+    let capturedCallbacks: ConstructorParameters<typeof VoiceSession>[0] | null = null
+    let failInitial = true
+    const startSpy = vi
+      .spyOn(VoiceSession.prototype, 'start')
+      .mockImplementation(async function (this: VoiceSession, resolveWsUrl) {
+        capturedCallbacks = (
+          this as unknown as { cb: ConstructorParameters<typeof VoiceSession>[0] }
+        ).cb
+        if (typeof resolveWsUrl === 'function') await resolveWsUrl()
+        if (failInitial) throw new Error('temporary failure')
+      })
+    const isConnectedSpy = vi.spyOn(VoiceSession.prototype, 'isConnected').mockReturnValue(true)
+    const switchAgentSpy = vi.spyOn(VoiceSession.prototype, 'switchAgent').mockReturnValue(true)
+    const disposeSpy = vi.spyOn(VoiceSession.prototype, 'dispose').mockImplementation(() => {})
+
+    try {
+      const createVoiceTicket = vi.fn(async () => ({
+        ticket: 't',
+        expires_in: 30,
+        ws_path: '/api/chambers/cham-a/voice?ticket=t',
+        access: 'owner' as const,
+        can_act: true,
+        max_secs: null,
+        agent: polyglotAgents[1],
+        voice_agents: polyglotAgents,
+      }))
+      const client = fakeClient({ createVoiceTicket })
+      useAppStore.setState({
+        creds: ownerCreds,
+        selfName: ownerCreds.name,
+        hubRole: 'owner',
+        hubAccess: 'owner',
+        voiceEnabled: true,
+        voiceAgents: polyglotAgents,
+        client,
+        chambers: [makeChamber()],
+      })
+
+      const { unmount } = render(<CallOverlay chamberId="cham-a" />)
+      expect(await screen.findByText('temporary failure')).toBeInTheDocument()
+      expect(startSpy).toHaveBeenCalledTimes(1)
+
+      // Passive localStorage mutation from another tab + unrelated store notification must NOT redial.
+      localStorage.setItem('agent-console.voice-agent.chamber.cham-a', 'doubao-zh')
+      act(() => {
+        useAppStore.getState().setConnection('live')
+      })
+      expect(startSpy).toHaveBeenCalledTimes(1)
+      unmount()
+
+      // When whoami refreshes the store catalog with a newly added agent during a live call,
+      // selecting it switches directly to the new agent rather than falling back to Auto.
+      failInitial = false
+      render(<CallOverlay chamberId="cham-a" />)
+      await waitFor(() => expect(createVoiceTicket).toHaveBeenCalledTimes(2))
+      act(() => {
+        capturedCallbacks?.onReady({
+          callId: 'c2',
+          canAct: true,
+          recorded: true,
+          maxSecs: null,
+          provider: 'qwen-omni-realtime',
+          agent: polyglotAgents[1],
+          voiceAgents: polyglotAgents,
+        })
+        capturedCallbacks?.onPhase('listening')
+      })
+
+      const newAgent = {
+        id: 'qwen-ja',
+        name: 'Haruka',
+        provider: 'qwen-omni-realtime',
+        languages: ['ja'],
+        default: false,
+      }
+      act(() => {
+        useAppStore.getState().setVoiceAgents([...polyglotAgents, newAgent])
+      })
+      act(() => {
+        useAppStore.getState().setVoiceAgentPref('cham-a', 'qwen-ja')
+      })
+      await waitFor(() => expect(switchAgentSpy).toHaveBeenCalledWith('qwen-ja'))
+    } finally {
+      langSpy.mockRestore()
+      startSpy.mockRestore()
+      isConnectedSpy.mockRestore()
+      switchAgentSpy.mockRestore()
+      disposeSpy.mockRestore()
+    }
+  })
 })

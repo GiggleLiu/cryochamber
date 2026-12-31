@@ -17,7 +17,7 @@ import {
   clearAllVoiceAgentPrefs,
   clearVoiceAgentPref,
   clearVoiceAgentPrefsForHub,
-  loadVoiceAgentPref,
+  loadAllVoiceAgentPrefs,
   saveVoiceAgentPref,
 } from '../lib/voiceAgent'
 import { splitChamberKey } from '../lib/hubKeys'
@@ -265,7 +265,7 @@ export const useAppStore = create<AppState>()((set, get) => {
         incomingCalls: [],
         resolvedCallIds: {},
         callRequestStatusById: {},
-        voiceAgentPrefByChamber: {},
+        voiceAgentPrefByChamber: loadAllVoiceAgentPrefs(),
         showCompletedArchived: loadShowCompleted(c),
         ...(cached
           ? {
@@ -349,7 +349,7 @@ export const useAppStore = create<AppState>()((set, get) => {
         voiceEnabledByHub: {},
         voiceAgentsByHub: {},
         workerAgentsByHub: {},
-        voiceAgentPrefByChamber: {},
+        voiceAgentPrefByChamber: loadAllVoiceAgentPrefs(hubs.map((h) => h.id)),
         identityStatusByHub: Object.fromEntries(
           hubs.map((h) => [h.id, 'pending' as HubIdentityStatus]),
         ),
@@ -445,6 +445,10 @@ export const useAppStore = create<AppState>()((set, get) => {
         voiceEnabledByHub,
         voiceAgentsByHub,
         workerAgentsByHub,
+        voiceAgentPrefByChamber: {
+          ...loadAllVoiceAgentPrefs([hub.id]),
+          ...state.voiceAgentPrefByChamber,
+        },
         identityStatusByHub,
         selfNameByHub: { ...state.selfNameByHub, [hub.id]: hub.name },
         versionByHub,
@@ -1663,10 +1667,7 @@ export function voiceAgentPrefFor(
   chamberId?: string,
 ): string {
   if (!chamberId) return ''
-  if (chamberId in s.voiceAgentPrefByChamber) {
-    return s.voiceAgentPrefByChamber[chamberId]
-  }
-  return loadVoiceAgentPref(chamberId)
+  return s.voiceAgentPrefByChamber[chamberId] ?? ''
 }
 
 export function useVoiceAgentPref(chamberId?: string): string {

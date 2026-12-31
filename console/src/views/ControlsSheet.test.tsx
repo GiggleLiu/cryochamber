@@ -218,6 +218,50 @@ describe('ChamberStatusSheet (Top Status — dynamic state + Todos/Calls/Feedbac
     expect(hub.chamberStatus).not.toHaveBeenCalled()
   })
 
+  test('Worker agent save disables Restart while in flight, and Restart clears the restart reminder', async () => {
+    const hub = makeHub(status({ running: true, has_config: true, config_agent: 'opencode' }))
+    const saveReq = deferred<{ agent: string; restart_required: boolean; override_active: boolean }>()
+    vi.spyOn(hub, 'setChamberAgent').mockReturnValue(saveReq.promise)
+    vi.mocked(hub.lifecycle).mockResolvedValue({ ok: true, message: 'Restarted' })
+    useAppStore.setState({ client: hub })
+
+    renderStatusSheet()
+    await screen.findByText('Asleep')
+    await userEvent.click(screen.getByText('Agent settings'))
+
+    const select = screen.getByRole('combobox', { name: 'Worker agent' })
+    const restartBtn = screen.getByRole('button', { name: 'Restart' })
+    const changePromise = userEvent.selectOptions(select, 'codex')
+    await waitFor(() => expect(restartBtn).toBeDisabled())
+
+    saveReq.resolve({ agent: 'codex', restart_required: true, override_active: false })
+    await changePromise
+    expect(await screen.findByText(/Restart this chamber/)).toBeInTheDocument()
+    expect(restartBtn).not.toBeDisabled()
+
+    await userEvent.click(restartBtn)
+    await waitFor(() => expect(hub.lifecycle).toHaveBeenCalledWith('cham-a', 'restart'))
+    expect(screen.queryByText(/Restart this chamber/)).toBeNull()
+  })
+
+  test('Owner still sees Voice model when GET /status fails', async () => {
+    const hub = makeHub()
+    vi.mocked(hub.chamberStatus).mockRejectedValue(new ApiError(500, 'HTTP 500'))
+    useAppStore.setState({
+      client: hub,
+      voiceAgents: [
+        { id: 'doubao-zh', name: 'Doubao', provider: 'doubao-seed-realtime', languages: ['zh'], default: true },
+        { id: 'qwen-en', name: 'Jennifer', provider: 'qwen-omni-realtime', languages: ['en'], default: false },
+      ],
+    })
+    renderStatusSheet()
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not load alpha')
+    await userEvent.click(screen.getByText('Agent settings'))
+    expect(screen.getByRole('combobox', { name: 'Voice model' })).toBeInTheDocument()
+    expect(screen.queryByRole('combobox', { name: 'Worker agent' })).toBeNull()
+    expect(screen.queryByRole('button', { name: /Diagnostics/ })).toBeNull()
+  })
+
   test('stopped chamber offers Start and Archive; running offers Stop and Restart; archived offers Unarchive', async () => {
     const { unmount } = renderStatusSheet()
     await screen.findByText('Stopped')

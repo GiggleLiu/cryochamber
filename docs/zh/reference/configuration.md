@@ -39,7 +39,7 @@ public_hosts = ["agents.example.com"]
 | `host` | `"127.0.0.1"` | 监听地址。免鉴权模式（`public = false`）拒绝非回环地址。 |
 | `port` | `8765` | 监听端口。 |
 | `chamber_root` | `~/.cryo/chambers` | 通过控制台 **+ New chamber** 创建休眠舱的默认根目录。 |
-| `default_agent` | `"pi"` | 宿主机新建休眠舱的默认运行器（控制台与 `cryohub ch create` 共用），不影响既有休眠舱。可通过 `cryohub.toml`、`cryohub-agents.toml`（`default = true` / `default_agent`）、`cryohub setup`、`cryohub start --default-agent` 或 `PUT /api/config` 设置。 |
+| `default_agent` | `"pi"` | 宿主机新建休眠舱的默认运行器（控制台与 `cryohub ch create` 共用），不影响既有休眠舱。可通过 `cryohub.toml`、`cryohub-agents.toml`（`default = true` / `default_agent`）、`cryohub setup`、`cryohub start --default-agent` 或 `POST /api/config` 设置。 |
 | `public` | `true` | 对 REST/SSE `/api` 接口强制启用 Bearer 鉴权（浏览器语音房间 WebSocket 升级使用通过 `/api` 签发的 30 秒一次性票据），仅通过 `cryohub start --no-public` 显式关闭。 |
 | `owner_name` | `"human"` | 公开模式下所有者发送消息时写入的发件人名称。 |
 | `public_hosts` | `[]` | 额外允许的 `Host` 请求头白名单（配合 Tailscale Serve 或 Caddy 反向代理必填）。 |

@@ -4,6 +4,7 @@
  */
 
 import type { VoiceAgentInfo } from '../api/types'
+import { splitChamberKey } from './hubKeys'
 import type { LanguagePref } from './i18n'
 
 export const VOICE_AGENT_PREF_PREFIX = 'agent-console.voice-agent.chamber.'
@@ -19,6 +20,28 @@ export function loadVoiceAgentPref(chamberId: string): string {
   } catch {
     return ''
   }
+}
+
+/** Hydrate persisted per-chamber voice model preferences once at session/hub
+ * boot. Pass `hubIds` in app mode to load only chambers belonging to those
+ * hubs; omit in browser mode to load only single-hub chamber keys. */
+export function loadAllVoiceAgentPrefs(hubIds?: readonly string[]): Record<string, string> {
+  const out: Record<string, string> = {}
+  const allowedHubs = hubIds ? new Set(hubIds) : null
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (!key.startsWith(VOICE_AGENT_PREF_PREFIX)) continue
+      const chamberId = key.slice(VOICE_AGENT_PREF_PREFIX.length)
+      if (!chamberId || chamberId === 'default') continue
+      const hubId = splitChamberKey(chamberId).hubId
+      if (allowedHubs ? !allowedHubs.has(hubId) : hubId !== '') continue
+      const value = (localStorage.getItem(key) ?? '').trim()
+      if (value) out[chamberId] = value
+    }
+  } catch {
+    /* storage unavailable */
+  }
+  return out
 }
 
 export function saveVoiceAgentPref(chamberId: string, agentId: string): void {
