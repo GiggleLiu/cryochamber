@@ -51,7 +51,7 @@ fn qwen_only_dispatches_unique_calls_on_successful_caller_turns() {
     }
     let events = stream.receive(&done).unwrap();
     assert!(
-        matches!(&events[..], [ProviderEvent::SpeakingDone, ProviderEvent::ToolCalls(calls)]
+        matches!(&events[..], [ProviderEvent::ToolCalls(calls), ProviderEvent::SpeakingDone]
         if calls.len() == 2 && calls[0].call_id == "c1" && calls[1].call_id == "c2")
     );
     assert!(stream.receive(&done).unwrap().is_empty());
@@ -284,22 +284,14 @@ async fn mute_drops_microphone_audio_until_explicit_unmute() {
     for protocol in PROVIDERS {
         with_session(protocol, None, async |handle, mut ws| {
             let tx = handle.cmd_tx;
-            for cmd in [
-                Mute,
-                Mute,
-                SendAudioPcm16k(vec![1; FRAME_BYTES]),
-                InjectContext("note".into()),
-            ] {
+            for cmd in [Mute, Mute, SendAudioPcm16k(vec![1; FRAME_BYTES])] {
                 tx.send(cmd).await.unwrap();
             }
-            let (mute, path) = match protocol {
-                Protocol::Doubao => ("input_audio_mute.commit", "/items/0/content/0/text"),
-                Protocol::Qwen => ("input_audio_buffer.clear", "/item/content/0/text"),
+            let mute = match protocol {
+                Protocol::Doubao => "input_audio_mute.commit",
+                Protocol::Qwen => "input_audio_buffer.clear",
             };
             assert_eq!(next_non_silent(&mut ws).await["type"], mute);
-            let note = next_json(&mut ws).await;
-            assert_eq!(note["type"], "conversation.item.create");
-            assert_eq!(note.pointer(path).unwrap(), "note");
 
             for cmd in [Unmute, Unmute, SendAudioPcm16k(vec![2; FRAME_BYTES])] {
                 tx.send(cmd).await.unwrap();
@@ -330,18 +322,10 @@ async fn manual_interruption_is_idempotent_and_the_next_turn_can_start() {
                 handle.event_rx.recv().await,
                 Some(ProviderEvent::SpeakingStarted)
             ));
-            for cmd in [
-                CancelResponse,
-                CancelResponse,
-                InjectContext("continue".into()),
-            ] {
+            for cmd in [CancelResponse, CancelResponse] {
                 handle.cmd_tx.send(cmd).await.unwrap();
             }
             assert_eq!(next_non_silent(&mut ws).await["type"], "response.cancel");
-            assert_eq!(
-                next_non_silent(&mut ws).await["type"],
-                "conversation.item.create"
-            );
             assert!(matches!(
                 handle.event_rx.recv().await,
                 Some(ProviderEvent::SpeakingCanceled)

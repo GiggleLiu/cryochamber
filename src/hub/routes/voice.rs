@@ -39,15 +39,7 @@ use crate::hub::voice::{
 /// are under 4 KiB; 64 KiB leaves generous headroom while blocking memory DoS.
 const MAX_VOICE_WS_MESSAGE_BYTES: usize = 64 * 1024;
 
-#[derive(Debug, Default, Deserialize)]
-struct VoiceTicketBody {
-    #[serde(default)]
-    call_request_id: Option<String>,
-    #[serde(default)]
-    callback: bool,
-    #[serde(default)]
-    agent_id: Option<String>,
-}
+use crate::hub::voice::VoiceTicketBody;
 
 /// Mint a single-use WebSocket upgrade ticket for a voice call in chamber `{id}`.
 ///
@@ -388,6 +380,7 @@ pub(crate) async fn post_voice_ticket(
         reserved_request.clone(),
         reserved_lease.clone(),
         Some(selection.agent.id.clone()),
+        crate::hub::voice::normalize_note_text(parsed_body.context.as_deref()),
     ) {
         Ok(t) => t,
         Err(err) => {

@@ -42,6 +42,21 @@ impl Protocol {
             Self::Qwen => qwen::command_frames(cmd),
         }
     }
+
+    async fn handshake(self, socket: &mut Socket, init: &Value) -> Result<Option<String>> {
+        match self {
+            Self::Doubao => {
+                send(socket, init).await?;
+                wait_for(socket, "session.created").await
+            }
+            Self::Qwen => {
+                let id = wait_for(socket, "session.created").await?;
+                send(socket, init).await?;
+                let updated = wait_for(socket, "session.updated").await?;
+                Ok(id.or(updated))
+            }
+        }
+    }
 }
 
 pub(super) async fn connect(
@@ -61,18 +76,10 @@ pub(super) async fn connect(
     let (mut socket, _) = tokio_tungstenite::connect_async(request)
         .await
         .map_err(|_| anyhow!("Voice provider WebSocket connection failed."))?;
-    let session_id = timeout(Duration::from_secs(15), async {
-        if protocol == Protocol::Doubao {
-            send(&mut socket, &init).await?;
-        }
-        let id = wait_for(&mut socket, "session.created").await?;
-        if protocol == Protocol::Qwen {
-            send(&mut socket, &init).await?;
-            let updated = wait_for(&mut socket, "session.updated").await?;
-            return Ok::<_, anyhow::Error>(id.or(updated));
-        }
-        Ok(id)
-    })
+    let session_id = timeout(
+        Duration::from_secs(15),
+        protocol.handshake(&mut socket, &init),
+    )
     .await
     .context("Voice provider handshake timed out.")??;
 
@@ -103,8 +110,8 @@ pub(super) async fn connect(
             }
         }
         let _ = timeout(Duration::from_secs(1), async {
-            if protocol == Protocol::Doubao {
-                let _ = send(&mut socket, &event("session.close")).await;
+            for frame in protocol.frames(ProviderCommand::Close) {
+                let _ = send(&mut socket, &frame).await;
             }
             let _ = socket.close(None).await;
         })
@@ -238,11 +245,7 @@ async fn pump(
             }
             _ = tick.tick(), if !audio.muted => {
                 let encoded = if audio.pcm.is_empty() { silence.clone() } else { BASE64.encode(audio.frame()) };
-                let mut frame = if protocol == Protocol::Qwen {
-                    event("input_audio_buffer.append")
-                } else {
-                    json!({"type": "input_audio_buffer.append"})
-                };
+                let mut frame = event("input_audio_buffer.append");
                 frame["audio"] = Value::String(encoded);
                 send(socket, &frame).await?;
             }

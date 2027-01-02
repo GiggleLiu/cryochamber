@@ -548,6 +548,10 @@ pub(super) struct PendingUserTranscript {
 }
 
 impl PendingUserTranscript {
+    pub(super) fn has_pending(&self) -> bool {
+        !self.draft.trim().is_empty() || !self.id_drafts.is_empty()
+    }
+
     fn clear_late_final(&mut self) {
         self.late_final_turn_idx = None;
         self.late_final_at = None;

@@ -45,8 +45,6 @@ pub enum ProviderCommand {
     CancelResponse,
     /// Speak a fixed prompt/greeting aloud.
     SayText(String),
-    /// Inject side-channel context (pasted URL/note, or live chamber-agent reply).
-    InjectContext(String),
     /// Return all results for a parallel tool-call batch in one turn.
     SendToolResults(Vec<ProviderToolResult>),
     Close,

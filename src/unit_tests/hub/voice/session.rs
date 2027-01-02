@@ -149,7 +149,7 @@ fn language_aware_greetings_and_mid_call_switch_instructions() {
         Some("human: Let's discuss tests\nAgent: Sure, checking Cargo.toml."),
     );
     assert!(switched_inst.contains("Configured voice agent language(s): en"));
-    assert!(switched_inst.contains("EARLIER IN THIS CALL (VOICE AGENT SWITCHED)"));
+    assert!(switched_inst.contains("LIVE CALL CONTEXT & NOTES"));
     assert!(switched_inst.contains("Let's discuss tests"));
 }
 
@@ -190,6 +190,17 @@ fn format_prior_call_context_retains_newest_turns_and_committed_actions() {
         ctx.contains("TODO #7"),
         "committed mutating actions must be preserved in handoff context"
     );
+    // Live notes & background updates stay isolated from committed actions and
+    // survive archival transcript overflow inside `<live_notes_data>`.
+    let mut notes = std::collections::VecDeque::new();
+    notes.push_back("[Caller note]: Benchmark ab_initio_Sr FAIL".to_string());
+    notes.push_back("[Background chamber agent update from worker]: tests passed".to_string());
+    let with_notes = format_call_context(&turns, &actions, &notes).expect("context with notes");
+    assert!(with_notes.chars().count() <= MAX_SWITCH_CONTEXT_CHARS);
+    assert!(with_notes.contains("<live_notes_data>"));
+    assert!(with_notes.contains("Benchmark ab_initio_Sr FAIL"));
+    assert!(with_notes.contains("TODO #7"));
+    assert!(with_notes.contains("LATEST_CALLER_QUESTION_BEFORE_SWITCH"));
     // Remaining turns stay in chronological order (older retained turn precedes newest turn).
     let idx_prev = ctx.find("turn-11:").expect("turn-11 retained");
     let idx_latest = ctx

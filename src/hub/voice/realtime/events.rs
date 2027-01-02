@@ -10,7 +10,7 @@ use super::Protocol;
 use crate::hub::voice::provider::{ProviderEvent, ProviderToolCall};
 
 pub(super) struct Responses {
-    protocol: Protocol,
+    batch_tool_calls: bool,
     active: bool,
     response_id: Option<String>,
     buffered_audio: bool,
@@ -22,11 +22,11 @@ pub(super) struct Responses {
 impl Responses {
     pub(super) fn new(protocol: Protocol, greeting: bool) -> Self {
         Self {
-            protocol,
+            batch_tool_calls: protocol == Protocol::Qwen,
             active: false,
             response_id: None,
             buffered_audio: false,
-            opening: greeting && protocol == Protocol::Qwen,
+            opening: greeting,
             tracker: CallTracker::default(),
             pending_calls: Vec::new(),
         }
@@ -49,12 +49,11 @@ impl Responses {
     pub(super) fn receive(&mut self, val: &Value) -> Result<Vec<ProviderEvent>> {
         use ProviderEvent::*;
         let kind = val["type"].as_str().unwrap_or_default();
-        let qwen = self.protocol == Protocol::Qwen;
         let id = val["response_id"]
             .as_str()
             .or_else(|| val.pointer("/response/id").and_then(Value::as_str));
         match kind {
-            "input_audio_buffer.speech_started" if qwen => {
+            "input_audio_buffer.speech_started" => {
                 // PCM can still be queued in the client after response.done.
                 if self.active || self.buffered_audio {
                     self.cancel();
@@ -66,7 +65,7 @@ impl Responses {
             | "conversation.item.input_audio_transcription.completed" => {
                 let is_final = kind.ends_with(".completed");
                 let mut text = extract_text(val);
-                if qwen && !is_final {
+                if !is_final {
                     text.push_str(val["stash"].as_str().unwrap_or_default());
                 }
                 if !text.is_empty() {
@@ -107,12 +106,13 @@ impl Responses {
                 }
                 self.active = false;
                 self.tracker.reset_deltas();
-                let mut events = vec![SpeakingDone];
-                // Qwen needs one continuation per completed response. Never start
-                // a tool from a cancelled turn or race the previous generation.
+                let mut events = Vec::with_capacity(2);
+                // Dispatch Qwen's batched tool calls BEFORE `SpeakingDone` so the
+                // session loop always sees active tool tasks before the turn settles.
                 if !self.pending_calls.is_empty() {
                     events.push(ToolCalls(std::mem::take(&mut self.pending_calls)));
                 }
+                events.push(SpeakingDone);
                 return Ok(events);
             }
             "response.output_text.delta"
@@ -140,7 +140,7 @@ impl Responses {
             }
             "response.function_call_arguments.done" if !self.opening => {
                 let calls = self.tracker.extract_done(val);
-                if qwen {
+                if self.batch_tool_calls {
                     self.pending_calls.extend(calls);
                 } else if !calls.is_empty() {
                     return Ok(vec![ToolCalls(calls)]);
