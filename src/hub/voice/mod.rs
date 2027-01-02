@@ -41,6 +41,29 @@ pub const MAX_ACTIVE_SESSIONS_OWNER: usize = 3;
 /// Maximum unconsumed voice tickets a single credential may hold concurrently.
 pub const MAX_PENDING_TICKETS_PER_CRED: usize = 4;
 
+/// Maximum Unicode characters retained for an initial ticket context note or
+/// mid-call pasted note.
+pub const MAX_CALL_NOTE_CHARS: usize = 1_000;
+
+/// Request body accepted by both v1 and v2 `POST /api/chambers/{id}/voice/ticket`.
+#[derive(Debug, Default, serde::Deserialize)]
+pub(crate) struct VoiceTicketBody {
+    #[serde(default)]
+    pub call_request_id: Option<String>,
+    #[serde(default)]
+    pub callback: bool,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub context: Option<String>,
+}
+
+/// Trim and bound optional call context / note text, returning `None` if blank.
+pub fn normalize_note_text(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    (!trimmed.is_empty()).then(|| context::truncate_chars(trimmed, MAX_CALL_NOTE_CHARS))
+}
+
 #[derive(Debug, Clone)]
 pub struct VoiceTicket {
     pub chamber_id: String,
@@ -70,6 +93,8 @@ pub struct VoiceTicket {
     pub call_claim_lease: Option<crate::call_request::CallClaimLease>,
     /// Selected voice agent ID pinned when this ticket was minted.
     pub agent_id: Option<String>,
+    /// Optional call-opening context note passed on `POST /voice/ticket`.
+    pub initial_context: Option<String>,
 }
 
 /// Injected mock/custom voice agent entry for tests and custom embeds.
@@ -81,6 +106,7 @@ pub struct InjectedVoiceAgent {
 }
 
 /// Resolved voice agent selection returned by [`VoiceHub::resolve_selection`].
+#[derive(Clone)]
 pub struct ResolvedVoiceSelection {
     pub factory: Arc<dyn VoiceProviderFactory>,
     pub config: VoiceConfig,
@@ -501,11 +527,13 @@ impl VoiceHub {
             call_request,
             call_claim_lease,
             None,
+            None,
         )
     }
 
     /// Mint a single-use WebSocket ticket carrying an optional reserved call
-    /// request, its claim lease, and a pinned voice `agent_id`.
+    /// request, its claim lease, a pinned voice `agent_id`, and optional
+    /// call-opening `initial_context`.
     #[allow(clippy::too_many_arguments)]
     pub fn mint_ticket_with_leased_request_and_agent(
         &self,
@@ -520,6 +548,7 @@ impl VoiceHub {
         call_request: Option<crate::call_request::CallRequest>,
         call_claim_lease: Option<crate::call_request::CallClaimLease>,
         agent_id: Option<String>,
+        initial_context: Option<String>,
     ) -> std::result::Result<String, MintTicketError> {
         let cred_key = credential_key(auth_role.as_ref());
         let max_active = max_active_sessions_for(&role);
@@ -557,6 +586,7 @@ impl VoiceHub {
                             call_request,
                             call_claim_lease,
                             agent_id,
+                            initial_context,
                         };
                         guard.insert(token.clone(), ticket);
                         (Ok(token), expired)

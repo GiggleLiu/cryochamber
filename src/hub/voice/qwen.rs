@@ -107,7 +107,6 @@ pub(super) fn command_frames(cmd: ProviderCommand) -> Vec<Value> {
             );
             vec![text_item(&directive), event("response.create")]
         }
-        ProviderCommand::InjectContext(text) => vec![text_item(&text)],
         ProviderCommand::SendToolResults(results) if !results.is_empty() => {
             let mut frames = Vec::with_capacity(results.len() + 1);
             for result in results {

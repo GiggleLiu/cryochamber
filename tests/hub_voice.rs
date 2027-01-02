@@ -44,7 +44,6 @@ struct MockRecorded {
     params: Mutex<Vec<VoiceSessionParams>>,
     audio_bytes: Mutex<usize>,
     tool_outputs: Mutex<HashMap<String, String>>,
-    injected_contexts: Mutex<Vec<String>>,
 }
 
 struct MockVoiceFactory {
@@ -118,9 +117,6 @@ impl VoiceProviderFactory for MockVoiceFactory {
                                         .await;
                                     break;
                                 }
-                                ProviderCommand::InjectContext(ctx) => {
-                                    recorded.injected_contexts.lock().unwrap().push(ctx);
-                                }
                                 ProviderCommand::Close => return,
                                 _ => {}
                             }
@@ -148,9 +144,6 @@ impl VoiceProviderFactory for MockVoiceFactory {
                                         })
                                         .await;
                                 }
-                                ProviderCommand::InjectContext(ctx) => {
-                                    recorded.injected_contexts.lock().unwrap().push(ctx);
-                                }
                                 ProviderCommand::SendAudioPcm16k(_)
                                 | ProviderCommand::CancelResponse => {
                                     // Provider-initiated barge-in upon hearing follow-up speech
@@ -163,20 +156,23 @@ impl VoiceProviderFactory for MockVoiceFactory {
                         }
                     }
                     MockScenario::CollaboratorDelegateAndLiveUpdate => {
-                        let _ = event_tx
-                            .send(ProviderEvent::UserTranscript {
-                                text: "Please ask the agent to run cargo test.".into(),
-                                is_final: true,
-                                utterance_id: None,
-                            })
-                            .await;
-                        let _ = event_tx
-                            .send(ProviderEvent::ToolCalls(vec![ProviderToolCall {
-                                call_id: "c_del".into(),
-                                name: "add_todo".into(),
-                                arguments: r#"{"text":"Run cargo test and report."}"#.into(),
-                            }]))
-                            .await;
+                        let is_initial = recorded.params.lock().unwrap().len() == 1;
+                        if is_initial {
+                            let _ = event_tx
+                                .send(ProviderEvent::UserTranscript {
+                                    text: "Please ask the agent to run cargo test.".into(),
+                                    is_final: true,
+                                    utterance_id: None,
+                                })
+                                .await;
+                            let _ = event_tx
+                                .send(ProviderEvent::ToolCalls(vec![ProviderToolCall {
+                                    call_id: "c_del".into(),
+                                    name: "add_todo".into(),
+                                    arguments: r#"{"text":"Run cargo test and report."}"#.into(),
+                                }]))
+                                .await;
+                        }
                         while let Some(cmd) = cmd_rx.recv().await {
                             match cmd {
                                 ProviderCommand::SendToolResults(results) => {
@@ -195,9 +191,6 @@ impl VoiceProviderFactory for MockVoiceFactory {
                                         })
                                         .await;
                                     let _ = event_tx.send(ProviderEvent::SpeakingDone).await;
-                                }
-                                ProviderCommand::InjectContext(ctx) => {
-                                    recorded.injected_contexts.lock().unwrap().push(ctx);
                                 }
                                 ProviderCommand::Close => break,
                                 _ => {}
@@ -901,11 +894,11 @@ async fn visitor_voice_call_reads_repo_refuses_delegation_and_stays_private() {
     );
     assert!(
         !recorded
-            .injected_contexts
+            .params
             .lock()
             .unwrap()
             .iter()
-            .any(|c| c.contains("SECRET_INTERNAL_AGENT_REPLY")),
+            .any(|p| p.instructions.contains("SECRET_INTERNAL_AGENT_REPLY")),
         "live Visitor call must never inject internal agent replies into provider context"
     );
     assert!(saw_audio_out, "expected binary 24kHz PCM audio");
@@ -1202,6 +1195,20 @@ async fn collaborator_voice_call_delegates_to_inbox_and_receives_live_outbox_rep
                     .is_some_and(|b| b.contains("All 42 cargo tests passed!"))
             {
                 saw_live_update_card = true;
+                // Wait briefly for the idle provider refresh carrying the live outbox update.
+                let wait_until = tokio::time::Instant::now() + Duration::from_secs(2);
+                while tokio::time::Instant::now() < wait_until {
+                    if recorded
+                        .params
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|p| p.instructions.contains("All 42 cargo tests passed!"))
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
                 ws.send(WsMsg::Text(json!({"type": "hangup"}).to_string().into()))
                     .await
                     .unwrap();
@@ -1219,11 +1226,11 @@ async fn collaborator_voice_call_delegates_to_inbox_and_receives_live_outbox_rep
     assert_eq!(todos.len(), 1);
     assert_eq!(todos[0].text, "Run cargo test and report.");
 
-    // Verify the live outbox reply was also injected into the active voice provider
-    let injected = recorded.injected_contexts.lock().unwrap();
-    assert!(injected
+    // Verify the live outbox reply was also reflected into the refreshed provider instructions
+    let params = recorded.params.lock().unwrap();
+    assert!(params
         .iter()
-        .any(|s| s.contains("All 42 cargo tests passed!")));
+        .any(|p| p.instructions.contains("All 42 cargo tests passed!")));
 }
 
 #[tokio::test]
@@ -4492,12 +4499,12 @@ async fn round81_p2_3_cancelled_voice_mutation_exits_promptly_with_pending_reset
 async fn multi_voice_agents_discovery_selection_and_mid_call_switch() {
     use cryochamber::hub::voice::config::{OpeningConfig, VoiceAgentInfo};
     use cryochamber::hub::voice::InjectedVoiceAgent;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
 
     struct SwitchableMockFactory {
         provider_name: &'static str,
         recorded: Arc<MockRecorded>,
-        closed: Arc<AtomicBool>,
+        open_count: Arc<std::sync::atomic::AtomicUsize>,
         reply_text: &'static str,
     }
 
@@ -4511,39 +4518,42 @@ async fn multi_voice_agents_discovery_selection_and_mid_call_switch() {
             params: VoiceSessionParams,
         ) -> BoxFuture<'_, anyhow::Result<ProviderHandle>> {
             let recorded = self.recorded.clone();
-            let closed = self.closed.clone();
+            let open_count = self.open_count.clone();
             let reply_text = self.reply_text;
             Box::pin(async move {
-                recorded.params.lock().unwrap().push(params);
+                open_count.fetch_add(1, Ordering::SeqCst);
+                let has_note_refresh = params.instructions.contains("LIVE CALL CONTEXT & NOTES")
+                    && (params.instructions.contains("First turn in English")
+                        || params.instructions.contains("第二轮改用中文"));
+                let connect_idx = {
+                    let mut guard = recorded.params.lock().unwrap();
+                    guard.push(params);
+                    guard.len()
+                };
                 let (cmd_tx, mut cmd_rx) = mpsc::channel::<ProviderCommand>(32);
                 let (event_tx, event_rx) = mpsc::channel::<ProviderEvent>(32);
                 tokio::spawn(async move {
                     let _ = event_tx
                         .send(ProviderEvent::Ready {
-                            session_id: Some("sess".into()),
+                            session_id: Some(format!("sess-{connect_idx}")),
                         })
                         .await;
+                    if has_note_refresh && connect_idx >= 2 {
+                        let _ = event_tx.send(ProviderEvent::SpeakingStarted).await;
+                        let _ = event_tx
+                            .send(ProviderEvent::AgentTranscript {
+                                text: reply_text.into(),
+                                is_final: true,
+                            })
+                            .await;
+                        let _ = event_tx.send(ProviderEvent::SpeakingDone).await;
+                    }
                     while let Some(cmd) = cmd_rx.recv().await {
-                        match cmd {
-                            ProviderCommand::InjectContext(ctx) => {
-                                recorded.injected_contexts.lock().unwrap().push(ctx);
-                                let _ = event_tx.send(ProviderEvent::SpeakingStarted).await;
-                                let _ = event_tx
-                                    .send(ProviderEvent::AgentTranscript {
-                                        text: reply_text.into(),
-                                        is_final: true,
-                                    })
-                                    .await;
-                                let _ = event_tx.send(ProviderEvent::SpeakingDone).await;
-                            }
-                            ProviderCommand::Close => {
-                                closed.store(true, Ordering::SeqCst);
-                                break;
-                            }
-                            _ => {}
+                        if matches!(cmd, ProviderCommand::Close) {
+                            break;
                         }
                     }
-                    closed.store(true, Ordering::SeqCst);
+                    open_count.fetch_sub(1, Ordering::SeqCst);
                 });
                 Ok(ProviderHandle {
                     cmd_tx,
@@ -4570,8 +4580,8 @@ async fn multi_voice_agents_discovery_selection_and_mid_call_switch() {
 
     let zh_rec = Arc::new(MockRecorded::default());
     let en_rec = Arc::new(MockRecorded::default());
-    let zh_closed = Arc::new(AtomicBool::new(false));
-    let en_closed = Arc::new(AtomicBool::new(false));
+    let zh_open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let en_open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     let voice_hub = Arc::new(VoiceHub::with_agents(
         vec![
@@ -4586,7 +4596,7 @@ async fn multi_voice_agents_discovery_selection_and_mid_call_switch() {
                 factory: Arc::new(SwitchableMockFactory {
                     provider_name: "doubao-seed-realtime",
                     recorded: zh_rec.clone(),
-                    closed: zh_closed.clone(),
+                    open_count: zh_open.clone(),
                     reply_text: "已切换到中文语音助手。",
                 }),
                 opening: OpeningConfig::default(),
@@ -4602,7 +4612,7 @@ async fn multi_voice_agents_discovery_selection_and_mid_call_switch() {
                 factory: Arc::new(SwitchableMockFactory {
                     provider_name: "qwen-omni-realtime",
                     recorded: en_rec.clone(),
-                    closed: en_closed.clone(),
+                    open_count: en_open.clone(),
                     reply_text: "Jennifer answering in English.",
                 }),
                 opening: OpeningConfig::default(),
@@ -4688,13 +4698,14 @@ async fn multi_voice_agents_discovery_selection_and_mid_call_switch() {
     );
     assert!(still_ringing.reservation_id.is_none());
 
-    // 3. Mint ticket explicitly selecting `qwen-en`, connect WS, verify English greeting & ready payload.
+    // 3. Mint ticket explicitly selecting `qwen-en` with call-opening context, connect WS,
+    //    verify English greeting, ready payload, and turn-0 context in instructions without reconnect.
     let (status, tv) = http_req(
         &router,
         "POST",
         &format!("/api/chambers/{chamber_id}/voice/ticket"),
         Some(&owner_tok),
-        Some(json!({"agent_id": "qwen-en"})),
+        Some(json!({"agent_id": "qwen-en", "context": "Benchmark ab_initio_Sr · FAIL"})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{tv}");
@@ -4741,6 +4752,12 @@ async fn multi_voice_agents_discovery_selection_and_mid_call_switch() {
         assert!(params[0]
             .instructions
             .contains("Configured voice agent language(s): en"));
+        assert!(
+            params[0]
+                .instructions
+                .contains("Benchmark ab_initio_Sr · FAIL"),
+            "initial ticket context must be present in turn-0 instructions without reconnect"
+        );
     }
 
     // Send a caller note on qwen-en so there is conversation history before switching.
@@ -4798,7 +4815,7 @@ async fn multi_voice_agents_discovery_selection_and_mid_call_switch() {
         }
     }
     assert!(saw_warn, "expected warning on unknown mid-call switch");
-    assert!(!en_closed.load(Ordering::SeqCst));
+    assert_eq!(en_open.load(Ordering::SeqCst), 1);
 
     // 5. Valid mid-call switch to `doubao-zh` closes `qwen-en`, passes prior turns into `doubao-zh`,
     //    and emits updated `ready` for `doubao-zh`.
@@ -4828,8 +4845,9 @@ async fn multi_voice_agents_discovery_selection_and_mid_call_switch() {
         }
     }
     assert!(saw_zh_ready, "expected ready event for doubao-zh");
-    assert!(
-        en_closed.load(Ordering::SeqCst),
+    assert_eq!(
+        en_open.load(Ordering::SeqCst),
+        0,
         "old qwen-en provider must be closed on switch"
     );
 
@@ -4840,9 +4858,7 @@ async fn multi_voice_agents_discovery_selection_and_mid_call_switch() {
             params[0].greeting.is_none(),
             "mid-call switch should not replay opening greeting"
         );
-        assert!(params[0]
-            .instructions
-            .contains("EARLIER IN THIS CALL (VOICE AGENT SWITCHED)"));
+        assert!(params[0].instructions.contains("LIVE CALL CONTEXT & NOTES"));
         assert!(params[0].instructions.contains("First turn in English"));
         assert!(params[0]
             .instructions

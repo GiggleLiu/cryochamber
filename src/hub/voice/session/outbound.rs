@@ -577,7 +577,7 @@ pub(super) fn try_send_provider_audio(cmd_tx: &mpsc::Sender<ProviderCommand>, pc
 }
 
 /// Bounded async send for control commands (`Mute`, `Unmute`, `CancelResponse`,
-/// `InjectContext`, `SendToolResults`, `Close`) so a burst of PCM audio frames
+/// `SendToolResults`, `Close`) so a burst of PCM audio frames
 /// cannot silently drop critical state transitions.
 pub(super) async fn send_provider_ctrl(
     cmd_tx: &mpsc::Sender<ProviderCommand>,

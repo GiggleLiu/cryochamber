@@ -15,7 +15,6 @@ use axum::{
     Extension,
 };
 use chrono::Local;
-use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_util::io::ReaderStream;
 
@@ -1328,15 +1327,7 @@ pub async fn post_dismiss_call_request(v2: Arc<V2Runtime>, id: String, req_id: S
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct VoiceTicketBody {
-    #[serde(default)]
-    call_request_id: Option<String>,
-    #[serde(default)]
-    callback: bool,
-    #[serde(default)]
-    agent_id: Option<String>,
-}
+use crate::hub::voice::VoiceTicketBody;
 
 /// `POST /api/chambers/{id}/voice/ticket`
 #[allow(clippy::too_many_arguments)]
@@ -1467,6 +1458,7 @@ pub async fn post_voice_ticket(
         reserved_request.clone(),
         None,
         Some(selection.agent.id.clone()),
+        crate::hub::voice::normalize_note_text(parsed_body.context.as_deref()),
     );
     match minted {
         Ok(ticket) => {

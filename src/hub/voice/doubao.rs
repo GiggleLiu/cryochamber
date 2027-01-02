@@ -76,12 +76,7 @@ pub(super) fn command_frames(cmd: ProviderCommand) -> Vec<Value> {
             frame["text"] = Value::String(text);
             frame
         }
-        ProviderCommand::InjectContext(text) => {
-            let mut frame = event("conversation.item.create");
-            frame["items"] =
-                json!([{"role":"user","content":[{"type":"input_text","text": text}]}]);
-            frame
-        }
+        ProviderCommand::Close => event("session.close"),
         ProviderCommand::SendToolResults(results) if !results.is_empty() => {
             let mut frame = event("conversation.item.create");
             frame["items"] = Value::Array(
